@@ -326,11 +326,10 @@ priv fn huf_encode_1stream(
     pos - d_start
 }
 
-/// 4-Stream Canonical Huffman encode into `dst[d_at..d_end]` (returns bytes written, 0 on cap fail).
-/// Wire format: 0=RAW, 1=RLE, 2=CUSTOM, 3=REPEAT.
+/// 4-Stream Canonical Huffman encode using precomputed `counts` (avoids redundant histogram in STRD_V2!).
 @overflow(wrap)
-pub fn huf_encode(
-    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+pub fn huf_encode_with_counts(
+    src: [u8], counts: [u32; 256], mut dst: [u8], d_at: u64, d_end: u64,
     mut prev_tab: HufEncTable, allow_repeat: bool,
 ) -> u64 {
     let n = src.len()
@@ -342,8 +341,6 @@ pub fn huf_encode(
     }
     if cap < n + 1 { return 0 }
 
-    let counts = [0u32; 256]
-    histogram256(src, mut counts)
     let active: u32 = 0
     let only_sym: u8 = 0
     for s in 0..256u64 {
@@ -448,6 +445,26 @@ pub fn huf_encode(
     std.bytes.store_u32_le_slice(mut dst, sz_off + 12, csz[3])
     if !use_repeat { prev_tab = local_tab }
     pos - d_at
+}
+
+/// 4-Stream Canonical Huffman encode into `dst[d_at..d_end]` (returns bytes written, 0 on cap fail).
+/// Wire format: 0=RAW, 1=RLE, 2=CUSTOM, 3=REPEAT.
+@overflow(wrap)
+pub fn huf_encode(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut prev_tab: HufEncTable, allow_repeat: bool,
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+    let counts = [0u32; 256]
+    histogram256(src, mut counts)
+    huf_encode_with_counts(src, counts, mut dst, d_at, d_end, mut prev_tab, allow_repeat)
 }
 
 priv struct Huf4Out {
@@ -1129,9 +1146,23 @@ pub fn fse10_encode(src: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
         return 1
     }
     if cap < n + 1 { return 0 }
-
     let counts = [0u32; 256]
     histogram256(src, mut counts)
+    fse10_encode_with_counts(src, counts, mut dst, d_at, d_end)
+}
+
+/// 4-Stream 10-bit Byte FSE10 encode using precomputed `counts` (avoids redundant histogram in STRD_V2!).
+@overflow(wrap)
+pub fn fse10_encode_with_counts(src: [u8], counts: [u32; 256], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+
     let active: u32 = 0
     let only_s: u8 = 0
     for s in 0..256u64 {

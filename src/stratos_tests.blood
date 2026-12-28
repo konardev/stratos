@@ -730,6 +730,121 @@ test "v11_multitile_qlfc_bcj_lzp_stride_huf_med16v2_roundtrip" {
     }
 }
 
+test "v12_bije8e9_strd2_bwt_qlfc_high_regression" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Adversarial overlapping BijE8E9 bijectivity across SIMD & scalar lengths + target-concentration rejection
+        let adv_lens: [u64; 8] = [4, 5, 6, 63, 64, 68, 69, 4_096]
+        for li in 0..8u64 {
+            let len = adv_lens[li]
+            let buf = Vec.filled(len, 0u8)
+            let pat: [u8; 7] = [0xE8, 0xE8, 0xE9, 0x00, 0xFF, 0x00, 0xE9]
+            for i in 0..len { buf[i] = pat[i % 7] }
+            let orig = buf.clone()
+            let bm = buf.items.slice_mut(0, len)
+            bcj_encode_inplace_at(mut bm, 0, len, 0x0012_3456)
+            bcj_decode_inplace_at(mut bm, 0, len, 0x0012_3456)
+            assert eq_bytes(orig, buf)
+        }
+        // Random & zero-padded E8 bytes must NOT trigger target-concentration detect_x86_bcj!
+        let rnd = gen_random(32_768, 777)
+        assert !detect_x86_bcj(rnd)
+        let zpad = Vec.filled(32_768, 0u8)
+        let zi: u64 = 0
+        while zi + 5 < 32_768 { zpad[zi] = 0xE8; zi += 16 }
+        assert !detect_x86_bcj(zpad)
+
+        // 2. STRD_V2 stride=32 non-8-row tails (rows = 19, 25, 37 + 9B tail)
+        let denc = DcEncWs.new(); let ddec = DcDecWs.new()
+        let ctmp = Vec.filled(4_096, 0u8); let dtmp = Vec.filled(4_096, 0u8)
+        let ccap = ctmp.len()
+        for rows in [19u64, 25, 37] {
+            let len = rows * 32 + 9
+            let src = gen_telemetry(len, 32)
+            let cm = ctmp.items.slice_mut(0, ccap)
+            let csz = strd2_compress(src, 32, mut cm, 0, ccap, mut denc, .Fast)
+            assert csz > 0
+            let dm = dtmp.items.slice_mut(0, len)
+            assert strd2_decompress(ctmp, 0, csz, mut dm, 0, len, mut ddec)
+            assert eq_bytes(src, dtmp[0..len])
+        }
+
+        // 3. ARCH_ANCHOR_R=32_768 zero-tail (8*32768) & non-multiple (3*32768+137, 9*32768+511) parallel & 1T BWT
+        for bn in [8 * 32_768u64, 3 * 32_768 + 137, 9 * 32_768 + 511] {
+            let src = gen_text(bn)
+            let l_col = Vec.filled(bn, 0u8)
+            let sa = Vec.filled(bn, 0i32)
+            let anc = [0u32; 2048]
+            let lm = l_col.items.slice_mut(0, bn)
+            let sam = sa.items.slice_mut(0, bn)
+            let na = bwt_encode_anchored(src, mut lm, mut sam, ARCH_ANCHOR_R, mut anc)
+            assert na > 0
+            let lf = Vec.filled(bn, 0u32)
+            let out = Vec.filled(bn, 0u8)
+            for par in [false, true] {
+                let lfm = lf.items.slice_mut(0, bn)
+                let om = out.items.slice_mut(0, bn)
+                assert bwt_decode_anchored(l_col, bn, ARCH_ANCHOR_R, anc, na, mut om, 0, mut lfm, par)
+                assert eq_bytes(src, out)
+            }
+        }
+
+        // 4. QLFC-v7 edge alphabet sizes (m = 1, 2, 3, 5, 70, 256 -> exercises m==2/3 & mid>=span boundary skip!)
+        let qmdl = QlfcModel.new()
+        let qrr: Vec<u8> = []
+        let qcb = Vec.filled(32_768, 0u8)
+        let qcap = qcb.len()
+        let qdb = Vec.filled(8_192, 0u8)
+        for m_alph in [1u64, 2, 3, 5, 70, 256] {
+            let nq: u64 = 4_096
+            let src = Vec.filled(nq, 0u8)
+            for i in 0..nq {
+                src[i] = if i < m_alph { i.to_u8() } else { (((i * 37 + (i >> 3)) % m_alph)).to_u8() }
+            }
+            let cm = qcb.items.slice_mut(0, qcap)
+            let qsz = qlfc_encode(src, nq, mut cm, 0, qcap, mut qmdl, mut qrr)
+            assert qsz > 0
+            let dm = qdb.items.slice_mut(0, nq)
+            assert qlfc_decode(qcb, 0, qsz, mut dm, 0, nq, mut qmdl)
+            assert eq_bytes(src, qdb[0..nq])
+        }
+
+        // 5. STR5-HIGH one-shot (>512 KiB exercising 1M chain + 2-way h3 + b4_tag + Pareto) & CStream HIGH < 4.00 MiB
+        let big_hi = gen_text(700_000)
+        let eng = Engine.new()
+        let ph = Params.default_for(.High)
+        let hcb = Vec.filled(compress_bound(big_hi.len(), ph), 0u8)
+        let hcm = hcb.items.slice_mut(0, hcb.len())
+        let .Ok(hcsz) = eng.compress(big_hi, mut hcm, ph, Dict.empty()) else { assert false; return }
+        assert hcsz < big_hi.len()
+        let hdb = Vec.filled(big_hi.len(), 0u8)
+        let hdm = hdb.items.slice_mut(0, hdb.len())
+        let .Ok(hdsz) = eng.decompress(hcb[0..hcsz], mut hdm, Dict.empty(), 0) else { assert false; return }
+        assert hdsz == big_hi.len() && eq_bytes(big_hi, hdb)
+
+        let ph_s = Params.default_for(.High); ph_s.tx_mode = .Stream
+        let cs = CStream.new()
+        assert cs.init(ph_s, big_hi.len(), Dict.empty()) == .Ok
+        let cpos: u64 = 0; let ipos: u64 = 0
+        let scb = Vec.filled(big_hi.len() + 65_536, 0u8)
+        let scm = scb.items.slice_mut(0, scb.len())
+        let st = cs.step(mut scm, mut cpos, big_hi, mut ipos, .End)
+        assert st == .StreamEnd && cs.mem_stats().peak_arena_bytes < 4_194_304
+
+        // 6. Low-literal DC5 sub-block (nlit <= 64) + off >= 32 u8x32 fast match copy roundtrip
+        let rep_blk = Vec.filled(131_072, 0u8)
+        for i in 0..131_072u64 { rep_blk[i] = ((i % 48) + 33).to_u8() }
+        let pf = Params.default_for(.Fast)
+        let rcb = Vec.filled(compress_bound(rep_blk.len(), pf), 0u8)
+        let rcm = rcb.items.slice_mut(0, rcb.len())
+        let .Ok(rcsz) = eng.compress(rep_blk, mut rcm, pf, Dict.empty()) else { assert false; return }
+        assert rcsz < 8_192
+        let rdb = Vec.filled(rep_blk.len(), 0u8)
+        let rdm = rdb.items.slice_mut(0, rdb.len())
+        let .Ok(rdsz) = eng.decompress(rcb[0..rcsz], mut rdm, Dict.empty(), 1) else { assert false; return }
+        assert rdsz == rep_blk.len() && eq_bytes(rep_blk, rdb)
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1
