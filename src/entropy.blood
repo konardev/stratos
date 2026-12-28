@@ -266,11 +266,11 @@ priv fn huf_read_header(src: [u8], at: u64, end: u64, mut lens: [u8; 256]) -> Op
     .Some(pos - at)
 }
 
-/// Call-free single-stream LSB-first Huffman encoder leaf (zero-copy `[u16]`/`[u8]` slices, 0 on overflow).
+/// Call-free single-stream LSB-first Huffman encoder leaf (packed `u32` LUT + 4-byte `u32` load -> 0 traps, 2x fewer loads!).
 @inline(never)
 @overflow(wrap)
 priv fn huf_encode_1stream(
-    src: [u8], s_start: u64, n: u64, code_in: [u16], len_in: [u8],
+    src: [u8], s_start: u64, n: u64, cl_in: [u32],
     mut dst: [u8], d_start: u64, d_end: u64,
 ) -> u64 {
     let acc: u64 = 0
@@ -280,21 +280,24 @@ priv fn huf_encode_1stream(
     let slen = src.len()
     let dlen = dst.len()
     let eff_dend = if d_end <= dlen { d_end } else { dlen }
-    if code_in.len() < 256 || len_in.len() < 256 { return 0 }
-    let code = code_in[0..256]
-    let tlen = len_in[0..256]
+    if cl_in.len() < 256 { return 0 }
+    let cl = cl_in[0..256]
     if s_start <= slen && n <= slen - s_start && n >= 4 && eff_dend >= 8 {
+        let s_sl = src[s_start..s_start + n]
         let i_lim = n - 4
         let p_lim = eff_dend - 8
         while i <= i_lim && pos <= p_lim {
-            let s0 = src[s_start + i].to_u64()
-            let s1 = src[s_start + i + 1].to_u64()
-            let s2 = src[s_start + i + 2].to_u64()
-            let s3 = src[s_start + i + 3].to_u64()
-            acc |= code[s0].to_u64() << bits; bits += tlen[s0].to_u64()
-            acc |= code[s1].to_u64() << bits; bits += tlen[s1].to_u64()
-            acc |= code[s2].to_u64() << bits; bits += tlen[s2].to_u64()
-            acc |= code[s3].to_u64() << bits; bits += tlen[s3].to_u64()
+            let w4 = std.bytes.load_u32_le(s_sl, i).to_u64()
+            let e0 = cl[w4 & 255].to_u64()
+            let e1 = cl[(w4 >> 8) & 255].to_u64()
+            let e2 = cl[(w4 >> 16) & 255].to_u64()
+            let e3 = cl[w4 >> 24].to_u64()
+            let b0 = bits
+            let b1 = b0 + (e0 >> 16)
+            let b2 = b1 + (e1 >> 16)
+            let b3 = b2 + (e2 >> 16)
+            bits = b3 + (e3 >> 16)
+            acc |= ((e0 & 65_535) << b0) | ((e1 & 65_535) << b1) | ((e2 & 65_535) << b2) | ((e3 & 65_535) << b3)
             let nb = bits >> 3
             std.bytes.store_u64_le_slice(mut dst, pos, acc)
             pos += nb
@@ -304,9 +307,9 @@ priv fn huf_encode_1stream(
         }
     }
     while i < n {
-        let s = src[s_start + i].to_u64()
-        acc |= code[s].to_u64() << bits
-        bits += tlen[s].to_u64()
+        let e = cl[src[s_start + i].to_u64()].to_u64()
+        acc |= (e & 65_535) << bits
+        bits += e >> 16
         while bits >= 8 {
             if pos >= eff_dend { return 0 }
             dst[pos] = acc.to_u8()
@@ -380,7 +383,7 @@ pub fn huf_encode_with_counts(
         if counts[s] > 0 { new_bits += counts[s].to_u64() * new_lens[s].to_u64() }
     }
     let hdr_est = 32 + ((active.to_u64() + 1) >> 1)
-    let use_repeat = prev_bits != std.u64.MAX && ((prev_bits + 7) >> 3) <= ((new_bits + 7) >> 3) + hdr_est + 16
+    let use_repeat = prev_bits != std.u64.MAX && ((prev_bits + 7) >> 3) <= ((new_bits + 7) >> 3) + hdr_est
     let est_bytes = (((if use_repeat { prev_bits } else { new_bits }) + 31) >> 3) + 17 + (if use_repeat { 0 } else { hdr_est })
     if est_bytes >= n {
         dst[d_at] = 0
@@ -417,6 +420,10 @@ pub fn huf_encode_with_counts(
     let offs4: [u64; 4] = [0, l0, l0 + l1, l0 + l1 + l2]
     let csz = [0u32; 4]
 
+    let cl = [0u32; 256]
+    for s in 0..256u64 {
+        cl[s] = (use_tab.len[s].to_u32() << 16) | use_tab.code[s].to_u32()
+    }
     for k in 0..4u64 {
         let lk = lens4[k]
         if lk == 0 { continue }
@@ -425,7 +432,7 @@ pub fn huf_encode_with_counts(
             copy_bytes(mut dst, d_at + 1, src, 0, n)
             return n + 1
         }
-        let s = huf_encode_1stream(src, offs4[k], lk, use_tab.code, use_tab.len, mut dst, pos, max_out)
+        let s = huf_encode_1stream(src, offs4[k], lk, cl, mut dst, pos, max_out)
         if s == 0 {
             dst[d_at] = 0
             copy_bytes(mut dst, d_at + 1, src, 0, n)
@@ -482,7 +489,7 @@ priv struct Huf4Out {
     b3: u64
 }
 
-/// Zero-copy-arg lean-register 4-stream x 4-symbol Huffman decode leaf (`o0, q` cuts 4 live GPRs -> fewer spills, 0 traps!).
+/// 4-stream x 4-symbol Huffman decode leaf (saturates 4-way L1D ILP on Zen 5, 0 traps!).
 @inline(never)
 @overflow(wrap)
 priv fn huf_decode_4x4_leaf(
@@ -1136,21 +1143,6 @@ pub fn Fse10DecTable.new() -> Fse10DecTable {
     Fse10DecTable { dt: [0u32; 1024] }
 }
 
-@overflow(wrap)
-pub fn fse10_encode(src: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
-    let n = src.len()
-    let cap = if d_end > d_at { d_end - d_at } else { 0 }
-    if n == 0 {
-        if cap < 1 { return 0 }
-        dst[d_at] = 0
-        return 1
-    }
-    if cap < n + 1 { return 0 }
-    let counts = [0u32; 256]
-    histogram256(src, mut counts)
-    fse10_encode_with_counts(src, counts, mut dst, d_at, d_end)
-}
-
 /// 4-Stream 10-bit Byte FSE10 encode using precomputed `counts` (avoids redundant histogram in STRD_V2!).
 @overflow(wrap)
 pub fn fse10_encode_with_counts(src: [u8], counts: [u32; 256], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
@@ -1356,7 +1348,7 @@ priv struct Fse10FastOut {
     br3: BitReader
 }
 
-/// Call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (zero-copy `[u32]` slice, 16B/iter, 0 traps!).
+/// Call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (saturates 4-way L1D ILP on Zen 5!).
 @inline(never)
 @overflow(wrap)
 priv fn fse10_decode_4x4_leaf(

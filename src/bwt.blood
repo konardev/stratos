@@ -10,6 +10,8 @@ priv const SA_EMPTY: i32 = -2_000_000_000
 priv const SA_TAG_L: u32 = 0x4000_0000
 priv const SA_TAG_S: u32 = 0x8000_0000
 priv const SA_POS_MASK: u32 = 0x003F_FFFF
+priv const SA_POS_MASK_23: u32 = 0x007F_FFFF
+priv const SA_POS_MASK_32: u32 = 0x3FFF_FFFF
 
 // ============================================================================
 // 1. PURE-BLOOD PACKED-PREV-BYTE O(n) SA-IS SUFFIX ARRAY & ANCHORED BWT
@@ -287,7 +289,7 @@ priv fn sais_induce_u32_lms(
 ) {
     let salen = sa.len()
     let alen = aux.len()
-    if n < 2 || n > 2_097_152 || k == 0 || n > salen || s_off > salen - n
+    if n < 2 || n > 4_194_304 || k == 0 || n > salen || s_off > salen - n
         || c_off > alen || k > alen - c_off || b_off > alen || k > alen - b_off
     {
         return
@@ -314,7 +316,7 @@ priv fn sais_induce_u32_lms(
     for i in 0..n {
         let v = sa[i]
         if v > 0 {
-            let u = (v.to_u32() & SA_POS_MASK).to_u64()
+            let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
             if u > 0 {
                 let j = u - 1
                 let sj = s_off + j
@@ -346,7 +348,7 @@ priv fn sais_induce_u32_lms(
         i -= 1
         let v = sa[i]
         if v < 0 {
-            let u = (v.to_u32() & SA_POS_MASK).to_u64()
+            let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
             if u > 0 {
                 let j = u - 1
                 let sj = s_off + j
@@ -384,7 +386,7 @@ priv fn sais_induce_u32_final(
 ) {
     let salen = sa.len()
     let alen = aux.len()
-    if n < 2 || n > 2_097_152 || k == 0 || n > salen || s_off > salen - n
+    if n < 2 || n > 4_194_304 || k == 0 || n > salen || s_off > salen - n
         || c_off > alen || k > alen - c_off || b_off > alen || k > alen - b_off
     {
         return
@@ -410,7 +412,7 @@ priv fn sais_induce_u32_final(
     for i in 0..n {
         let v = sa[i]
         if v > 0 {
-            let u = (v.to_u32() & SA_POS_MASK).to_u64()
+            let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
             if u > 0 {
                 let j = u - 1
                 let sj = s_off + j
@@ -440,7 +442,7 @@ priv fn sais_induce_u32_final(
     while i > 0 {
         i -= 1
         let v = sa[i]
-        let u = (v.to_u32() & SA_POS_MASK).to_u64()
+        let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
         sa[i] = u.to_i32()
         if v < 0 && u > 0 {
             let j = u - 1
@@ -480,7 +482,7 @@ priv fn sais_u32_inplace(
     let alen = aux.len()
     let tblen = t_bits.len()
     let tb_bytes = (n + 8) >> 3
-    if n > 2_097_152 || k == 0 || n > salen || s_off > salen - n
+    if n > 4_194_304 || k == 0 || n > salen || s_off > salen - n
         || tb_off > tblen || tb_bytes > tblen - tb_off
         || b_off > alen || k * 2 > alen - b_off
     {
@@ -759,7 +761,234 @@ priv fn sais_seed_lms_u8(
     m
 }
 
-/// Top-level byte-alphabet PACKED-PREV-BYTE SA-IS + ZERO-TRAP RECURSION + FUSED BWT!
+/// 8 MiB (`4 MiB < n <= 8 MiB`) LMS seeding without prev_c packing (`SA_POS_MASK_32`, 30-bit pos).
+@inline(never)
+@overflow(wrap)
+priv fn sais_seed_lms_u8_big(
+    src_in: [u8], mut sa: [i32], mut t_bits: [u8], cnt: [u32; 256],
+) -> u64 {
+    let n = src_in.len()
+    let tb_bytes = (n + 8) >> 3
+    if n < 2 || n > 8_388_608 || sa.len() < n || tb_bytes > t_bits.len() { return 0 }
+    let src = src_in[0..n]
+    let bkt = [0u32; 256]
+    sais_bkt_from_cnt(cnt, mut bkt, true)
+    if tb_bytes >= 1 { t_bits[tb_bytes - 1] = 0 }
+    if tb_bytes >= 2 { t_bits[tb_bytes - 2] = 0 }
+
+    let m: u64 = 0
+    let is_s = false
+    let c1 = src[n - 1]
+    let tb_acc: u8 = 0
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let c0 = src[i]
+        let next_s = c0 < c1 || (c0 == c1 && is_s)
+        let bit_idx = (i & 7).to_u32()
+        if next_s { tb_acc |= (1u32 << bit_idx).to_u8() }
+        if bit_idx == 0 {
+            t_bits[i >> 3] = tb_acc
+            tb_acc = 0
+        }
+        if is_s && !next_s {
+            let pos = i + 1
+            let cu = c1.to_u64()
+            bkt[cu] -= 1
+            let slot = bkt[cu].to_u64()
+            if slot < n {
+                sa[slot] = (SA_TAG_L | pos.to_u32()).to_i32()
+            }
+            m += 1
+        }
+        is_s = next_s
+        c1 = c0
+    }
+    m
+}
+
+/// 8 MiB (`n <= 8_388_608`) Pass 1 LMS-only induced sort (`SA_POS_MASK_32`, 30-bit pos).
+@inline(never)
+@overflow(wrap)
+priv fn sais_induce_u8_lms_big(s_in: [u8], mut sa: [i32], cnt: [u32; 256]) {
+    let n = s_in.len()
+    if n < 2 || n > 8_388_608 || sa.len() < n { return }
+    let s = s_in[0..n]
+    let bkt = [0u32; 256]
+
+    sais_bkt_from_cnt(cnt, mut bkt, false)
+    let last_j = n - 1
+    let last_c = s[last_j]
+    let last_pc = s[last_j - 1]
+    let last_pos = bkt[last_c.to_u64()].to_u64()
+    bkt[last_c.to_u64()] += 1
+    if last_pos < n {
+        let ltag = if last_pc >= last_c { SA_TAG_L } else { SA_TAG_S }
+        sa[last_pos] = (ltag | last_j.to_u32()).to_i32()
+    }
+
+    for i in 0..n {
+        let v = sa[i]
+        if v > 0 {
+            let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
+            if u > 0 {
+                let j = u - 1
+                if j < n {
+                    let cu = s[j].to_u64()
+                    let pos = bkt[cu].to_u64()
+                    bkt[cu] += 1
+                    if pos < n {
+                        if j > 0 {
+                            let tag = if s[j - 1].to_u64() >= cu { SA_TAG_L } else { SA_TAG_S }
+                            sa[pos] = (tag | j.to_u32()).to_i32()
+                        } else {
+                            sa[pos] = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sais_bkt_from_cnt(cnt, mut bkt, true)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = sa[i]
+        if v < 0 {
+            let u = (v.to_u32() & SA_POS_MASK_32).to_u64()
+            if u > 0 {
+                let j = u - 1
+                if j < n {
+                    let cu = s[j].to_u64()
+                    bkt[cu] -= 1
+                    let pos = bkt[cu].to_u64()
+                    if pos < n {
+                        if j > 0 {
+                            if s[j - 1].to_u64() <= cu {
+                                sa[pos] = (SA_TAG_S | j.to_u32()).to_i32()
+                            } else {
+                                sa[pos] = j.to_i32()
+                            }
+                        } else {
+                            sa[pos] = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 8 MiB (`n <= 8_388_608`) Pass 2 Packed-`prev_byte` Final Induction WITH FUSED BWT `out_l` & ANCHORS!
+/// Packs 23-bit `pos` (bits 0..22) + 8-bit `prev_c` (bits 23..30) + 1-bit `SA_TAG_S` (bit 31):
+///   - Empty or `j == 0` -> `0`; L-type (`j > 0`) -> `> 0`; S-type (`j > 0`) -> `< 0`!
+@inline(never)
+@overflow(wrap)
+priv fn sais_induce_u8_final_bwt_big(
+    s_in: [u8], mut sa: [i32], cnt: [u32; 256],
+    mut out_l: [u8], r_step: u32, mut anchors: [u32],
+) {
+    let n = s_in.len()
+    if n < 2 || n > 8_388_608 || sa.len() < n || out_l.len() < n { return }
+    let s = s_in[0..n]
+    let bkt = [0u32; 256]
+
+    sais_bkt_from_cnt(cnt, mut bkt, false)
+    let last_j = n - 1
+    let last_c = s[last_j]
+    let last_pc = s[last_j - 1]
+    let last_pos = bkt[last_c.to_u64()].to_u64()
+    bkt[last_c.to_u64()] += 1
+    if last_pos < n {
+        let ltag = if last_pc >= last_c { 0u32 } else { SA_TAG_S }
+        sa[last_pos] = (ltag | (last_pc.to_u32() << 23) | last_j.to_u32()).to_i32()
+    }
+
+    let prev_c: u64 = 256
+    let cur_b: u64 = 0
+    for i in 0..n {
+        let v = sa[i]
+        if v > 0 {
+            let vu = v.to_u32()
+            let u = (vu & SA_POS_MASK_23).to_u64()
+            if u > 0 {
+                let j = u - 1
+                let cu = ((vu >> 23) & 255).to_u64()
+                if cu != prev_c {
+                    if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+                    prev_c = cu
+                    cur_b = bkt[cu].to_u64()
+                }
+                let pos = cur_b
+                cur_b += 1
+                if pos < n {
+                    if j > 0 && j < n {
+                        let pc = s[j - 1]
+                        let tag = if pc.to_u64() >= cu { 0u32 } else { SA_TAG_S }
+                        sa[pos] = (tag | (pc.to_u32() << 23) | j.to_u32()).to_i32()
+                    } else {
+                        sa[pos] = 0
+                    }
+                }
+            }
+        }
+    }
+    if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+
+    sais_bkt_from_cnt(cnt, mut bkt, true)
+    prev_c = 256
+    cur_b = 0
+    let r64 = r_step.to_u64()
+    let r_mask = r64 - 1
+    let r_shift = r64.trailing_zeros()
+    let alen = anchors.len()
+    let p0_seen = false
+
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = sa[i]
+        let vu = v.to_u32()
+        let u = (vu & SA_POS_MASK_23).to_u64()
+        let cu = ((vu >> 23) & 255).to_u64()
+
+        if (u & r_mask) == 0 {
+            let ai = u >> r_shift
+            if ai < alen { anchors[ai] = (i + 1).to_u32() }
+        }
+        if u == 0 {
+            p0_seen = true
+        } else if !p0_seen {
+            out_l[i] = cu.to_u8()
+        } else if i + 1 < n {
+            out_l[i + 1] = cu.to_u8()
+        }
+
+        if v < 0 && u > 0 {
+            let j = u - 1
+            if cu != prev_c {
+                if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+                prev_c = cu
+                cur_b = bkt[cu].to_u64()
+            }
+            cur_b -= 1
+            let pos = cur_b
+            if pos < n {
+                if j > 0 && j < n {
+                    let pc = s[j - 1]
+                    let tag = if pc.to_u64() <= cu { SA_TAG_S } else { 0u32 }
+                    sa[pos] = (tag | (pc.to_u32() << 23) | j.to_u32()).to_i32()
+                } else {
+                    sa[pos] = 0
+                }
+            }
+        }
+    }
+    out_l[0] = s[n - 1]
+}
+
+/// Top-level byte-alphabet PACKED-PREV-BYTE SA-IS + ZERO-TRAP RECURSION + FUSED BWT (up to 8 MiB)!
 @overflow(wrap)
 pub fn bwt_encode_anchored_ws(
     src_in: [u8], mut out_l: [u8], mut sa: [i32], r_step: u32, mut anchors: [u32],
@@ -773,19 +1002,28 @@ pub fn bwt_encode_anchored_ws(
         return 1
     }
     let tb_bytes = (n + 8) >> 3
-    if n > 4_194_304 || out_l.len() < n || sa.len() < n || tb_bytes > t_bits.len() || aux_u32.len() < n + 1024 {
+    if n > 8_388_608 || out_l.len() < n || sa.len() < n || tb_bytes > t_bits.len() || aux_u32.len() < n + 1024 {
         return 0
     }
     let src = src_in[0..n]
+    let is_big = n > 4_194_304
 
     // 1. SINGLE byte histogram + zero-trap byte-buffered `t_bits` & packed LMS seeding!
     let cnt = [0u32; 256]
     histogram256(src, mut cnt)
     fill_i32(mut sa, 0, n, 0)
-    let m = sais_seed_lms_u8(src, mut sa, mut t_bits, cnt)
+    let m = if is_big {
+        sais_seed_lms_u8_big(src, mut sa, mut t_bits, cnt)
+    } else {
+        sais_seed_lms_u8(src, mut sa, mut t_bits, cnt)
+    }
 
     if m > 0 {
-        sais_induce_u8_lms(src, mut sa, cnt)
+        if is_big {
+            sais_induce_u8_lms_big(src, mut sa, cnt)
+        } else {
+            sais_induce_u8_lms(src, mut sa, cnt)
+        }
 
         // Compact sorted LMS byte-positions into `sa[0..m]`
         let m_idx: u64 = 0
@@ -952,13 +1190,21 @@ pub fn bwt_encode_anchored_ws(
                 bkt[cu] -= 1
                 let slot = bkt[cu].to_u64()
                 if slot < n {
-                    sa[slot] = (SA_TAG_L | (pc.to_u32() << 22) | p.to_u32()).to_i32()
+                    if is_big {
+                        sa[slot] = ((pc.to_u32() << 23) | p.to_u32()).to_i32()
+                    } else {
+                        sa[slot] = (SA_TAG_L | (pc.to_u32() << 22) | p.to_u32()).to_i32()
+                    }
                 }
             }
         }
     }
-    // 3. Final induced sort WITH FUSED BWT `out_l` & anchor extraction (ZERO final 16 MiB `sa` pass!)
-    sais_induce_u8_final_bwt(src, mut sa, cnt, mut out_l, r_step, mut anchors)
+    // 3. Final induced sort WITH FUSED BWT `out_l` & anchor extraction (ZERO final `sa` pass!)
+    if is_big {
+        sais_induce_u8_final_bwt_big(src, mut sa, cnt, mut out_l, r_step, mut anchors)
+    } else {
+        sais_induce_u8_final_bwt(src, mut sa, cnt, mut out_l, r_step, mut anchors)
+    }
     ((n - 1) / r_step.to_u64() + 1).to_u32()
 }
 

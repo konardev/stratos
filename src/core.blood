@@ -11,14 +11,14 @@ pub const STR5_FRAME_HDR: u64 = 16
 pub const S5PK_HDR_BYTES: u64 = 28
 pub const STSK_LOCATOR_BYTES: u64 = 32
 pub const STR5_MIN_BLK: u32 = 4_096
-pub const STR5_MAX_BLK: u32 = 4_194_304
+pub const STR5_MAX_BLK: u32 = 8_388_608
 pub const STR5_MAX_OUT: u64 = 8_589_934_592
 pub const S5RP_MAX_LEN: u32 = 262_144
 pub const RPC_MAX_BLOCK: u32 = 65_536
 pub const DC_SUB_BLK: u32 = 131_072
 pub const DC_STD_BLK: u32 = 1_048_576
-pub const DC_MAX_BLK: u32 = 2_097_152
-pub const ARCH_MAX_BLK: u32 = 4_194_304
+pub const DC_MAX_BLK: u32 = 4_194_304
+pub const ARCH_MAX_BLK: u32 = 8_388_608
 
 pub const FLAG_WRITE_SEEK_TBL: u32 = 1 << 0
 pub const FLAG_FRAME_CHECK_32: u32 = 1 << 1
@@ -500,7 +500,7 @@ pub fn fast_h0_q8_counts(cnt: [u32; 256], n: u32) -> u32 {
     if tot > sum { ((tot - sum) / n.to_u64()).to_u32() } else { 0 }
 }
 
-/// 4-way unrolled byte histogram (avoids store-to-load forwarding stalls!)
+/// 4-way split-bank 8-byte batched byte histogram (zero store-forwarding stalls, 8x fewer loads!).
 @inline(never)
 @overflow(wrap)
 pub fn histogram256(src: [u8], mut cnt: [u32; 256]) {
@@ -510,18 +510,19 @@ pub fn histogram256(src: [u8], mut cnt: [u32; 256]) {
     let c3 = [0u32; 256]
     let n = src.len()
     let i: u64 = 0
-    if n >= 4 {
-        let lim = n - 4
+    if n >= 8 {
+        let lim = n - 8
         while i <= lim {
-            let b0 = src[i].to_u64()
-            let b1 = src[i + 1].to_u64()
-            let b2 = src[i + 2].to_u64()
-            let b3 = src[i + 3].to_u64()
-            c0[b0] += 1
-            c1[b1] += 1
-            c2[b2] += 1
-            c3[b3] += 1
-            i += 4
+            let w = std.bytes.load_u64_le(src, i)
+            c0[w & 255] += 1
+            c1[(w >> 8) & 255] += 1
+            c2[(w >> 16) & 255] += 1
+            c3[(w >> 24) & 255] += 1
+            c0[(w >> 32) & 255] += 1
+            c1[(w >> 40) & 255] += 1
+            c2[(w >> 48) & 255] += 1
+            c3[(w >> 56) & 255] += 1
+            i += 8
         }
     }
     while i < n {
@@ -850,7 +851,7 @@ pub fn get_varint(src: [u8], mut pos: u64, end: u64) -> Option<u32> {
 @inline
 pub fn blk_log2(blk_sz: u32) -> u32 {
     let lg: u32 = 12
-    while lg < 22 && (1u32 << lg) < blk_sz {
+    while lg < 23 && (1u32 << lg) < blk_sz {
         lg += 1
     }
     lg
@@ -860,7 +861,8 @@ pub fn default_blk_size(prof: Profile) -> u32 {
     match prof {
         .Rpc | .RpcRatio => 65_536
         .High => DC_MAX_BLK
-        .ArchivalFast | .ArchivalMax => ARCH_MAX_BLK
+        .ArchivalFast => 4_194_304
+        .ArchivalMax => ARCH_MAX_BLK
         _ => DC_STD_BLK
     }
 }
@@ -887,6 +889,10 @@ pub fn effective_block_size(prof0: Profile, tx: TxMode, req_blk: u32, src_len: u
         32_768
     } else if is_stream && (prof == .High || prof == .Balanced) {
         524_288
+    } else if is_stream && prof == .ArchivalMax {
+        4_194_304
+    } else if !is_stream && prof == .ArchivalMax && src_len > 0 && src_len <= 8_388_608 {
+        4_194_304
     } else if !is_stream && !is_rpc_profile(prof) && !is_arch_profile(prof) && prof != .High && src_len >= 4_194_304 && src_len <= 16_777_216 {
         524_288
     } else {
@@ -894,8 +900,10 @@ pub fn effective_block_size(prof0: Profile, tx: TxMode, req_blk: u32, src_len: u
     }
     let cap = if is_rpc_profile(prof) {
         RPC_MAX_BLOCK
-    } else if is_arch_profile(prof) {
+    } else if prof == .ArchivalMax {
         ARCH_MAX_BLK
+    } else if prof == .ArchivalFast {
+        4_194_304
     } else if prof == .High {
         DC_MAX_BLK
     } else {

@@ -106,8 +106,10 @@ test "entropy_huf_fse_fse10_roundtrip" {
 
     // 4-stream 10-bit FSE10
     let f10d = Fse10DecTable.new()
+    let f10_cnt = [0u32; 256]
+    histogram256(data, mut f10_cnt)
     let cm2 = cbuf.items.slice_mut(0, clen)
-    let csz2 = fse10_encode(data, mut cm2, 0, clen)
+    let csz2 = fse10_encode_with_counts(data, f10_cnt, mut cm2, 0, clen)
     assert csz2 > 0 && csz2 < data.len()
     let dm2 = dbuf.items.slice_mut(0, data.len())
     assert fse10_decode(cbuf, 0, csz2, mut dm2, 0, data.len(), mut f10d) is .Some(_)
@@ -842,6 +844,98 @@ test "v12_bije8e9_strd2_bwt_qlfc_high_regression" {
         let rdm = rdb.items.slice_mut(0, rdb.len())
         let .Ok(rdsz) = eng.decompress(rcb[0..rcsz], mut rdm, Dict.empty(), 1) else { assert false; return }
         assert rdsz == rep_blk.len() && eq_bytes(rep_blk, rdb)
+    }
+}
+
+test "v13_bt4_high_8m_arch_zmm_s32_wide_seq_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Call-free 0-trap `dc_decode_seq_fast_leaf`: mix ll > 16, ml > 32, off < 16, off in 16..31, off >= 32!
+        let mix = gen_random(200_000, 12345)
+        let mp: u64 = 0
+        while mp + 512 <= mix.len() {
+            // Leave bytes 0..40 random incompressible literals (ll > 16)
+            // 64B overlap match off=3 (off < 16, ml > 32)
+            for k in 0..64u64 { mix[mp + 40 + k] = (65 + (k % 3)).to_u8() }
+            // 64B overlap match off=20 (16 <= off < 32, ml > 32)
+            for k in 0..64u64 { mix[mp + 104 + k] = (97 + (k % 20)).to_u8() }
+            // 64B far match off >= 32 (ml > 32)
+            for k in 0..64u64 { mix[mp + 168 + k] = mix[k] }
+            // 280B repeating JSON-like record
+            for k in 0..280u64 { mix[mp + 232 + k] = (48 + ((k * 7 + (mp >> 9)) % 64)).to_u8() }
+            mp += 512
+        }
+        let pf = Params.default_for(.Fast)
+        let cb1_len = compress_bound(mix.len(), pf)
+        let cb1 = Vec.filled(cb1_len, 0u8)
+        let .Ok(csz1) = eng.compress(mix, mut cb1.items.slice_mut(0, cb1_len), pf, Dict.empty()) else { assert false; return }
+        let db1_len = mix.len()
+        let db1 = Vec.filled(db1_len, 0u8)
+        let .Ok(dsz1) = eng.decompress(cb1[0..csz1], mut db1.items.slice_mut(0, db1_len), Dict.empty(), 0) else { assert false; return }
+        assert dsz1 == db1_len && eq_bytes(mix, db1)
+
+        // 2. 48-ZMM `strd_fused_encode_s32` / zero-copy `strd_fused_decode_s32_direct` (d0/d1/d2 + tails + all 6 modes!)
+        let denc = DcEncWs.new(); let ddec = DcDecWs.new()
+        let tel_big = gen_telemetry(131_072 + 11, 32)
+        // Inject a quadratic ramp in column 24 so has_d2 == true is exercised on the 48-ZMM kernel!
+        let r_cnt = tel_big.len() / 32
+        for r in 0..r_cnt {
+            let qv = (r * r) & 255
+            tel_big[r * 32 + 24] = qv.to_u8()
+        }
+        let tcb_len = tel_big.len() + 4_096
+        let tcb = Vec.filled(tcb_len, 0u8)
+        let tcsz = strd2_compress(tel_big, 32, mut tcb.items.slice_mut(0, tcb_len), 0, tcb_len, mut denc, .Fast)
+        assert tcsz > 0 && tcsz < tel_big.len()
+        let tdb_len = tel_big.len()
+        let tdb = Vec.filled(tdb_len, 0u8)
+        assert strd2_decompress(tcb, 0, tcsz, mut tdb.items.slice_mut(0, tdb_len), 0, tdb_len, mut ddec)
+        assert eq_bytes(tel_big, tdb)
+
+        // 3. 4 MiB One-Shot `STR5-HIGH` with BT4, `OF_MAXSYM=25` (offset > 2 MiB!), cross-subblock >256B matches & `dc_decode_seq_wide_leaf`!
+        let n_hi: u64 = 3_200_000
+        let hi_src = gen_random(n_hi, 7777)
+        for i in 0..n_hi { hi_src[i] = (32 + (hi_src[i].to_u64() % 90)).to_u8() }
+        // Plant an identical 512B signature at offset 100 and at offset 2,600,100 (distance = 2.60 MiB > 2 MiB -> OF code 24!)
+        // AND plant cross-subblock >256B matches at 131_040 (straddling 131_072) to stress BT sub-block splice invariant!
+        for k in 0..512u64 {
+            let b = (65 + ((k * 13 + (k >> 3)) % 26)).to_u8()
+            hi_src[100 + k] = b
+            hi_src[131_040 + k] = b
+            hi_src[262_112 + k] = b
+            hi_src[2_600_100 + k] = b
+        }
+        let ph = Params.default_for(.High)
+        let hcb_len = compress_bound(n_hi, ph)
+        let hcb = Vec.filled(hcb_len, 0u8)
+        let .Ok(hcsz) = eng.compress(hi_src, mut hcb.items.slice_mut(0, hcb_len), ph, Dict.empty()) else { assert false; return }
+        let hdb = Vec.filled(n_hi, 0u8)
+        let .Ok(hdsz) = eng.decompress(hcb[0..hcsz], mut hdb.items.slice_mut(0, n_hi), Dict.empty(), 0) else { assert false; return }
+        assert hdsz == n_hi && eq_bytes(hi_src, hdb)
+
+        // Verify CStream HIGH still strictly < 4.00 MiB!
+        let ph_s = Params.default_for(.High); ph_s.tx_mode = .Stream
+        let cs = CStream.new()
+        assert cs.init(ph_s, 600_000, Dict.empty()) == .Ok
+        let scb_len: u64 = 700_000
+        let scb = Vec.filled(scb_len, 0u8)
+        let cop: u64 = 0; let cip: u64 = 0
+        assert cs.step(mut scb.items.slice_mut(0, scb_len), mut cop, hi_src[0..600_000], mut cip, .End) == .StreamEnd
+        assert cs.mem_stats().peak_arena_bytes < 4_194_304
+
+        // 4. >4 MiB (`4_500_000` B) `ARCH-MAX` exercising 8 MiB `sais_*_big`, 16-tile `QLFC-v7+`, & `arch_lzp_select`!
+        let n_arch: u64 = 4_500_000
+        let arch_src = gen_text(n_arch)
+        let pa = Params.default_for(.ArchivalMax)
+        pa.block_size = 8_388_608
+        let acb_len = compress_bound(n_arch, pa)
+        let acb = Vec.filled(acb_len, 0u8)
+        let .Ok(acsz) = eng.compress(arch_src, mut acb.items.slice_mut(0, acb_len), pa, Dict.empty()) else { assert false; return }
+        assert acsz < n_arch
+        let adb = Vec.filled(n_arch, 0u8)
+        let .Ok(adsz) = eng.decompress(acb[0..acsz], mut adb.items.slice_mut(0, n_arch), Dict.empty(), 0) else { assert false; return }
+        assert adsz == n_arch && eq_bytes(arch_src, adb)
     }
 }
 

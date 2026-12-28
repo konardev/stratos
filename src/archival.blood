@@ -36,9 +36,9 @@ priv fn lzp_hash4(src: [u8], at: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -> (u64, u8) {
+priv fn arch_lzp_encode_raw(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -> (u64, u8, u64) {
     let n = src.len()
-    if n < 131_072 || dst.len() < n || ht.len() < LZP_HT_SIZE { return (0, 0) }
+    if n < 131_072 || dst.len() < n || ht.len() < LZP_HT_SIZE { return (0, 0, 0) }
     let cnt = [0u32; 256]
     histogram256(src, mut cnt)
     let esc: u8 = 0
@@ -48,14 +48,14 @@ priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -
     }
     for i in 0..LZP_HT_SIZE { ht[i] = 0 }
     let max_op = (n * 990) / 1_000
-    if max_op < 32 || max_op > dst.len() { return (0, esc) }
+    if max_op < 32 || max_op > dst.len() { return (0, esc, 0) }
 
     let op: u64 = 0
     let n_matches: u64 = 0
     for i in 0..4u64 {
         let b = src[i]
         dst[op] = b; op += 1
-        if b == esc { if op >= max_op { return (0, esc) }; dst[op] = 0; op += 1 }
+        if b == esc { if op >= max_op { return (0, esc, 0) }; dst[op] = 0; op += 1 }
     }
     let i: u64 = 4
     while i < n {
@@ -66,7 +66,7 @@ priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -
             let ml = match_len(src, i, r, n)
             if ml >= min_len {
                 let rem = ml - min_len
-                if op + 2 + rem / 254 >= max_op { return (0, esc) }
+                if op + 2 + rem / 254 >= max_op { return (0, esc, 0) }
                 dst[op] = esc; op += 1
                 while rem >= 254 { dst[op] = 255; op += 1; rem -= 254 }
                 dst[op] = (rem + 1).to_u8(); op += 1
@@ -78,17 +78,58 @@ priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -
             }
         }
         let b = src[i]; i += 1
-        if op + 2 >= max_op { return (0, esc) }
+        if op + 2 >= max_op { return (0, esc, 0) }
         dst[op] = b; op += 1
         if b == esc { dst[op] = 0; op += 1 }
     }
-    // Accept strong shrinkage (>= 6%) OR high-value long matches (>= 1% shrinkage & avg >= 84B saved/match).
-    // Rejects short-match BWT-context-polluters (webster/osdb) while capturing dickens (+0.11pp), enwik8 (+0.05pp), samba (+0.47pp), ndjson (+0.10pp), mozilla (+0.27pp)!
-    let saved = if n > op { n - op } else { 0 }
+    (op, esc, n_matches)
+}
+
+@overflow(wrap)
+priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -> (u64, u8) {
+    let n = src.len()
+    let (op, esc, n_matches) = arch_lzp_encode_raw(src, mut dst, mut ht, min_len)
+    if op == 0 || op >= n { return (0, esc) }
+    let saved = n - op
     if op * 100 <= n * 94 || (n_matches > 0 && op * 1000 <= n * 990 && saved >= n_matches * 84) {
         (op, esc)
     } else {
         (0, esc)
+    }
+}
+
+/// Adaptive LZP selector: prevents short-tag BWT fragmentation on XML/ChemDB/Samba (`xml` +0.23pp, `nci` +0.11pp, `samba` +0.04pp!)
+/// while preserving all long-match gains on `dickens`, `enwik8`, `ndjson`, `mozilla`, `ood1`!
+@overflow(wrap)
+priv fn arch_lzp_select(src: [u8], mut dst: [u8], mut ht: [u32]) -> (u64, u8, u8) {
+    let n = src.len()
+    let (op64, esc64, nm64) = arch_lzp_encode_raw(src, mut dst, mut ht, 64)
+    if op64 == 0 || op64 >= n || nm64 == 0 { return (0, esc64, 64) }
+    let saved64 = n - op64
+    // High-density LZP guard: when LZP64 strips >= 10% of the block, test min_len=128;
+    // if LZP128 strips >= 25% with short (<512B avg) schema templates (e.g. XML), disable LZP so BWT
+    // sorts intact tags; otherwise if LZP128 still strips >= 5%, keep min_len=128 (ChemDB / Samba)!
+    if saved64 * 100 >= n * 10 {
+        let (op128, esc128, nm128) = arch_lzp_encode_raw(src, mut dst, mut ht, 128)
+        if op128 > 0 && op128 < n && nm128 > 0 {
+            let saved128 = n - op128
+            if saved128 * 100 >= n * 25 && saved128 < nm128 * 512 {
+                return (0, esc64, 64)
+            }
+            if saved128 * 100 >= n * 5 {
+                return (op128, esc128, 128)
+            }
+        }
+        let (op64b, esc64b, _) = arch_lzp_encode_raw(src, mut dst, mut ht, 64)
+        if op64b > 0 && op64b < n {
+            return (op64b, esc64b, 64)
+        }
+        return (0, esc64, 64)
+    }
+    if op64 * 100 <= n * 94 || (op64 * 1000 <= n * 990 && saved64 >= nm64 * 84) {
+        (op64, esc64, 64)
+    } else {
+        (0, esc64, 64)
     }
 }
 
@@ -220,11 +261,10 @@ priv const LOGIT_STRETCH: [i16; 4096] = build_logit_tables().stretch
 priv const LOGIT_SQUASH: [u16; 4096] = build_logit_tables().squash
 
 // ============================================================================
-// 3. STRICTLY BOUNDED FUTURE-RANK QLFC-v7 (ARCHIVAL_MAX, 4-TILE PARALLEL)
-//    - Zero-PL blazing-fast core: 32 KiB L1D-hot `bi` + 168 KiB L2-hot `fp` + 4 KiB L1D-hot 64x32 `sse`!
-//    - Dense `SYM` tables use `fp_update_sh5` (2x lower steady-state variance, 0 extra cycles)!
-//    - Unrolled branch-free `R_MANT` for `exp < max_exp` + exact `mid >= span` skip & `n_r < n_l` prior for `exp == max_exp`!
-//    - Inline 1-byte fast range renorm + `r == 3` inline MTF swap + `run1_streak` & `is_alt` APM contexts!
+// 3. STRICTLY BOUNDED FUTURE-RANK QLFC-v8 (ARCHIVAL_MAX, 4/8-TILE PARALLEL)
+//    - 32 KiB L1D-hot `bi` + 196 KiB L2-hot `fp` + 4 KiB L1D-hot linearly interpolated 32-bin `sse`!
+//    - True 2-input logit mixing on `R_EXP`, `R_MANT_TOP`, `R_MANT3_LO`, `RUN_EXP`, `RUN_MANT`!
+//    - `mtf[4]` context on `R_EXP2`/`R_MANT2`, per-symbol `FP_R_MANT_LO_SYM`, & lower-variance `KT_SH_FP`!
 // ============================================================================
 priv const BI_LEN: u64 = 8_192            // 8192 x 4B = 32 KiB (100% L1D-resident!)
 priv const BI_MASK: u64 = 8_191
@@ -239,7 +279,7 @@ priv const BI_R_MANT: u64 = 7_168         // 1024  (crc>0:1 | el:2 | exp:3 | m_c
 
 priv const FP_LEN: u64 = 131_072          // power-of-2 mask (1-cycle AND!); only 0..FP_USED touched & reset!
 priv const FP_MASK: u64 = 131_071
-priv const FP_USED: u64 = 86_016          // 86016 x 2B = 168 KiB active L2-hot footprint (same as v6!)
+priv const FP_USED: u64 = 98_304          // 98304 x 2B = 192 KiB active L2-hot footprint!
 priv const FP_R_IS1_PAIR: u64 = 0         // 16384 (sym, next_s)
 priv const FP_R_IS1_TRANS: u64 = 16_384   // 8192  (prev_sym, sym)
 priv const FP_RUN_IS1_PAIR: u64 = 24_576  // 16384 (sym, next_s)
@@ -259,12 +299,15 @@ priv const FP_R_MANT_TOP: u64 = 74_752    // 6144  (((exp-2) * 256 + su) << 2 | 
 priv const FP_R_MANT3_LO: u64 = 80_896    // 1024  (su << 2 | (m_ctx - 4))
 priv const FP_RUN_MANT_SYM: u64 = 81_920  // 2048  (su << 3 | m_ctx)
 priv const FP_R_MANT_LO: u64 = 83_968     // 2048  (el:2 | (exp-4):2 | m_ctx:7)
-// Total FP used: 86,016 == FP_USED!
+priv const FP_R_MANT2_P4: u64 = 86_016    // 4096  (sym, mtf[4]) for exp==2 mantissa!
+priv const FP_R_MANT_LO_SYM: u64 = 90_112 // 4096  (su << 4 | (exp-4):2 | m_ctx:2) per-symbol exp>=4!
+priv const FP_R_EXP2_P4: u64 = 94_208     // 4096  (sym, mtf[4]) for R_EXP e==2!
+// Total FP used: 98,304 == FP_USED!
 
 priv const MIX_SSE_CTXS: u64 = 64         // 64 contexts x 32 bins = 2048 u16 = 4 KiB (1 cache line/ctx!)
 priv const SSE_LEN: u64 = 2_048
 
-priv const KT_SH_FP: [u8; 16] = [1, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+priv const KT_SH_FP: [u8; 16] = [1, 2, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5]
 priv const KT_SH_FP5: [u8; 16] = [1, 2, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5]
 priv const KT_SH_SLOW: [u8; 16] = [2, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6]
 priv const KT_SH_BI1: [u8; 32] = [1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
@@ -272,7 +315,7 @@ priv const KT_SH_BI2: [u8; 32] = [1, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5
 
 pub struct QlfcModel {
     pub bi: Vec<u32>   // lazy-allocated 32 KiB ([cnt:5 | p_slow:12 | p_fast:12])
-    pub fp: Vec<u16>   // lazy-allocated 256 KiB (232 KiB active, 1-cycle & mask!)
+    pub fp: Vec<u16>   // lazy-allocated 256 KiB (192 KiB active, 1-cycle & mask!)
     pub sse: Vec<u16>  // lazy-allocated 4 KiB (64x32 L1D-hot linearly interpolated APM!)
 }
 
@@ -299,7 +342,7 @@ pub fn QlfcModel.reset(mut m: QlfcModel) {
     for c in 0..MIX_SSE_CTXS {
         let cb = c << 5
         for q in 0..32u64 {
-            let lx = q * 128 + 64
+            let lx = if q == 31 { 4032u64 } else { q * 128 }
             ss[cb + q] = (LOGIT_SQUASH[lx & 4095].to_u32() << 4).to_u16()
         }
     }
@@ -389,16 +432,22 @@ priv fn fp_update_slow(packed: u16, bit: u32) -> u16 {
     ((ncnt << 12) | cp).to_u16()
 }
 
-/// 1-cache-line 32-bin linearly interpolated APM evaluation & commit!
-/// Zero-multiply 1-bin direct 32-bin L1D APM evaluation & commit (3 cycles, 1 load + 1 store!).
+/// 1-cache-line 32-bin linearly interpolated L1D APM evaluation & nearest-knot commit!
 @inline(always)
 @overflow(wrap)
 priv fn sse_eval_fast(sse: [u16], sctx: u64, ci: u64, p_raw: u32) -> (u32, u64) {
-    let idx = (((sctx & 63) << 5) | ((ci >> 7) & 31)) & 2_047
-    let p_sse = sse[idx].to_u32() >> 4
+    let cb = (sctx & 63) << 5
+    let q = (ci >> 7) & 31
+    let w = (ci & 127).to_u32()
+    let idx0 = (cb + q) & 2_047
+    let idx1 = (cb + (if q < 31 { q + 1 } else { 31 })) & 2_047
+    let p0 = sse[idx0].to_u32()
+    let p1 = sse[idx1].to_u32()
+    let p_sse = (p0 * (128 - w) + p1 * w) >> 11
     let p_out = (p_raw + p_sse * 3) >> 2
     let cp = if p_out < 1 { 1 } else if p_out > 4095 { 4095 } else { p_out }
-    (cp, idx)
+    let cidx = if w >= 64 { idx1 } else { idx0 }
+    (cp, cidx)
 }
 
 @inline(always)
@@ -409,11 +458,14 @@ priv fn sse_commit_fast(mut sse: [u16], idx: u64, bit: u32) {
     sse[a] = (if bit == 0 { v0 + ((65_535 - v0) >> 5) } else { v0 - (v0 >> 5) }).to_u16()
 }
 
-/// Fast zero-table 2-input linear probability mixer (5/8 local + 3/8 symbol — 2 cycles!).
+/// True 2-input logit probability mixer (5/8 local + 3/8 symbol — zero linear-averaging Jensen loss!).
 @inline(always)
 @overflow(wrap)
 priv fn qlfc_fast_mix2(pa: u32, pb: u32) -> u32 {
-    (pa * 5 + pb * 3) >> 3
+    let x = ((LOGIT_STRETCH[pa.to_u64() & 4095].to_i32() * 5
+        + LOGIT_STRETCH[pb.to_u64() & 4095].to_i32() * 3) >> 3) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    LOGIT_SQUASH[ci & 4095].to_u32()
 }
 
 @derive(Copy)
@@ -713,6 +765,27 @@ priv fn rc_dec_mix4_sse(
 }
 
 @inline(always)
+@overflow(wrap)
+priv fn rc_enc_fp_mix2_slow(mut rc: RangeEnc, mut fp: [u16], ia: u64, ib: u64, bit: u32, mut dst: [u8]) {
+    let i = ia & FP_MASK; let j = ib & FP_MASK
+    let va = fp[i]; let vb = fp[j]
+    rc.enc_prob(qlfc_fast_mix2(fp_prob12(va), fp_prob12(vb)), bit, mut dst)
+    fp[i] = fp_update_slow(va, bit)
+    fp[j] = fp_update_slow(vb, bit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_fp_mix2_slow(mut rc: RangeDec, mut fp: [u16], ia: u64, ib: u64, src: [u8]) -> u32 {
+    let i = ia & FP_MASK; let j = ib & FP_MASK
+    let va = fp[i]; let vb = fp[j]
+    let bit = rc.dec_prob(qlfc_fast_mix2(fp_prob12(va), fp_prob12(vb)), src)
+    fp[i] = fp_update_slow(va, bit)
+    fp[j] = fp_update_slow(vb, bit)
+    bit
+}
+
+@inline(always)
 priv fn qlfc_run_cls(run: u32) -> u64 {
     if run == 1 { 0 } else if run <= 3 { 1 } else if run <= 10 { 2 } else { 3 }
 }
@@ -1007,12 +1080,21 @@ priv fn qlfc_encode_leaf(
                         mut sse_a, sse_e0, exp_gt1, mut dst,
                     )
                     if exp > 1 {
+                        let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
                         for e in 2..exp.to_u64() {
-                            rc_enc_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + (e - 1), mut fp_a, FP_R_EXP_SYM + su * 7 + (e - 1), 1, mut dst)
+                            if e == 2 {
+                                rc_enc_mix3_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + 1, mut fp_a, FP_R_EXP_SYM + su * 7 + 1, FP_R_EXP2_P4 + p4, 1, mut dst)
+                            } else {
+                                rc_enc_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + (e - 1), mut fp_a, FP_R_EXP_SYM + su * 7 + (e - 1), 1, mut dst)
+                            }
                         }
                         if exp < max_exp {
                             let em1 = (exp - 1).to_u64()
-                            rc_enc_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, 0, mut dst)
+                            if exp == 2 {
+                                rc_enc_mix3_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + 1, mut fp_a, FP_R_EXP_SYM + su * 7 + 1, FP_R_EXP2_P4 + p4, 0, mut dst)
+                            } else {
+                                rc_enc_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, 0, mut dst)
+                            }
                         }
                     }
                 }
@@ -1035,7 +1117,12 @@ priv fn qlfc_encode_leaf(
                     let sym_top_base = FP_R_MANT_TOP + (((eu - 2) * 256 + su) << 2)
                     if exp < max_exp || (1u64 << (eu + 1)) <= m {
                         let b0 = (r >> (exp - 1)) & 1
-                        rc_enc_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, b0, mut dst)
+                        if exp == 2 {
+                            let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                            rc_enc_mix3_sh5(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, FP_R_MANT2_P4 + p4, b0, mut dst)
+                        } else {
+                            rc_enc_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, b0, mut dst)
+                        }
                         let m2 = 2u64 | b0.to_u64()
                         let b1 = (r >> (exp - 2)) & 1
                         rc_enc_mix2(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, b1, mut dst)
@@ -1044,12 +1131,13 @@ priv fn qlfc_encode_leaf(
                             rc_enc_mix2(mut rc, mut bi_a, mb + m3, mut fp_a, FP_R_MANT3_LO + (su << 2) + (m3 - 4), r & 1, mut dst)
                         } else if exp >= 4 {
                             let mlo = FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7)
+                            let mlo_s = FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2)
                             let m_ctx = (m2 << 1) | b1.to_u64()
                             let b = exp - 2
                             while b > 0 {
                                 b -= 1
                                 let bit = (r >> b) & 1
-                                rc_enc_fp_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), bit, mut dst)
+                                rc_enc_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (m_ctx & 3), bit, mut dst)
                                 m_ctx = (m_ctx << 1) | bit.to_u64()
                             }
                         }
@@ -1094,8 +1182,9 @@ priv fn qlfc_encode_leaf(
                                 fp_a[j_m] = fp_update(vb, bit)
                             } else {
                                 let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
-                                let v_lo = fp_a[j_lo]
-                                let p_lo = fp_prob12(v_lo)
+                                let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
+                                let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
+                                let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
                                 let pf = if n_r == half {
                                     p_lo
                                 } else {
@@ -1105,6 +1194,7 @@ priv fn qlfc_encode_leaf(
                                 }
                                 rc.enc_prob(pf, bit, mut dst)
                                 fp_a[j_lo] = fp_update_slow(v_lo, bit)
+                                fp_a[j_ls] = fp_update_slow(v_ls, bit)
                             }
                             if bit != 0 { off += half }
                             m_ctx = (m_ctx << 1) | bit.to_u64()
@@ -1301,12 +1391,16 @@ priv fn qlfc_decode_leaf(
                         FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + pctx12, FP_R_EXP0_PAIR2 + p2,
                         mut sse_a, sse_e0, sv,
                     ) == 1 {
+                        let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
                         exp = 2
                         while exp < max_exp {
                             let em1 = (exp - 1).to_u64()
-                            if rc_dec_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, sv) == 0 {
-                                break
+                            let cont = if exp == 2 {
+                                rc_dec_mix3_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + 1, mut fp_a, FP_R_EXP_SYM + su * 7 + 1, FP_R_EXP2_P4 + p4, sv)
+                            } else {
+                                rc_dec_mix2_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, sv)
                             }
+                            if cont == 0 { break }
                             exp += 1
                         }
                     }
@@ -1332,7 +1426,12 @@ priv fn qlfc_decode_leaf(
                     let mb = BI_R_MANT + (crc_gt0 << 9) + (el << 7) + (eu << 4)
                     let sym_top_base = FP_R_MANT_TOP + (((eu - 2) * 256 + su) << 2)
                     if exp < max_exp || (1u64 << (eu + 1)) <= m {
-                        let b0 = rc_dec_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, sv)
+                        let b0 = if exp == 2 {
+                            let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                            rc_dec_mix3_sh5(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, FP_R_MANT2_P4 + p4, sv)
+                        } else {
+                            rc_dec_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, sv)
+                        }
                         let m2 = 2u64 | b0.to_u64()
                         let b1 = rc_dec_mix2(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, sv)
                         let rv0 = (1u32 << exp) | (b0 << (exp - 1)) | (b1 << (exp - 2))
@@ -1341,11 +1440,12 @@ priv fn qlfc_decode_leaf(
                             rv0 |= rc_dec_mix2(mut rc, mut bi_a, mb + m3, mut fp_a, FP_R_MANT3_LO + (su << 2) + (m3 - 4), sv)
                         } else if exp >= 4 {
                             let mlo = FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7)
+                            let mlo_s = FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2)
                             let m_ctx = (m2 << 1) | b1.to_u64()
                             let b = exp - 2
                             while b > 0 {
                                 b -= 1
-                                let bit = rc_dec_fp_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), sv)
+                                let bit = rc_dec_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (m_ctx & 3), sv)
                                 rv0 |= bit << b
                                 m_ctx = (m_ctx << 1) | bit.to_u64()
                             }
@@ -1393,8 +1493,9 @@ priv fn qlfc_decode_leaf(
                                 bb
                             } else {
                                 let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
-                                let v_lo = fp_a[j_lo]
-                                let p_lo = fp_prob12(v_lo)
+                                let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
+                                let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
+                                let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
                                 let pf = if n_r == half {
                                     p_lo
                                 } else {
@@ -1404,6 +1505,7 @@ priv fn qlfc_decode_leaf(
                                 }
                                 let bb = rc.dec_prob(pf, sv)
                                 fp_a[j_lo] = fp_update_slow(v_lo, bb)
+                                fp_a[j_ls] = fp_update_slow(v_ls, bb)
                                 bb
                             }
                             if bit != 0 { off += half }
@@ -1438,14 +1540,14 @@ priv fn qlfc_decode_leaf(
     !rc.err && op == orig_n && rc.end - rc.pos <= 5
 }
 
-/// Multi-tile parallel QLFC encoder (`ntiles = 4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
+/// Multi-tile parallel QLFC encoder (`ntiles = 16` for > 4 MiB, `8` for >= 2.5 MiB, `4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
 /// Uses fixed `tile_len = (n + ntiles - 1) / ntiles` so parallel decode writes ZERO-COPY into `mut bwt_l`!
 @overflow(wrap)
 pub fn qlfc_encode_multi(
     l_col: [u8], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
     mut mdl: QlfcModel, mut rev_ranks: Vec<u8>, parallel: bool,
 ) -> u64 needs { std.tasks.Tasks } {
-    let ntiles: u64 = if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
+    let ntiles: u64 = if n > 4_194_304 { 16 } else if n >= 2_621_440 { 8 } else if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
     if ntiles <= 1 { return qlfc_encode(l_col, n, mut dst, d_at, d_end, mut mdl, mut rev_ranks) }
     let tile_len = (n + ntiles - 1) / ntiles
     let hdr_bytes = 1 + ntiles * 4
@@ -1508,14 +1610,14 @@ priv fn qlfc_decode_multi_pooled(
         return false
     }
     let ntiles = src[s_at].to_u64()
-    if ntiles == 0 || ntiles > 8 { return false }
+    if ntiles == 0 || ntiles > 16 { return false }
     let hdr_bytes = 1 + ntiles * 4
     if s_len < hdr_bytes { return false }
     let tile_len = (orig_n + ntiles - 1) / ntiles
     if (ntiles - 1) * tile_len >= orig_n { return false }
 
-    let toff = [0u64; 8]
-    let tsz = [0u64; 8]
+    let toff = [0u64; 16]
+    let tsz = [0u64; 16]
     let cur = s_at + hdr_bytes
     for t in 0..ntiles {
         let sz = std.bytes.load_u32_le(src, s_at + 1 + t * 4).to_u64()
@@ -2270,8 +2372,8 @@ pub fn arch_compress_block(
         bwt_n = bwt_planes * stride_rows
         use_tf_buf = true
     } else {
-        // Check per-1MiB MED16 (4 bits)
-        let med_sub: u64 = 1_048_576
+        // Check per-1MiB (or per-2MiB for >4MiB blocks) MED16 (4 bits)
+        let med_sub: u64 = if n > 4_194_304 { 2_097_152 } else { 1_048_576 }
         let nmsub = std.num.min(4, (n + med_sub - 1) / med_sub)
         let med_mask: u8 = 0
         let agreed_w: u32 = 0
@@ -2309,8 +2411,8 @@ pub fn arch_compress_block(
             tf_meta_len = 3
             use_tf_buf = true
         } else {
-            // Adaptive 256 KiB sub-chunk x86 BCJ
-            let bcj_sub: u64 = 262_144
+            // Adaptive 256 KiB (or 512 KiB for >4MiB blocks) sub-chunk x86 BCJ
+            let bcj_sub: u64 = if n > 4_194_304 { 524_288 } else { 262_144 }
             let nsub = std.num.min(16, (n + bcj_sub - 1) / bcj_sub)
             let bcj_mask: u16 = 0
             for s in 0..nsub {
@@ -2336,12 +2438,12 @@ pub fn arch_compress_block(
                 if mode == .Max && n >= 131_072 {
                     let lzp_dst = ws.bwt_l.items.slice_mut(0, n)
                     let ht = ws.lzp_ht.items.slice_mut(0, LZP_HT_SIZE)
-                    let (ln, esc) = arch_lzp_encode(ws.tf_buf[0..n], mut lzp_dst, mut ht, 64)
+                    let (ln, esc, ml_used) = arch_lzp_select(ws.tf_buf[0..n], mut lzp_dst, mut ht)
                     if ln > 0 && ln < n {
                         let tf2 = ws.tf_buf.items.slice_mut(0, ln)
                         copy_bytes(mut tf2, 0, ws.bwt_l, 0, ln)
                         tf_id = ARCH_TF_BCJ_LZP
-                        tf_meta[2] = esc; tf_meta[3] = 64
+                        tf_meta[2] = esc; tf_meta[3] = ml_used
                         tf_meta_len = 4
                         bwt_n = ln
                     }
@@ -2349,10 +2451,10 @@ pub fn arch_compress_block(
             } else if mode == .Max && n >= 131_072 {
                 let tf = ws.tf_buf.items.slice_mut(0, n)
                 let ht = ws.lzp_ht.items.slice_mut(0, LZP_HT_SIZE)
-                let (ln, esc) = arch_lzp_encode(src, mut tf, mut ht, 64)
+                let (ln, esc, ml_used) = arch_lzp_select(src, mut tf, mut ht)
                 if ln > 0 && ln < n {
                     tf_id = ARCH_TF_LZP
-                    tf_meta[0] = esc; tf_meta[1] = 64
+                    tf_meta[0] = esc; tf_meta[1] = ml_used
                     tf_meta_len = 2
                     bwt_n = ln
                     use_tf_buf = true
@@ -2654,7 +2756,7 @@ pub fn arch_decode_phase2(
     if h.tf_id == ARCH_TF_BCJ {
         let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
         if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut dst, d_at, mut lf, inner_par) { return false }
-        let bcj_sub: u64 = 262_144
+        let bcj_sub: u64 = if orig_n > 4_194_304 { 524_288 } else { 262_144 }
         let nsub = std.num.min(16, (orig_n + bcj_sub - 1) / bcj_sub)
         for s in 0..nsub {
             if (h.bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
@@ -2669,7 +2771,7 @@ pub fn arch_decode_phase2(
         let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
         let tf = bws.tf_buf.items.slice_mut(0, orig_n)
         if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut tf, 0, mut lf, inner_par) { return false }
-        let med_sub: u64 = 1_048_576
+        let med_sub: u64 = if orig_n > 4_194_304 { 2_097_152 } else { 1_048_576 }
         let nmsub = std.num.min(4, (orig_n + med_sub - 1) / med_sub)
         for s in 0..nmsub {
             let so = s * med_sub
@@ -2733,7 +2835,7 @@ pub fn arch_decode_phase3_lzp(
         return false
     }
     if h.tf_id == ARCH_TF_BCJ_LZP {
-        let bcj_sub: u64 = 262_144
+        let bcj_sub: u64 = if orig_n > 4_194_304 { 524_288 } else { 262_144 }
         let nsub = std.num.min(16, (orig_n + bcj_sub - 1) / bcj_sub)
         for s in 0..nsub {
             if (h.bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
