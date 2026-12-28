@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux (x86_64)
+            os: ubuntu-latest
+            bin: stratos
+            lib: libstratos.so
+          - name: macOS (arm64)
+            os: macos-latest
+            bin: stratos
+            lib: libstratos.dylib
+          - name: Windows (x86_64)
+            os: windows-latest
+            bin: stratos.exe
+            lib: stratos.dll
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang & lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
+          pwsh -File install.ps1 -Version "$env:BLOOD_VERSION" -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Toolchain info
+        shell: bash
+        run: |
+          blood --version
+          clang --version
+
+      - name: Check & Lint
+        shell: bash
+        run: |
+          blood check
+          blood lint
+
+      - name: Run release test suite
+        shell: bash
+        run: blood test --release --skip-tag fuzz
+
+      - name: Run shrinking fuzz test (5s)
+        shell: bash
+        run: blood test stratos.fuzz_roundtrip_and_corrupt_rejection --fuzz 5s
+
+      - name: Build CLI & C11 shared library
+        shell: bash
+        run: |
+          blood build stratos.main --release --opt 3 --lto thin -o "${{ matrix.bin }}"
+          blood build stratos --release --opt 3 --lto thin --emit cdylib --emit-header stratos.h -o "${{ matrix.lib }}"
+          clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only stratos.h
+
+      - name: End-to-end CLI smoke test (compress, inspect, seek, decompress)
+        shell: bash
+        run: |
+          ./${{ matrix.bin }} compress README.md ci_fast.s5 --profile fast --seek
+          ./${{ matrix.bin }} inspect ci_fast.s5
+          ./${{ matrix.bin }} seek ci_fast.s5 0 256 ci_slice.bin
+          ./${{ matrix.bin }} decompress ci_fast.s5 ci_out.md
+          cmp -s README.md ci_out.md
+          ./${{ matrix.bin }} compress README.md ci_arch.s5 --profile arch-max
+          ./${{ matrix.bin }} decompress ci_arch.s5 ci_arch_out.md
+          cmp -s README.md ci_arch_out.md
+          rm -f ci_fast.s5 ci_slice.bin ci_out.md ci_arch.s5 ci_arch_out.md

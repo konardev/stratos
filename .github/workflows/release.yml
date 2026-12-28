@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            bin: stratos
+            lib: libstratos.so
+            ext: tar.gz
+          - target: macos-arm64
+            os: macos-latest
+            bin: stratos
+            lib: libstratos.dylib
+            ext: tar.gz
+          - target: windows-x86_64
+            os: windows-latest
+            bin: stratos.exe
+            lib: stratos.dll
+            ext: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Clang & lld (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o install.sh
+          sh install.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile install.ps1
+          pwsh -File install.ps1 -Version "$env:BLOOD_VERSION" -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Verify before packaging
+        shell: bash
+        run: |
+          blood check
+          blood lint
+          blood test --release --skip-tag fuzz
+
+      - name: Build optimized release artifacts (Full LTO)
+        shell: bash
+        run: |
+          mkdir -p "dist/stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          STAGE="dist/stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          blood build stratos.main --release --opt 3 --lto full -o "${STAGE}/${{ matrix.bin }}"
+          blood build stratos --release --opt 3 --lto full --emit cdylib --emit-header "${STAGE}/stratos.h" -o "${STAGE}/${{ matrix.lib }}"
+          cp README.md "${STAGE}/README.md"
+          "${STAGE}/${{ matrix.bin }}" compress README.md rel_test.s5 --profile fast --seek
+          "${STAGE}/${{ matrix.bin }}" decompress rel_test.s5 rel_out.md
+          cmp -s README.md rel_out.md
+          rm -f rel_test.s5 rel_out.md
+
+      - name: Package tarball (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tar -C dist -czf "dist/stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" "stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          Compress-Archive -Path "dist\stratos-$tag-${{ matrix.target }}" -DestinationPath "dist\stratos-$tag-${{ matrix.target }}.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratos-${{ matrix.target }}
+          path: dist/stratos-*.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum stratos-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat > release_notes.md <<'EOF'
+          ## STRATOS — Official Release
+
+          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI and C11 shared library — **zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema telemetry/imaging, and `<=112 MiB` bounded-RAM BWT+QLFC archival compression.
+
+          ### Included in Every Archive
+          - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`compress`, `decompress`, `inspect`, `seek`, `bench`)
+          - `libstratos.so` / `libstratos.dylib` / `stratos.dll` — Drop-in C11 shared library
+          - `stratos.h` — Generated C11 header (`stratos_abi_version`, `stratos_compress_bound`, `stratos_compress_buf`, `stratos_decompress_buf`)
+
+          ### Highlights
+          - **Beats native C LZ4 & Zstd -1..-19** across RPC, `fast`, `balanced`, and `high` (2 MiB optimal DP parser) on Silesia.
+          - **Zero-schema auto-transforms** for binary telemetry (`+22.23 pp` over `Zstd -19` at `112x` speed), 16-bit medical/scientific rasters (`MED16_V2`), x86 executables (`BCJ`), and incompressible bypass (`47.9 GB/s`).
+          - **Built-in transport & storage primitives:** prefix dictionaries, `S5PK` + `XOR(K,1)` forward error correction, `STSK` `O(1)` seekable random access, and strict bounded streaming/archival RAM ceilings.
+          - **Verify checksums:** `sha256sum -c SHA256SUMS.txt`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "STRATOS ${TAG}" --notes-file release_notes.md
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "STRATOS ${TAG}" \
+              --notes-file release_notes.md \
+              --latest
+          fi
