@@ -1,0 +1,2046 @@
+/// Regime 4: WAN / Archival 4 MiB Anchored BWT Codec (`ARCHIVAL_FAST` + `ARCHIVAL_MAX`):
+///   - Selective-column AST (`STRIDE`, `MED16` ZigZag, 256 KiB `BCJ`, conditional Order-4 `LZP`, 8-slice ZIP bypass)
+///   - `ARCHIVAL_FAST`: 32-tile parallel Sticky-M1FF + 10-bit L1D-hot LUT rANS (`std.tasks` parallel!)
+///   - `ARCHIVAL_MAX`: Strictly bounded Future-Rank `QLFC-v5` + 32-bit carryless binary range coder
+///     with compile-time fixed-point integer logit `STRETCH` / `SQUASH` tables (zero libm!).
+namespace stratos
+
+pub const ARCH_TF_RAW: u8 = 0
+pub const ARCH_TF_NONE: u8 = 1
+pub const ARCH_TF_BCJ: u8 = 2
+pub const ARCH_TF_STRIDE: u8 = 3
+pub const ARCH_TF_MED16: u8 = 4
+pub const ARCH_TF_LZP: u8 = 5
+
+pub const ARCH_FAST_TILES: u64 = 32
+pub const ARCH_FAST_SREG: u64 = 8
+pub const ARCH_FAST_NCTX: u64 = 8
+pub const ARCH_FAST_ALPH: u64 = 32
+pub const ARCH_FAST_PBITS: u32 = 10
+pub const ARCH_FAST_SCALE: u32 = 1_024
+
+@derive(std.Eq, Copy)
+pub enum ArchMode { Fast, Max }
+
+// ============================================================================
+// 1. CONDITIONAL ORDER-4 LZP (ARCHIVAL_MAX: L2-hot 64K htab, >= 3.5% shrinkage, parallel Phase-3 decode!)
+// ============================================================================
+priv const LZP_HT_SIZE: u64 = 65_536
+priv const LZP_HT_MASK: u64 = 65_535
+
+@inline(always)
+@overflow(wrap)
+priv fn lzp_hash4(src: [u8], at: u64) -> u64 {
+    ((std.bytes.load_u32_le(src, at) * 2_654_435_761) >> 16).to_u64() & LZP_HT_MASK
+}
+
+@overflow(wrap)
+priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -> (u64, u8) {
+    let n = src.len()
+    if n < 131_072 || dst.len() < n || ht.len() < LZP_HT_SIZE { return (0, 0) }
+    let cnt = [0u32; 256]
+    histogram256(src, mut cnt)
+    let esc: u8 = 0
+    let best_c = std.u32.MAX
+    for c in 0..256u64 {
+        if cnt[c] < best_c { best_c = cnt[c]; esc = c.to_u8() }
+    }
+    for i in 0..LZP_HT_SIZE { ht[i] = 0 }
+    let max_op = (n * 965) / 1_000
+    if max_op < 32 || max_op > dst.len() { return (0, esc) }
+
+    let op: u64 = 0
+    for i in 0..4u64 {
+        let b = src[i]
+        dst[op] = b; op += 1
+        if b == esc { if op >= max_op { return (0, esc) }; dst[op] = 0; op += 1 }
+    }
+    let i: u64 = 4
+    while i < n {
+        let h = lzp_hash4(src, i - 4)
+        let r = ht[h].to_u64()
+        ht[h] = i.to_u32()
+        if r >= 4 && r < i && i + min_len <= n {
+            let ml = match_len(src, i, r, n)
+            if ml >= min_len {
+                let rem = ml - min_len
+                if op + 2 + rem / 254 >= max_op { return (0, esc) }
+                dst[op] = esc; op += 1
+                while rem >= 254 { dst[op] = 255; op += 1; rem -= 254 }
+                dst[op] = (rem + 1).to_u8(); op += 1
+                let mend = i + ml
+                if mend >= 4 && mend < n { ht[lzp_hash4(src, mend - 4)] = mend.to_u32() }
+                i = mend
+                continue
+            }
+        }
+        let b = src[i]; i += 1
+        if op + 2 >= max_op { return (0, esc) }
+        dst[op] = b; op += 1
+        if b == esc { dst[op] = 0; op += 1 }
+    }
+    (op, esc)
+}
+
+@overflow(wrap)
+priv fn arch_lzp_decode(src: [u8], s_at: u64, s_len: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ht: [u32], esc: u8, min_len: u64) -> bool {
+    if orig_n > ARCH_MAX_BLK.to_u64() || ht.len() < LZP_HT_SIZE || s_at + s_len > src.len() || d_at + orig_n > dst.len() {
+        return false
+    }
+    for i in 0..LZP_HT_SIZE { ht[i] = 0 }
+    let ip = s_at
+    let ip_end = s_at + s_len
+    let op: u64 = 0
+    while op < 4 && op < orig_n {
+        if ip >= ip_end { return false }
+        let b = src[ip]; ip += 1
+        if b == esc { if ip >= ip_end || src[ip] != 0 { return false }; ip += 1 }
+        dst[d_at + op] = b; op += 1
+    }
+    while op < orig_n {
+        if ip >= ip_end { return false }
+        let h = lzp_hash4(dst, d_at + op - 4)
+        let r = ht[h].to_u64()
+        ht[h] = op.to_u32()
+        let b = src[ip]; ip += 1
+        if b != esc { dst[d_at + op] = b; op += 1; continue }
+        if ip >= ip_end { return false }
+        let c = src[ip]; ip += 1
+        if c == 0 { dst[d_at + op] = esc; op += 1; continue }
+        if r < 4 || r >= op { return false }
+        let ml = min_len
+        while c == 255 {
+            ml += 254
+            if ml > orig_n - op || ip >= ip_end { return false }
+            c = src[ip]; ip += 1
+            if c == 0 { return false }
+        }
+        ml += (c - 1).to_u64()
+        if ml > orig_n - op { return false }
+        match_copy_safe(mut dst, d_at + op, op - r, ml)
+        op += ml
+        if op >= 4 && op < orig_n { ht[lzp_hash4(dst, d_at + op - 4)] = op.to_u32() }
+    }
+    ip == ip_end
+}
+
+// ============================================================================
+// 2. COMPILE-TIME FIXED-POINT LOGIT STRETCH / SQUASH TABLES (Zero libm!)
+// ============================================================================
+priv struct LogitTables {
+    stretch: [i16; 4096]
+    squash: [u16; 4096]
+}
+
+@overflow(wrap)
+priv fn fixed_log2_q12(x: u64) -> i64 {
+    let bit = 63 - x.leading_zeros()
+    let m: u64 = if bit <= 24 { x << (24 - bit) } else { x >> (bit - 24) }
+    let frac: u64 = 0
+    for _ in 0..12u64 {
+        m = (m * m) >> 24
+        frac <<= 1
+        if m >= (1u64 << 25) { m >>= 1; frac |= 1 }
+    }
+    ((bit << 12) + frac).to_i64()
+}
+
+@overflow(wrap)
+priv fn build_logit_tables() -> LogitTables {
+    let stretch = [0i16; 4096]
+    let squash = [0u16; 4096]
+    stretch[0] = -2047
+    for p in 1..4096u64 {
+        let diff_q12 = fixed_log2_q12(p) - fixed_log2_q12(4096 - p)
+        // 256 * ln(2) = 177.445678 -> multiply Q12 by 177_446 and divide by 4_096_000 (with rounding)
+        let scaled = diff_q12 * 177_446
+        let iv = if scaled >= 0 { (scaled + 2_048_000) / 4_096_000 } else { (scaled - 2_048_000) / 4_096_000 }
+        let c = if iv < -2047 { -2047 } else if iv > 2047 { 2047 } else { iv }
+        stretch[p] = c.to_i16()
+    }
+    // Exact monotonic inverse of `stretch` for squash[0..4096]
+    let p_cur: u64 = 1
+    for i in 0..4096u64 {
+        let target = i.to_i64() - 2048
+        while p_cur < 4095 && stretch[p_cur].to_i64() < target { p_cur += 1 }
+        let best_p = if p_cur > 1 {
+            let d_hi = stretch[p_cur].to_i64() - target
+            let d_lo = target - stretch[p_cur - 1].to_i64()
+            if d_lo < d_hi { p_cur - 1 } else { p_cur }
+        } else {
+            p_cur
+        }
+        squash[i] = best_p.to_u16()
+    }
+    LogitTables { stretch, squash }
+}
+
+priv const LOGIT_STRETCH: [i16; 4096] = build_logit_tables().stretch
+priv const LOGIT_SQUASH: [u16; 4096] = build_logit_tables().squash
+
+// ============================================================================
+// 3. STRICTLY BOUNDED FUTURE-RANK QLFC-v5.8 (ARCHIVAL_MAX, 162 KiB L2-HOT, ZERO-BRANCH!)
+//    - Dual-rate KT-warmed `bi` (64 KiB) for local + 1st-order Markov `prev_r_cls2` rank context!
+//    - Ultra-fast 2-byte KT-warmed `fp` (96 KiB) for per-symbol, `(sym, next_s)` & `(prev_sym, sym)`!
+//    - Zero-multiply branchless logit mixer + 1-bin L1D-hot SSE (2 KiB) on `run==1` & `r==1`!
+// ============================================================================
+priv const BI_LEN: u64 = 16_384          // 16384 x 4B = 64 KiB (L1/L2-hot dual-rate!)
+priv const BI_MASK: u64 = 16_383
+priv const BI_R_IS1_LOC: u64 = 0         // 1024
+priv const BI_R_EXP_LOC: u64 = 1_024     // 1792  (256 x 7, includes prev_r_cls2!)
+priv const BI_R23_LOC: u64 = 2_816       // 512   (includes prev_r_cls2!)
+priv const BI_RUN_IS1_LOC: u64 = 3_328   // 1024
+priv const BI_RUN_EXP_LOC: u64 = 4_352   // 1408
+priv const BI_RUN_MANT_T: u64 = 5_760    // 512
+priv const BI_RUN_MANT: u64 = 6_272      // 484
+priv const BI_R_MANT: u64 = 8_192        // 4096
+
+priv const FP_LEN: u64 = 65_536          // 65536 x 2B = 128 KiB (L2-hot!)
+priv const FP_MASK: u64 = 65_535
+priv const FP_R_IS1_PAIR: u64 = 0        // 16384 (sym, next_s)
+priv const FP_R_IS1_TRANS: u64 = 16_384  // 8192  (prev_sym, sym)
+priv const FP_RUN_IS1_PAIR: u64 = 24_576 // 16384 (sym, next_s)
+priv const FP_RUN_IS1_TRANS: u64 = 40_960 // 8192 (prev_sym, sym)
+priv const FP_R_IS1_SYM: u64 = 49_152    // 1024  (su << 2 | crc)
+priv const FP_RUN_IS1_SYM: u64 = 50_176  // 1024  (su << 2 | lrl)
+priv const FP_R_EXP_SYM: u64 = 51_200    // 1792  (su * 7 + e)
+priv const FP_R23_SYM: u64 = 52_992      // 1024  (su << 2 | crc)
+priv const FP_R_EXP0_PAIR: u64 = 54_016  // 4096  (sym, next_s)
+priv const FP_R23_PAIR2: u64 = 58_112    // 4096  (sym, mtf[2])
+priv const FP_RUN_E0_PAIR: u64 = 62_208  // 2048  (sym, next_s)
+priv const FP_RUN_EXP_SYM: u64 = 64_256  // 1024  (su << 2 | min(e, 3))
+priv const FP_RUN_MANT1_SYM: u64 = 65_280 // 256  (su)
+
+priv const MIX_SSE_CTXS: u64 = 16        // 16 contexts x 64 bins = 1024 u16 = 2 KiB L1D-hot direct SSE!
+priv const SSE_BINS: u64 = 64
+
+priv const KT_SH_FP: [u8; 16] = [1, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+priv const KT_SH_BI1: [u8; 32] = [1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+priv const KT_SH_BI2: [u8; 32] = [1, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6]
+
+pub struct QlfcModel {
+    pub bi: Vec<u32>   // 16384 x 4B = 64 KiB ([cnt:5 | p_slow:12 | p_fast:12])
+    pub fp: Vec<u16>   // 65536 x 2B = 128 KiB ([cnt:4 | prob:12])
+    pub sse: Vec<u16>  // 1024 x 2B = 2 KiB (direct 64-bin L1D-hot APM!)
+}
+
+priv const BI_INIT: u32 = (2_048 << 12) | 2_048
+priv const FP_INIT: u16 = 2_048
+
+pub fn QlfcModel.new() -> QlfcModel {
+    QlfcModel {
+        bi: Vec.filled(BI_LEN, BI_INIT),
+        fp: Vec.filled(FP_LEN, FP_INIT),
+        sse: Vec.filled(MIX_SSE_CTXS * SSE_BINS, 32_768u16),
+    }
+}
+
+pub fn QlfcModel.reset(mut m: QlfcModel) {
+    let bs = m.bi.items.slice_mut(0, BI_LEN)
+    for i in 0..BI_LEN { bs[i] = BI_INIT }
+    let fs = m.fp.items.slice_mut(0, FP_LEN)
+    for i in 0..FP_LEN { fs[i] = FP_INIT }
+    let ss = m.sse.items.slice_mut(0, MIX_SSE_CTXS * SSE_BINS)
+    for c in 0..MIX_SSE_CTXS {
+        let cb = c * SSE_BINS
+        for q in 0..SSE_BINS {
+            let lx = q * 64 + 32
+            ss[cb + q] = (LOGIT_SQUASH[lx & 4095].to_u32() << 4).to_u16()
+        }
+    }
+}
+
+/// Branchless KT-warmed dual-rate `bi` readout (`[cnt:5 | p_slow:12 | p_fast:12]`, pre-clamped in 1..=4095!).
+@inline(always)
+@overflow(wrap)
+priv fn bi_prob12(packed: u32) -> u32 {
+    let p1 = packed & 4095
+    let p2 = (packed >> 12) & 4095
+    (p1 * 3 + p2 * 5) >> 3
+}
+
+/// Branchless KT-warmed dual-rate update (zero branch mispredictions!).
+@inline(always)
+@overflow(wrap)
+priv fn bi_update(packed: u32, bit: u32) -> u32 {
+    let p1 = packed & 4095
+    let p2 = (packed >> 12) & 4095
+    let cnt = (packed >> 24) & 31
+    let sh1 = KT_SH_BI1[cnt.to_u64()].to_u32()
+    let sh2 = KT_SH_BI2[cnt.to_u64()].to_u32()
+    let r1 = 1u32 << (sh1 - 1)
+    let r2 = 1u32 << (sh2 - 1)
+    let n1 = if bit == 0 { p1 + ((4095 - p1 + r1) >> sh1) } else { p1 - ((p1 + r1) >> sh1) }
+    let n2 = if bit == 0 { p2 + ((4095 - p2 + r2) >> sh2) } else { p2 - ((p2 + r2) >> sh2) }
+    let c1 = if n1 < 1 { 1 } else if n1 > 4095 { 4095 } else { n1 }
+    let c2 = if n2 < 1 { 1 } else if n2 > 4095 { 4095 } else { n2 }
+    let ncnt = if cnt < 31 { cnt + 1 } else { 31 }
+    (ncnt << 24) | (c2 << 12) | c1
+}
+
+/// Branchless KT-warmed `fp` readout (`[cnt:4 | prob:12]`, pre-clamped in 1..=4095!).
+@inline(always)
+@overflow(wrap)
+priv fn fp_prob12(packed: u16) -> u32 {
+    (packed & 4095).to_u32()
+}
+
+/// Branchless KT-warmed `fp` update (1 L1D shift lookup, zero mispredicts!).
+@inline(always)
+@overflow(wrap)
+priv fn fp_update(packed: u16, bit: u32) -> u16 {
+    let v = packed.to_u32()
+    let cnt = v >> 12
+    let p = v & 4095
+    let sh = KT_SH_FP[cnt.to_u64()].to_u32()
+    let rnd = 1u32 << (sh - 1)
+    let np = if bit == 0 { p + ((4095 - p + rnd) >> sh) } else { p - ((p + rnd) >> sh) }
+    let cp = if np < 1 { 1 } else if np > 4095 { 4095 } else { np }
+    let ncnt = if cnt < 15 { cnt + 1 } else { 15 }
+    ((ncnt << 12) | cp).to_u16()
+}
+
+/// Zero-multiply 1-bin direct 64-bin L1D SSE lookup & update!
+@inline(always)
+@overflow(wrap)
+priv fn sse_eval_fast(sse: [u16], sctx: u64, ci: u64, p_raw: u32) -> (u32, u64) {
+    let idx = ((sctx & 15) << 6) | ((ci >> 6) & 63)
+    let p_sse = sse[idx].to_u32() >> 4
+    let p_out = (p_raw + p_sse * 3) >> 2
+    let cp = if p_out < 1 { 1 } else if p_out > 4095 { 4095 } else { p_out }
+    (cp, idx)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sse_commit_fast(mut sse: [u16], idx: u64, bit: u32) {
+    let v0 = sse[idx].to_u32()
+    sse[idx] = (if bit == 0 { v0 + ((65_535 - v0) >> 5) } else { v0 - (v0 >> 5) }).to_u16()
+}
+
+/// Fast zero-multiply 2-input logit mixer (5/8 local + 3/8 symbol).
+@inline(always)
+@overflow(wrap)
+priv fn qlfc_fast_mix2(pa: u32, pb: u32) -> u32 {
+    let x = ((LOGIT_STRETCH[pa.to_u64() & 4095].to_i32() * 5 + LOGIT_STRETCH[pb.to_u64() & 4095].to_i32() * 3) >> 3) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    LOGIT_SQUASH[ci].to_u32()
+}
+
+@derive(Copy)
+priv struct RangeEnc {
+    low: u64
+    range: u32
+    cache_size: u32
+    cache: u8
+    pos: u64
+    start: u64
+    end: u64
+    overflow: bool
+}
+
+priv fn RangeEnc.init(start: u64, end: u64) -> RangeEnc {
+    RangeEnc { low: 0, range: 0xFFFF_FFFF, cache_size: 1, cache: 0, pos: start, start, end, overflow: false }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn RangeEnc.shift_low(mut rc: RangeEnc, mut dst: [u8]) {
+    let low_hi = (rc.low >> 32).to_u32()
+    let low32 = rc.low.to_u32()
+    if low32 < 0xFF00_0000 || low_hi != 0 {
+        let tmp = rc.cache
+        loop {
+            if rc.pos >= rc.end || rc.pos >= dst.len() { rc.overflow = true; return }
+            dst[rc.pos] = (tmp.to_u32() + low_hi).to_u8()
+            rc.pos += 1
+            tmp = 0xFF
+            rc.cache_size -= 1
+            if rc.cache_size == 0 { break }
+        }
+        rc.cache = (low32 >> 24).to_u8()
+    }
+    rc.cache_size += 1
+    rc.low = (low32 << 8).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn RangeEnc.enc_prob(mut rc: RangeEnc, p12: u32, bit: u32, mut dst: [u8]) {
+    let bound = (rc.range >> 12) * p12
+    if bit == 0 {
+        rc.range = bound
+    } else {
+        rc.low += bound.to_u64()
+        rc.range -= bound
+    }
+    while rc.range < 0x0100_0000 {
+        rc.range <<= 8
+        rc.shift_low(mut dst)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_bit(mut rc: RangeEnc, mut bi: [u32], idx: u64, bit: u32, mut dst: [u8]) {
+    let i = idx & BI_MASK
+    let v = bi[i]
+    rc.enc_prob(bi_prob12(v), bit, mut dst)
+    bi[i] = bi_update(v, bit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_mix2(
+    mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, bit: u32, mut dst: [u8],
+) {
+    let i = ia & BI_MASK; let j = ib & FP_MASK
+    let va = bi[i]; let vb = fp[j]
+    rc.enc_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), bit, mut dst)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_mix3(
+    mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, bit: u32, mut dst: [u8],
+) {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 4
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 2
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 2) >> 3) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    rc.enc_prob(LOGIT_SQUASH[ci].to_u32(), bit, mut dst)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+    fp[k] = fp_update(vc, bit)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_mix4_sse(
+    mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
+    mut sse: [u16], sctx: u64, bit: u32, mut dst: [u8],
+) {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
+    let x0 = LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32()
+    let x1 = LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32()
+    let x2 = LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32()
+    let x3 = LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32()
+    let x = ((x0 * 7 + x1 * 4 + x2 * 3 + x3 * 2) >> 4) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci].to_u32())
+    rc.enc_prob(p_fin, bit, mut dst)
+    sse_commit_fast(mut sse, sidx, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+}
+
+@derive(Copy)
+priv struct RangeDec {
+    range: u32
+    code: u32
+    pos: u64
+    end: u64
+    overread: u32
+    err: bool
+}
+
+@overflow(wrap)
+priv fn RangeDec.init(src: [u8], start: u64, len: u64) -> Option<RangeDec> {
+    if len < 5 || start > src.len() || len > src.len() - start { return .None }
+    if src[start] != 0 { return .None }
+    let code: u32 = (src[start + 1].to_u32() << 24)
+        | (src[start + 2].to_u32() << 16)
+        | (src[start + 3].to_u32() << 8)
+        | src[start + 4].to_u32()
+    .Some(RangeDec { range: 0xFFFF_FFFF, code, pos: start + 5, end: start + len, overread: 0, err: false })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn RangeDec.dec_prob(mut rc: RangeDec, p12: u32, src: [u8]) -> u32 {
+    let bound = (rc.range >> 12) * p12
+    let bit: u32 = if rc.code < bound {
+        rc.range = bound
+        0
+    } else {
+        rc.code -= bound
+        rc.range -= bound
+        1
+    }
+    let slen = src.len()
+    while rc.range < 0x0100_0000 {
+        rc.range <<= 8
+        if rc.pos < slen {
+            rc.code = (rc.code << 8) | src[rc.pos].to_u32()
+            rc.pos += 1
+        } else {
+            rc.overread += 1
+            if rc.overread > 4 { rc.err = true; return bit }
+            rc.code <<= 8
+        }
+    }
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_bit(mut rc: RangeDec, mut bi: [u32], idx: u64, src: [u8]) -> u32 {
+    let i = idx & BI_MASK
+    let v = bi[i]
+    let bit = rc.dec_prob(bi_prob12(v), src)
+    bi[i] = bi_update(v, bit)
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_mix2(
+    mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, src: [u8],
+) -> u32 {
+    let i = ia & BI_MASK; let j = ib & FP_MASK
+    let va = bi[i]; let vb = fp[j]
+    let bit = rc.dec_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), src)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_mix3(
+    mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, src: [u8],
+) -> u32 {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 4
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 2
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 2) >> 3) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let bit = rc.dec_prob(LOGIT_SQUASH[ci].to_u32(), src)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_mix4_sse(
+    mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
+    mut sse: [u16], sctx: u64, src: [u8],
+) -> u32 {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
+    let x0 = LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32()
+    let x1 = LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32()
+    let x2 = LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32()
+    let x3 = LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32()
+    let x = ((x0 * 7 + x1 * 4 + x2 * 3 + x3 * 2) >> 4) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci].to_u32())
+    let bit = rc.dec_prob(p_fin, src)
+    sse_commit_fast(mut sse, sidx, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+    bit
+}
+
+@inline(always)
+priv fn qlfc_run_cls(run: u32) -> u64 {
+    if run == 1 { 0 } else if run <= 3 { 1 } else if run <= 10 { 2 } else { 3 }
+}
+
+@inline(always)
+priv fn qlfc_rank_cls(r: u32) -> u64 {
+    if r == 1 { 0 } else if r == 2 { 1 } else if r == 3 { 2 }
+    else if r <= 5 { 3 } else if r <= 9 { 4 } else if r <= 17 { 5 } else if r <= 33 { 6 } else { 7 }
+}
+
+@inline(always)
+priv fn qlfc_ema_lvl(ema: u32) -> u64 {
+    if ema < 24 { 0 } else if ema < 56 { 1 } else if ema < 104 { 2 } else { 3 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qlfc_pair14(a: u8, b: u8) -> u64 {
+    ((((a.to_u32() * 257) ^ (b.to_u32() * 37)) ^ (a.to_u32() << 6)) & 16_383).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn qlfc_pair13(a: u8, b: u8) -> u64 {
+    ((((a.to_u32() * 257) ^ (b.to_u32() * 37)) ^ (a.to_u32() << 5)) & 8_191).to_u64()
+}
+
+/// SIMD 32-byte MTF search across `mtf[0..m]`.
+@inline(always)
+@overflow(wrap)
+priv fn mtf_find_pos(mtf: [u8; 256], m: u64, sym: u8) -> u64 {
+    let vs = std.simd.u8x32.splat(sym)
+    let i: u64 = 0
+    while i < m {
+        let mk = (std.simd.u8x32.load(mtf, i) == vs).bitmask()
+        if mk != 0 {
+            let p = i + mk.trailing_zeros().to_u64()
+            if p < m { return p }
+        }
+        i += 32
+    }
+    m - 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mtf_shift_right(mut mtf: [u8; 256], start: u64, count: u64) {
+    let k = count
+    while k > 0 {
+        k -= 1
+        mtf[(start + k + 1) & 255] = mtf[(start + k) & 255]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mtf_shift_left(mut mtf: [u8; 256], r: u64) {
+    for k in 0..r { mtf[k & 255] = mtf[(k + 1) & 255] }
+}
+
+@overflow(wrap)
+pub fn qlfc_encode(
+    l_col: [u8], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    mut mdl: QlfcModel, mut rev_ranks: Vec<u8>,
+) -> u64 {
+    if n == 0 || d_end - d_at < 300 { return 0 }
+    rev_ranks.clear()
+    let mtf = [0u8; 256]
+    let seen = [0u8; 256]
+    let m: u64 = 0
+
+    let bi = n
+    while bi > 0 {
+        let sym = l_col[bi - 1]
+        let st = bi - 1
+        while st > 0 && l_col[st - 1] == sym { st -= 1 }
+        bi = st
+        let rk: u64 = if seen[sym.to_u64()] == 0 {
+            seen[sym.to_u64()] = 1
+            let old_m = m
+            if m > 0 { mtf_shift_right(mut mtf, 0, m) }
+            mtf[0] = sym
+            m += 1
+            old_m
+        } else {
+            let p = mtf_find_pos(mtf, m, sym)
+            if p > 0 { mtf_shift_right(mut mtf, 0, p) }
+            mtf[0] = sym
+            p
+        }
+        rev_ranks.push(rk.to_u8())
+    }
+
+    dst[d_at] = (m - 1).to_u8()
+    copy_bytes(mut dst, d_at + 1, mtf, 0, m)
+    if m <= 1 { return 2 }
+
+    mdl.reset()
+    let hdr_sz = 1 + m
+    let rc = RangeEnc.init(d_at + hdr_sz, d_end)
+    let bi_a = mdl.bi.items.slice_mut(0, BI_LEN)
+    let fp_a = mdl.fp.items.slice_mut(0, FP_LEN)
+    let sse_a = mdl.sse.items.slice_mut(0, MIX_SSE_CTXS * SSE_BINS)
+
+    let sym_r_ema = [32u8; 256]
+    let sym_run_ema = [32u8; 256]
+    let prev_run_cls: u64 = 1
+    let prev_r_cls2: u64 = 0
+    let prev_sym: u8 = mtf[0]
+    let r1_hist: u64 = 7
+    let ema: u32 = 16
+    let max_exp: u32 = if m > 2 { 31 - (m - 1).to_u32().leading_zeros() } else { 0 }
+
+    let pos: u64 = 0
+    let k_rev = rev_ranks.len()
+
+    while pos < n {
+        let sym = mtf[0]
+        let next_s = mtf[1]
+        let run: u32 = 1
+        while pos + run.to_u64() < n && l_col[pos + run.to_u64()] == sym { run += 1 }
+        pos += run.to_u64()
+        k_rev -= 1
+
+        let su = sym.to_u64()
+        let nu = next_s.to_u64()
+        let lrc = (sym_r_ema[su] >> 5).to_u64()
+        let lrl = (sym_run_ema[su] >> 6).to_u64()
+        let n_hot: u64 = if sym_r_ema[nu] < 64 { 0 } else { 1 }
+        let el = qlfc_ema_lvl(ema)
+        let ctx1 = (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
+        let sctx = (su << 2) | lrl
+        let pctx14 = qlfc_pair14(sym, next_s)
+        let tctx13 = qlfc_pair13(prev_sym, sym)
+        let pctx12 = pctx14 & 4_095
+        let sse_run = (el << 1) | (if prev_r_cls2 == 0 { 0 } else { 1 })
+        let run_gt1: u32 = if run > 1 { 1 } else { 0 }
+        rc_enc_mix4_sse(mut rc, mut bi_a, BI_RUN_IS1_LOC + ctx1, mut fp_a, FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx13, mut sse_a, sse_run, run_gt1, mut dst)
+        if run > 1 {
+            let v = run - 1
+            let rexp = 31 - v.leading_zeros()
+            let ectx = ((lrc >> 1) << 4) | (lrl << 2) | prev_run_cls
+            let rexp_gt0: u32 = if rexp > 0 { 1 } else { 0 }
+            rc_enc_mix3(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22, mut fp_a, FP_RUN_EXP_SYM + (su << 2), FP_RUN_E0_PAIR + (pctx12 & 2047), rexp_gt0, mut dst)
+            if rexp > 0 {
+                for e in 1..rexp.to_u64() {
+                    let se = if e < 3 { e } else { 3 }
+                    rc_enc_mix2(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + e, mut fp_a, FP_RUN_EXP_SYM + (su << 2) + se, 1, mut dst)
+                }
+                if rexp < 21 {
+                    let eu = rexp.to_u64()
+                    let se = if eu < 3 { eu } else { 3 }
+                    rc_enc_mix2(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + eu, mut fp_a, FP_RUN_EXP_SYM + (su << 2) + se, 0, mut dst)
+                }
+            }
+            if rexp == 1 {
+                rc_enc_mix2(mut rc, mut bi_a, BI_RUN_MANT_T + 1, mut fp_a, FP_RUN_MANT1_SYM + su, v & 1, mut dst)
+            } else if rexp >= 2 && rexp <= 5 {
+                let m_ctx: u64 = 1
+                let tbase = BI_RUN_MANT_T + ((rexp.to_u64() - 1) << 6)
+                let b = rexp
+                while b > 0 {
+                    b -= 1
+                    let bit = (v >> b) & 1
+                    rc_enc_bit(mut rc, mut bi_a, tbase + (m_ctx & 63), bit, mut dst)
+                    m_ctx = (m_ctx << 1) | bit.to_u64()
+                }
+            } else {
+                let b = rexp
+                while b > 0 {
+                    b -= 1
+                    rc_enc_bit(mut rc, mut bi_a, BI_RUN_MANT + rexp.to_u64() * 22 + b.to_u64(), (v >> b) & 1, mut dst)
+                }
+            }
+        }
+        if pos >= n { break }
+
+        let r = rev_ranks[k_rev].to_u32()
+        let crc = qlfc_run_cls(run)
+        let rctx1 = (crc << 8) | ((lrc >> 1) << 6) | (n_hot << 5) | (el << 3) | (r1_hist & 7)
+        let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
+        let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
+        let rsctx = (su << 2) | crc
+        let sse_rk = 8 + ((crc << 1) | n_hot)
+        let r_gt1: u32 = if r > 1 { 1 } else { 0 }
+        rc_enc_mix4_sse(mut rc, mut bi_a, BI_R_IS1_LOC + rctx1, mut fp_a, FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx13, mut sse_a, sse_rk, r_gt1, mut dst)
+        if r > 1 {
+            let exp = 31 - r.leading_zeros()
+            if max_exp > 1 {
+                let exp_gt1: u32 = if exp > 1 { 1 } else { 0 }
+                rc_enc_mix3(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a, FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + pctx12, exp_gt1, mut dst)
+                if exp > 1 {
+                    for e in 2..exp.to_u64() {
+                        rc_enc_mix2(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + (e - 1), mut fp_a, FP_R_EXP_SYM + su * 7 + (e - 1), 1, mut dst)
+                    }
+                    if exp < max_exp {
+                        let em1 = (exp - 1).to_u64()
+                        rc_enc_mix2(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, 0, mut dst)
+                    }
+                }
+            }
+            if exp == 1 {
+                let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
+                rc_enc_mix3(mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a, FP_R23_SYM + rsctx, FP_R23_PAIR2 + p2, r & 1, mut dst)
+            } else {
+                let m_ctx: u64 = 1
+                let mb = BI_R_MANT + (el << 10) + (exp.to_u64() << 7)
+                let b = exp
+                while b > 0 {
+                    b -= 1
+                    let bit = (r >> b) & 1
+                    rc_enc_bit(mut rc, mut bi_a, mb + m_ctx, bit, mut dst)
+                    m_ctx = (m_ctx << 1) | bit.to_u64()
+                }
+            }
+        }
+
+        if r == 1 { mtf[0] = mtf[1]; mtf[1] = sym }
+        else if r == 2 { mtf[0] = mtf[1]; mtf[1] = mtf[2]; mtf[2] = sym }
+        else { mtf_shift_left(mut mtf, r.to_u64()); mtf[r.to_u64() & 255] = sym }
+
+        prev_sym = sym
+        let r_obs = (qlfc_rank_cls(r) << 5).to_u32()
+        let run_obs = (crc << 6).to_u32()
+        sym_r_ema[su] = ((sym_r_ema[su].to_u32() * 3 + r_obs + 2) >> 2).to_u8()
+        sym_run_ema[su] = ((sym_run_ema[su].to_u32() * 3 + run_obs + 2) >> 2).to_u8()
+        prev_run_cls = crc
+        prev_r_cls2 = if r == 1 { 0 } else if r <= 3 { 1 } else if r <= 9 { 2 } else { 3 }
+        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 7
+        let r_log: u32 = if r == 1 { if run >= 3 { 0 } else { 12 } } else { (31 - r.leading_zeros()) << 5 }
+        ema = (ema * 7 + r_log) >> 3
+        if rc.overflow { return 0 }
+    }
+    for _ in 0..5u64 { rc.shift_low(mut dst) }
+    if rc.overflow { 0 } else { rc.pos - d_at }
+}
+
+@overflow(wrap)
+pub fn qlfc_decode(
+    src: [u8], s_at: u64, s_len: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut mdl: QlfcModel,
+) -> bool {
+    if orig_n == 0 || orig_n > ARCH_MAX_BLK.to_u64() || s_len < 2 || s_at + s_len > src.len() || d_at + orig_n > dst.len() {
+        return false
+    }
+    let m = src[s_at].to_u64() + 1
+    let hdr_sz = 1 + m
+    if s_len < hdr_sz { return false }
+    let mtf = [0u8; 256]
+    let seen = [0u8; 256]
+    for i in 0..m {
+        let b = src[s_at + 1 + i]
+        if seen[b.to_u64()] != 0 { return false }
+        seen[b.to_u64()] = 1
+        mtf[i] = b
+    }
+    if m == 1 {
+        if s_len != 2 { return false }
+        fill_bytes(mut dst, d_at, orig_n, mtf[0])
+        return true
+    }
+
+    mdl.reset()
+    let sv = src[s_at + hdr_sz..s_at + s_len]
+    let .Some(rc_init) = RangeDec.init(sv, 0, sv.len()) else { return false }
+    let rc = rc_init
+    let bi_a = mdl.bi.items.slice_mut(0, BI_LEN)
+    let fp_a = mdl.fp.items.slice_mut(0, FP_LEN)
+    let sse_a = mdl.sse.items.slice_mut(0, MIX_SSE_CTXS * SSE_BINS)
+
+    let sym_r_ema = [32u8; 256]
+    let sym_run_ema = [32u8; 256]
+    let prev_run_cls: u64 = 1
+    let prev_r_cls2: u64 = 0
+    let prev_sym: u8 = mtf[0]
+    let r1_hist: u64 = 7
+    let ema: u32 = 16
+    let max_exp: u32 = if m > 2 { 31 - (m - 1).to_u32().leading_zeros() } else { 0 }
+    let op: u64 = 0
+
+    while op < orig_n {
+        let sym = mtf[0]
+        let next_s = mtf[1]
+        let su = sym.to_u64()
+        let nu = next_s.to_u64()
+        let lrc = (sym_r_ema[su] >> 5).to_u64()
+        let lrl = (sym_run_ema[su] >> 6).to_u64()
+        let n_hot: u64 = if sym_r_ema[nu] < 64 { 0 } else { 1 }
+        let el = qlfc_ema_lvl(ema)
+        let ctx1 = (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
+        let sctx = (su << 2) | lrl
+        let pctx14 = qlfc_pair14(sym, next_s)
+        let tctx13 = qlfc_pair13(prev_sym, sym)
+        let pctx12 = pctx14 & 4_095
+        let sse_run = (el << 1) | (if prev_r_cls2 == 0 { 0 } else { 1 })
+
+        let run: u32 = if rc_dec_mix4_sse(mut rc, mut bi_a, BI_RUN_IS1_LOC + ctx1, mut fp_a, FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx13, mut sse_a, sse_run, sv) == 0 {
+            if rc.err { return false }
+            1
+        } else {
+            let ectx = ((lrc >> 1) << 4) | (lrl << 2) | prev_run_cls
+            let rexp: u32 = 0
+            if rc_dec_mix3(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22, mut fp_a, FP_RUN_EXP_SYM + (su << 2), FP_RUN_E0_PAIR + (pctx12 & 2047), sv) == 1 {
+                rexp = 1
+                while rexp < 21 {
+                    let eu = rexp.to_u64()
+                    let se = if eu < 3 { eu } else { 3 }
+                    if rc_dec_mix2(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + eu, mut fp_a, FP_RUN_EXP_SYM + (su << 2) + se, sv) == 0 {
+                        break
+                    }
+                    rexp += 1
+                }
+            }
+            if rc.err { return false }
+            let v = 1u32 << rexp
+            if rexp == 1 {
+                v |= rc_dec_mix2(mut rc, mut bi_a, BI_RUN_MANT_T + 1, mut fp_a, FP_RUN_MANT1_SYM + su, sv)
+            } else if rexp >= 2 && rexp <= 5 {
+                let m_ctx: u64 = 1
+                let tbase = BI_RUN_MANT_T + ((rexp.to_u64() - 1) << 6)
+                let b = rexp
+                while b > 0 {
+                    b -= 1
+                    let bit = rc_dec_bit(mut rc, mut bi_a, tbase + (m_ctx & 63), sv)
+                    v |= bit << b
+                    m_ctx = (m_ctx << 1) | bit.to_u64()
+                }
+            } else {
+                let b = rexp
+                while b > 0 {
+                    b -= 1
+                    v |= rc_dec_bit(mut rc, mut bi_a, BI_RUN_MANT + rexp.to_u64() * 22 + b.to_u64(), sv) << b
+                }
+            }
+            if rc.err { return false }
+            v + 1
+        }
+        let ru = run.to_u64()
+        if ru > orig_n - op || d_at + op + ru > dst.len() { return false }
+        let out_at = d_at + op
+        if ru == 1 {
+            if out_at < dst.len() { dst[out_at] = sym }
+            op += 1
+        } else if ru <= 16 {
+            let end_r = out_at + ru
+            let wr = out_at
+            while wr < end_r && wr < dst.len() { dst[wr] = sym; wr += 1 }
+            op += ru
+        } else {
+            fill_bytes(mut dst, out_at, ru, sym); op += ru
+        }
+        if op >= orig_n { break }
+
+        let crc = qlfc_run_cls(run)
+        let rctx1 = (crc << 8) | ((lrc >> 1) << 6) | (n_hot << 5) | (el << 3) | (r1_hist & 7)
+        let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
+        let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
+        let rsctx = (su << 2) | crc
+        let sse_rk = 8 + ((crc << 1) | n_hot)
+        let r: u32 = if rc_dec_mix4_sse(mut rc, mut bi_a, BI_R_IS1_LOC + rctx1, mut fp_a, FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx13, mut sse_a, sse_rk, sv) == 0 {
+            if rc.err { return false }
+            1
+        } else {
+            let exp: u32 = 1
+            if max_exp > 1 && rc_dec_mix3(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a, FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + pctx12, sv) == 1 {
+                exp = 2
+                while exp < max_exp {
+                    let em1 = (exp - 1).to_u64()
+                    if rc_dec_mix2(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + em1, mut fp_a, FP_R_EXP_SYM + su * 7 + em1, sv) == 0 {
+                        break
+                    }
+                    exp += 1
+                }
+            }
+            if rc.err || exp > 7 { return false }
+            let rv: u32 = if exp == 1 {
+                let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
+                2 | rc_dec_mix3(mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a, FP_R23_SYM + rsctx, FP_R23_PAIR2 + p2, sv)
+            } else {
+                let rv0 = 1u32 << exp
+                let m_ctx: u64 = 1
+                let mb = BI_R_MANT + (el << 10) + (exp.to_u64() << 7)
+                let b = exp
+                while b > 0 {
+                    b -= 1
+                    let bit = rc_dec_bit(mut rc, mut bi_a, mb + m_ctx, sv)
+                    rv0 |= bit << b
+                    m_ctx = (m_ctx << 1) | bit.to_u64()
+                }
+                rv0
+            }
+            if rc.err || rv.to_u64() >= m { return false }
+            rv
+        }
+
+        if r == 1 { mtf[0] = mtf[1]; mtf[1] = sym }
+        else if r == 2 { mtf[0] = mtf[1]; mtf[1] = mtf[2]; mtf[2] = sym }
+        else { mtf_shift_left(mut mtf, r.to_u64()); mtf[r.to_u64() & 255] = sym }
+
+        prev_sym = sym
+        let r_obs = (qlfc_rank_cls(r) << 5).to_u32()
+        let run_obs = (crc << 6).to_u32()
+        sym_r_ema[su] = ((sym_r_ema[su].to_u32() * 3 + r_obs + 2) >> 2).to_u8()
+        sym_run_ema[su] = ((sym_run_ema[su].to_u32() * 3 + run_obs + 2) >> 2).to_u8()
+        prev_run_cls = crc
+        prev_r_cls2 = if r == 1 { 0 } else if r <= 3 { 1 } else if r <= 9 { 2 } else { 3 }
+        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 7
+        let r_log: u32 = if r == 1 { if run >= 3 { 0 } else { 12 } } else { (31 - r.leading_zeros()) << 5 }
+        ema = (ema * 7 + r_log) >> 3
+    }
+    !rc.err && op == orig_n && rc.end - rc.pos <= 5
+}
+
+// ============================================================================
+// 4. TILE-PARALLEL 10-BIT L1D-HOT LUT rANS + STICKY-M1FF (ARCHIVAL_FAST)
+// ============================================================================
+@inline(always)
+priv fn fastdec_ctx(ema: u32, prev_z: u32) -> u32 {
+    let el: u32 = if ema < 10 { 0 } else if ema < 28 { 1 } else if ema < 72 { 2 } else { 3 }
+    (el << 1) | (prev_z & 1)
+}
+
+priv struct FastTileTok {
+    sc: Vec<u8>
+    ext: Vec<u8>
+    words: Vec<u16>
+    state: u32
+}
+
+@overflow(wrap)
+priv fn fastdec_encode_tile(l_col: [u8], s0: u64, s1: u64, seed: [u8; 256]) -> FastTileTok {
+    let tlen = s1 - s0
+    let sc: Vec<u8> = Vec.with_capacity(tlen)
+    let ext: Vec<u8> = Vec.with_capacity((tlen >> 1) + 16)
+    let mtf = seed
+    let bit_acc: u32 = 0
+    let bit_cnt: u32 = 0
+    let zrun: u32 = 0
+    let ema: u32 = 16
+    let prev_z: u32 = 1
+
+    for i in s0..s1 {
+        let b = l_col[i]
+        if b == mtf[0] { zrun += 1; continue }
+        while zrun > 0 {
+            zrun -= 1
+            let sym = zrun & 1
+            sc.push(((fastdec_ctx(ema, prev_z) << 5) | sym).to_u8())
+            prev_z = 1; ema = (ema * 5) >> 3; zrun >>= 1
+        }
+        let r = mtf_find_pos(mtf, 256, b)
+        if r == 1 {
+            mtf[1] = mtf[0]; mtf[0] = b
+        } else {
+            mtf_shift_right(mut mtf, 1, r - 1)
+            mtf[1] = b
+        }
+        let r32 = r.to_u32()
+        let sym: u32 = if r32 <= 16 {
+            r32 + 1
+        } else if r32 <= 32 {
+            bit_acc |= ((r32 - 17) & 1) << bit_cnt; bit_cnt += 1
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            18 + ((r32 - 17) >> 1)
+        } else if r32 <= 48 {
+            bit_acc |= (r32 - 33) << bit_cnt; bit_cnt += 4
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            26
+        } else if r32 <= 64 {
+            bit_acc |= (r32 - 49) << bit_cnt; bit_cnt += 4
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            27
+        } else if r32 < 96 {
+            bit_acc |= (r32 - 65) << bit_cnt; bit_cnt += 5
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            28
+        } else if r32 < 128 {
+            bit_acc |= (r32 - 96) << bit_cnt; bit_cnt += 5
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            29
+        } else if r32 < 192 {
+            bit_acc |= (r32 - 128) << bit_cnt; bit_cnt += 6
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            30
+        } else {
+            bit_acc |= (r32 - 192) << bit_cnt; bit_cnt += 6
+            if bit_cnt >= 8 { ext.push(bit_acc.to_u8()); bit_acc >>= 8; bit_cnt -= 8 }
+            31
+        }
+        sc.push(((fastdec_ctx(ema, prev_z) << 5) | sym).to_u8())
+        prev_z = 0
+        let rema: u32 = if r32 <= 12 { r32 * 14 } else { 220 }
+        ema = (ema * 3 + rema) >> 2
+    }
+    while zrun > 0 {
+        zrun -= 1
+        let sym = zrun & 1
+        sc.push(((fastdec_ctx(ema, prev_z) << 5) | sym).to_u8())
+        prev_z = 1; ema = (ema * 5) >> 3; zrun >>= 1
+    }
+    if bit_cnt > 0 { ext.push(bit_acc.to_u8()) }
+    FastTileTok { sc, ext, words: [], state: 0 }
+}
+
+@overflow(wrap)
+priv fn fastdec_encode_tile_rans(
+    t: u64, tiles_per_reg: u64, freq_v: [u16], cum_v: [u16], rcp_v: [u64], mut tt: FastTileTok,
+) {
+    let reg_base = (t / tiles_per_reg) * ARCH_FAST_NCTX * 32
+    let sc_len = tt.sc.len()
+    let words: Vec<u16> = Vec.with_capacity(sc_len)
+    let state: u32 = 65_536
+    let i = sc_len
+    while i > 0 {
+        i -= 1
+        let v = tt.sc[i].to_u64()
+        let idx = reg_base + v
+        let freq = freq_v[idx].to_u32()
+        let cum = cum_v[idx].to_u32()
+        if state >= (freq << 22) {
+            words.push(state.to_u16())
+            state >>= 16
+        }
+        let q = ((state.to_u64() * rcp_v[idx]) >> 33).to_u32()
+        let q = if q * freq > state { q - 1 } else { q }
+        state = (q << ARCH_FAST_PBITS) + cum + (state - q * freq)
+    }
+    tt.words = move words
+    tt.state = state
+}
+
+@overflow(wrap)
+pub fn fastdec_encode(
+    l_col: [u8], n: u64, mut dst: [u8], d_at: u64, d_end: u64, parallel: bool,
+) -> u64 needs { std.tasks.Tasks } {
+    if n == 0 { return 0 }
+    let ntiles: u64 = if n < 65_536 { 1 } else { ARCH_FAST_TILES }
+    let nregs: u64 = if ntiles == 1 { 1 } else { ARCH_FAST_SREG }
+    let tiles_per_reg = ntiles / nregs
+    let ncdfs = nregs * ARCH_FAST_NCTX
+
+    let gfreq = [0u32; 256]
+    histogram256(l_col[0..n], mut gfreq)
+    let keys = [0u64; 256]
+    let vals = [0u32; 256]
+    for i in 0..256u64 {
+        keys[i] = ((std.u32.MAX - gfreq[i]).to_u64() << 8) | i
+        vals[i] = i.to_u32()
+    }
+    sort_u32_pairs(mut keys, mut vals, 256)
+    let seed = [0u8; 256]
+    for i in 0..256u64 { seed[i] = vals[i].to_u8() }
+
+    let use_par = parallel && ntiles > 1 && std.tasks.Tasks.width() > 1
+    let tiles: Vec<FastTileTok> = if use_par {
+        std.tasks.for_n_bounded(ntiles, ntiles, |t| {
+            let s0 = (t * n) / ntiles
+            let s1 = ((t + 1) * n) / ntiles
+            fastdec_encode_tile(l_col, s0, s1, seed)
+        })
+    } else {
+        let v: Vec<FastTileTok> = Vec.with_capacity(ntiles)
+        for t in 0..ntiles {
+            let s0 = (t * n) / ntiles
+            let s1 = ((t + 1) * n) / ntiles
+            v.push(fastdec_encode_tile(l_col, s0, s1, seed))
+        }
+        v
+    }
+
+    let hists_v = Vec.filled(ncdfs * ARCH_FAST_ALPH, 0u32)
+    let hists = hists_v.items.slice_mut(0, ncdfs * ARCH_FAST_ALPH)
+    for t in 0..ntiles {
+        let reg_base = (t / tiles_per_reg) * ARCH_FAST_NCTX * ARCH_FAST_ALPH
+        let sc = tiles[t].sc.view_of()
+        for k in 0..sc.len() { hists[reg_base + sc[k].to_u64()] += 1 }
+    }
+
+    let cum_v = Vec.filled(ncdfs * 32, 0u16)
+    let freq_v = Vec.filled(ncdfs * 32, 0u16)
+    let rcp_v = Vec.filled(ncdfs * 32, 0u64)
+    let pf_len = ncdfs * 32 + (ncdfs * 32) / 2
+    let pf_raw_v = Vec.filled(pf_len, 0u8)
+    let cum_s = cum_v.items.slice_mut(0, ncdfs * 32)
+    let freq_s = freq_v.items.slice_mut(0, ncdfs * 32)
+    let rcp_s = rcp_v.items.slice_mut(0, ncdfs * 32)
+    let pf_raw = pf_raw_v.items.slice_mut(0, pf_len)
+
+    for cid in 0..ncdfs {
+        let h_base = cid * 32
+        let f = [0u32; 32]; let norm = [0u32; 32]
+        let sum: u32 = 0; let nsum: u32 = 0; let max_i: u64 = 0
+        for s in 0..32u64 { f[s] = hists[h_base + s] + 1; sum += f[s] }
+        for s in 0..32u64 {
+            let v = ((f[s].to_u64() * ARCH_FAST_SCALE.to_u64()) / sum.to_u64()).to_u32()
+            let v = if v < 1 { 1 } else { v }
+            norm[s] = v; nsum += v
+            if norm[s] > norm[max_i] { max_i = s }
+        }
+        if nsum < ARCH_FAST_SCALE {
+            norm[max_i] += ARCH_FAST_SCALE - nsum
+        } else {
+            let diff = nsum - ARCH_FAST_SCALE
+            while diff > 0 {
+                let bi: u64 = 0
+                for s in 1..32u64 { if norm[s] > norm[bi] { bi = s } }
+                let take = std.num.min(diff, norm[bi] - 1)
+                norm[bi] -= take; diff -= take
+            }
+        }
+        let c: u16 = 0
+        for s in 0..32u64 {
+            let idx = h_base + s
+            cum_s[idx] = c
+            freq_s[idx] = norm[s].to_u16()
+            rcp_s[idx] = ((1u64 << 33) + norm[s].to_u64() - 1) / norm[s].to_u64()
+            pf_raw[idx] = norm[s].to_u8()
+            c = (c.to_u32() + norm[s]).to_u16()
+        }
+        let s: u64 = 0
+        while s < 32 {
+            let idx = h_base + s
+            pf_raw[ncdfs * 32 + (idx >> 1)] = ((norm[s] >> 8) | ((norm[s + 1] >> 8) << 4)).to_u8()
+            s += 2
+        }
+    }
+
+    // Encode each tile's rANS word stream
+    let tiles_mut = tiles.items.slice_mut(0, ntiles)
+    if use_par {
+        std.tasks.par_for_chunks_mut(mut tiles_mut, 1, |t, mut slot| {
+            fastdec_encode_tile_rans(t, tiles_per_reg, freq_v, cum_v, rcp_v, mut slot[0])
+        })
+    } else {
+        for t in 0..ntiles {
+            fastdec_encode_tile_rans(t, tiles_per_reg, freq_v, cum_v, rcp_v, mut tiles_mut[t])
+        }
+    }
+
+    let pf_comp_v = Vec.filled(pf_len + 64, 0u8)
+    let pf_comp = pf_comp_v.items.slice_mut(0, pf_len + 64)
+    let dummy_h = HufEncTable.new()
+    let pf_csz = huf_encode(pf_raw_v, mut pf_comp, 0, pf_len + 64, mut dummy_h, false)
+    if pf_csz == 0 { return 0 }
+
+    let tot_w: u64 = 0; let tot_e: u64 = 0
+    for t in 0..ntiles { tot_w += tiles[t].words.len(); tot_e += tiles[t].ext.len() }
+    let total_sz = 6 + 256 + pf_csz + ntiles * 12 + tot_w * 2 + tot_e
+    if total_sz > d_end - d_at { return 0 }
+
+    let p = d_at
+    dst[p] = ntiles.to_u8(); dst[p + 1] = nregs.to_u8()
+    std.bytes.store_u32_le_slice(mut dst, p + 2, pf_csz.to_u32())
+    p += 6
+    copy_bytes(mut dst, p, seed, 0, 256); p += 256
+    copy_bytes(mut dst, p, pf_comp_v, 0, pf_csz); p += pf_csz
+    for t in 0..ntiles {
+        std.bytes.store_u32_le_slice(mut dst, p, tiles[t].words.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 4, tiles[t].ext.len().to_u32())
+        std.bytes.store_u32_le_slice(mut dst, p + 8, tiles[t].state)
+        p += 12
+    }
+    for t in 0..ntiles {
+        let wl = tiles[t].words.len()
+        for wi in 0..wl {
+            std.bytes.store_u16_le_slice(mut dst, p, tiles[t].words[wi])
+            p += 2
+        }
+    }
+    for t in 0..ntiles {
+        let el = tiles[t].ext.len()
+        if el > 0 { copy_bytes(mut dst, p, tiles[t].ext, 0, el); p += el }
+    }
+    p - d_at
+}
+
+/// Call-free single-tile ARCHIVAL_FAST rANS + Sticky-M1FF decode leaf (100% loop-proved zero traps!).
+@inline(never)
+@overflow(wrap)
+priv fn fastdec_decode_tile_leaf(
+    src: [u8], wbase: u64, wc: u64, st_init: u32, ebase: u64, max_e: u64,
+    luts_in: [u32], lut_base: u64, seed: [u8; 256], mut outp: [u8], tlen: u64,
+) -> bool {
+    if lut_base + 8_192 > luts_in.len() || ebase + max_e > src.len() || tlen > outp.len() { return false }
+    let luts = luts_in[lut_base..lut_base + 8_192]
+    let esrc = src[ebase..ebase + max_e]
+    let mtf = seed
+    let wpos = wc.to_i64() - 1
+    let state = st_init
+    let epos: u64 = 0
+    let bit_acc: u32 = 0
+    let bit_cnt: u32 = 0
+    let op: u64 = 0
+    let ema: u32 = 16
+    let prev_z: u32 = 1
+    let run_mult: u64 = 1
+    let pending_run: u64 = 0
+
+    while op + pending_run < tlen {
+        let ctx = fastdec_ctx(ema, prev_z).to_u64()
+        let entry = luts[((ctx << 10) | (state & 1023).to_u64()) & 8_191]
+        let sym = entry >> 20
+        let bias = (entry >> 10) & 1023
+        let freq = entry & 1023
+        state = freq * (state >> 10) + bias
+        if state < 65_536 {
+            if wpos < 0 { return false }
+            let wv = std.bytes.load_u16_le(src, wbase + wpos.to_u64() * 2).to_u32()
+            wpos -= 1
+            state = (state << 16) | wv
+        }
+
+        if sym <= 1 {
+            let add = (sym.to_u64() + 1) * run_mult
+            let rem = tlen - op - pending_run
+            pending_run += if add > rem { rem } else { add }
+            if run_mult < tlen { run_mult <<= 1 }
+            prev_z = 1; ema = (ema * 5) >> 3
+            continue
+        }
+        if pending_run > 0 {
+            fill_bytes(mut outp, op, pending_run, mtf[0])
+            op += pending_run; pending_run = 0; run_mult = 1
+        }
+        if op >= tlen { break }
+
+        let r: u32 = if sym <= 17 {
+            sym - 1
+        } else {
+            let nb: u32 = if sym <= 25 { 1 } else if sym <= 27 { 4 } else if sym <= 29 { 5 } else { 6 }
+            if bit_cnt < nb {
+                if epos >= esrc.len() { return false }
+                bit_acc |= esrc[epos].to_u32() << bit_cnt
+                epos += 1; bit_cnt += 8
+            }
+            let bits = bit_acc & ((1u32 << nb) - 1)
+            bit_acc >>= nb; bit_cnt -= nb
+            if sym <= 25 { 17 + ((sym - 18) << 1) + bits }
+            else if sym == 26 { 33 + bits }
+            else if sym == 27 { 49 + bits }
+            else if sym == 28 { 65 + bits }
+            else if sym == 29 { 96 + bits }
+            else if sym == 30 { 128 + bits }
+            else { 192 + bits }
+        }
+        if r >= 256 { return false }
+        let ru = r.to_u64()
+        let b = mtf[ru]
+        if ru == 1 {
+            mtf[1] = mtf[0]; mtf[0] = b
+        } else {
+            mtf_shift_right(mut mtf, 1, ru - 1)
+            mtf[1] = b
+        }
+        if op >= outp.len() { return false }
+        outp[op] = b; op += 1
+        prev_z = 0
+        let rema: u32 = if r <= 12 { r * 14 } else { 220 }
+        ema = (ema * 3 + rema) >> 2
+    }
+    if pending_run > 0 {
+        let take = std.num.min(pending_run, tlen - op)
+        fill_bytes(mut outp, op, take, mtf[0])
+        op += take
+    }
+    op == tlen && state == 65_536 && wpos == -1 && epos == max_e && bit_acc == 0
+}
+
+@overflow(wrap)
+pub fn fastdec_decode(
+    src: [u8], s_at: u64, s_len: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut luts_ws: Vec<u32>, mut hdec: HufDecTable, parallel: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if orig_n == 0 || orig_n > ARCH_MAX_BLK.to_u64() || s_len < 262 || s_at + s_len > src.len() || d_at + orig_n > dst.len() {
+        return false
+    }
+    let ntiles = src[s_at].to_u64()
+    let nregs = src[s_at + 1].to_u64()
+    if ntiles == 0 || ntiles > ARCH_FAST_TILES || nregs == 0 || nregs > ARCH_FAST_SREG || (ntiles % nregs) != 0 {
+        return false
+    }
+    let pf_csz = std.bytes.load_u32_le(src, s_at + 2).to_u64()
+    if 262 + pf_csz + ntiles * 12 > s_len { return false }
+
+    let seed = [0u8; 256]
+    let seen = [0u8; 256]
+    for i in 0..256u64 {
+        let b = src[s_at + 6 + i]
+        if seen[b.to_u64()] != 0 { return false }
+        seen[b.to_u64()] = 1
+        seed[i] = b
+    }
+
+    let ncdfs = nregs * ARCH_FAST_NCTX
+    let npf = ncdfs * ARCH_FAST_ALPH
+    let pf_raw = [0u8; 3072]
+    let .Some(hcons) = huf_decode(src, s_at + 262, s_at + 262 + pf_csz, mut pf_raw, 0, npf + (npf >> 1), mut hdec) else {
+        return false
+    }
+    if hcons != pf_csz { return false }
+
+    let p = s_at + 262 + pf_csz
+    let wc = [0u64; 32]; let ec = [0u64; 32]; let st = [0u32; 32]
+    let woff = [0u64; 32]; let eoff = [0u64; 32]
+    let tot_w: u64 = 0; let tot_e: u64 = 0
+    for t in 0..ntiles {
+        wc[t] = std.bytes.load_u32_le(src, p).to_u64()
+        ec[t] = std.bytes.load_u32_le(src, p + 4).to_u64()
+        st[t] = std.bytes.load_u32_le(src, p + 8)
+        p += 12
+        if st[t] < 65_536 { return false }
+        woff[t] = tot_w; tot_w += wc[t]
+        eoff[t] = tot_e; tot_e += ec[t]
+    }
+    if (p - s_at) + tot_w * 2 + tot_e != s_len { return false }
+    let wbase = p
+    let ebase = p + tot_w * 2
+
+    let need_lut = ncdfs * ARCH_FAST_SCALE.to_u64()
+    if luts_ws.len() < need_lut { luts_ws = Vec.filled(need_lut, 0u32) }
+    let luts = luts_ws.items.slice_mut(0, need_lut)
+    for cid in 0..ncdfs {
+        let lbase = cid * ARCH_FAST_SCALE.to_u64()
+        let c: u32 = 0
+        for s in 0..32u64 {
+            let idx = cid * 32 + s
+            let hi = pf_raw[npf + (idx >> 1)]
+            let f = pf_raw[idx].to_u32() | (((if (idx & 1) != 0 { hi >> 4 } else { hi & 15 }).to_u32()) << 8)
+            if f == 0 || c + f > ARCH_FAST_SCALE { return false }
+            for k in 0..f.to_u64() {
+                luts[lbase + c.to_u64() + k] = (s.to_u32() << 20) | (k.to_u32() << 10) | f
+            }
+            c += f
+        }
+        if c != ARCH_FAST_SCALE { return false }
+    }
+
+    let tiles_per_reg = ntiles / nregs
+    let use_par = parallel && ntiles > 1 && std.tasks.Tasks.width() > 1
+    if !use_par {
+        for t in 0..ntiles {
+            let s0 = (t * orig_n) / ntiles
+            let s1 = ((t + 1) * orig_n) / ntiles
+            let reg = t / tiles_per_reg
+            let ok = fastdec_decode_tile_leaf(
+                src, wbase + woff[t] * 2, wc[t], st[t], ebase + eoff[t], ec[t],
+                luts_ws, reg * ARCH_FAST_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
+                mut dst[d_at + s0..d_at + s1], s1 - s0,
+            )
+            if !ok { return false }
+        }
+        return true
+    }
+
+    // Zero-copy parallel tile decode directly into `mut dst` when evenly divisible (4 MiB blocks)!
+    let err = std.sync.Atomic.new<u64>(0)
+    if orig_n % ntiles == 0 {
+        let tlen = orig_n / ntiles
+        std.tasks.par_for_chunks_mut(mut dst[d_at..d_at + orig_n], tlen, |t, mut chunk| {
+            let reg = t / tiles_per_reg
+            let ok = fastdec_decode_tile_leaf(
+                src, wbase + woff[t] * 2, wc[t], st[t], ebase + eoff[t], ec[t],
+                luts_ws, reg * ARCH_FAST_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
+                mut chunk, tlen,
+            )
+            if !ok { err.store(1, .Relaxed) }
+        })
+        return err.load(.Acquire) == 0
+    }
+    let tile_outs: Vec<Vec<u8>> = std.tasks.for_n_bounded(ntiles, ntiles, |t| {
+        let s0 = (t * orig_n) / ntiles
+        let s1 = ((t + 1) * orig_n) / ntiles
+        let tlen = s1 - s0
+        let buf = Vec.filled(tlen, 0u8)
+        let reg = t / tiles_per_reg
+        let ok = fastdec_decode_tile_leaf(
+            src, wbase + woff[t] * 2, wc[t], st[t], ebase + eoff[t], ec[t],
+            luts_ws, reg * ARCH_FAST_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
+            mut buf.items.slice_mut(0, tlen), tlen,
+        )
+        if !ok { err.store(1, .Relaxed) }
+        buf
+    })
+    if err.load(.Acquire) != 0 { return false }
+    for t in 0..ntiles {
+        let s0 = (t * orig_n) / ntiles
+        copy_bytes(mut dst, d_at + s0, tile_outs[t], 0, tile_outs[t].len())
+    }
+    true
+}
+
+// ============================================================================
+// 5. ARCHIVAL WORKSPACES & 4 MiB BLOCK COMPRESS / DECOMPRESS
+// ============================================================================
+pub struct ArchEncWs {
+    pub sa_tmp: Vec<i32>
+    pub sa_tbits: Vec<u8>
+    pub sa_aux: Vec<u32>
+    pub tf_buf: Vec<u8>
+    pub bwt_l: Vec<u8>
+    pub rev_ranks: Vec<u8>
+    pub lzp_ht: Vec<u32>
+    pub qlfc_mdl: QlfcModel
+    pub hint_stride: u32
+    pub hint_med_w: u32
+    pub hint_med_be: bool
+}
+
+pub fn ArchEncWs.new() -> ArchEncWs {
+    ArchEncWs {
+        sa_tmp: [],
+        sa_tbits: [],
+        sa_aux: [],
+        tf_buf: [],
+        bwt_l: [],
+        rev_ranks: [],
+        lzp_ht: [],
+        qlfc_mdl: QlfcModel.new(),
+        hint_stride: 0,
+        hint_med_w: 0,
+        hint_med_be: true,
+    }
+}
+
+pub fn ArchEncWs.ensure(mut ws: ArchEncWs, n: u64) {
+    if ws.sa_tmp.len() < n { ws.sa_tmp = Vec.filled(n, 0i32) }
+    let need_tb = (n >> 2) + 64
+    if ws.sa_tbits.len() < need_tb { ws.sa_tbits = Vec.filled(need_tb, 0u8) }
+    let need_aux = n + 1024
+    if ws.sa_aux.len() < need_aux { ws.sa_aux = Vec.filled(need_aux, 0u32) }
+    if ws.tf_buf.len() < n + 8_192 { ws.tf_buf = Vec.filled(n + 8_192, 0u8) }
+    if ws.bwt_l.len() < n { ws.bwt_l = Vec.filled(n, 0u8) }
+    if ws.lzp_ht.len() < LZP_HT_SIZE { ws.lzp_ht = Vec.filled(LZP_HT_SIZE, 0u32) }
+}
+
+pub fn ArchEncWs.allocated_bytes(ws: ArchEncWs) -> u64 {
+    ws.sa_tmp.len() * 4 + ws.sa_tbits.len() + ws.sa_aux.len() * 4 + ws.tf_buf.len()
+        + ws.bwt_l.len() + ws.rev_ranks.len() + ws.lzp_ht.len() * 4 + 100_000
+}
+
+/// Lightweight Phase-1 Entropy + Phase-3 LZP Decode Workspace (~4.45 MiB -> 16 concurrent threads in <= 71 MiB!).
+pub struct ArchEntWs {
+    pub bwt_l: Vec<u8>
+    pub fast_luts: Vec<u32>
+    pub lzp_ht: Vec<u32>
+    pub hdec: HufDecTable
+    pub qlfc_mdl: QlfcModel
+}
+
+pub fn ArchEntWs.new() -> ArchEntWs {
+    ArchEntWs {
+        bwt_l: [],
+        fast_luts: [],
+        lzp_ht: [],
+        hdec: HufDecTable.new(),
+        qlfc_mdl: QlfcModel.new(),
+    }
+}
+
+pub fn ArchEntWs.ensure(mut ws: ArchEntWs, bwt_n: u64, is_max: bool) {
+    if ws.bwt_l.len() < bwt_n { ws.bwt_l = Vec.filled(bwt_n, 0u8) }
+    if !is_max {
+        let need_lut = ARCH_FAST_SREG * ARCH_FAST_NCTX * ARCH_FAST_SCALE.to_u64()
+        if ws.fast_luts.len() < need_lut { ws.fast_luts = Vec.filled(need_lut, 0u32) }
+    }
+}
+
+pub fn ArchEntWs.ensure_lzp(mut ws: ArchEntWs) {
+    if ws.lzp_ht.len() < LZP_HT_SIZE { ws.lzp_ht = Vec.filled(LZP_HT_SIZE, 0u32) }
+}
+
+pub fn ArchEntWs.allocated_bytes(ws: ArchEntWs) -> u64 {
+    ws.bwt_l.len() + ws.fast_luts.len() * 4 + ws.lzp_ht.len() * 4
+        + ws.qlfc_mdl.bi.len() * 4 + ws.qlfc_mdl.fp.len() * 2 + ws.qlfc_mdl.sse.len() * 2 + 5_000
+}
+
+/// Heavyweight Phase-2 InvBWT + InvAST Workspace (~20.0 MiB -> strictly <= 2 concurrent via Semaphore!).
+pub struct ArchBwtWs {
+    pub lf_buf: Vec<u32>
+    pub tf_buf: Vec<u8>
+}
+
+pub fn ArchBwtWs.new() -> ArchBwtWs {
+    ArchBwtWs { lf_buf: [], tf_buf: [] }
+}
+
+pub fn ArchBwtWs.ensure_lf(mut ws: ArchBwtWs, bwt_n: u64) {
+    if ws.lf_buf.len() < bwt_n { ws.lf_buf = Vec.filled(bwt_n, 0u32) }
+}
+
+pub fn ArchBwtWs.ensure_tf(mut ws: ArchBwtWs, need: u64) {
+    if ws.tf_buf.len() < need { ws.tf_buf = Vec.filled(need, 0u8) }
+}
+
+pub fn ArchBwtWs.allocated_bytes(ws: ArchBwtWs) -> u64 {
+    ws.lf_buf.len() * 4 + ws.tf_buf.len()
+}
+
+pub struct ArchDecWs {
+    pub ent: ArchEntWs
+    pub bwt: ArchBwtWs
+}
+
+pub fn ArchDecWs.new() -> ArchDecWs {
+    ArchDecWs { ent: ArchEntWs.new(), bwt: ArchBwtWs.new() }
+}
+
+pub fn ArchDecWs.allocated_bytes(ws: ArchDecWs) -> u64 {
+    ws.ent.allocated_bytes() + ws.bwt.allocated_bytes()
+}
+
+@overflow(wrap)
+pub fn arch_compress_block(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = ARCH_TF_RAW; return 1
+    }
+    if n > ARCH_MAX_BLK.to_u64() || cap < n + 1 { return 0 }
+
+    if force_stride == 0 && is_block_incompressible_arch(src) {
+        dst[d_at] = ARCH_TF_RAW
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+
+    ws.ensure(n)
+    let tf_id = ARCH_TF_NONE
+    let tf_meta = [0u8; 80]
+    let tf_meta_len: u64 = 0
+    let use_tf_buf = false
+    let bwt_n = n
+
+    let stride_s: u64 = 0
+    let stride_desc = [0u8; 64]
+    let stride_dom = [0u8; 64]
+    let stride_rows: u64 = 0
+    let stride_tail: u64 = 0
+    let stride_inline_bytes: u64 = 0
+    let plane_stride: u64 = 0
+
+    let chosen_stride: u64 = if force_stride >= 2 && force_stride <= 64 && n >= force_stride.to_u64() * 16 {
+        force_stride.to_u64()
+    } else {
+        // Always deterministic (0 cross-block hint poisoning on 4 MiB archival blocks!)
+        let (bs, sg_q8) = detect_best_stride(src, 0)
+        if bs >= 4 && sg_q8 >= 461 && is_uniform_stride(src, bs.to_u64(), 384, true) {
+            bs.to_u64()
+        } else {
+            0
+        }
+    }
+
+    if chosen_stride >= 2 {
+        stride_s = chosen_stride
+        stride_rows = n / stride_s
+        stride_tail = n - stride_rows * stride_s
+        plane_stride = stride_rows + 64
+        let need_tf = stride_s * plane_stride + 64
+        if ws.tf_buf.len() < need_tf { ws.tf_buf = Vec.filled(need_tf, 0u8) }
+        let planes = ws.tf_buf.items.slice_mut(0, need_tf)
+        let modes = [0u8; 64]
+        strd_fused_encode_planes(src, stride_s, mut modes, mut planes, plane_stride)
+
+        let max_h = log2_q8(stride_rows.to_u32())
+        let raw_th = if max_h > 40 { std.num.min(1_984, max_h - 40) } else { 0 }
+        let bwt_planes: u64 = 0
+        let cnt = [0u32; 256]
+        for c in 0..stride_s {
+            let off = c * plane_stride
+            histogram256(planes[off..off + stride_rows], mut cnt)
+            let mc: u32 = 0; let dv: u8 = 0
+            for s in 0..256u64 { if cnt[s] > mc { mc = cnt[s]; dv = s.to_u8() } }
+            stride_dom[c] = dv
+            let pm: u8 = if mc.to_u64() == stride_rows {
+                stride_inline_bytes += 1; 0
+            } else {
+                let hq = fast_h0_q8_counts(cnt, stride_rows.to_u32())
+                if hq >= raw_th && stride_rows >= 256 { stride_inline_bytes += stride_rows; 1 }
+                else { bwt_planes += 1; 2 }
+            }
+            stride_desc[c] = (modes[c] & 3) | (pm << 2)
+        }
+        stride_inline_bytes += stride_tail
+        tf_id = ARCH_TF_STRIDE
+        tf_meta[0] = stride_s.to_u8()
+        for c in 0..stride_s { tf_meta[1 + c] = stride_desc[c] }
+        tf_meta_len = 1 + stride_s
+        bwt_n = bwt_planes * stride_rows
+        use_tf_buf = true
+    } else {
+        // Check per-1MiB MED16 (4 bits)
+        let med_sub: u64 = 1_048_576
+        let nmsub = std.num.min(4, (n + med_sub - 1) / med_sub)
+        let med_mask: u8 = 0
+        let agreed_w: u32 = 0
+        let agreed_be = true
+        for s in 0..nmsub {
+            let so = s * med_sub
+            let sl = std.num.min(med_sub, n - so)
+            if sl < 131_072 { continue }
+            let (mw, mbe) = detect_med16(src[so..so + (sl >> 1)], 0, true)
+            if mw > 0 {
+                let (mw2, mbe2) = detect_med16(src[so + (sl >> 1)..so + sl], mw, mbe)
+                if mw2 == mw && mbe2 == mbe {
+                    if agreed_w == 0 { agreed_w = mw; agreed_be = mbe }
+                    if mw == agreed_w && mbe == agreed_be {
+                        med_mask |= (1u32 << s.to_u32()).to_u8()
+                    }
+                }
+            }
+        }
+        if med_mask != 0 {
+            let tf = ws.tf_buf.items.slice_mut(0, n)
+            for s in 0..nmsub {
+                let so = s * med_sub
+                let sl = std.num.min(med_sub, n - so)
+                if (med_mask & (1u32 << s.to_u32()).to_u8()) != 0 {
+                    med16_zz_encode(src[so..so + sl], agreed_w.to_u64(), agreed_be, mut tf, so)
+                } else {
+                    copy_bytes(mut tf, so, src, so, sl)
+                }
+            }
+            tf_id = ARCH_TF_MED16
+            tf_meta[0] = agreed_w.to_u8()
+            tf_meta[1] = (agreed_w >> 8).to_u8()
+            tf_meta[2] = (if agreed_be { 1 } else { 0 }) | (med_mask << 1) | 0x20
+            tf_meta_len = 3
+            use_tf_buf = true
+        } else {
+            // Adaptive 256 KiB sub-chunk x86 BCJ
+            let bcj_sub: u64 = 262_144
+            let nsub = std.num.min(16, (n + bcj_sub - 1) / bcj_sub)
+            let bcj_mask: u16 = 0
+            for s in 0..nsub {
+                let so = s * bcj_sub
+                let sl = std.num.min(bcj_sub, n - so)
+                if detect_x86_bcj(src[so..so + sl]) { bcj_mask |= (1u32 << s.to_u32()).to_u16() }
+            }
+            if bcj_mask != 0 {
+                let tf = ws.tf_buf.items.slice_mut(0, n)
+                for s in 0..nsub {
+                    let so = s * bcj_sub
+                    let sl = std.num.min(bcj_sub, n - so)
+                    copy_bytes(mut tf, so, src, so, sl)
+                    if (bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
+                        bcj_encode_inplace(mut tf, so, sl)
+                    }
+                }
+                tf_id = ARCH_TF_BCJ
+                tf_meta[0] = bcj_mask.to_u8(); tf_meta[1] = (bcj_mask >> 8).to_u8()
+                tf_meta_len = 2
+                use_tf_buf = true
+            } else if mode == .Max && n >= 131_072 {
+                let tf = ws.tf_buf.items.slice_mut(0, n)
+                let ht = ws.lzp_ht.items.slice_mut(0, LZP_HT_SIZE)
+                let (ln, esc) = arch_lzp_encode(src, mut tf, mut ht, 128)
+                if ln > 0 && ln < n {
+                    tf_id = ARCH_TF_LZP
+                    tf_meta[0] = esc; tf_meta[1] = 128
+                    tf_meta_len = 2
+                    bwt_n = ln
+                    use_tf_buf = true
+                }
+            }
+        }
+    }
+
+    let hdr_prefix = 6 + tf_meta_len + stride_inline_bytes
+    let max_out = d_at + n + 1
+    if d_at + hdr_prefix >= max_out || d_at + hdr_prefix >= d_end {
+        dst[d_at] = ARCH_TF_RAW; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+    }
+
+    let p = d_at
+    dst[p] = tf_id
+    dst[p + 1] = if mode == .Max { 1 } else { 0 }
+    std.bytes.store_u32_le_slice(mut dst, p + 2, bwt_n.to_u32())
+    p += 6
+    if tf_meta_len > 0 { copy_bytes(mut dst, p, tf_meta, 0, tf_meta_len); p += tf_meta_len }
+
+    if tf_id == ARCH_TF_STRIDE {
+        for c in 0..stride_s {
+            let pm = (stride_desc[c] >> 2) & 3
+            if pm == 0 {
+                dst[p] = stride_dom[c]; p += 1
+            } else if pm == 1 {
+                copy_bytes(mut dst, p, ws.tf_buf, c * plane_stride, stride_rows); p += stride_rows
+            }
+        }
+        if stride_tail > 0 { copy_bytes(mut dst, p, src, stride_rows * stride_s, stride_tail); p += stride_tail }
+        if bwt_n == 0 { return p - d_at }
+        let planes = ws.tf_buf.items.slice_mut(0, stride_s * plane_stride + 64)
+        let wp: u64 = 0
+        for c in 0..stride_s {
+            if ((stride_desc[c] >> 2) & 3) == 2 {
+                let soff = c * plane_stride
+                if wp != soff { copy_within_nonoverlap(mut planes, wp, soff, stride_rows) }
+                wp += stride_rows
+            }
+        }
+    }
+
+    let anc_r: u32 = if bwt_n >= 16_384 { ARCH_ANCHOR_R } else { 2_048 }
+    let anchors = [0u32; 2048]
+    let bwt_l = ws.bwt_l.items.slice_mut(0, bwt_n)
+    let sa = ws.sa_tmp.items.slice_mut(0, bwt_n)
+    let tb = ws.sa_tbits.items.slice_mut(0, (bwt_n >> 2) + 64)
+    let aux = ws.sa_aux.items.slice_mut(0, bwt_n + 1024)
+    let n_anc: u32 = if use_tf_buf {
+        bwt_encode_anchored_ws(ws.tf_buf[0..bwt_n], mut bwt_l, mut sa, anc_r, mut anchors, mut tb, mut aux)
+    } else {
+        bwt_encode_anchored_ws(src[0..bwt_n], mut bwt_l, mut sa, anc_r, mut anchors, mut tb, mut aux)
+    }
+
+    // Write anchor header: [anc_r_log2(1B) | n_anc(2B) | anchors * 3B LE]
+    let anc_bytes = 3 + n_anc.to_u64() * 3
+    if p + anc_bytes + 4 >= max_out {
+        dst[d_at] = ARCH_TF_RAW; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+    }
+    dst[p] = anc_r.trailing_zeros().to_u8()
+    std.bytes.store_u16_le_slice(mut dst, p + 1, n_anc.to_u16())
+    p += 3
+    for a in 0..n_anc.to_u64() {
+        let v = anchors[a]
+        dst[p] = v.to_u8(); dst[p + 1] = (v >> 8).to_u8(); dst[p + 2] = (v >> 16).to_u8()
+        p += 3
+    }
+
+    let ent_sz: u64 = if mode == .Max {
+        qlfc_encode(ws.bwt_l, bwt_n, mut dst, p, max_out, mut ws.qlfc_mdl, mut ws.rev_ranks)
+    } else {
+        fastdec_encode(ws.bwt_l, bwt_n, mut dst, p, max_out, inner_par)
+    }
+    if ent_sz == 0 || p + ent_sz >= max_out {
+        dst[d_at] = ARCH_TF_RAW; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+    }
+    (p + ent_sz) - d_at
+}
+
+/// Parsed header + Phase-1 entropy output (`ent.bwt_l[0..bwt_n]`).
+pub struct ArchParsedHdr {
+    pub done: bool
+    pub tf_id: u8
+    pub bwt_n: u64
+    pub anc_r: u32
+    pub n_anc: u32
+    pub anchors: [u32; 2048]
+    pub stride_s: u64
+    pub stride_rows: u64
+    pub stride_tail: u64
+    pub stride_meta_at: u64
+    pub tail_src_at: u64
+    pub s_modes: [u8; 64]
+    pub s_pm: [u8; 64]
+    pub med_w: u64
+    pub med_be: bool
+    pub med_mask: u8
+    pub bcj_mask: u16
+    pub lzp_esc: u8
+    pub lzp_min: u64
+}
+
+/// Phase 1 (4.4 MiB RAM — up to 16 concurrent threads!): parse header + decode QLFC / FastDec into `ent.bwt_l`.
+@overflow(wrap)
+pub fn arch_decode_phase1(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ent: ArchEntWs, inner_par: bool,
+) -> Option<ArchParsedHdr> needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
+        return .None
+    }
+    let h = ArchParsedHdr {
+        done: false, tf_id: src[s_at], bwt_n: 0, anc_r: 0, n_anc: 0, anchors: [0u32; 2048],
+        stride_s: 0, stride_rows: 0, stride_tail: 0, stride_meta_at: 0, tail_src_at: 0,
+        s_modes: [0u8; 64], s_pm: [0u8; 64],
+        med_w: 0, med_be: true, med_mask: 0, bcj_mask: 0, lzp_esc: 0, lzp_min: 128,
+    }
+    if orig_n == 0 {
+        if h.tf_id == ARCH_TF_RAW && s_end - s_at == 1 { h.done = true; return .Some(h) }
+        return .None
+    }
+    if h.tf_id == ARCH_TF_RAW {
+        if s_end - s_at != 1 + orig_n { return .None }
+        copy_bytes(mut dst, d_at, src, s_at + 1, orig_n)
+        h.done = true
+        return .Some(h)
+    }
+    if s_end - s_at < 6 { return .None }
+    let flags = src[s_at + 1]
+    if (flags >> 2) != 0 { return .None }
+    let is_max = (flags & 1) != 0
+    h.bwt_n = std.bytes.load_u32_le(src, s_at + 2).to_u64()
+    if h.bwt_n > orig_n { return .None }
+
+    let p = s_at + 6
+    if h.tf_id == ARCH_TF_STRIDE {
+        if p >= s_end { return .None }
+        h.stride_s = src[p].to_u64(); p += 1
+        if h.stride_s < 2 || h.stride_s > 64 || s_end - p < h.stride_s { return .None }
+        h.stride_rows = orig_n / h.stride_s
+        h.stride_tail = orig_n - h.stride_rows * h.stride_s
+        if h.stride_rows == 0 { return .None }
+        let bwt_planes: u64 = 0
+        for c in 0..h.stride_s {
+            let d = src[p + c]
+            if (d >> 4) != 0 { return .None }
+            let m = d & 3; let pm = (d >> 2) & 3
+            if m > 2 || pm > 2 { return .None }
+            h.s_modes[c] = m; h.s_pm[c] = pm
+            if pm == 2 { bwt_planes += 1 }
+        }
+        p += h.stride_s
+        if h.bwt_n != bwt_planes * h.stride_rows { return .None }
+        h.stride_meta_at = p
+        for c in 0..h.stride_s {
+            let pm = h.s_pm[c]
+            if pm == 0 { if p >= s_end { return .None }; p += 1 }
+            else if pm == 1 { if h.stride_rows > s_end - p { return .None }; p += h.stride_rows }
+        }
+        if h.stride_tail > s_end - p { return .None }
+        h.tail_src_at = p; p += h.stride_tail
+        if h.bwt_n == 0 {
+            if p != s_end { return .None }
+            return .Some(h)
+        }
+    } else if h.tf_id == ARCH_TF_MED16 {
+        if s_end - p < 3 || h.bwt_n != orig_n { return .None }
+        h.med_w = std.bytes.load_u16_le(src, p).to_u64()
+        let mf = src[p + 2]; p += 3
+        if h.med_w == 0 || h.med_w > 4_096 { return .None }
+        h.med_be = (mf & 1) != 0
+        h.med_mask = (mf >> 1) & 15
+    } else if h.tf_id == ARCH_TF_BCJ {
+        if s_end - p < 2 || h.bwt_n != orig_n { return .None }
+        h.bcj_mask = std.bytes.load_u16_le(src, p); p += 2
+    } else if h.tf_id == ARCH_TF_LZP {
+        if s_end - p < 2 || h.bwt_n == 0 { return .None }
+        h.lzp_esc = src[p]; h.lzp_min = src[p + 1].to_u64(); p += 2
+        if h.lzp_min < 8 { return .None }
+    } else if h.tf_id == ARCH_TF_NONE {
+        if h.bwt_n != orig_n { return .None }
+    } else {
+        return .None
+    }
+
+    if s_end - p < 3 { return .None }
+    let r_log = src[p].to_u32()
+    h.n_anc = std.bytes.load_u16_le(src, p + 1).to_u32()
+    p += 3
+    if r_log < 1 || r_log > 20 || h.n_anc == 0 || h.n_anc > 2048 { return .None }
+    h.anc_r = 1u32 << r_log
+    if h.n_anc.to_u64() * 3 > s_end - p { return .None }
+    for a in 0..h.n_anc.to_u64() {
+        h.anchors[a] = src[p].to_u32() | (src[p + 1].to_u32() << 8) | (src[p + 2].to_u32() << 16)
+        p += 3
+    }
+
+    ent.ensure(h.bwt_n, is_max)
+    let bwt_l_mut = ent.bwt_l.items.slice_mut(0, h.bwt_n)
+    let ent_ok = if is_max {
+        qlfc_decode(src, p, s_end - p, mut bwt_l_mut, 0, h.bwt_n, mut ent.qlfc_mdl)
+    } else {
+        fastdec_decode(src, p, s_end - p, mut bwt_l_mut, 0, h.bwt_n, mut ent.fast_luts, mut ent.hdec, inner_par)
+    }
+    if !ent_ok { return .None }
+    .Some(h)
+}
+
+/// Phase 2 (20.0 MiB RAM — strictly <= 2 concurrent via Semaphore!): InvBWT + InvAST into `dst` (for LZP, stages BWT output back into `bwt_l` so Phase-3 LZP runs outside the 2-thread semaphore!).
+@overflow(wrap)
+pub fn arch_decode_phase2(
+    src: [u8], h: ArchParsedHdr, mut bwt_l: [u8],
+    mut dst: [u8], d_at: u64, orig_n: u64, mut bws: ArchBwtWs, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if h.done { return true }
+    if h.tf_id == ARCH_TF_STRIDE && h.bwt_n == 0 {
+        let plane_stride = h.stride_rows + 64
+        let need_tf = h.stride_s * plane_stride + 64
+        bws.ensure_tf(need_tf)
+        let planes = bws.tf_buf.items.slice_mut(0, need_tf)
+        let s_const_v = [0u8; 64]; let s_const_m: u64 = 0
+        let p = h.stride_meta_at
+        for c in 0..h.stride_s {
+            let pm = h.s_pm[c]
+            if pm == 0 { s_const_v[c] = src[p]; p += 1; s_const_m |= 1u64 << c }
+            else if pm == 1 { copy_bytes(mut planes, c * plane_stride, src, p, h.stride_rows); p += h.stride_rows }
+        }
+        strd_fused_decode_planes(bws.tf_buf, plane_stride, orig_n, h.stride_s, h.s_modes, s_const_m, s_const_v, mut dst, d_at)
+        if h.stride_tail > 0 { copy_bytes(mut dst, d_at + h.stride_rows * h.stride_s, src, h.tail_src_at, h.stride_tail) }
+        return true
+    }
+
+    bws.ensure_lf(h.bwt_n)
+    if h.tf_id == ARCH_TF_MED16 { bws.ensure_tf(orig_n + 64) }
+    else if h.tf_id == ARCH_TF_LZP { bws.ensure_tf(h.bwt_n + 64) }
+    else if h.tf_id == ARCH_TF_STRIDE { bws.ensure_tf(h.stride_s * (h.stride_rows + 64) + 64) }
+
+    if h.tf_id == ARCH_TF_NONE {
+        let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
+        return bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut dst, d_at, mut lf, inner_par)
+    }
+    if h.tf_id == ARCH_TF_BCJ {
+        let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
+        if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut dst, d_at, mut lf, inner_par) { return false }
+        let bcj_sub: u64 = 262_144
+        let nsub = std.num.min(16, (orig_n + bcj_sub - 1) / bcj_sub)
+        for s in 0..nsub {
+            if (h.bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
+                let so = s * bcj_sub
+                let sl = std.num.min(bcj_sub, orig_n - so)
+                bcj_decode_inplace(mut dst, d_at + so, sl)
+            }
+        }
+        return true
+    }
+    if h.tf_id == ARCH_TF_MED16 {
+        let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
+        let tf = bws.tf_buf.items.slice_mut(0, orig_n)
+        if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut tf, 0, mut lf, inner_par) { return false }
+        let med_sub: u64 = 1_048_576
+        let nmsub = std.num.min(4, (orig_n + med_sub - 1) / med_sub)
+        for s in 0..nmsub {
+            let so = s * med_sub
+            let sl = std.num.min(med_sub, orig_n - so)
+            if (h.med_mask & (1u32 << s.to_u32()).to_u8()) != 0 {
+                med16_zz_decode(bws.tf_buf, so, sl, h.med_w, h.med_be, mut dst, d_at + so)
+            } else {
+                copy_bytes(mut dst, d_at + so, bws.tf_buf, so, sl)
+            }
+        }
+        return true
+    }
+    if h.tf_id == ARCH_TF_LZP {
+        let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
+        let tf = bws.tf_buf.items.slice_mut(0, h.bwt_n)
+        if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut tf, 0, mut lf, inner_par) { return false }
+        copy_bytes(mut bwt_l, 0, bws.tf_buf, 0, h.bwt_n)
+        return true
+    }
+    if h.tf_id == ARCH_TF_STRIDE {
+        let lf = bws.lf_buf.items.slice_mut(0, h.bwt_n)
+        if !bwt_decode_anchored(bwt_l, h.bwt_n, h.anc_r, h.anchors, h.n_anc, mut dst, d_at, mut lf, inner_par) { return false }
+        let plane_stride = h.stride_rows + 64
+        let need_tf = h.stride_s * plane_stride + 64
+        let planes = bws.tf_buf.items.slice_mut(0, need_tf)
+        let s_const_v = [0u8; 64]; let s_const_m: u64 = 0
+        let p = h.stride_meta_at
+        let bi: u64 = 0
+        for c in 0..h.stride_s {
+            let pm = h.s_pm[c]
+            if pm == 0 {
+                s_const_v[c] = src[p]; p += 1; s_const_m |= 1u64 << c
+            } else if pm == 1 {
+                copy_bytes(mut planes, c * plane_stride, src, p, h.stride_rows); p += h.stride_rows
+            } else {
+                copy_bytes(mut planes, c * plane_stride, dst, d_at + bi * h.stride_rows, h.stride_rows)
+                bi += 1
+            }
+        }
+        strd_fused_decode_planes(bws.tf_buf, plane_stride, orig_n, h.stride_s, h.s_modes, s_const_m, s_const_v, mut dst, d_at)
+        if h.stride_tail > 0 { copy_bytes(mut dst, d_at + h.stride_rows * h.stride_s, src, h.tail_src_at, h.stride_tail) }
+        return true
+    }
+    false
+}
+
+/// Phase 3 (0.25 MiB L2-hot LZP decode — runs OUTSIDE the 2-thread InvBWT semaphore on ALL 16 workers!).
+pub fn arch_decode_phase3_lzp(
+    h: ArchParsedHdr, mut dst: [u8], d_at: u64, orig_n: u64, mut ent: ArchEntWs,
+) -> bool {
+    if h.tf_id != ARCH_TF_LZP || h.done { return true }
+    ent.ensure_lzp()
+    let ht = ent.lzp_ht.items.slice_mut(0, LZP_HT_SIZE)
+    arch_lzp_decode(ent.bwt_l, 0, h.bwt_n, mut dst, d_at, orig_n, mut ht, h.lzp_esc, h.lzp_min)
+}
+
+pub fn arch_decompress_block(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ws: ArchDecWs, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(h) = arch_decode_phase1(src, s_at, s_end, mut dst, d_at, orig_n, mut ws.ent, inner_par) else { return false }
+    let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, h.bwt_n)
+    if !arch_decode_phase2(src, h, mut bwt_lm, mut dst, d_at, orig_n, mut ws.bwt, inner_par) { return false }
+    arch_decode_phase3_lzp(h, mut dst, d_at, orig_n, mut ws.ent)
+}

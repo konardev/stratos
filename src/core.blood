@@ -1,0 +1,924 @@
+/// Core types, hashing, integer Q8.8 entropy LUT, varints, and call-free SIMD memory/match kernels.
+namespace stratos
+
+pub const ABI_VERSION_MAJOR: u32 = 5
+pub const ABI_VERSION_MINOR: u32 = 2
+pub const ABI_VERSION: u32 = (5 << 16) | 2
+
+pub const STR5_VERSION: u8 = 1
+pub const STR5_HDR_BYTES: u64 = 32
+pub const STR5_FRAME_HDR: u64 = 16
+pub const S5PK_HDR_BYTES: u64 = 28
+pub const STSK_LOCATOR_BYTES: u64 = 32
+pub const STR5_MIN_BLK: u32 = 4_096
+pub const STR5_MAX_BLK: u32 = 4_194_304
+pub const STR5_MAX_OUT: u64 = 8_589_934_592
+pub const S5RP_MAX_LEN: u32 = 262_144
+pub const RPC_MAX_BLOCK: u32 = 65_536
+pub const DC_SUB_BLK: u32 = 131_072
+pub const DC_STD_BLK: u32 = 1_048_576
+pub const DC_MAX_BLK: u32 = 2_097_152
+pub const ARCH_MAX_BLK: u32 = 4_194_304
+
+pub const FLAG_WRITE_SEEK_TBL: u32 = 1 << 0
+pub const FLAG_FRAME_CHECK_32: u32 = 1 << 1
+pub const FLAG_STREAM_DIGEST: u32 = 1 << 2
+pub const FLAG_FORCE_STRIDE: u32 = 1 << 5
+
+/// Exact headroom for call-free SIMD match/literal fast loops (64B inline literals + 32B swizzle).
+pub const DECODE_SLACK: u64 = 96
+pub const EMIT_SLACK: u64 = 96
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Status {
+    Ok,
+    NeedMoreInput,
+    NeedMoreOutput,
+    StreamEnd,
+    InvalidArg,
+    DstTooSmall,
+    Truncated,
+    CorruptHeader,
+    UnsupportedVersion,
+    CorruptPayload,
+    ChecksumMismatch,
+    FrameTooLarge,
+    OutLimitExceeded,
+    MissingDict,
+    DictMismatch,
+    NoSeekTable,
+    SeekOutOfRange,
+    FecUnrecoverable,
+    IoError,
+    Internal,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Format {
+    Unknown,
+    Str5,
+    S5rp,
+    S5pk,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Profile {
+    Auto,
+    Rpc,
+    RpcRatio,
+    Fast,
+    Balanced,
+    High,
+    Structured,
+    ArchivalFast,
+    ArchivalMax,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TxMode {
+    Storage,
+    Stream,
+    RpcCompact,
+    PacketResync,
+    FecGroup,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EndOp {
+    Continue,
+    Flush,
+    SyncPoint,
+    End,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum LzLevel {
+    Fast,
+    Balanced,
+    High,
+}
+
+@derive(Copy)
+pub struct Params {
+    pub profile: Profile
+    pub tx_mode: TxMode
+    pub block_size: u32
+    pub num_threads: u32
+    pub flags: u32
+    pub fec_group_k: u16
+    pub force_stride: u16
+    pub max_out_bytes: u64
+    pub stream_id: u64
+}
+
+@derive(Copy)
+pub struct LinkHint {
+    pub link_mbps: u32
+    pub latency_budget_us: u32
+    pub loss_rate_ppm: u32
+    pub payload_bytes: u32
+    pub prefer_ratio: u8
+}
+
+@derive(Copy)
+pub struct FrameInfo {
+    pub format: Format
+    pub version: u8
+    pub profile: Profile
+    pub tx_mode: TxMode
+    pub block_size: u32
+    pub dict_id: u32
+    pub header_bytes: u32
+    pub flags: u32
+    pub content_size: u64
+    pub stream_id: u64
+}
+
+@derive(Copy)
+pub struct SeekEntry {
+    pub uncomp_offset: u64
+    pub comp_offset: u64
+    pub uncomp_size: u32
+    pub comp_size: u32
+    pub flags: u32
+}
+
+@derive(Copy)
+pub struct MemStats {
+    pub current_arena_bytes: u64
+    pub peak_arena_bytes: u64
+}
+
+pub struct Dict {
+    pub data: Vec<u8>
+    pub id: u32
+}
+
+pub fn profile_to_u8(p: Profile) -> u8 {
+    match p {
+        .Auto => 0
+        .Rpc => 1
+        .RpcRatio => 2
+        .Fast => 3
+        .Balanced => 4
+        .High => 5
+        .Structured => 6
+        .ArchivalFast => 7
+        .ArchivalMax => 8
+    }
+}
+
+pub fn profile_from_u8(v: u8) -> Option<Profile> {
+    match v {
+        0 => .Some(.Auto)
+        1 => .Some(.Rpc)
+        2 => .Some(.RpcRatio)
+        3 => .Some(.Fast)
+        4 => .Some(.Balanced)
+        5 => .Some(.High)
+        6 => .Some(.Structured)
+        7 => .Some(.ArchivalFast)
+        8 => .Some(.ArchivalMax)
+        _ => .None
+    }
+}
+
+pub fn tx_mode_to_u8(m: TxMode) -> u8 {
+    match m {
+        .Storage => 0
+        .Stream => 1
+        .RpcCompact => 2
+        .PacketResync => 3
+        .FecGroup => 4
+    }
+}
+
+pub fn tx_mode_from_u8(v: u8) -> Option<TxMode> {
+    match v {
+        0 => .Some(.Storage)
+        1 => .Some(.Stream)
+        2 => .Some(.RpcCompact)
+        3 => .Some(.PacketResync)
+        4 => .Some(.FecGroup)
+        _ => .None
+    }
+}
+
+pub fn is_rpc_profile(p: Profile) -> bool {
+    p == .Rpc || p == .RpcRatio
+}
+
+pub fn is_arch_profile(p: Profile) -> bool {
+    p == .ArchivalFast || p == .ArchivalMax
+}
+
+pub fn Params.default_for(profile: Profile) -> Params {
+    let tx = if is_rpc_profile(profile) { TxMode.RpcCompact } else { TxMode.Storage }
+    let flags = if is_rpc_profile(profile) {
+        0u32
+    } else {
+        FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+    }
+    let max_out = if is_rpc_profile(profile) { 16_777_216u64 } else { STR5_MAX_OUT }
+    Params {
+        profile,
+        tx_mode: tx,
+        block_size: 0,
+        num_threads: 0,
+        flags,
+        fec_group_k: 8,
+        force_stride: 0,
+        max_out_bytes: max_out,
+        stream_id: 0,
+    }
+}
+
+pub fn status_code(s: Status) -> i32 {
+    match s {
+        .Ok => 0
+        .NeedMoreInput => 1
+        .NeedMoreOutput => 2
+        .StreamEnd => 3
+        .InvalidArg => -1
+        .DstTooSmall => -2
+        .Truncated => -3
+        .CorruptHeader => -4
+        .UnsupportedVersion => -5
+        .CorruptPayload => -6
+        .ChecksumMismatch => -7
+        .FrameTooLarge => -8
+        .OutLimitExceeded => -9
+        .MissingDict => -10
+        .DictMismatch => -11
+        .NoSeekTable => -12
+        .SeekOutOfRange => -13
+        .FecUnrecoverable => -16
+        .IoError => -17
+        .Internal => -99
+    }
+}
+
+// ============================================================================
+// 1. XXH-STYLE 64-BIT HASH + O(1)-RAM STREAMING HASHER (bit-exact with v5.1!)
+// ============================================================================
+priv const HP1: u64 = 0x9E37_79B1_85EB_CA87
+priv const HP2: u64 = 0xC2B2_AE3D_27D4_EB4F
+priv const HP3: u64 = 0x1656_67B1_9E37_79F9
+priv const HP4: u64 = 0x85EB_CA77_C2B2_AE63
+priv const HP5: u64 = 0x27D4_EB2F_1656_67C5
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_merge_round(acc: u64, val: u64) -> u64 {
+    let v = (val * HP2).rotate_left(31) * HP1
+    (acc ^ v) * HP1 + HP4
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn hash64(data: [u8], seed: u64) -> u64 {
+    let n = data.len()
+    let i: u64 = 0
+    let h64: u64 = 0
+    if n >= 32 {
+        let v1 = seed + HP1 + HP2
+        let v2 = seed + HP2
+        let v3 = seed
+        let v4 = seed - HP1
+        let lim = n - 32
+        while i <= lim {
+            let k1 = std.bytes.load_u64_le(data, i)
+            let k2 = std.bytes.load_u64_le(data, i + 8)
+            let k3 = std.bytes.load_u64_le(data, i + 16)
+            let k4 = std.bytes.load_u64_le(data, i + 24)
+            v1 = (v1 + k1 * HP2).rotate_left(31) * HP1
+            v2 = (v2 + k2 * HP2).rotate_left(31) * HP1
+            v3 = (v3 + k3 * HP2).rotate_left(31) * HP1
+            v4 = (v4 + k4 * HP2).rotate_left(31) * HP1
+            i += 32
+        }
+        h64 = v1.rotate_left(1) + v2.rotate_left(7) + v3.rotate_left(12) + v4.rotate_left(18)
+        h64 = hash_merge_round(h64, v1)
+        h64 = hash_merge_round(h64, v2)
+        h64 = hash_merge_round(h64, v3)
+        h64 = hash_merge_round(h64, v4)
+    } else {
+        h64 = seed + HP5
+    }
+    h64 += n
+    if n >= 8 {
+        let lim8 = n - 8
+        while i <= lim8 {
+            let k1 = std.bytes.load_u64_le(data, i)
+            h64 ^= (k1 * HP2).rotate_left(31) * HP1
+            h64 = h64.rotate_left(27) * HP1 + HP4
+            i += 8
+        }
+    }
+    while i < n {
+        h64 ^= data[i].to_u64() * HP5
+        h64 = h64.rotate_left(11) * HP1
+        i += 1
+    }
+    h64 ^= h64 >> 33
+    h64 *= HP2
+    h64 ^= h64 >> 29
+    h64 *= HP3
+    h64 ^= h64 >> 32
+    h64
+}
+
+@derive(Copy)
+pub struct Hash64Stream {
+    seed: u64
+    v1: u64
+    v2: u64
+    v3: u64
+    v4: u64
+    total_len: u64
+    buf: [u8; 32]
+    buf_len: u64
+}
+
+@overflow(wrap)
+pub fn Hash64Stream.new(seed: u64) -> Hash64Stream {
+    Hash64Stream {
+        seed,
+        v1: seed + HP1 + HP2,
+        v2: seed + HP2,
+        v3: seed,
+        v4: seed - HP1,
+        total_len: 0,
+        buf: [0u8; 32],
+        buf_len: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn Hash64Stream.reset(mut s: Hash64Stream, seed: u64) {
+    s.seed = seed
+    s.v1 = seed + HP1 + HP2
+    s.v2 = seed + HP2
+    s.v3 = seed
+    s.v4 = seed - HP1
+    s.total_len = 0
+    s.buf_len = 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_step32(mut s: Hash64Stream, data: [u8], at: u64) {
+    let k1 = std.bytes.load_u64_le(data, at)
+    let k2 = std.bytes.load_u64_le(data, at + 8)
+    let k3 = std.bytes.load_u64_le(data, at + 16)
+    let k4 = std.bytes.load_u64_le(data, at + 24)
+    s.v1 = (s.v1 + k1 * HP2).rotate_left(31) * HP1
+    s.v2 = (s.v2 + k2 * HP2).rotate_left(31) * HP1
+    s.v3 = (s.v3 + k3 * HP2).rotate_left(31) * HP1
+    s.v4 = (s.v4 + k4 * HP2).rotate_left(31) * HP1
+}
+
+@overflow(wrap)
+pub fn Hash64Stream.update(mut s: Hash64Stream, data: [u8]) {
+    let n = data.len()
+    s.total_len += n
+    let i: u64 = 0
+    if s.buf_len > 0 {
+        let take = std.num.min(32 - s.buf_len, n)
+        for k in 0..take {
+            s.buf[(s.buf_len + k) & 31] = data[k]
+        }
+        s.buf_len += take
+        i += take
+        if s.buf_len == 32 {
+            hash_step32(mut s, s.buf, 0)
+            s.buf_len = 0
+        }
+    }
+    while i + 32 <= n {
+        hash_step32(mut s, data, i)
+        i += 32
+    }
+    let rem = n - i
+    for k in 0..rem {
+        s.buf[k & 31] = data[i + k]
+    }
+    s.buf_len += rem
+}
+
+@overflow(wrap)
+pub fn Hash64Stream.finish(s: Hash64Stream) -> u64 {
+    let h64: u64 = if s.total_len >= 32 {
+        let h = s.v1.rotate_left(1) + s.v2.rotate_left(7) + s.v3.rotate_left(12) + s.v4.rotate_left(18)
+        let h = hash_merge_round(h, s.v1)
+        let h = hash_merge_round(h, s.v2)
+        let h = hash_merge_round(h, s.v3)
+        hash_merge_round(h, s.v4)
+    } else {
+        s.seed + HP5
+    }
+    h64 += s.total_len
+    let i: u64 = 0
+    while i + 8 <= s.buf_len {
+        let k1 = std.bytes.load_u64_le(s.buf, i)
+        h64 ^= (k1 * HP2).rotate_left(31) * HP1
+        h64 = h64.rotate_left(27) * HP1 + HP4
+        i += 8
+    }
+    while i < s.buf_len {
+        h64 ^= s.buf[i & 31].to_u64() * HP5
+        h64 = h64.rotate_left(11) * HP1
+        i += 1
+    }
+    h64 ^= h64 >> 33
+    h64 *= HP2
+    h64 ^= h64 >> 29
+    h64 *= HP3
+    h64 ^= h64 >> 32
+    h64
+}
+
+// ============================================================================
+// 2. COMPILE-TIME Q8.8 INTEGER LOG2 LUT (0..8192 -> 16 KiB, zero libm!)
+//    Built at compile time via exact integer log2 + 12-bit rational refinement!
+// ============================================================================
+@overflow(wrap)
+priv fn build_log2_q8_table() -> [u16; 8193] {
+    let tbl = [0u16; 8193]
+    // Exact fractional log2(1 + f) via binary squaring (10-bit fixed point, exact to <0.5 LSB of Q8.8!)
+    for i in 1..8193u64 {
+        let bit: u64 = 63 - i.leading_zeros()
+        // Normalize m = i / 2^bit in Q24 fixed point: m in [2^24 .. 2^25 - 1]
+        let m: u64 = if bit <= 24 { i << (24 - bit) } else { i >> (bit - 24) }
+        let frac: u64 = 0
+        for b in 0..10u64 {
+            // Square m in Q24: (m * m) >> 24
+            m = (m * m) >> 24
+            frac <<= 1
+            if m >= (1u64 << 25) {
+                m >>= 1
+                frac |= 1
+            }
+        }
+        // Round 10-bit frac to 8-bit Q8.8
+        let q8 = (bit << 8) + ((frac + 2) >> 2)
+        tbl[i] = q8.to_u16()
+    }
+    tbl
+}
+
+pub const LOG2_Q8: [u16; 8193] = build_log2_q8_table()
+
+@inline(always)
+@overflow(wrap)
+pub fn log2_q8(x: u32) -> u32 {
+    if x <= 8192 {
+        return LOG2_Q8[x.to_u64()].to_u32()
+    }
+    let sh: u32 = (31 - x.leading_zeros()) - 12
+    LOG2_Q8[(x >> sh).to_u64() & 8191].to_u32() + (sh << 8)
+}
+
+@inline
+@overflow(wrap)
+pub fn fast_h0_q8_counts(cnt: [u32; 256], n: u32) -> u32 {
+    if n <= 1 { return 0 }
+    let sum: u64 = 0
+    if n <= 8192 {
+        for s in 0..256u64 {
+            let c = cnt[s]
+            sum += c.to_u64() * LOG2_Q8[c.to_u64() & 8191].to_u64()
+        }
+        let tot = n.to_u64() * LOG2_Q8[n.to_u64()].to_u64()
+        return if tot > sum { ((tot - sum) / n.to_u64()).to_u32() } else { 0 }
+    }
+    for s in 0..256u64 {
+        let c = cnt[s]
+        if c > 0 { sum += c.to_u64() * log2_q8(c).to_u64() }
+    }
+    let tot = n.to_u64() * log2_q8(n).to_u64()
+    if tot > sum { ((tot - sum) / n.to_u64()).to_u32() } else { 0 }
+}
+
+/// 4-way unrolled byte histogram (avoids store-to-load forwarding stalls!)
+@inline(never)
+@overflow(wrap)
+pub fn histogram256(src: [u8], mut cnt: [u32; 256]) {
+    let c0 = [0u32; 256]
+    let c1 = [0u32; 256]
+    let c2 = [0u32; 256]
+    let c3 = [0u32; 256]
+    let n = src.len()
+    let i: u64 = 0
+    if n >= 4 {
+        let lim = n - 4
+        while i <= lim {
+            let b0 = src[i].to_u64()
+            let b1 = src[i + 1].to_u64()
+            let b2 = src[i + 2].to_u64()
+            let b3 = src[i + 3].to_u64()
+            c0[b0] += 1
+            c1[b1] += 1
+            c2[b2] += 1
+            c3[b3] += 1
+            i += 4
+        }
+    }
+    while i < n {
+        c0[src[i].to_u64()] += 1
+        i += 1
+    }
+    for s in 0..256u64 {
+        cnt[s] = c0[s] + c1[s] + c2[s] + c3[s]
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn fast_h0_q8(src: [u8]) -> u32 {
+    let n = src.len().to_u32()
+    if n <= 1 { return 0 }
+    let cnt = [0u32; 256]
+    histogram256(src, mut cnt)
+    fast_h0_q8_counts(cnt, n)
+}
+
+// ============================================================================
+// 3. CALL-FREE SIMD COPY, FILL, MATCH-EXTEND & OVERLAP SWIZZLE TABLES
+// ============================================================================
+priv struct OverlapTables {
+    initial: [u8; 256]
+    step: [u8; 256]
+}
+
+priv fn build_overlap_tables() -> OverlapTables {
+    let initial = [0u8; 256]
+    let step = [0u8; 256]
+    for offset in 1..16u64 {
+        let row = offset << 4
+        for lane in 0..16u64 {
+            initial[row + lane] = (lane % offset).to_u8()
+            step[row + lane] = ((lane + 16) % offset).to_u8()
+        }
+    }
+    OverlapTables { initial, step }
+}
+
+pub const OVERLAP_INIT: [u8; 256] = build_overlap_tables().initial
+pub const OVERLAP_STEP: [u8; 256] = build_overlap_tables().step
+
+/// Exact, call-free non-overlapping byte copy using proved `u8x32` loops & overlapping tails.
+@inline(never)
+@overflow(wrap)
+pub fn copy_bytes(mut dst: [u8], out_at: u64, src: [u8], in_at: u64, len: u64) {
+    if len == 0 { return }
+    let dlen = dst.len()
+    let slen = src.len()
+    if out_at > dlen || len > dlen - out_at || in_at > slen || len > slen - in_at { return }
+    if len >= 64 {
+        let i: u64 = 0
+        let lim = len - 64
+        while i <= lim {
+            std.simd.u8x64.store(std.simd.u8x64.load(src, in_at + i), mut dst, out_at + i)
+            i += 64
+        }
+        if i < len {
+            std.simd.u8x64.store(std.simd.u8x64.load(src, in_at + lim), mut dst, out_at + lim)
+        }
+        return
+    }
+    if len >= 32 {
+        std.simd.u8x32.store(std.simd.u8x32.load(src, in_at), mut dst, out_at)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, in_at + len - 32), mut dst, out_at + len - 32)
+        return
+    }
+    if len >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_at), mut dst, out_at)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, in_at + len - 16), mut dst, out_at + len - 16)
+        return
+    }
+    if len >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, out_at, std.bytes.load_u64_le(src, in_at))
+        std.bytes.store_u64_le_slice(mut dst, out_at + len - 8, std.bytes.load_u64_le(src, in_at + len - 8))
+        return
+    }
+    if len >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, out_at, std.bytes.load_u32_le(src, in_at))
+        std.bytes.store_u32_le_slice(mut dst, out_at + len - 4, std.bytes.load_u32_le(src, in_at + len - 4))
+        return
+    }
+    for k in 0..len {
+        dst[out_at + k] = src[in_at + k]
+    }
+}
+
+/// Fast SIMD memset of `dst[at..at + len]` with `val`.
+@inline(never)
+@overflow(wrap)
+pub fn fill_bytes(mut dst: [u8], at: u64, len: u64, val: u8) {
+    if len == 0 { return }
+    let dlen = dst.len()
+    if at > dlen || len > dlen - at { return }
+    if len >= 64 {
+        let v = std.simd.u8x64.splat(val)
+        let i: u64 = 0
+        let lim = len - 64
+        while i <= lim {
+            std.simd.u8x64.store(v, mut dst, at + i)
+            i += 64
+        }
+        if i < len {
+            std.simd.u8x64.store(v, mut dst, at + lim)
+        }
+        return
+    }
+    if len >= 16 {
+        let v = std.simd.u8x16.splat(val)
+        let i: u64 = 0
+        let lim = len - 16
+        while i <= lim {
+            std.simd.u8x16.store(v, mut dst, at + i)
+            i += 16
+        }
+        if i < len {
+            std.simd.u8x16.store(v, mut dst, at + lim)
+        }
+        return
+    }
+    for k in 0..len {
+        dst[at + k] = val
+    }
+}
+
+/// 32-byte SIMD match extension (`u8x32` XOR bitmask -> 4x wider than scalar u64!).
+/// Caller guarantees `p <= end`, `m <= end`, and `end <= src.len()`.
+@inline(always)
+@overflow(wrap)
+pub fn match_len(src: [u8], p0: u64, m0: u64, end: u64) -> u64 {
+    let p = p0
+    let m = m0
+    let slen = src.len()
+    let lim_end = if end <= slen { end } else { slen }
+    if lim_end >= 8 && p <= lim_end - 8 && m <= lim_end - 8 {
+        let diff = std.bytes.load_u64_le(src, p) ^ std.bytes.load_u64_le(src, m)
+        if diff != 0 {
+            return diff.trailing_zeros() >> 3
+        }
+        p += 8
+        m += 8
+        if lim_end >= 32 {
+            let lim32 = lim_end - 32
+            while p <= lim32 && m <= lim32 {
+                let a = std.simd.u8x32.load(src, p)
+                let b = std.simd.u8x32.load(src, m)
+                let mask = (a != b).bitmask()
+                if mask != 0 {
+                    return (p - p0) + mask.trailing_zeros().to_u64()
+                }
+                p += 32
+                m += 32
+            }
+        }
+        let lim8 = lim_end - 8
+        while p <= lim8 && m <= lim8 {
+            let d = std.bytes.load_u64_le(src, p) ^ std.bytes.load_u64_le(src, m)
+            if d != 0 {
+                return (p - p0) + (d.trailing_zeros() >> 3)
+            }
+            p += 8
+            m += 8
+        }
+    }
+    while p < lim_end && m < lim_end && src[p] == src[m] {
+        p += 1
+        m += 1
+    }
+    p - p0
+}
+
+/// Fast match copy with `u8x32` wildcopy + compile-time `u8x16.swizzle` overlap expansion!
+/// Requires `op >= off`, `off >= 1`, and `op + ml + 32 <= dst.len()`.
+@inline(always)
+@overflow(wrap)
+pub fn match_copy_fast(mut dst: [u8], op: u64, off: u64, ml: u64) {
+    let dlen = dst.len()
+    if dlen < 32 || op < off || off == 0 || ml > dlen - 32 - op { return }
+    let src = op - off
+    if off >= 32 {
+        let i: u64 = 0
+        while i < ml {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, src + i), mut dst, op + i)
+            i += 32
+        }
+        return
+    }
+    if off >= 16 {
+        let i: u64 = 0
+        while i < ml {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, src + i), mut dst, op + i)
+            i += 16
+        }
+        return
+    }
+    if off == 1 {
+        let v = std.simd.u8x32.splat(dst[src])
+        let i: u64 = 0
+        while i < ml {
+            std.simd.u8x32.store(v, mut dst, op + i)
+            i += 32
+        }
+        return
+    }
+    // 2 <= off < 16: branchless 2-instruction u8x16.swizzle (vpshufb) overlap expansion!
+    // Load 16 bytes starting at `src` (safe because `src < op` and `op + 32 <= dlen`).
+    let row = off << 4
+    let init_idx = std.simd.u8x16.load(OVERLAP_INIT, row)
+    let step_idx = std.simd.u8x16.load(OVERLAP_STEP, row)
+    let seed = std.simd.u8x16.load(dst, src)
+    let cur = std.simd.u8x16.swizzle(seed, init_idx)
+    std.simd.u8x16.store(cur, mut dst, op)
+    let written: u64 = 16
+    while written < ml {
+        cur = std.simd.u8x16.swizzle(cur, step_idx)
+        std.simd.u8x16.store(cur, mut dst, op + written)
+        written += 16
+    }
+}
+
+/// Exact in-place non-overlapping copy inside a single mutable slice (`dst[in_at..in_at+len]` -> `dst[out_at..out_at+len]`).
+@inline(never)
+@overflow(wrap)
+pub fn copy_within_nonoverlap(mut dst: [u8], out_at: u64, in_at: u64, len: u64) {
+    if len == 0 { return }
+    let dlen = dst.len()
+    if out_at > dlen || len > dlen - out_at || in_at > dlen || len > dlen - in_at { return }
+    if len >= 32 {
+        let i: u64 = 0
+        let lim = len - 32
+        while i <= lim {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, in_at + i), mut dst, out_at + i)
+            i += 32
+        }
+        if i < len {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, in_at + lim), mut dst, out_at + lim)
+        }
+        return
+    }
+    if len >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, in_at), mut dst, out_at)
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, in_at + len - 16), mut dst, out_at + len - 16)
+        return
+    }
+    if len >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, out_at, std.bytes.load_u64_le(dst, in_at))
+        std.bytes.store_u64_le_slice(mut dst, out_at + len - 8, std.bytes.load_u64_le(dst, in_at + len - 8))
+        return
+    }
+    for k in 0..len {
+        dst[out_at + k] = dst[in_at + k]
+    }
+}
+
+/// Strictly exact match copy for tail bytes (zero overwrite past `op + ml`).
+@inline(never)
+@overflow(wrap)
+pub fn match_copy_safe(mut dst: [u8], op: u64, off: u64, ml: u64) {
+    let dlen = dst.len()
+    if ml == 0 || off == 0 || op < off || op > dlen || ml > dlen - op { return }
+    if off >= ml {
+        copy_within_nonoverlap(mut dst, op, op - off, ml)
+        return
+    }
+    if off == 1 {
+        fill_bytes(mut dst, op, ml, dst[op - 1])
+        return
+    }
+    let src = op - off
+    for k in 0..ml {
+        dst[op + k] = dst[src + k]
+    }
+}
+
+/// Non-overlapping wildcopy16 when caller guarantees `op + len + 16 <= dst.len()` and `ip + len + 16 <= src.len()`.
+@inline(always)
+@overflow(wrap)
+pub fn wildcopy16(mut dst: [u8], op: u64, src: [u8], ip: u64, len: u64) {
+    let dlen = dst.len()
+    let slen = src.len()
+    if dlen < 16 || slen < 16 || op > dlen - 16 || ip > slen - 16 { return }
+    let i: u64 = 0
+    let max_d = dlen - 16 - op
+    let max_s = slen - 16 - ip
+    let lim = if len <= max_d && len <= max_s { len } else { return }
+    while i < lim {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, ip + i), mut dst, op + i)
+        i += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put_varint(mut dst: [u8], pos0: u64, v0: u32) -> u64 {
+    let pos = pos0
+    let v = v0
+    while v >= 128 {
+        dst[pos] = ((v & 127) | 128).to_u8()
+        pos += 1
+        v >>= 7
+    }
+    dst[pos] = v.to_u8()
+    pos + 1
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn get_varint(src: [u8], mut pos: u64, end: u64) -> Option<u32> {
+    let v: u32 = 0
+    let sh: u32 = 0
+    while pos < end && sh <= 28 {
+        let b = src[pos]
+        pos += 1
+        v |= (b & 127).to_u32() << sh
+        if (b & 128) == 0 {
+            return .Some(v)
+        }
+        sh += 7
+    }
+    .None
+}
+
+@inline
+pub fn blk_log2(blk_sz: u32) -> u32 {
+    let lg: u32 = 12
+    while lg < 22 && (1u32 << lg) < blk_sz {
+        lg += 1
+    }
+    lg
+}
+
+pub fn default_blk_size(prof: Profile) -> u32 {
+    match prof {
+        .Rpc | .RpcRatio => 65_536
+        .High => DC_MAX_BLK
+        .ArchivalFast | .ArchivalMax => ARCH_MAX_BLK
+        _ => DC_STD_BLK
+    }
+}
+
+pub fn effective_block_size(prof0: Profile, tx: TxMode, req_blk: u32, src_len: u64, is_stream: bool) -> u32 {
+    let prof = if prof0 == .Auto {
+        if !is_stream && src_len <= S5RP_MAX_LEN.to_u64() { Profile.Rpc } else { Profile.Fast }
+    } else {
+        prof0
+    }
+    if tx == .PacketResync || tx == .FecGroup {
+        let max_b = if is_rpc_profile(prof) { RPC_MAX_BLOCK } else { DC_STD_BLK }
+        if req_blk > 0 {
+            return std.num.clamp(req_blk, STR5_MIN_BLK, max_b)
+        }
+        if is_rpc_profile(prof) {
+            return if tx == .FecGroup { 8_192 } else { 16_384 }
+        }
+        return 65_536
+    }
+    let bsz = if req_blk > 0 {
+        req_blk
+    } else if is_stream && is_rpc_profile(prof) {
+        32_768
+    } else if is_stream && (prof == .High || prof == .Balanced) {
+        524_288
+    } else if !is_stream && !is_rpc_profile(prof) && !is_arch_profile(prof) && prof != .High && src_len >= 4_194_304 && src_len <= 16_777_216 {
+        524_288
+    } else {
+        default_blk_size(prof)
+    }
+    let cap = if is_rpc_profile(prof) {
+        RPC_MAX_BLOCK
+    } else if is_arch_profile(prof) {
+        ARCH_MAX_BLK
+    } else if prof == .High {
+        DC_MAX_BLK
+    } else {
+        DC_STD_BLK
+    }
+    let clamped = std.num.clamp(bsz, STR5_MIN_BLK, cap)
+    1u32 << blk_log2(clamped)
+}
+
+/// In-place insertion sort for tiny slices (<= 256 items, zero heap allocations).
+@inline
+@overflow(wrap)
+pub fn sort_u32_pairs(mut keys: [u64], mut vals: [u32], n: u64) {
+    for i in 1..n {
+        let k = keys[i]
+        let v = vals[i]
+        let j = i
+        while j > 0 && keys[j - 1] > k {
+            keys[j] = keys[j - 1]
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        keys[j] = k
+        vals[j] = v
+    }
+}

@@ -1,0 +1,688 @@
+/// Comprehensive Pure-Blood STRATOS v5.1 Test, Adversarial Security, Memory-Cap & Fuzz Suite.
+namespace stratos
+
+@overflow(wrap)
+priv fn gen_telemetry(n: u64, stride: u64) -> Vec<u8> {
+    let v = Vec.filled(n, 0u8)
+    let rows = n / stride
+    let state: u64 = 0x1234_5678_9ABC_DEF0
+    for r in 0..rows {
+        let base = r * stride
+        let ts = 1_700_000_000_000u64 + r * 1000
+        for b in 0..std.num.min(8, stride) { v[base + b] = (ts >> (b * 8)).to_u8() }
+        for c in 8..stride {
+            if c % 4 == 0 {
+                v[base + c] = ((r * 3 + c) & 0xFF).to_u8()
+            } else if c % 4 == 1 {
+                v[base + c] = 0x42
+            } else {
+                state = state * 6364136223846793005 + 1442695040888963407
+                v[base + c] = ((r & 0x3F) + ((state >> 58) & 0x03)).to_u8()
+            }
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn gen_text(n: u64) -> Vec<u8> {
+    let sample = std.bytes.of_str("{\"ts\":1700000123,\"svc\":\"stratos-router\",\"region\":\"us-east-1\",\"latency_us\":142,\"status\":200,\"msg\":\"compressed packet verified ok\"}\n")
+    let v = Vec.filled(n, 0u8)
+    let sl = sample.len()
+    for i in 0..n {
+        let c = sample[i % sl]
+        v[i] = if i % 137 == 0 { (0x30 + ((i / 137) % 10)).to_u8() } else { c }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn gen_img16(w: u64, h: u64) -> Vec<u8> {
+    let n = w * h * 2
+    let v = Vec.filled(n, 0u8)
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15
+    for y in 0..h {
+        for x in 0..w {
+            rng = rng * 6364136223846793005 + 1
+            let val: u32 = ((x * 5 + y * 9 + ((rng >> 60) & 7)) & 0xFFFF).to_u32()
+            let at = (y * w + x) * 2
+            v[at] = val.to_u8()
+            v[at + 1] = (val >> 8).to_u8()
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn gen_random(n: u64, seed: u64) -> Vec<u8> {
+    let v = Vec.filled(n, 0u8)
+    let s = seed ^ 0x9E37_79B9_7F4A_7C15
+    for i in 0..n {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27
+        v[i] = ((s * 0x2545_F491_4F6C_DD1D) >> 56).to_u8()
+    }
+    v
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+// ============================================================================
+// 1. CORE PRIMITIVES & ENTROPY CODERS
+// ============================================================================
+test "hash64_streaming_matches_oneshot" {
+    let data = gen_text(4_099)
+    let h1 = hash64(data, 0xCAFE_BABE_1234_5678)
+    let hs = Hash64Stream.new(0xCAFE_BABE_1234_5678)
+    // Feed in odd irregular chunks (1, 3, 7, 13, 31, 64 bytes...)
+    let p: u64 = 0
+    let step: u64 = 1
+    while p < data.len() {
+        let take = std.num.min(step, data.len() - p)
+        hs.update(data[p..p + take])
+        p += take
+        step = (step * 2 + 1) % 97 + 1
+    }
+    assert hs.finish() == h1
+}
+
+test "entropy_huf_fse_fse10_roundtrip" {
+    let data = gen_text(16_384)
+    let clen: u64 = 32_768
+    let cbuf = Vec.filled(clen, 0u8)
+    let dbuf = Vec.filled(16_384, 0u8)
+
+    // 4-stream 11-bit Huffman
+    let he = HufEncTable.new(); let hd = HufDecTable.new()
+    let cm = cbuf.items.slice_mut(0, clen)
+    let csz = huf_encode(data, mut cm, 0, clen, mut he, false)
+    assert csz > 0 && csz < data.len()
+    let dm = dbuf.items.slice_mut(0, data.len())
+    assert huf_decode(cbuf, 0, csz, mut dm, 0, data.len(), mut hd) is .Some(_)
+    assert eq_bytes(data, dbuf)
+
+    // 4-stream 10-bit FSE10
+    let f10d = Fse10DecTable.new()
+    let cm2 = cbuf.items.slice_mut(0, clen)
+    let csz2 = fse10_encode(data, mut cm2, 0, clen)
+    assert csz2 > 0 && csz2 < data.len()
+    let dm2 = dbuf.items.slice_mut(0, data.len())
+    assert fse10_decode(cbuf, 0, csz2, mut dm2, 0, data.len(), mut f10d) is .Some(_)
+    assert eq_bytes(data, dbuf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_rpc_steady(src: [u8], mut cbuf: [u8], mut dbuf: [u8], mut rctx: RpcCtx) -> bool {
+    let p = Params.default_for(.Rpc); p.tx_mode = .RpcCompact
+    let csz = match s5rp_compress(src, mut cbuf, p, Dict.empty(), mut rctx) {
+        .Ok(z) => z
+        .Err(_) => return false
+    }
+    let dsz = match s5rp_decompress(cbuf[0..csz], mut dbuf, Dict.empty(), mut rctx) {
+        .Ok(z) => z
+        .Err(_) => return false
+    }
+    dsz == src.len()
+}
+
+test "rpc_steady_state_zero_heap_allocs" {
+    let data = gen_text(4_096)
+    let cbuf = Vec.filled(5_000, 0u8)
+    let dbuf = Vec.filled(4_096, 0u8)
+    let rctx = RpcCtx.new()
+    let cm = cbuf.items.slice_mut(0, cbuf.len())
+    let dm = dbuf.items.slice_mut(0, dbuf.len())
+    assert zero_alloc_rpc_steady(data, mut cm, mut dm, mut rctx)
+    assert eq_bytes(data, dbuf)
+}
+
+// ============================================================================
+// 2. ALL CODEC ENGINES: RPC, DC5, STRD_V2, MED16_V2, BCJ, SA-IS BWT, ARCHIVAL
+// ============================================================================
+test "lz_rpc_and_dc5_all_levels" {
+    let samples: Vec<Vec<u8>> = [
+        gen_text(65_536),
+        gen_telemetry(65_536, 32),
+        gen_img16(128, 128),
+        gen_random(32_768, 77),
+    ]
+
+    // RPC T0, T1, STRD-Light
+    let rctx = RpcCtx.new()
+    let clen: u64 = 80_000
+    let cbuf = Vec.filled(clen, 0u8)
+    let dbuf = Vec.filled(65_536, 0u8)
+    for use_t1 in [false, true] {
+        let t0 = samples[0].view_of()
+        let cm = cbuf.items.slice_mut(0, clen)
+        let csz = rpc_compress_auto(t0, mut cm, 0, clen, mut rctx, use_t1, [], 0)
+        assert csz > 0 && csz < t0.len()
+        let dm = dbuf.items.slice_mut(0, t0.len())
+        assert rpc_decompress_auto(cbuf, 0, csz, mut dm, 0, t0.len(), mut rctx, [])
+        assert eq_bytes(t0, dbuf[0..t0.len()])
+
+        let t1 = samples[1].view_of()
+        let cm2 = cbuf.items.slice_mut(0, clen)
+        let csz2 = rpc_compress_auto(t1, mut cm2, 0, clen, mut rctx, use_t1, [], 0)
+        assert csz2 > 0 && csz2 < t1.len() / 2
+        let dm2 = dbuf.items.slice_mut(0, t1.len())
+        assert rpc_decompress_auto(cbuf, 0, csz2, mut dm2, 0, t1.len(), mut rctx, [])
+        assert eq_bytes(t1, dbuf[0..t1.len()])
+    }
+
+    // RPC T0 regression: long literal run (> 64 B) crossing into last 96 B followed by a match!
+    let tricky = gen_random(4_096, 31415)
+    for i in 0..32u64 { tricky[4_096 - 48 + i] = tricky[128 + i] }
+    let cm_t = cbuf.items.slice_mut(0, clen)
+    let csz_t = rpc_t0_compress(tricky, mut cm_t, 0, clen, mut rctx, [])
+    assert csz_t > 0
+    let dm_t = dbuf.items.slice_mut(0, 4_096)
+    assert rpc_t0_decode(cbuf, 0, csz_t, mut dm_t, 0, 4_096, [])
+    assert eq_bytes(tricky, dbuf[0..4_096])
+
+    // DC5 FAST / BALANCED / HIGH + AST (STRD_V2, MED16_V2, RAW bypass)
+    let enc = DcEncWs.new(); let dec = DcDecWs.new()
+    for lvl in [LzLevel.Fast, LzLevel.Balanced, LzLevel.High] {
+        for si in 0..samples.len() {
+            let sample = samples[si].view_of()
+            let n = sample.len()
+            let cm = cbuf.items.slice_mut(0, clen)
+            let csz = dc_ast_compress_block(sample, mut cm, 0, clen, mut enc, lvl, 0, false)
+            assert csz > 0
+            let dm = dbuf.items.slice_mut(0, n)
+            assert dc_ast_decompress_block(cbuf, 0, csz, mut dm, 0, n, mut dec)
+            assert eq_bytes(sample, dbuf[0..n])
+        }
+    }
+}
+
+test "strd2_all_strides_and_med16_and_bcj" {
+    let enc = DcEncWs.new(); let dec = DcDecWs.new()
+    let clen: u64 = 100_000
+    let cbuf = Vec.filled(clen, 0u8); let dbuf = Vec.filled(65_600, 0u8)
+    for st in [2u64, 3, 4, 8, 12, 16, 24, 32, 44, 64] {
+        let len = (65_536 / st) * st + 7 // include non-zero tail!
+        let src = gen_telemetry(len, st)
+        let cm = cbuf.items.slice_mut(0, clen)
+        let csz = strd2_compress(src, st, mut cm, 0, clen, mut enc, .Fast)
+        assert csz > 0
+        let dm = dbuf.items.slice_mut(0, len)
+        assert strd2_decompress(cbuf, 0, csz, mut dm, 0, len, mut dec)
+        assert eq_bytes(src, dbuf[0..len])
+    }
+    // BCJ roundtrip on synthetic x86 CALL/JMP buffer
+    let code = gen_random(8_192, 999)
+    let orig = code.clone()
+    let i: u64 = 0
+    while i + 5 < code.len() {
+        code[i] = if (i % 14) == 0 { 0xE8 } else { 0xE9 }
+        orig[i] = code[i]
+        i += 7
+    }
+    let codelen = code.len()
+    let cm = code.items.slice_mut(0, codelen)
+    bcj_encode_inplace(mut cm, 0, codelen)
+    bcj_decode_inplace(mut cm, 0, codelen)
+    assert eq_bytes(orig, code)
+}
+
+test "sais_bwt_and_archival_fast_max_roundtrip" {
+    provide { std.tasks.PoolTasks } {
+        // Test pure-Blood SA-IS BWT on tricky edge cases!
+        let cases: Vec<Vec<u8>> = [
+            std.bytes.of_str("banana"),
+            std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            std.bytes.of_str("ababababababababababababababababababab"),
+            std.bytes.of_str("ab"),
+            std.bytes.of_str("z"),
+            gen_text(18_432),
+            gen_random(16_385, 42),
+        ]
+        for ci in 0..cases.len() {
+            let src = cases[ci].view_of()
+            let n = src.len()
+            let r_step: u32 = if n >= 8_192 { 1_024 } else { 2 }
+            let n_anc = ((n - 1) / r_step.to_u64() + 1).to_u32()
+            let bwt = Vec.filled(n, 0u8)
+            let out = Vec.filled(n, 0u8)
+            let sa = Vec.filled(n + 64, 0i32)
+            let lf = Vec.filled(n, 0u32)
+            let anchors = Vec.filled(n_anc.to_u64() + 4, 0u32)
+            let bm = bwt.items.slice_mut(0, n)
+            let sam = sa.items.slice_mut(0, n + 64)
+            let ancm = anchors.items.slice_mut(0, n_anc.to_u64() + 4)
+            let got_anc = bwt_encode_anchored(src, mut bm, mut sam, r_step, mut ancm)
+            assert got_anc == n_anc
+            let om = out.items.slice_mut(0, n)
+            let lfm = lf.items.slice_mut(0, n)
+            assert bwt_decode_anchored(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, false)
+            assert eq_bytes(src, om)
+            if n >= 16_384 {
+                assert bwt_decode_anchored(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, true)
+                assert eq_bytes(src, om)
+            }
+        }
+
+        // Archival FAST + MAX across text, telemetry, 16-bit raster, random!
+        let aenc = ArchEncWs.new(); let adec = ArchDecWs.new()
+        let clen: u64 = 131_072
+        let cbuf = Vec.filled(clen, 0u8); let dbuf = Vec.filled(65_536, 0u8)
+        let samples: Vec<Vec<u8>> = [gen_text(32_768), gen_telemetry(32_768, 32), gen_img16(128, 128), gen_random(16_384, 5)]
+        for si in 0..samples.len() {
+            let s = samples[si].view_of(); let n = s.len()
+            for am in [ArchMode.Fast, ArchMode.Max] {
+                let cm = cbuf.items.slice_mut(0, clen)
+                let csz = arch_compress_block(s, mut cm, 0, clen, mut aenc, am, false, 0)
+                assert csz > 0
+                let dm = dbuf.items.slice_mut(0, n)
+                assert arch_decompress_block(cbuf, 0, csz, mut dm, 0, n, mut adec, false)
+                assert eq_bytes(s, dbuf[0..n])
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. ASTRA ADVERSARIAL REGRESSIONS: DICT, FEC, STSK, STREAMING, MEMORY CAPS!
+// ============================================================================
+test "astra_b1_dict_enforcement_and_packet_inspection" {
+    provide { std.tasks.PoolTasks } {
+        let s1 = gen_text(4_096); let s2 = gen_text(4_096)
+        let .Some(dict) = Dict.train([s1, s2], 16_384) else { assert false; return }
+        let .Some(wrong_dict) = Dict.from_bytes(gen_random(1_024, 99)) else { assert false; return }
+        let msg = gen_text(4_096)
+
+        for tx in [TxMode.RpcCompact, TxMode.PacketResync, TxMode.FecGroup, TxMode.Storage] {
+            let p = Params.default_for(.Rpc); p.tx_mode = tx; p.block_size = 4_096
+            let cbuf = Vec.filled(compress_bound(msg.len(), p), 0u8)
+            let cm = cbuf.items.slice_mut(0, cbuf.len())
+            let .Ok(csz) = compress(msg, mut cm, p, dict) else { assert false; return }
+            let comp = cbuf[0..csz]
+
+            // Inspect reports exact dict_id (Astra Finding: packet inspection dict_id!)
+            let .Ok(info) = inspect_frame(comp) else { assert false; return }
+            assert info.dict_id == dict.id
+
+            // Correct dict succeeds
+            let dbuf = Vec.filled(msg.len(), 0u8)
+            let dm = dbuf.items.slice_mut(0, dbuf.len())
+            let .Ok(dsz) = decompress(comp, mut dm, dict, 1) else { assert false; return }
+            assert dsz == msg.len() && eq_bytes(msg, dbuf)
+
+            // Missing dict fails closed
+            let dm2 = dbuf.items.slice_mut(0, dbuf.len())
+            let r_miss = decompress(comp, mut dm2, Dict.empty(), 1)
+            assert r_miss is .Err(.MissingDict)
+
+            // Wrong dict fails closed
+            let dm3 = dbuf.items.slice_mut(0, dbuf.len())
+            let r_wrong = decompress(comp, mut dm3, wrong_dict, 1)
+            assert r_wrong is .Err(.DictMismatch)
+        }
+    }
+}
+
+priv fn split_s5pk_packets(wire: [u8]) -> Vec<Vec<u8>> {
+    let pkts: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos + S5PK_HDR_BYTES + 4 <= wire.len() {
+        let plen = std.bytes.load_u32_le(wire, pos + 24).to_u64()
+        let tot = S5PK_HDR_BYTES + plen + 4
+        let v = Vec.filled(tot, 0u8)
+        let vm = v.items.slice_mut(0, tot)
+        copy_bytes(mut vm, 0, wire, pos, tot)
+        pkts.push(move v)
+        pos += tot
+    }
+    pkts
+}
+
+priv fn join_pkts_skip(pkts: Vec<Vec<u8>>, skip1: i64, skip2: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..pkts.len() {
+        if i.to_i64() != skip1 && i.to_i64() != skip2 { out.push_bytes(pkts[i]) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "astra_b2_m1_all_fec_terminal_singleton_and_streaming_nodup" {
+    provide { std.tasks.PoolTasks } {
+        // Case 1: 4 data packets XOR(4,1), drop packet #1 -> recover all 16,384 B (one-shot & streaming!)
+        let msg4 = gen_text(16_384)
+        let p = Params.default_for(.Rpc); p.tx_mode = .FecGroup; p.fec_group_k = 4; p.block_size = 4_096
+        let cbuf = Vec.filled(compress_bound(msg4.len(), p), 0u8)
+        let cm = cbuf.items.slice_mut(0, cbuf.len())
+        let .Ok(csz4) = compress(msg4, mut cm, p, Dict.empty()) else { assert false; return }
+        let pkts4 = split_s5pk_packets(cbuf[0..csz4])
+        assert pkts4.len() == 5 // 4 data + 1 parity
+        let drop1 = join_pkts_skip(pkts4, 1, -1)
+        let dbuf = Vec.filled(24_576, 0u8)
+        let dm = dbuf.items.slice_mut(0, msg4.len())
+        let .Ok(dsz) = decompress(drop1, mut dm, Dict.empty(), 1) else { assert false; return }
+        assert dsz == 16_384 && eq_bytes(msg4, dbuf[0..16_384])
+
+        // Streaming recovery of drop1
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let opos: u64 = 0; let ipos: u64 = 0
+        let dm_s = dbuf.items.slice_mut(0, msg4.len())
+        let st_s = ds.update(mut dm_s, mut opos, drop1, mut ipos)
+        assert st_s == .StreamEnd && opos == 16_384 && eq_bytes(msg4, dbuf[0..16_384])
+
+        // Case 2: 5 data packets XOR(4,1) (trailing singleton!), drop final data packet #4 -> RECOVER via XOR(1,1) parity!
+        let msg5 = gen_text(20_480)
+        let cbuf5 = Vec.filled(compress_bound(msg5.len(), p), 0u8)
+        let cm5 = cbuf5.items.slice_mut(0, cbuf5.len())
+        let .Ok(csz5) = compress(msg5, mut cm5, p, Dict.empty()) else { assert false; return }
+        let pkts5 = split_s5pk_packets(cbuf5[0..csz5])
+        assert pkts5.len() == 7 // 4 data + parity0 + 1 singleton data + parity1!
+        let drop_last5 = join_pkts_skip(pkts5, 5, -1)
+        let dm5 = dbuf.items.slice_mut(0, msg5.len())
+        let .Ok(dsz5) = decompress(drop_last5, mut dm5, Dict.empty(), 1) else { assert false; return }
+        assert dsz5 == 20_480 && eq_bytes(msg5, dbuf[0..20_480])
+
+        // Case 3: 6 data packets XOR(4,1), drop final data packet AND its parity -> MUST REJECT!
+        let msg6 = gen_text(24_576)
+        let cbuf6 = Vec.filled(compress_bound(msg6.len(), p), 0u8)
+        let cm6 = cbuf6.items.slice_mut(0, cbuf6.len())
+        let .Ok(csz6) = compress(msg6, mut cm6, p, Dict.empty()) else { assert false; return }
+        let pkts6 = split_s5pk_packets(cbuf6[0..csz6])
+        assert pkts6.len() == 8 // 4+1 + 2+1
+        let drop_both = join_pkts_skip(pkts6, 6, 7)
+        let dm6 = dbuf.items.slice_mut(0, msg6.len())
+        let r6 = decompress(drop_both, mut dm6, Dict.empty(), 1)
+        assert r6 is .Err(.FecUnrecoverable)
+
+        // Case 4: 4 non-FEC S5PK packets, drop final packet -> MUST REJECT!
+        let p_nf = Params.default_for(.Rpc); p_nf.tx_mode = .PacketResync; p_nf.block_size = 4_096
+        let cbuf_nf = Vec.filled(compress_bound(msg4.len(), p_nf), 0u8)
+        let cm_nf = cbuf_nf.items.slice_mut(0, cbuf_nf.len())
+        let .Ok(csz_nf) = compress(msg4, mut cm_nf, p_nf, Dict.empty()) else { assert false; return }
+        let pkts_nf = split_s5pk_packets(cbuf_nf[0..csz_nf])
+        let drop_nf = join_pkts_skip(pkts_nf, 3, -1)
+        let dm_nf = dbuf.items.slice_mut(0, msg4.len())
+        let r_nf = decompress(drop_nf, mut dm_nf, Dict.empty(), 1)
+        assert r_nf is .Err(.Truncated)
+
+        // Case 5 (Astra Final Finding #1): Intact single-packet streaming FEC MUST consume trailing parity
+        // so re-initializing on remaining input NEVER delivers a duplicate message!
+        let msg1 = gen_text(4_096)
+        let cbuf1 = Vec.filled(compress_bound(msg1.len(), p), 0u8)
+        let cm1 = cbuf1.items.slice_mut(0, cbuf1.len())
+        let .Ok(csz1) = compress(msg1, mut cm1, p, Dict.empty()) else { assert false; return }
+        let ds1 = DStream.new(0); ds1.init(Dict.empty())
+        let op1: u64 = 0; let ip1: u64 = 0
+        let dm1 = dbuf.items.slice_mut(0, msg1.len())
+        let st1 = ds1.update(mut dm1, mut op1, cbuf1[0..csz1], mut ip1)
+        assert st1 == .StreamEnd && op1 == 4_096 && ip1 == csz1 // 100% of input including trailing parity consumed!
+        assert eq_bytes(msg1, dbuf[0..4_096])
+    }
+}
+
+test "astra_b4_m3_stsk_boundary_shift_and_over_65536_frames" {
+    provide { std.tasks.PoolTasks } {
+        // 3-frame archive: shift 1 byte of comp_size from entry 0 to entry 1 and recompute footer checksum!
+        let data = gen_text(12_288)
+        let p = Params.default_for(.Fast); p.block_size = 4_096; p.flags |= FLAG_WRITE_SEEK_TBL
+        let cbuf = Vec.filled(compress_bound(data.len(), p), 0u8)
+        let cm = cbuf.items.slice_mut(0, cbuf.len())
+        let .Ok(csz) = compress(data, mut cm, p, Dict.empty()) else { assert false; return }
+
+        // Intact archive succeeds in one-shot, streaming, and seek_index_load
+        let .Ok(idx0) = seek_index_load(cbuf[0..csz]) else { assert false; return }
+        assert idx0.entries.len() == 3
+
+        // Tamper STSK: shift 1 byte between entry 0 and entry 1, recompute STSK footer hash!
+        let bad = cbuf.slice(0, csz)
+        let stsk_tot = std.bytes.load_u32_le(bad, csz - STSK_LOCATOR_BYTES + 4).to_u64()
+        let stsk_at = csz - stsk_tot
+        let c0 = std.bytes.load_u32_le(bad, stsk_at + 8)
+        let c1 = std.bytes.load_u32_le(bad, stsk_at + 20)
+        let bm = bad.items.slice_mut(0, csz)
+        std.bytes.store_u32_le_slice(mut bm, stsk_at + 8, c0 + 1)
+        std.bytes.store_u32_le_slice(mut bm, stsk_at + 20, c1 - 1)
+        let new_th = hash64(bad[stsk_at..csz - 4], STSK_FOOT_SEED).to_u32()
+        let bm2 = bad.items.slice_mut(0, csz)
+        std.bytes.store_u32_le_slice(mut bm2, csz - 4, new_th)
+
+        // ALL THREE paths MUST REJECT shifted boundaries!
+        assert seek_index_load(bad) is .Err(.CorruptHeader)
+        let dbuf = Vec.filled(data.len(), 0u8)
+        let dm = dbuf.items.slice_mut(0, data.len())
+        assert decompress(bad, mut dm, Dict.empty(), 1) is .Err(.CorruptHeader)
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let op: u64 = 0; let ip: u64 = 0
+        let dm2 = dbuf.items.slice_mut(0, data.len())
+        assert ds.update(mut dm2, mut op, bad, mut ip) == .CorruptHeader
+
+        // > 65,536 frames (wrap 16-bit fseq!) via streaming flush + O(1) seek across 65,535..65,536
+        let cs = CStream.new()
+        let ps = Params.default_for(.Rpc); ps.tx_mode = .Storage; ps.block_size = 4_096; ps.flags = FLAG_WRITE_SEEK_TBL
+        assert cs.init(ps, std.u64.MAX, Dict.empty()) == .Ok
+        let wire = std.bytes.Bytes.new()
+        let tmp = Vec.filled(4_096, 0u8)
+        let b1 = [0u8; 1]
+        for f in 0..65_540u64 {
+            b1[0] = (f & 0xFF).to_u8()
+            let op_s: u64 = 0; let ip_s: u64 = 0
+            let tm = tmp.items.slice_mut(0, tmp.len())
+            let st = cs.step(mut tm, mut op_s, b1, mut ip_s, .Flush)
+            assert st == .Ok
+            if op_s > 0 { wire.push_bytes(tmp[0..op_s]) }
+        }
+        loop {
+            let op_s: u64 = 0; let ip_s: u64 = 0
+            let tm = tmp.items.slice_mut(0, tmp.len())
+            let st = cs.step(mut tm, mut op_s, [], mut ip_s, .End)
+            if op_s > 0 { wire.push_bytes(tmp[0..op_s]) }
+            if st == .StreamEnd { break }
+            assert st == .NeedMoreOutput
+        }
+        let .Ok(idx65) = seek_index_load(wire.view_of()) else { assert false; return }
+        assert idx65.entries.len() == 65_540
+        let r2 = [0u8; 2]
+        let .Ok(got2) = seek_read_range(wire.view_of(), idx65, 65_535, 2, mut r2, Dict.empty()) else { assert false; return }
+        assert got2 == 2 && r2[0] == 255 && r2[1] == 0
+    }
+}
+
+test "astra_b5_rpc_fec_streaming_under_256kib" {
+    provide { std.tasks.PoolTasks } {
+        // Default RPC + FEC_GROUP (8 KiB blocks, K=8) on 128 KiB random incompressible input -> MUST be < 256 KiB!
+        let rnd = gen_random(131_072, 2026)
+        let p = Params.default_for(.Rpc); p.tx_mode = .FecGroup
+        let cs = CStream.new()
+        assert cs.init(p, rnd.len(), Dict.empty()) == .Ok
+        let out_v = std.bytes.Bytes.new()
+        let obuf = Vec.filled(65_536, 0u8)
+        let ip: u64 = 0
+        loop {
+            let op: u64 = 0
+            let om = obuf.items.slice_mut(0, obuf.len())
+            let st = cs.step(mut om, mut op, rnd, mut ip, .End)
+            if op > 0 { out_v.push_bytes(obuf[0..op]) }
+            if st == .StreamEnd { break }
+            assert st == .Ok || st == .NeedMoreOutput
+        }
+        let em = cs.mem_stats()
+        assert em.peak_arena_bytes < 262_144
+
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let dbuf = Vec.filled(rnd.len(), 0u8)
+        let dop: u64 = 0; let dip: u64 = 0
+        let dm = dbuf.items.slice_mut(0, dbuf.len())
+        assert ds.update(mut dm, mut dop, out_v.view_of(), mut dip) == .StreamEnd
+        assert dop == rnd.len() && eq_bytes(rnd, dbuf)
+        let dms = ds.mem_stats()
+        assert dms.peak_arena_bytes < 262_144
+    }
+}
+
+test "streaming_1byte_backpressure_and_resync" {
+    provide { std.tasks.PoolTasks } {
+        let data = gen_text(8_192)
+        let p = Params.default_for(.Fast); p.block_size = 4_096; p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+        let cs = CStream.new()
+        assert cs.init(p, data.len(), Dict.empty()) == .Ok
+        let wire = std.bytes.Bytes.new()
+        let out1 = [0u8; 7]
+        let ip: u64 = 0
+        // Feed 13 bytes at a time into 7-byte output window!
+        while ip < data.len() {
+            let end = std.num.min(ip + 13, data.len())
+            let sub_ip: u64 = 0
+            while sub_ip < end - ip {
+                let op: u64 = 0
+                let st = cs.step(mut out1, mut op, data[ip..end], mut sub_ip, .Continue)
+                if op > 0 { wire.push_bytes(out1[0..op]) }
+                assert st == .Ok || st == .NeedMoreOutput
+            }
+            ip = end
+        }
+        loop {
+            let op: u64 = 0; let sip: u64 = 0
+            let st = cs.step(mut out1, mut op, [], mut sip, .End)
+            if op > 0 { wire.push_bytes(out1[0..op]) }
+            if st == .StreamEnd { break }
+            assert st == .NeedMoreOutput
+        }
+
+        // Decode with 11-byte input chunks and 5-byte output window!
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let dec_v = std.bytes.Bytes.new()
+        let dout = [0u8; 5]
+        let wv = wire.view_of()
+        let wip: u64 = 0
+        let done = false
+        while !done {
+            let wend = std.num.min(wip + 11, wv.len())
+            let sub_ip: u64 = 0
+            loop {
+                let op: u64 = 0
+                let st = ds.update(mut dout, mut op, wv[wip..wend], mut sub_ip)
+                if op > 0 { dec_v.push_bytes(dout[0..op]) }
+                if st == .StreamEnd { done = true; break }
+                if st == .NeedMoreInput { break }
+                assert st == .NeedMoreOutput
+            }
+            wip = wend
+            if !done && wip >= wv.len() { assert false }
+        }
+        assert eq_bytes(data, dec_v.view_of())
+    }
+}
+
+test "c_abi_exports_roundtrip" {
+    let data = gen_text(8_192)
+    assert c_abi_version() == ABI_VERSION
+    let bnd = c_compress_bound(data.len(), profile_to_u8(.Fast), tx_mode_to_u8(.Storage), FLAG_FRAME_CHECK_32)
+    let cbuf = Vec.filled(bnd, 0u8)
+    let cm = cbuf.items.slice_mut(0, bnd)
+    let csz = c_compress_buf(data, mut cm, profile_to_u8(.Fast), tx_mode_to_u8(.Storage), FLAG_FRAME_CHECK_32, 0)
+    assert csz > 0
+    let dbuf = Vec.filled(data.len(), 0u8)
+    let dm = dbuf.items.slice_mut(0, data.len())
+    let dsz = c_decompress_buf(cbuf[0..csz.to_u64()], mut dm, 0)
+    assert dsz == data.len().to_i64() && eq_bytes(data, dbuf)
+}
+
+// ============================================================================
+// 4. PROPERTY & ADVERSARIAL CORRUPT-STREAM FUZZ TESTS (blood test --fuzz)
+// ============================================================================
+test "astra_b3_archival_bounded_memory" {
+    provide { std.tasks.PoolTasks } {
+        // 4 x 128 KiB archival frames + 20,000 1-byte flushed frames (variable archive!) -> bounded RAM!
+        let cs = CStream.new()
+        let p = Params.default_for(.ArchivalMax); p.tx_mode = .Storage; p.block_size = 131_072
+        assert cs.init(p, std.u64.MAX, Dict.empty()) == .Ok
+        let wire = std.bytes.Bytes.new()
+        let big = gen_text(131_072)
+        let tmp = Vec.filled(262_144, 0u8)
+        for _ in 0..4u64 {
+            let ip: u64 = 0
+            while ip < big.len() {
+                let op: u64 = 0
+                let tm = tmp.items.slice_mut(0, tmp.len())
+                let st = cs.step(mut tm, mut op, big, mut ip, .Flush)
+                if op > 0 { wire.push_bytes(tmp[0..op]) }
+                assert st == .Ok || st == .NeedMoreOutput
+            }
+        }
+        let b1 = [0u8; 1]
+        for f in 0..20_000u64 {
+            b1[0] = (f & 0xFF).to_u8()
+            let op: u64 = 0; let ip: u64 = 0
+            let tm = tmp.items.slice_mut(0, tmp.len())
+            let st = cs.step(mut tm, mut op, b1, mut ip, .Flush)
+            if op > 0 { wire.push_bytes(tmp[0..op]) }
+            assert st == .Ok
+        }
+        loop {
+            let op: u64 = 0; let ip: u64 = 0
+            let tm = tmp.items.slice_mut(0, tmp.len())
+            let st = cs.step(mut tm, mut op, [], mut ip, .End)
+            if op > 0 { wire.push_bytes(tmp[0..op]) }
+            if st == .StreamEnd { break }
+            assert st == .NeedMoreOutput
+        }
+        let total_u: u64 = 4 * 131_072 + 20_000
+        let dst = Vec.filled(total_u, 0u8)
+        let dm = dst.items.slice_mut(0, total_u)
+        let eng = Engine.new()
+        let before = std.perf.heap_bytes()
+        let .Ok(dsz) = eng.decompress(wire.view_of(), mut dm, Dict.empty(), 0) else { assert false; return }
+        let after = std.perf.heap_bytes()
+        let delta = if after > before { after - before } else { 0 }
+        assert dsz == total_u
+        assert eq_bytes(big, dst[0..131_072])
+        assert dst[4 * 131_072 + 19_999] == (19_999u64 & 0xFF).to_u8()
+        // Strictly <= 128 MiB additional allocations!
+        assert delta < 134_217_728
+    }
+}
+
+@tag("fuzz")
+test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
+    let len = t.pick(2_048) + 1
+    let src = Vec.filled(len, 0u8)
+    let kind = t.pick(4)
+    for i in 0..len {
+        src[i] = if kind == 0 {
+            (t.pick(16) + 65).to_u8()
+        } else if kind == 1 {
+            ((i / 4) & 0xFF).to_u8()
+        } else if kind == 2 {
+            ((seed + i * 31) & 0xFF).to_u8()
+        } else {
+            if i % 8 == 0 { 0 } else { (i & 3).to_u8() }
+        }
+    }
+    let rctx = RpcCtx.new()
+    let p = Params.default_for(if t.pick(2) == 0 { Profile.Rpc } else { Profile.RpcRatio })
+    p.tx_mode = .RpcCompact
+    if t.pick(2) == 1 { p.flags |= FLAG_FRAME_CHECK_32 }
+    let cbuf = Vec.filled(len + 128, 0u8)
+    let cm = cbuf.items.slice_mut(0, cbuf.len())
+    let .Ok(csz) = s5rp_compress(src, mut cm, p, Dict.empty(), mut rctx) else { assert false; return }
+
+    let dbuf = Vec.filled(len, 0u8)
+    let dm = dbuf.items.slice_mut(0, len)
+    let .Ok(dsz) = s5rp_decompress(cbuf[0..csz], mut dm, Dict.empty(), mut rctx) else { assert false; return }
+    assert dsz == len && eq_bytes(src, dbuf)
+
+    // Corrupt a random byte inside compressed payload — MUST NOT trap/panic/OOB!
+    if csz > 8 {
+        let mut_i = t.pick(csz)
+        cbuf[mut_i] ^= (t.pick(255) + 1).to_u8()
+        let dm2 = dbuf.items.slice_mut(0, len)
+        let _ = s5rp_decompress(cbuf[0..csz], mut dm2, Dict.empty(), mut rctx)
+    }
+    // Truncated prefix — MUST NOT trap/panic/OOB!
+    if csz > 1 {
+        let cut = t.pick(csz - 1)
+        let dm3 = dbuf.items.slice_mut(0, len)
+        let _ = s5rp_decompress(cbuf[0..cut], mut dm3, Dict.empty(), mut rctx)
+    }
+}

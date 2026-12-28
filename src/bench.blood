@@ -1,0 +1,672 @@
+/// Pure-Blood STRATOS v5.2 Unified 4-Regime, 18-Domain & Hardware Roofline / Shannon Proof Suite.
+namespace stratos
+
+priv fn emit_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn fmt_fixed1(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let x10 = (a * 10.0 + 0.5).to_u64()
+    let ip = x10 / 10
+    let fp = x10 % 10
+    if neg { "-${ip}.${fp}" } else { "${ip}.${fp}" }
+}
+
+priv fn fmt_fixed2(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let x100 = (a * 100.0 + 0.5).to_u64()
+    let ip = x100 / 100
+    let fp = x100 % 100
+    let z = if fp < 10 { "0" } else { "" }
+    if neg { "-${ip}.${z}${fp}" } else { "${ip}.${z}${fp}" }
+}
+
+priv fn fmt_fixed3(v: f64) -> str {
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let x1000 = (a * 1000.0 + 0.5).to_u64()
+    let ip = x1000 / 1000
+    let fp = x1000 % 1000
+    let z = if fp < 10 { "00" } else if fp < 100 { "0" } else { "" }
+    if neg { "-${ip}.${z}${fp}" } else { "${ip}.${z}${fp}" }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i + s.len() < width { out.push(" "); i += 1 }
+    out.push(s)
+    out
+}
+
+priv fn sort_u64(mut xs: Vec<u64>) {
+    xs.sort_by(|a, b| {
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    })
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        let va = std.simd.u8x32.load(a, i)
+        let vb = std.simd.u8x32.load(b, i)
+        if std.simd.boolx32.bitmask(va == vb) != 0xFFFF_FFFF { return false }
+        i += 32
+    }
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct BenchRes {
+    red_pct: f64
+    c_mbps: f64
+    d_mbps: f64
+    c_ms: f64
+    d_ms: f64
+    comp_bytes: u64
+    exact: bool
+}
+
+priv fn bench_str5_med(
+    mut eng: Engine, data: [u8], params: Params, iters: u64,
+) -> BenchRes needs { std.tasks.Tasks } {
+    let n = data.len()
+    let bnd = compress_bound(n, params)
+    let cbuf = Vec.filled(bnd, 0u8)
+    let dbuf = Vec.filled(n, 0u8)
+    let empty_d = Dict.empty()
+    let nt = params.num_threads
+
+    // 1 warmup + verification
+    let cm0 = cbuf.items.slice_mut(0, bnd)
+    let csz = match eng.compress(data, mut cm0, params, empty_d) {
+        .Ok(sz) => sz
+        .Err(_) => return BenchRes { red_pct: 0.0, c_mbps: 0.0, d_mbps: 0.0, c_ms: 0.0, d_ms: 0.0, comp_bytes: 0, exact: false }
+    }
+    let dm0 = dbuf.items.slice_mut(0, n)
+    let dsz = match eng.decompress(cbuf[0..csz], mut dm0, empty_d, nt) {
+        .Ok(sz) => sz
+        .Err(_) => return BenchRes { red_pct: 0.0, c_mbps: 0.0, d_mbps: 0.0, c_ms: 0.0, d_ms: 0.0, comp_bytes: csz, exact: false }
+    }
+    let ok = dsz == n && bytes_equal(data, dbuf[0..n])
+
+    let c_times: Vec<u64> = Vec.with_capacity(iters)
+    let d_times: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        let cm = cbuf.items.slice_mut(0, bnd)
+        let t0 = std.perf.now_ns()
+        let c1 = match eng.compress(data, mut cm, params, empty_d) { .Ok(sz) => sz, .Err(_) => { ok = false; 0 } }
+        let t1 = std.perf.now_ns()
+        c_times.push(t1 - t0)
+
+        let dm = dbuf.items.slice_mut(0, n)
+        let t2 = std.perf.now_ns()
+        let d1 = match eng.decompress(cbuf[0..c1], mut dm, empty_d, nt) { .Ok(sz) => sz, .Err(_) => { ok = false; 0 } }
+        let t3 = std.perf.now_ns()
+        d_times.push(t3 - t2)
+        if d1 != n || !bytes_equal(data, dbuf[0..n]) { ok = false }
+    }
+    sort_u64(mut c_times)
+    sort_u64(mut d_times)
+    let c_ns = c_times[iters / 2]
+    let d_ns = d_times[iters / 2]
+    let nf = n.to_f64()
+    let c_sec = c_ns.to_f64() / 1_000_000_000.0
+    let d_sec = d_ns.to_f64() / 1_000_000_000.0
+    let red = (1.0 - csz.to_f64() / nf) * 100.0
+    BenchRes {
+        red_pct: red,
+        c_mbps: if c_sec > 0.0 { nf / 1_000_000.0 / c_sec } else { 0.0 },
+        d_mbps: if d_sec > 0.0 { nf / 1_000_000.0 / d_sec } else { 0.0 },
+        c_ms: c_ns.to_f64() / 1_000_000.0,
+        d_ms: d_ns.to_f64() / 1_000_000.0,
+        comp_bytes: csz,
+        exact: ok,
+    }
+}
+
+priv fn bench_rpc_suite(
+    name: str, data: [u8], msg_sz: u64,
+) needs { std.sys.Stdio } {
+    let n = data.len()
+    if n < msg_sz { return }
+    let max_msgs: u64 = if msg_sz <= 16_384 { 256 } else if msg_sz <= 65_536 { 128 } else { 64 }
+    let nmsgs = std.num.min(max_msgs, n / msg_sz)
+    let stride = n / nmsgs
+    let rctx = RpcCtx.new()
+    let empty_d = Dict.empty()
+    let cbuf = Vec.filled(msg_sz + 128, 0u8)
+    let dbuf = Vec.filled(msg_sz, 0u8)
+
+    for mode in 0..2u64 {
+        let prof = if mode == 0 { Profile.Rpc } else { Profile.RpcRatio }
+        let tag = if mode == 0 { "BLOOD RPC-T0" } else { "BLOOD RPC-T1" }
+        let p = Params.default_for(prof)
+        p.tx_mode = .RpcCompact
+
+        let tot_in: u64 = 0
+        let tot_comp: u64 = 0
+        let tot_c_ns: u64 = 0
+        let tot_d_ns: u64 = 0
+        let c_lat: Vec<u64> = Vec.with_capacity(nmsgs)
+        let d_lat: Vec<u64> = Vec.with_capacity(nmsgs)
+        let ok = true
+
+        // Warmup 4 msgs
+        for m in 0..std.num.min(4, nmsgs) {
+            let off = m * stride
+            let cm = cbuf.items.slice_mut(0, cbuf.len())
+            let csz = match s5rp_compress(data[off..off + msg_sz], mut cm, p, empty_d, mut rctx) { .Ok(z) => z, .Err(_) => 0 }
+            let dm = dbuf.items.slice_mut(0, msg_sz)
+            let _ = s5rp_decompress(cbuf[0..csz], mut dm, empty_d, mut rctx)
+        }
+
+        for m in 0..nmsgs {
+            let off = m * stride
+            let msg = data[off..off + msg_sz]
+            let cm = cbuf.items.slice_mut(0, cbuf.len())
+            let t0 = std.perf.now_ns()
+            let csz = match s5rp_compress(msg, mut cm, p, empty_d, mut rctx) { .Ok(z) => z, .Err(_) => { ok = false; 0 } }
+            let t1 = std.perf.now_ns()
+
+            let dm = dbuf.items.slice_mut(0, msg_sz)
+            let t2 = std.perf.now_ns()
+            let dsz = match s5rp_decompress(cbuf[0..csz], mut dm, empty_d, mut rctx) { .Ok(z) => z, .Err(_) => { ok = false; 0 } }
+            let t3 = std.perf.now_ns()
+
+            if dsz != msg_sz || !bytes_equal(msg, dbuf[0..msg_sz]) { ok = false }
+            tot_in += msg_sz; tot_comp += csz
+            tot_c_ns += t1 - t0; tot_d_ns += t3 - t2
+            c_lat.push(t1 - t0); d_lat.push(t3 - t2)
+        }
+        sort_u64(mut c_lat); sort_u64(mut d_lat)
+        let red = (1.0 - tot_comp.to_f64() / tot_in.to_f64()) * 100.0
+        let c_mbps = tot_in.to_f64() / 1_000_000.0 / (tot_c_ns.to_f64() / 1_000_000_000.0)
+        let d_mbps = tot_in.to_f64() / 1_000_000.0 / (tot_d_ns.to_f64() / 1_000_000_000.0)
+        let cp50 = c_lat[nmsgs / 2].to_f64() / 1_000_000.0
+        let cp99 = c_lat[(nmsgs * 99) / 100].to_f64() / 1_000_000.0
+        let dp50 = d_lat[nmsgs / 2].to_f64() / 1_000_000.0
+        let dp99 = d_lat[(nmsgs * 99) / 100].to_f64() / 1_000_000.0
+        let sz_s = "${msg_sz / 1024}K"
+        let ok_s = if ok { "YES" } else { "NO" }
+        emit_line("${pad_right(tag, 18)} | ${pad_right(name, 22)} ${pad_left(sz_s, 4)} | Red=${pad_left(fmt_fixed2(red), 6)}% | 1T C=${pad_left(fmt_fixed1(c_mbps), 7)} (p50=${fmt_fixed3(cp50)} p99=${fmt_fixed3(cp99)}ms) | 1T D=${pad_left(fmt_fixed1(d_mbps), 7)} (p50=${fmt_fixed3(dp50)} p99=${fmt_fixed3(dp99)}ms) | ${ok_s}")
+    }
+}
+
+priv fn bench_row(
+    mut eng: Engine, label: str, name: str, data: [u8], prof: Profile, nt: u32, flags: u32, force_s: u16, iters: u64,
+) -> BenchRes needs { std.sys.Stdio, std.tasks.Tasks } {
+    let p = Params.default_for(prof)
+    p.num_threads = nt
+    p.flags = flags
+    if force_s > 0 { p.flags |= FLAG_FORCE_STRIDE; p.force_stride = force_s }
+    let r = bench_str5_med(mut eng, data, p, iters)
+    let ratio = if r.comp_bytes > 0 { data.len().to_f64() / r.comp_bytes.to_f64() } else { 0.0 }
+    let nt_s = if nt == 0 { "${std.tasks.Tasks.width()}T" } else { "${nt}T" }
+    let ok_s = if r.exact { "YES" } else { "NO" }
+    emit_line("${pad_right(label, 22)} | ${pad_right(name, 25)} | ${pad_left(nt_s, 3)} | Red=${pad_left(fmt_fixed2(r.red_pct), 6)}% (${pad_left(fmt_fixed2(ratio), 5)}x) | C=${pad_left(fmt_fixed1(r.c_mbps), 8)} MB/s | D=${pad_left(fmt_fixed1(r.d_mbps), 8)} MB/s | ${ok_s}")
+    r
+}
+
+priv fn read_corpus(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+}
+
+pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let hw = std.tasks.Tasks.width()
+    emit_line("=============================================================================================================")
+    emit_line("STRATOS PURE-BLOOD v5.2 BENCHMARK (Native AVX-512, ${hw}T PoolTasks, Med-5, Every-Run Byte-Exact Verified)")
+    emit_line("=============================================================================================================")
+    let eng = Engine.new()
+    let iters: u64 = if mode == "quick" { 3 } else { 5 }
+
+    let sil_opt = read_corpus("corpora/silesia.bin")
+    let enw_opt = read_corpus("corpora/enwik8/enwik8")
+    let src_opt = read_corpus("corpora/realworld/real_source_code.bin")
+    let ndj_opt = read_corpus("corpora/realworld/ndjson_logs.jsonl")
+    let tel_opt = read_corpus("corpora/realworld/binary_telemetry.bin")
+    let rnd_opt = read_corpus("corpora/realworld/random_incompressible.bin")
+
+    if mode == "all" || mode == "rpc" || mode == "quick" {
+        emit_line("")
+        emit_line("=== SUITE 1: REGIME 1 — 1T RPC & MICRO-MESSAGES (S5RP, RpcCtx ~156 KiB) ===")
+        if sil_opt is .Some(d) {
+            bench_rpc_suite("silesia.bin", d, 4_096)
+            bench_rpc_suite("silesia.bin", d, 16_384)
+            bench_rpc_suite("silesia.bin", d, 65_536)
+            bench_rpc_suite("silesia.bin", d, 262_144)
+        }
+        if ndj_opt is .Some(d) {
+            bench_rpc_suite("ndjson_logs.jsonl", d, 4_096)
+            bench_rpc_suite("ndjson_logs.jsonl", d, 65_536)
+            // Trained Dict S5RP 4KiB NDJSON test
+            let samples: Vec<Vec<u8>> = []
+            for s in 0..32u64 {
+                let off = s * 4_096
+                if off + 4_096 <= d.len() {
+                    let v = Vec.filled(4_096, 0u8)
+                    let vm = v.items.slice_mut(0, 4_096)
+                    copy_bytes(mut vm, 0, d, off, 4_096)
+                    samples.push(move v)
+                }
+            }
+            if Dict.train(samples, 32_768) is .Some(dict) {
+                let rctx = RpcCtx.new()
+                let p = Params.default_for(.Rpc); p.tx_mode = .RpcCompact
+                let cbuf = Vec.filled(4_200, 0u8); let dbuf = Vec.filled(4_096, 0u8)
+                let tot_nod: u64 = 0; let tot_dic: u64 = 0; let ok_d = true
+                for m in 32..96u64 {
+                    let off = m * 4_096
+                    let msg = d[off..off + 4_096]
+                    let cm1 = cbuf.items.slice_mut(0, cbuf.len())
+                    let c1 = match s5rp_compress(msg, mut cm1, p, Dict.empty(), mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    tot_nod += c1
+                    let cm2 = cbuf.items.slice_mut(0, cbuf.len())
+                    let c2 = match s5rp_compress(msg, mut cm2, p, dict, mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    tot_dic += c2
+                    let dm = dbuf.items.slice_mut(0, 4_096)
+                    let d2 = match s5rp_decompress(cbuf[0..c2], mut dm, dict, mut rctx) { .Ok(z) => z, .Err(_) => 0 }
+                    if d2 != 4_096 || !bytes_equal(msg, dbuf[0..4_096]) { ok_d = false }
+                }
+                let r_no = (1.0 - tot_nod.to_f64() / (64.0 * 4096.0)) * 100.0
+                let r_di = (1.0 - tot_dic.to_f64() / (64.0 * 4096.0)) * 100.0
+                emit_line("[DICT-S5RP 4KiB NDJSON] dict_id=${dict.id} | NoDict=${fmt_fixed2(r_no)}% -> TrainedDict=${fmt_fixed2(r_di)}% (+${fmt_fixed2(r_di - r_no)} pp!) | EXACT=${if ok_d { "YES" } else { "NO" }}")
+            }
+        }
+        if src_opt is .Some(d) { bench_rpc_suite("real_source_code.bin", d, 65_536) }
+        if tel_opt is .Some(d) { bench_rpc_suite("binary_telemetry.bin", d, 65_536) }
+    }
+
+    if mode == "all" || mode == "dc" || mode == "quick" {
+        emit_line("")
+        emit_line("=== SUITE 2 & 3: REGIME 2 (DATACENTER) & REGIME 3 (STRUCTURED / OOD) ===")
+        if sil_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "silesia.bin", d, .Fast, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-BALANCED", "silesia.bin", d, .Balanced, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-HIGH", "silesia.bin", d, .High, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-FAST (1T)", "silesia.bin", d, .Fast, 1, 0, 0, 3)
+            let _ = bench_row(mut eng, "STR5-FAST (16T)", "silesia.bin", d, .Fast, 16, 0, 0, iters)
+            // 16 MiB latency test
+            if d.len() >= 16_777_216 {
+                let p16 = Params.default_for(.Fast)
+                let r16 = bench_str5_med(mut eng, d[0..16_777_216], p16, iters)
+                emit_line("[16 MiB Latency — Silesia ${hw}T STR5-FAST (Med-${iters})] Compress=${fmt_fixed2(r16.c_ms)} ms (Target <5ms!) | Decompress=${fmt_fixed2(r16.d_ms)} ms | EXACT=${if r16.exact { "YES" } else { "NO" }}")
+            }
+        }
+        if enw_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "enwik8", d, .Fast, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-BALANCED", "enwik8", d, .Balanced, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-HIGH", "enwik8", d, .High, 0, 0, 0, iters)
+        }
+        if src_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "real_source_code.bin", d, .Fast, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-BALANCED", "real_source_code.bin", d, .Balanced, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-HIGH", "real_source_code.bin", d, .High, 0, 0, 0, iters)
+        }
+        if ndj_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "ndjson_logs.jsonl", d, .Fast, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-BALANCED", "ndjson_logs.jsonl", d, .Balanced, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-HIGH", "ndjson_logs.jsonl", d, .High, 0, 0, 0, iters)
+        }
+        if tel_opt is .Some(d) {
+            let ra = bench_row(mut eng, "STR5-FAST", "binary_telemetry.bin", d, .Fast, 0, 0, 0, iters)
+            let ro = bench_row(mut eng, "STR5-FAST-Oracle32", "binary_telemetry.bin", d, .Fast, 0, 0, 32, iters)
+            let ov = if ro.c_ms > 0.0 { (ra.c_ms / ro.c_ms - 1.0) * 100.0 } else { 0.0 }
+            emit_line("   [Auto vs Oracle32 Overhead] T_auto/T_oracle - 1 = ${fmt_fixed2(ov)}% (Target < 10%!)")
+            let _ = bench_row(mut eng, "STR5-FAST (1T)", "binary_telemetry.bin", d, .Fast, 1, 0, 0, 3)
+        }
+        if rnd_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "random_incompressible.bin", d, .Fast, 0, 0, 0, iters)
+        }
+        if read_corpus("corpora/ood/ood3_struct24.bin") is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "ood3_struct24.bin", d, .Fast, 0, 0, 0, iters)
+        }
+        if read_corpus("corpora/ood/ood4_struct44.bin") is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "ood4_struct44.bin", d, .Fast, 0, 0, 0, iters)
+        }
+        if read_corpus("corpora/ood/ood6_zip_archives.bin") is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-FAST", "ood6_zip_archives.bin", d, .Fast, 0, 0, 0, iters)
+        }
+        if mode == "all" {
+            if read_corpus("corpora/large_1gib/telemetry_1gib.bin") is .Some(d) {
+                let p_a = Params.default_for(.Fast)
+                let ra = bench_str5_med(mut eng, d, p_a, 3)
+                let p_o = Params.default_for(.Fast); p_o.flags |= FLAG_FORCE_STRIDE; p_o.force_stride = 32
+                let ro = bench_str5_med(mut eng, d, p_o, 3)
+                let ov = if ro.c_ms > 0.0 { (ra.c_ms / ro.c_ms - 1.0) * 100.0 } else { 0.0 }
+                emit_line("[1 GiB Telemetry ${hw}T] Auto: Red=${fmt_fixed2(ra.red_pct)}% C=${fmt_fixed1(ra.c_mbps)} D=${fmt_fixed1(ra.d_mbps)} MB/s | Oracle32: C=${fmt_fixed1(ro.c_mbps)} D=${fmt_fixed1(ro.d_mbps)} | Overhead=${fmt_fixed2(ov)}%")
+            }
+        }
+    }
+
+    if mode == "all" || mode == "arch" || mode == "quick" {
+        emit_line("")
+        emit_line("=== SUITE 4: REGIME 4 — WAN / ARCHIVAL (Pure-Blood SA-IS BWT, <= 100 MiB Receiver RAM) ===")
+        let ai: u64 = if mode == "quick" { 1 } else { 3 }
+        if sil_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "silesia.bin", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "silesia.bin", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+        if enw_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "enwik8", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "enwik8", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+        if src_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "real_source_code.bin", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "real_source_code.bin", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+        if ndj_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "ndjson_logs.jsonl", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "ndjson_logs.jsonl", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+        if tel_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "binary_telemetry.bin", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "binary_telemetry.bin", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+        if rnd_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-ARCH-FAST", "random_incompressible.bin", d, .ArchivalFast, 0, 0, 0, ai)
+            let _ = bench_row(mut eng, "STR5-ARCH-MAX", "random_incompressible.bin", d, .ArchivalMax, 0, 0, 0, ai)
+        }
+    }
+
+    if mode == "all" || mode == "quick" {
+        emit_line("")
+        emit_line("=== SUITE 5B: O(1) SEEK RANGE-READ, XOR(8,1) FEC & STREAMING MEMORY CAPS ===")
+        if sil_opt is .Some(d) {
+            let ps = Params.default_for(.Fast); ps.flags |= FLAG_WRITE_SEEK_TBL
+            let bnd = compress_bound(d.len(), ps)
+            let abuf = Vec.filled(bnd, 0u8)
+            let am = abuf.items.slice_mut(0, bnd)
+            if eng.compress(d, mut am, ps, Dict.empty()) is .Ok(asz) {
+                let t0 = std.perf.now_ns()
+                let idx_r = seek_index_load(abuf[0..asz])
+                let t1 = std.perf.now_ns()
+                if idx_r is .Ok(idx) {
+                    let rbuf = Vec.filled(4_096, 0u8)
+                    let sl: Vec<u64> = []
+                    let sok = true
+                    for q in 0..32u64 {
+                        let off = ((q * 7_919_123) % (d.len() - 4_096))
+                        let rm = rbuf.items.slice_mut(0, 4_096)
+                        let s0 = std.perf.now_ns()
+                        let rr = seek_read_range(abuf[0..asz], idx, off, 4_096, mut rm, Dict.empty())
+                        let s1 = std.perf.now_ns()
+                        sl.push(s1 - s0)
+                        if rr is .Ok(got) {
+                            if got != 4_096 || !bytes_equal(d[off..off + 4_096], rbuf[0..4_096]) { sok = false }
+                        } else { sok = false }
+                    }
+                    sort_u64(mut sl)
+                    emit_line("[STSK Seek 212MB Archive] entries=${idx.entries.len()} | index_load=${fmt_fixed3((t1 - t0).to_f64() / 1_000_000.0)} ms | 4KiB read p50=${fmt_fixed3(sl[16].to_f64() / 1_000_000.0)} ms (EXACT=${if sok { "YES" } else { "NO" }})")
+                }
+            }
+        }
+        // Streaming Memory Stats check
+        let profs = [Profile.Rpc, Profile.Fast, Profile.High, Profile.ArchivalMax]
+        let pnames = ["RPC", "FAST", "HIGH", "ARCHIVAL_MAX"]
+        let sample: Vec<u8> = if sil_opt is .Some(d) { d.slice(0, std.num.min(d.len(), 524_288)) } else { [] }
+        for pi in 0..4u64 {
+            let p = Params.default_for(profs[pi]); p.tx_mode = .Stream
+            let cs = CStream.new()
+            let _ = cs.init(p, sample.len(), Dict.empty())
+            let cb = Vec.filled(sample.len() + 65_536, 0u8); let cpos: u64 = 0; let ipos: u64 = 0
+            let cm = cb.items.slice_mut(0, cb.len())
+            let _ = cs.step(mut cm, mut cpos, sample, mut ipos, .End)
+            let em = cs.mem_stats()
+
+            let ds = DStream.new(0); ds.init(Dict.empty())
+            let db = Vec.filled(sample.len(), 0u8); let dpos: u64 = 0; let dipos: u64 = 0
+            let dm = db.items.slice_mut(0, db.len())
+            let _ = ds.update(mut dm, mut dpos, cb[0..cpos], mut dipos)
+            let dms = ds.mem_stats()
+            emit_line("[Stream Mem ${pad_right(pnames[pi], 12)}] EncPeak=${fmt_fixed2(em.peak_arena_bytes.to_f64() / 1_048_576.0)} MiB | DecPeak=${fmt_fixed2(dms.peak_arena_bytes.to_f64() / 1_048_576.0)} MiB")
+        }
+    }
+
+    if mode == "domains" || mode == "all" {
+        emit_line("")
+        emit_line("=== 18-DOMAIN SOTA MATRIX (Pure-Blood STR5-FAST / ARCH-FAST / ARCH-MAX) ===")
+        emit_line("${pad_right("Application Domain", 24)} MB | ${pad_right("STR5-FAST (R/C/D)", 22)} | ${pad_right("STR5-ARCH-F(R/C/D)", 22)} | ${pad_right("STR5-ARCH-M(R/C/D)", 22)}")
+        emit_line("--------------------------------------------------------------------------------------------------------------")
+        let dom_names = [
+            "sao (REAL StarCat)", "mr (REAL 16b MRI)", "x-ray (REAL 16b XR)", "ood5 (16b SciImg)",
+            "ood1 (REAL WinDLL)", "mozilla (REAL EXE)", "ooffice (REAL DLL)", "osdb (REAL MySQL)",
+            "nci (REAL ChemDB)", "xml (REAL XML)", "samba (REAL Src)", "ood2 (REAL C++Src)",
+            "dickens (REAL Txt)", "webster (REAL Dict)", "telemetry (Gen32B)", "ood4 (Gen44B)",
+            "ndjson (GenJSON)", "ood6 (REAL ZIPs)",
+        ]
+        let dom_paths = [
+            "corpora/silesia/sao", "corpora/silesia/mr", "corpora/silesia/x-ray", "corpora/ood/ood5_image_w720.bin",
+            "corpora/ood/ood1_windows_dlls.bin", "corpora/silesia/mozilla", "corpora/silesia/ooffice", "corpora/silesia/osdb",
+            "corpora/silesia/nci", "corpora/silesia/xml", "corpora/silesia/samba", "corpora/ood/ood2_unseen_source.bin",
+            "corpora/silesia/dickens", "corpora/silesia/webster", "corpora/realworld/binary_telemetry.bin", "corpora/ood/ood4_struct44.bin",
+            "corpora/realworld/ndjson_logs.jsonl", "corpora/ood/ood6_zip_archives.bin",
+        ]
+        for di in 0..dom_names.len() {
+            if read_corpus(dom_paths[di]) is .Some(d) {
+                let mb = fmt_fixed1(d.len().to_f64() / 1_000_000.0)
+                let rf = bench_str5_med(mut eng, d, Params.default_for(.Fast), 3)
+                let raf = bench_str5_med(mut eng, d, Params.default_for(.ArchivalFast), 1)
+                let ram = bench_str5_med(mut eng, d, Params.default_for(.ArchivalMax), 1)
+                let s1 = "${pad_left(fmt_fixed2(rf.red_pct), 6)} ${pad_left(fmt_fixed1(rf.c_mbps), 7)}/${pad_left(fmt_fixed1(rf.d_mbps), 7)}"
+                let s2 = "${pad_left(fmt_fixed2(raf.red_pct), 6)} ${pad_left(fmt_fixed1(raf.c_mbps), 7)}/${pad_left(fmt_fixed1(raf.d_mbps), 7)}"
+                let s3 = "${pad_left(fmt_fixed2(ram.red_pct), 6)} ${pad_left(fmt_fixed1(ram.c_mbps), 7)}/${pad_left(fmt_fixed1(ram.d_mbps), 7)}"
+                let ok_tag = if rf.exact && raf.exact && ram.exact { "" } else { " [FAIL!]" }
+                emit_line("${pad_right(dom_names[di], 21)} ${pad_left(mb, 5)} | ${s1} | ${s2} | ${s3}${ok_tag}")
+            }
+        }
+    }
+
+    if mode == "roofline" {
+        run_bench_roofline(mut eng)
+    }
+}
+
+/// Pure-Blood IEEE-754 `log2(x)` accurate to < 1e-12 (zero external libm!).
+priv fn exact_log2_f64(x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 0.0 }
+    let x = x_in
+    let e: i64 = 0
+    while x >= 2.0 { x *= 0.5; e += 1 }
+    while x < 1.0 { x *= 2.0; e -= 1 }
+    // Range-reduce into [sqrt(0.5), sqrt(2)] for ultra-fast atanh series convergence
+    if x > 1.4142135623730951 { x *= 0.5; e += 1 }
+    let t = (x - 1.0) / (x + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    let k: f64 = 3.0
+    for _ in 0..8u64 {
+        term *= t2
+        sum += term / k
+        k += 2.0
+    }
+    // ln(x) = 2 * sum; log2(x) = ln(x) / ln(2)
+    e.to_f64() + (2.0 * sum) * 1.4426950408889634
+}
+
+/// Measure raw SIMD `copy_bytes` memory bandwidth (Med-5, returns GB/s logical stream rate `N/t` and physical `2N/t`).
+priv fn bench_memcpy_roofline(nbytes: u64, nt: u64) -> (f64, f64) needs { std.tasks.Tasks } {
+    let src = Vec.filled(nbytes, 0x5Au8)
+    let dst = Vec.filled(nbytes, 0u8)
+    let chunk: u64 = if nt <= 1 { nbytes } else { (nbytes + nt - 1) / nt }
+    // Warmup
+    if nt <= 1 {
+        let dm = dst.items.slice_mut(0, nbytes)
+        copy_bytes(mut dm, 0, src, 0, nbytes)
+    } else {
+        let dm = dst.items.slice_mut(0, nbytes)
+        std.tasks.par_for_chunks_mut(mut dm, chunk, |ci, mut dc| {
+            copy_bytes(mut dc, 0, src, ci * chunk, dc.len())
+        })
+    }
+    let times: Vec<u64> = Vec.with_capacity(5)
+    for _ in 0..5u64 {
+        let dm = dst.items.slice_mut(0, nbytes)
+        let t0 = std.perf.now_ns()
+        if nt <= 1 {
+            copy_bytes(mut dm, 0, src, 0, nbytes)
+        } else {
+            std.tasks.par_for_chunks_mut(mut dm, chunk, |ci, mut dc| {
+                copy_bytes(mut dc, 0, src, ci * chunk, dc.len())
+            })
+        }
+        let t1 = std.perf.now_ns()
+        times.push(t1 - t0)
+    }
+    sort_u64(mut times)
+    let ns = times[2].to_f64()
+    let stream_gbps = if ns > 0.0 { nbytes.to_f64() / ns } else { 0.0 }
+    (stream_gbps, stream_gbps * 2.0)
+}
+
+/// Exact empirical Order-0 Shannon entropy `H0(X)` and Order-1 conditional Markov entropy `H1(X_t | X_{t-1})` in bits/byte.
+priv fn empirical_shannon_h0_h1(data: [u8]) -> (f64, f64) {
+    let n = data.len()
+    if n < 2 { return (0.0, 0.0) }
+    let c0 = [0u64; 256]
+    let c1 = Vec.filled(65_536, 0u32)
+    let c1m = c1.items.slice_mut(0, 65_536)
+    let prev = data[0].to_u64()
+    c0[prev] += 1
+    for i in 1..n {
+        let cur = data[i].to_u64()
+        c0[cur] += 1
+        let bi = (prev << 8) | cur
+        c1m[bi] += 1
+        prev = cur
+    }
+    let nf = n.to_f64()
+    let h0 = 0.0
+    for s in 0..256u64 {
+        if c0[s] > 0 {
+            let p = c0[s].to_f64() / nf
+            h0 -= p * exact_log2_f64(p)
+        }
+    }
+    let nm1 = (n - 1).to_f64()
+    let h1 = 0.0
+    for a in 0..256u64 {
+        let row_sum: u64 = 0
+        let base = a << 8
+        for b in 0..256u64 { row_sum += c1[base + b].to_u64() }
+        if row_sum == 0 { continue }
+        let rf = row_sum.to_f64()
+        let pa = rf / nm1
+        let row_h = 0.0
+        for b in 0..256u64 {
+            let cnt = c1[base + b].to_u64()
+            if cnt > 0 {
+                let p_ba = cnt.to_f64() / rf
+                row_h -= p_ba * exact_log2_f64(p_ba)
+            }
+        }
+        h1 += pa * row_h
+    }
+    (h0, h1)
+}
+
+/// Hardware Memory-Bandwidth Roofline & Empirical Shannon Entropy Proof Suite (`stratos bench roofline`).
+pub fn run_bench_roofline(mut eng: Engine) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let hw = std.tasks.Tasks.width()
+    emit_line("")
+    emit_line("=============================================================================================================")
+    emit_line("PART 1: HARDWARE MEMORY-BANDWIDTH ROOFLINE (Exact SIMD `copy_bytes` Med-5 on this CPU/DDR5)")
+    emit_line("=============================================================================================================")
+    let (s1_16, b1_16) = bench_memcpy_roofline(16_777_216, 1)
+    let (s32_16, b32_16) = bench_memcpy_roofline(16_777_216, hw)
+    let (s32_64, b32_64) = bench_memcpy_roofline(67_108_864, hw)
+    let (s1_256, b1_256) = bench_memcpy_roofline(268_435_456, 1)
+    let (s32_256, b32_256) = bench_memcpy_roofline(268_435_456, hw)
+    emit_line("Memcpy  16 MiB (in-L3)  1T : stream=${pad_left(fmt_fixed2(s1_16), 6)} GB/s  (bus R+W=${pad_left(fmt_fixed2(b1_16), 6)} GB/s)")
+    emit_line("Memcpy  16 MiB (in-L3) ${hw}T : stream=${pad_left(fmt_fixed2(s32_16), 6)} GB/s  (bus R+W=${pad_left(fmt_fixed2(b32_16), 6)} GB/s)")
+    emit_line("Memcpy  64 MiB (L3/RAM)${hw}T : stream=${pad_left(fmt_fixed2(s32_64), 6)} GB/s  (bus R+W=${pad_left(fmt_fixed2(b32_64), 6)} GB/s)")
+    emit_line("Memcpy 256 MiB (DDR5)   1T : stream=${pad_left(fmt_fixed2(s1_256), 6)} GB/s  (bus R+W=${pad_left(fmt_fixed2(b1_256), 6)} GB/s)")
+    emit_line("Memcpy 256 MiB (DDR5)  ${hw}T : stream=${pad_left(fmt_fixed2(s32_256), 6)} GB/s  (bus R+W=${pad_left(fmt_fixed2(b32_256), 6)} GB/s)")
+
+    emit_line("")
+    emit_line("STRATOS v5.2 Decode Throughput vs Physical Bus Ceiling (Bus BW = (N + C) / t_decode):")
+    let roof_names = ["random_incompressible.bin", "ndjson_logs.jsonl", "binary_telemetry.bin", "silesia.bin"]
+    let roof_paths = [
+        "corpora/realworld/random_incompressible.bin",
+        "corpora/realworld/ndjson_logs.jsonl",
+        "corpora/realworld/binary_telemetry.bin",
+        "corpora/silesia.bin",
+    ]
+    let roof_bus_ref = [b32_16, b32_64, b32_64, b32_256]
+    let roof_tier = ["16M-L3", "64M-L3/RAM", "64M-L3/RAM", "256M-DDR5"]
+    for i in 0..4u64 {
+        if read_corpus(roof_paths[i]) is .Some(d) {
+            let r = bench_str5_med(mut eng, d, Params.default_for(.Fast), 5)
+            let p_nc = Params.default_for(.Fast); p_nc.flags = 0
+            let r_nc = bench_str5_med(mut eng, d, p_nc, 5)
+            let d_gbps = r.d_mbps / 1_000.0
+            let dnc_gbps = r_nc.d_mbps / 1_000.0
+            let bus_mult = 1.0 + r.comp_bytes.to_f64() / d.len().to_f64()
+            let eff_bus = d_gbps * bus_mult
+            let eff_bus_nc = dnc_gbps * bus_mult
+            let pct_bus = if roof_bus_ref[i] > 0.0 { (eff_bus / roof_bus_ref[i]) * 100.0 } else { 0.0 }
+            let pct_nc = if roof_bus_ref[i] > 0.0 { (eff_bus_nc / roof_bus_ref[i]) * 100.0 } else { 0.0 }
+            let c_gbps = r.c_mbps / 1_000.0
+            emit_line("  ${pad_right(roof_names[i], 26)} | C=${pad_left(fmt_fixed2(c_gbps), 6)} | D(chk)=${pad_left(fmt_fixed2(d_gbps), 6)} (${pad_left(fmt_fixed1(pct_bus), 5)}% bus) | D(raw)=${pad_left(fmt_fixed2(dnc_gbps), 6)} GB/s (${pad_left(fmt_fixed1(pct_nc), 5)}% of ${roof_tier[i]} bus!)")
+        }
+    }
+
+    emit_line("")
+    emit_line("=============================================================================================================")
+    emit_line("PART 2: EMPIRICAL SHANNON ENTROPY BOUNDS (H0, H1) vs STRATOS v5.2 ACTUAL BITS/BYTE (bpb)")
+    emit_line("=============================================================================================================")
+    emit_line("${pad_right("Corpus", 26)} | ${pad_left("H0 bpb", 7)} | ${pad_left("H1 bpb", 7)} | ${pad_left("FAST", 6)} | ${pad_left("BAL", 6)} | ${pad_left("HIGH", 6)} | ${pad_left("ARCH-F", 6)} | ${pad_left("ARCH-M", 6)} | vs H1")
+    emit_line("-------------------------------------------------------------------------------------------------------------")
+    let ent_names = [
+        "silesia.bin", "enwik8", "real_source_code.bin", "ndjson_logs.jsonl",
+        "binary_telemetry.bin", "sao (StarCat)", "mr (16b MRI)", "x-ray (16b XR)", "random_incompressible.bin",
+    ]
+    let ent_paths = [
+        "corpora/silesia.bin", "corpora/enwik8/enwik8", "corpora/realworld/real_source_code.bin",
+        "corpora/realworld/ndjson_logs.jsonl", "corpora/realworld/binary_telemetry.bin",
+        "corpora/silesia/sao", "corpora/silesia/mr", "corpora/silesia/x-ray",
+        "corpora/realworld/random_incompressible.bin",
+    ]
+    for i in 0..ent_names.len() {
+        if read_corpus(ent_paths[i]) is .Some(d) {
+            let (h0, h1) = empirical_shannon_h0_h1(d)
+            let nf = d.len().to_f64()
+            let rf = bench_str5_med(mut eng, d, Params.default_for(.Fast), 1)
+            let rb = bench_str5_med(mut eng, d, Params.default_for(.Balanced), 1)
+            let rh = bench_str5_med(mut eng, d, Params.default_for(.High), 1)
+            let raf = bench_str5_med(mut eng, d, Params.default_for(.ArchivalFast), 1)
+            let ram = bench_str5_med(mut eng, d, Params.default_for(.ArchivalMax), 1)
+            let bf = 8.0 * rf.comp_bytes.to_f64() / nf
+            let bb = 8.0 * rb.comp_bytes.to_f64() / nf
+            let bh = 8.0 * rh.comp_bytes.to_f64() / nf
+            let baf = 8.0 * raf.comp_bytes.to_f64() / nf
+            let bam = 8.0 * ram.comp_bytes.to_f64() / nf
+            let best_b = std.num.min(bf, std.num.min(bh, bam))
+            let delta_h1 = best_b - h1
+            emit_line("${pad_right(ent_names[i], 26)} | ${pad_left(fmt_fixed3(h0), 7)} | ${pad_left(fmt_fixed3(h1), 7)} | ${pad_left(fmt_fixed3(bf), 6)} | ${pad_left(fmt_fixed3(bb), 6)} | ${pad_left(fmt_fixed3(bh), 6)} | ${pad_left(fmt_fixed3(baf), 6)} | ${pad_left(fmt_fixed3(bam), 6)} | ${pad_left(fmt_fixed3(delta_h1), 7)} bpb")
+        }
+    }
+}

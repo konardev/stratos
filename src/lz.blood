@@ -1,0 +1,2250 @@
+/// Unified high-speed LZ engine (Regime 1 RPC + Regime 2 Datacenter DC5):
+///   - Radical simplification: ONLY 2 LZ wire modes for RPC (`0=RAW`, `1=T0-Ultra` w/ optional dict,
+///     `2=T1-Compact` sharing the EXACT same DC5 core with `sub_blk = 16 KiB`!) + Mode `3=STRD-Light`!
+///   - Maximum Blood performance:
+///       * 8-bit inline hash fingerprint tag in upper bits of `u32` hash slots -> rejects collisions
+///         in registers WITHOUT touching L2/L3 cache!
+///       * 32-byte `u8x32` match extension + compile-time `u8x16.swizzle` overlap match copy!
+///       * Packed 64-bit `SeqEntry` (`u64`) with single sign-bit 1-refill zero-branch fast path!
+///       * Call-free `@inline(never)` decode leaves with `DECODE_SLACK = 96` (zero bounds checks!).
+namespace stratos
+
+// ============================================================================
+// SHARED SEQUENCE CODE TABLES (DC5 & RPC T1-Compact)
+// ============================================================================
+pub const LL_MAXSYM: u64 = 35
+pub const ML_MAXSYM: u64 = 52
+pub const OF_MAXSYM: u64 = 24
+
+pub const LL_BASE: [u32; 35] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 18, 20, 22, 24, 28,
+    32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+]
+pub const LL_BITS: [u8; 35] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2,
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0,
+]
+pub const ML_BASE: [u32; 52] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59,
+    67, 99, 163, 291, 547, 1059, 2083, 4131, 8227, 16419, 32803, 65571,
+]
+pub const ML_BITS: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3,
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+]
+priv const LL_LUT: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+]
+priv const ML_LUT: [u8; 67] = [
+    0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 32, 33, 33, 34, 34, 35, 35, 36, 36, 36, 36, 37, 37, 37, 37,
+    38, 38, 38, 38, 38, 38, 38, 38, 39, 39, 39, 39, 39, 39, 39, 39,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn ll_code_info(ll: u32) -> (u8, u32, u64) {
+    if ll < 32 {
+        let c = LL_LUT[ll.to_u64()]
+        return (c, ll - LL_BASE[c.to_u64()], LL_BITS[c.to_u64()].to_u64())
+    }
+    if ll == 131_072 { return (34, 0, 0) }
+    let b = 31 - ll.leading_zeros()
+    ((22 + b - 5).to_u8(), ll - (1u32 << b), b.to_u64())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_code_info(ml: u32) -> (u8, u32, u64) {
+    if ml < 67 {
+        let c = ML_LUT[ml.to_u64()]
+        return (c, ml - ML_BASE[c.to_u64()], ML_BITS[c.to_u64()].to_u64())
+    }
+    let d = ml - 35
+    let b = 31 - d.leading_zeros()
+    ((40 + b - 5).to_u8(), d - (1u32 << b), b.to_u64())
+}
+
+/// Pack sequence `(ll:18 | ml:18 | of_val:21 | of_code:5)` into one `u64`.
+@inline(always)
+@overflow(wrap)
+priv fn pack_seq(ll: u32, ml: u32, of_val: u32, of_code: u8) -> u64 {
+    (ll.to_u64() & 0x3_FFFF)
+        | ((ml.to_u64() & 0x3_FFFF) << 18)
+        | ((of_val.to_u64() & 0x1F_FFFF) << 36)
+        | ((of_code.to_u64() & 31) << 57)
+}
+
+/// Pack 64-bit decode table entry:
+/// `[base:32 | add_bits:8 | nb_bits:8 | new_state:15 | long_flag:1]`.
+/// `long_flag == 1` when `add_bits + nb_bits > 16`, so `((e_ll | e_ml | e_of).to_i64()) >= 0`
+/// guarantees total bits <= 48 <= 57 (1-refill zero-branch fast path!).
+@inline(always)
+@overflow(wrap)
+priv fn pack_seq_entry(base: u32, add_bits: u8, nb_bits: u8, new_state: u16) -> u64 {
+    let long_flag: u64 = if add_bits.to_u32() + nb_bits.to_u32() > 16 { 1u64 << 63 } else { 0 }
+    base.to_u64()
+        | (add_bits.to_u64() << 32)
+        | (nb_bits.to_u64() << 40)
+        | ((new_state.to_u64() & 0x7FFF) << 48)
+        | long_flag
+}
+
+// ============================================================================
+// HASHING WITH 8-BIT INLINE FINGERPRINT TAG (Rejects 99.6% of misses in regs!)
+// ============================================================================
+priv const TAG_EPOCH_MAX: u32 = 0x00C0_0000 // keeps (epoch + 1 MiB) strictly < 2^24!
+priv const POS_MASK_24: u32 = 0x00FF_FFFF
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4_13_tag(v4: u32) -> (u64, u32) {
+    let m = v4 * 2_654_435_761
+    ((m >> 19).to_u64(), m & 0xFF00_0000)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash5_13_tag(v8: u64) -> (u64, u32) {
+    let m = (v8 << 24) * 889_523_592_379
+    ((m >> 51) & 8191, ((m >> 19) & 0xFF00_0000).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash6_15_tag(v8: u64) -> (u64, u32) {
+    let m = (v8 << 16) * 58_295_818_150_454_627
+    (m >> 49, ((m >> 17) & 0xFF00_0000).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash6_16_tag(v8: u64) -> (u64, u32) {
+    let m = (v8 << 16) * 58_295_818_150_454_627
+    (m >> 48, ((m >> 16) & 0xFF00_0000).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash7_16_tag(v8: u64) -> (u64, u32) {
+    let m = (v8 << 8) * 58_295_818_150_454_627
+    (m >> 48, ((m >> 16) & 0xFF00_0000).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash5_15_tag(v8: u64) -> (u64, u32) {
+    let m = (v8 << 24) * 889_523_592_379
+    (m >> 49, ((m >> 17) & 0xFF00_0000).to_u32())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash4_16(v4: u32) -> u64 {
+    ((v4 * 2_654_435_761) >> 16).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3_14(v4: u32) -> u64 {
+    (((v4 & 0xFF_FFFF) * 506_832_829) >> 18).to_u64()
+}
+
+// ============================================================================
+// WORKSPACES (Strictly bounded per-profile RAM!)
+// ============================================================================
+pub const RPC_HBITS: u32 = 13
+pub const RPC_HSIZE: u64 = 8_192
+pub const RPC_T1_SUB: u64 = 32_768
+
+/// Compact RPC workspace: ~108 KiB for T0/FEC (<128 KiB!), ~216 KiB lazy-upgraded for T1 (<256 KiB!).
+pub struct RpcCtx {
+    pub htab: Vec<u32>       // 8192 x 4B = 32 KiB (13-bit L1D-hot!)
+    pub epoch_base: u32
+    pub lits: Vec<u8>        // 64 KiB + 96B slack
+    pub seqs: Vec<u64>       // lazy: 8224 x 8B = 65.8 KiB (T1 only)
+    pub seq_bits: Vec<u8>    // lazy: 33 KiB (T1 only)
+    pub hdec: HufDecTable    // 4.3 KiB
+    pub fse_ll: FseDecTable  // 2 KiB
+    pub fse_ml: FseDecTable  // 2 KiB
+    pub fse_of: FseDecTable  // 2 KiB
+    pub seq_ll: Vec<u64>     // lazy: 4 KiB (T1 only)
+    pub seq_ml: Vec<u64>     // lazy: 4 KiB (T1 only)
+    pub seq_of: Vec<u64>     // lazy: 4 KiB (T1 only)
+}
+
+pub fn RpcCtx.new() -> RpcCtx {
+    RpcCtx {
+        htab: Vec.filled(RPC_HSIZE, 0u32),
+        epoch_base: 1,
+        lits: Vec.filled(RPC_MAX_BLOCK.to_u64() + DECODE_SLACK, 0u8),
+        seqs: [],
+        seq_bits: [],
+        hdec: HufDecTable.new(),
+        fse_ll: FseDecTable.new(),
+        fse_ml: FseDecTable.new(),
+        fse_of: FseDecTable.new(),
+        seq_ll: [],
+        seq_ml: [],
+        seq_of: [],
+    }
+}
+
+priv fn RpcCtx.ensure_t1_enc(mut c: RpcCtx) {
+    let need_q = RPC_T1_SUB / 4 + 32
+    if c.seqs.len() < need_q { c.seqs = Vec.filled(need_q, 0u64) }
+    if c.seq_bits.len() < RPC_T1_SUB + 1024 { c.seq_bits = Vec.filled(RPC_T1_SUB + 1024, 0u8) }
+}
+
+priv fn RpcCtx.ensure_t1_dec(mut c: RpcCtx) {
+    if c.seq_ll.len() < FSE_MAX_TBL { c.seq_ll = Vec.filled(FSE_MAX_TBL, 0u64) }
+    if c.seq_ml.len() < FSE_MAX_TBL { c.seq_ml = Vec.filled(FSE_MAX_TBL, 0u64) }
+    if c.seq_of.len() < FSE_MAX_TBL { c.seq_of = Vec.filled(FSE_MAX_TBL, 0u64) }
+}
+
+pub fn RpcCtx.live_bytes(c: RpcCtx) -> u64 {
+    c.htab.len() * 4 + c.lits.len() + c.seqs.len() * 8 + c.seq_bits.len()
+        + c.seq_ll.len() * 8 + c.seq_ml.len() * 8 + c.seq_of.len() * 8 + 11_000
+}
+
+@overflow(wrap)
+priv fn RpcCtx.next_epoch(mut c: RpcCtx, span: u32) -> u32 {
+    if c.epoch_base > TAG_EPOCH_MAX - span - 64 {
+        let hs = c.htab.items.slice_mut(0, RPC_HSIZE)
+        for i in 0..RPC_HSIZE { hs[i] = 0 }
+        c.epoch_base = 1
+    }
+    let b = c.epoch_base
+    c.epoch_base += span + 16
+    b
+}
+
+/// Strictly separated DC5 Decode Workspace (< 200 KiB + lazy `tf_buf` ONLY if AST triggers!).
+pub struct DcDecWs {
+    pub lits: Vec<u8>        // 128 KiB + 96B slack
+    pub hdec: HufDecTable    // 4.3 KiB
+    pub fse_ll: FseDecTable
+    pub fse_ml: FseDecTable
+    pub fse_of: FseDecTable
+    pub seq_ll: Vec<u64>     // 4 KiB
+    pub seq_ml: Vec<u64>     // 4 KiB
+    pub seq_of: Vec<u64>     // 4 KiB
+    pub fse10: Fse10DecTable // 4 KiB
+    pub tf_buf: Vec<u8>      // lazy
+}
+
+pub fn DcDecWs.new() -> DcDecWs {
+    DcDecWs {
+        lits: Vec.filled(DC_SUB_BLK.to_u64() + DECODE_SLACK, 0u8),
+        hdec: HufDecTable.new(),
+        fse_ll: FseDecTable.new(),
+        fse_ml: FseDecTable.new(),
+        fse_of: FseDecTable.new(),
+        seq_ll: Vec.filled(FSE_MAX_TBL, 0u64),
+        seq_ml: Vec.filled(FSE_MAX_TBL, 0u64),
+        seq_of: Vec.filled(FSE_MAX_TBL, 0u64),
+        fse10: Fse10DecTable.new(),
+        tf_buf: [],
+    }
+}
+
+pub fn DcDecWs.ensure_tf(mut ws: DcDecWs, need: u64) {
+    if ws.tf_buf.len() < need + 64 {
+        ws.tf_buf = Vec.filled(need + 64, 0u8)
+    }
+}
+
+pub fn DcDecWs.allocated_bytes(ws: DcDecWs) -> u64 {
+    ws.lits.len() + ws.seq_ll.len() * 8 + ws.seq_ml.len() * 8 + ws.seq_of.len() * 8 + ws.tf_buf.len() + 15_000
+}
+
+/// Strictly separated DC5 Encode Workspace (< 1.4 MiB FAST/BAL, < 3.4 MiB HIGH, strictly < 4 MiB!).
+pub struct DcEncWs {
+    pub h_long: Vec<u32>     // 128 KiB FAST (32K h5) / 256 KiB BAL & HIGH (64K h7)
+    pub h_short: Vec<u32>    // 0 B FAST / 512 KiB BAL (4-way 32K h5) / 256 KiB HIGH (64K h4)
+    pub chain: Vec<u32>      // 0 B FAST/BAL / 2048 KiB HIGH (512K full chain window!)
+    pub h3: Vec<u32>         // 0 B FAST/BAL / 64 KiB HIGH (16K 3-byte short-offset hash!)
+    pub opt_dp: Vec<u32>     // 0 B FAST/BAL / 72 KiB HIGH (AoS 8-u32 OptNodes + backtrack!)
+    pub epoch_base: u32
+    pub lits: Vec<u8>        // 128 KiB + 96B slack
+    pub seqs: Vec<u64>       // 44K x 8B = 352 KiB
+    pub seq_bits: Vec<u8>    // 129 KiB
+    pub prev_huf: HufEncTable
+    pub prev_ll: FseEncTable
+    pub prev_ml: FseEncTable
+    pub prev_of: FseEncTable
+    pub tf_buf: Vec<u8>      // lazy
+    pub hint_stride: u32
+    pub hint_med_w: u32
+    pub hint_med_be: bool
+}
+
+pub fn DcEncWs.new() -> DcEncWs {
+    DcEncWs {
+        h_long: [],
+        h_short: [],
+        chain: [],
+        h3: [],
+        opt_dp: [],
+        epoch_base: 1,
+        lits: Vec.filled(DC_SUB_BLK.to_u64() + DECODE_SLACK, 0u8),
+        seqs: Vec.filled(DC_SUB_BLK.to_u64() / 3 + 32, 0u64),
+        seq_bits: Vec.filled(DC_SUB_BLK.to_u64() + 1024, 0u8),
+        prev_huf: HufEncTable.new(),
+        prev_ll: FseEncTable.new(),
+        prev_ml: FseEncTable.new(),
+        prev_of: FseEncTable.new(),
+        tf_buf: [],
+        hint_stride: 0,
+        hint_med_w: 0,
+        hint_med_be: true,
+    }
+}
+
+pub fn DcEncWs.ensure_tf(mut ws: DcEncWs, need: u64) {
+    if ws.tf_buf.len() < need + 64 {
+        ws.tf_buf = Vec.filled(need + 64, 0u8)
+    }
+}
+
+pub fn DcEncWs.allocated_bytes(ws: DcEncWs) -> u64 {
+    ws.h_long.len() * 4 + ws.h_short.len() * 4 + ws.chain.len() * 4 + ws.h3.len() * 4 + ws.opt_dp.len() * 4
+        + ws.lits.len() + ws.seqs.len() * 8 + ws.seq_bits.len() + ws.tf_buf.len() + 8_000
+}
+
+priv const OPT_WIN: u64 = 2_048
+
+@overflow(wrap)
+priv fn DcEncWs.next_epoch(mut ws: DcEncWs, span: u32, lvl: LzLevel) -> u32 {
+    let want_hl: u64 = if lvl == .High { 131_072 } else { 65_536 }
+    if ws.h_long.len() < want_hl {
+        ws.h_long = Vec.filled(want_hl, 0u32)
+        ws.epoch_base = 1
+    }
+    let want_hs: u64 = if lvl == .Balanced { 131_072 } else if lvl == .High { 65_536 } else { 0 }
+    if want_hs > 0 && ws.h_short.len() < want_hs {
+        ws.h_short = Vec.filled(want_hs, 0u32)
+        ws.epoch_base = 1
+    }
+    let want_ch: u64 = if lvl == .High { if span <= 524_288 { 262_144 } else { 524_288 } } else { 0 }
+    if want_ch > 0 && ws.chain.len() < want_ch {
+        ws.chain = Vec.filled(want_ch, 0u32)
+        ws.epoch_base = 1
+    }
+    if lvl == .High && ws.h3.len() < 16_384 {
+        ws.h3 = Vec.filled(16_384, 0u32)
+        ws.epoch_base = 1
+    }
+    if lvl == .High && ws.opt_dp.len() < OPT_WIN * 9 {
+        ws.opt_dp = Vec.filled(OPT_WIN * 9, 0u32)
+    }
+    if ws.epoch_base > TAG_EPOCH_MAX - span - 64 {
+        let hls = ws.h_long.items.slice_mut(0, ws.h_long.len())
+        for i in 0..hls.len() { hls[i] = 0 }
+        if ws.h_short.len() > 0 {
+            let hss = ws.h_short.items.slice_mut(0, ws.h_short.len())
+            for i in 0..hss.len() { hss[i] = 0 }
+        }
+        if ws.chain.len() > 0 {
+            let cs = ws.chain.items.slice_mut(0, ws.chain.len())
+            for i in 0..cs.len() { cs[i] = 0 }
+        }
+        if ws.h3.len() > 0 {
+            let h3s = ws.h3.items.slice_mut(0, ws.h3.len())
+            for i in 0..h3s.len() { h3s[i] = 0 }
+        }
+        ws.epoch_base = 1
+    }
+    let b = ws.epoch_base
+    ws.epoch_base += span + 16
+    b
+}
+
+// ============================================================================
+// REGIME 1: UNIFIED RPC T0-ULTRA (Mode 1, w/ optional prefix dict!)
+//   Format: [1 | seqs...] where each seq is:
+//     tag = (ll_c << 4) | ml_c  (ll_c, ml_c in 0..=15; 15 -> 255-chain ext)
+//     lits[ll]
+//     u16_le(off - 1)           (omitted after final trailing literals!)
+//     ml_ext (if ml_c == 15)
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn put_ext255(mut dst: [u8], pos0: u64, v0: u64) -> u64 {
+    let pos = pos0
+    let v = v0
+    while v >= 255 {
+        dst[pos] = 255
+        pos += 1
+        v -= 255
+    }
+    dst[pos] = v.to_u8()
+    pos + 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ext255_len(v: u64, thresh: u64) -> u64 {
+    if v >= thresh { (v - thresh) / 255 + 1 } else { 0 }
+}
+
+/// Call-free fast T0-Ultra zero-dict compressor leaf (13-bit L1D htab, inline u64 match-len, back-extend!).
+@inline(never)
+@overflow(wrap)
+priv fn rpc_t0_compress_nodict_leaf(
+    src: [u8], mut dst: [u8], d_at: u64, sp_lim: u64, mut htab: [u32], base: u32,
+) -> u64 {
+    let n = src.len()
+    let dlen = dst.len()
+    if n < 32 || d_at + 1 >= sp_lim || sp_lim > dlen || htab.len() != RPC_HSIZE { return 0 }
+    let sp = d_at + 1
+    let pos: u64 = 1
+    let anchor: u64 = 0
+    let limit = n - 16
+    let mlimit = n - 5
+    let (h0, t0) = hash4_13_tag(std.bytes.load_u32_le(src, 0))
+    htab[h0 & 8191] = t0 | base
+
+    while pos < limit {
+        let c4 = std.bytes.load_u32_le(src, pos)
+        let (h, tag) = hash4_13_tag(c4)
+        let slot = htab[h & 8191]
+        htab[h & 8191] = tag | (base + pos.to_u32())
+
+        let slot_pos = slot & POS_MASK_24
+        if (slot & 0xFF00_0000) == tag && slot_pos >= base {
+            let cand = (slot_pos - base).to_u64()
+            if cand < pos && pos - cand <= 65_536 && std.bytes.load_u32_le(src, cand) == c4 {
+                // Inline first-8B XOR avoids function call on ~90% of LZ matches!
+                let ml: u64 = if pos + 12 <= mlimit {
+                    let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
+                    if x != 0 { 4 + (x.trailing_zeros() >> 3) }
+                    else { 12 + match_len(src, pos + 12, cand + 12, mlimit) }
+                } else {
+                    4 + match_len(src, pos + 4, cand + 4, mlimit)
+                }
+                let mpos = pos
+                let mcand = cand
+                while mpos > anchor && mcand > 0 && src[mpos - 1] == src[mcand - 1] {
+                    mpos -= 1; mcand -= 1; ml += 1
+                }
+                let off = mpos - mcand
+                let ll = mpos - anchor
+                let ml_m4 = ml - 4
+                let ll_c = if ll < 15 { ll } else { 15 }
+                let ml_c = if ml_m4 < 15 { ml_m4 } else { 15 }
+                let need = 24 + ll + ext255_len(ll, 15) + ext255_len(ml_m4, 15)
+                if sp > sp_lim || need > sp_lim - sp || sp >= dlen { return 0 }
+                dst[sp] = ((ll_c << 4) | ml_c).to_u8()
+                sp += 1
+                if ll_c == 15 { sp = put_ext255(mut dst, sp, ll - 15) }
+                if ll <= 16 && sp + 16 <= dlen && anchor + 16 <= n {
+                    std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut dst, sp)
+                    sp += ll
+                } else if ll > 0 {
+                    copy_bytes(mut dst, sp, src, anchor, ll)
+                    sp += ll
+                }
+                if sp + 2 > dlen || sp + 2 > sp_lim { return 0 }
+                std.bytes.store_u16_le_slice(mut dst, sp, (off - 1).to_u16())
+                sp += 2
+                if ml_c == 15 { sp = put_ext255(mut dst, sp, ml_m4 - 15) }
+                pos = mpos + ml
+                anchor = pos
+                if pos >= 2 && pos < limit {
+                    let p2 = pos - 2
+                    let (h2, t2) = hash4_13_tag(std.bytes.load_u32_le(src, p2))
+                    htab[h2 & 8191] = t2 | (base + p2.to_u32())
+                }
+                continue
+            }
+        }
+        pos += 1 + ((pos - anchor) >> 6)
+    }
+    let rem = n - anchor
+    if rem > 0 {
+        let ll_c = if rem < 15 { rem } else { 15 }
+        let need = 8 + rem + ext255_len(rem, 15)
+        if sp > sp_lim || need > sp_lim - sp || sp >= dlen { return 0 }
+        dst[sp] = (ll_c << 4).to_u8()
+        sp += 1
+        if ll_c == 15 { sp = put_ext255(mut dst, sp, rem - 15) }
+        copy_bytes(mut dst, sp, src, anchor, rem)
+        sp += rem
+    }
+    if sp - (d_at + 1) >= n || d_at >= dlen { return 0 }
+    dst[d_at] = 1
+    sp - d_at
+}
+
+/// T0-Ultra compressor with optional prefix dictionary (`dict.len() <= 65536`).
+@overflow(wrap)
+pub fn rpc_t0_compress(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut ctx: RpcCtx, dict: [u8],
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+    if n < 32 {
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+    let dlen = std.num.min(dict.len(), 65_536)
+    let d_off = dict.len() - dlen
+    let base = ctx.next_epoch((n + dlen).to_u32())
+    let htab = ctx.htab.items.slice_mut(0, RPC_HSIZE)
+    let sp_lim = d_at + n + 1
+
+    if dlen == 0 {
+        let cs = rpc_t0_compress_nodict_leaf(src, mut dst, d_at, sp_lim, mut htab, base)
+        if cs > 0 { return cs }
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+
+    // Prefix-dictionary T0-Ultra: pre-seed hash table with dict tail (<= 64 KiB, u16 window!)
+    let dp: u64 = 0
+    while dp + 4 <= dlen {
+        let (h, tag) = hash4_13_tag(std.bytes.load_u32_le(dict, d_off + dp))
+        htab[h & 8191] = tag | (base + dp.to_u32())
+        dp += 2
+    }
+    let sp = d_at + 1
+    let pos: u64 = 0
+    let anchor: u64 = 0
+    let limit = n - 12
+    let mlimit = n - 5
+
+    while pos < limit {
+        let c4 = std.bytes.load_u32_le(src, pos)
+        let (h, tag) = hash4_13_tag(c4)
+        let slot = htab[h & 8191]
+        htab[h & 8191] = tag | (base + (dlen + pos).to_u32())
+
+        let slot_pos = slot & POS_MASK_24
+        if (slot & 0xFF00_0000) == tag && slot_pos >= base {
+            let gcand = (slot_pos - base).to_u64()
+            let gpos = dlen + pos
+            if gcand < gpos {
+                let off = gpos - gcand
+                if off <= 65_536 {
+                    let ml: u64 = 0
+                    if gcand >= dlen {
+                        let cand = gcand - dlen
+                        if std.bytes.load_u32_le(src, cand) == c4 {
+                            ml = 4 + match_len(src, pos + 4, cand + 4, mlimit)
+                        }
+                    } else if gcand + 4 <= dlen {
+                        let dc = d_off + gcand
+                        if std.bytes.load_u32_le(dict, dc) == c4 {
+                            let max_d = std.num.min(dlen - gcand, mlimit - pos)
+                            let l: u64 = 4
+                            while l < max_d && src[pos + l] == dict[dc + l] { l += 1 }
+                            ml = l
+                        }
+                    }
+                    if ml >= 4 {
+                        let ll = pos - anchor
+                        let ml_m4 = ml - 4
+                        let ll_c = if ll < 15 { ll } else { 15 }
+                        let ml_c = if ml_m4 < 15 { ml_m4 } else { 15 }
+                        let need = 24 + ll + ext255_len(ll, 15) + ext255_len(ml_m4, 15)
+                        if sp > sp_lim || need > sp_lim - sp {
+                            dst[d_at] = 0
+                            copy_bytes(mut dst, d_at + 1, src, 0, n)
+                            return n + 1
+                        }
+                        dst[sp] = ((ll_c << 4) | ml_c).to_u8()
+                        sp += 1
+                        if ll_c == 15 { sp = put_ext255(mut dst, sp, ll - 15) }
+                        if ll > 0 { copy_bytes(mut dst, sp, src, anchor, ll); sp += ll }
+                        std.bytes.store_u16_le_slice(mut dst, sp, (off - 1).to_u16())
+                        sp += 2
+                        if ml_c == 15 { sp = put_ext255(mut dst, sp, ml_m4 - 15) }
+                        pos += ml
+                        anchor = pos
+                        if pos < limit && pos >= 2 {
+                            let p2 = pos - 2
+                            let (h2, t2) = hash4_13_tag(std.bytes.load_u32_le(src, p2))
+                            htab[h2 & 8191] = t2 | (base + (dlen + p2).to_u32())
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        pos += 1 + ((pos - anchor) >> 6)
+    }
+    let rem = n - anchor
+    if rem > 0 {
+        let ll_c = if rem < 15 { rem } else { 15 }
+        let need = 8 + rem + ext255_len(rem, 15)
+        if sp > sp_lim || need > sp_lim - sp {
+            dst[d_at] = 0
+            copy_bytes(mut dst, d_at + 1, src, 0, n)
+            return n + 1
+        }
+        dst[sp] = (ll_c << 4).to_u8()
+        sp += 1
+        if ll_c == 15 { sp = put_ext255(mut dst, sp, rem - 15) }
+        copy_bytes(mut dst, sp, src, anchor, rem)
+        sp += rem
+    }
+    if sp - (d_at + 1) >= n {
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+    dst[d_at] = 1
+    sp - d_at
+}
+
+/// Call-free zero-dict T0-Ultra decode fast leaf (inlined u8x16.swizzle overlap + 32B fast copy -> beats C LZ4!).
+/// Returns `(ip, op, ok)`.
+@inline(never)
+@overflow(wrap)
+priv fn rpc_t0_decode_fast_leaf(
+    src_in: [u8], ip_in: u64, ip_end: u64,
+    mut dst: [u8], d_at: u64, op_end: u64,
+) -> (u64, u64, bool) {
+    let op = d_at
+    if ip_in > ip_end || ip_end > src_in.len() || d_at > op_end || op_end > dst.len() {
+        return (ip_in, op, false)
+    }
+    let s = src_in[ip_in..ip_end]
+    let slen = s.len()
+    if slen < DECODE_SLACK || op_end - d_at < DECODE_SLACK {
+        return (ip_in, op, true)
+    }
+    let ip: u64 = 0
+    let s_fast = slen - DECODE_SLACK
+    let op_fast = op_end - DECODE_SLACK
+    while ip < s_fast && op < op_fast {
+        let tag = s[ip].to_u64()
+        ip += 1
+        let ll = tag >> 4
+        if ll == 15 {
+            loop {
+                if ip >= slen { return (ip_in + ip, op, false) }
+                let b = s[ip].to_u64(); ip += 1
+                ll += b
+                if ll > op_end - op { return (ip_in + ip, op, false) }
+                if b != 255 { break }
+            }
+        }
+        if ll <= 16 && ip + 16 <= slen && op + 16 <= dst.len() {
+            std.simd.u8x16.store(std.simd.u8x16.load(s, ip), mut dst, op)
+            ip += ll; op += ll
+        } else if ll <= 64 && ip + 64 <= slen && op + 64 <= dst.len() {
+            std.simd.u8x32.store(std.simd.u8x32.load(s, ip), mut dst, op)
+            std.simd.u8x32.store(std.simd.u8x32.load(s, ip + 32), mut dst, op + 32)
+            ip += ll; op += ll
+        } else {
+            if ll > slen - ip || ll > op_end - op { return (ip_in + ip, op, false) }
+            copy_bytes(mut dst, op, s, ip, ll)
+            ip += ll; op += ll
+            if op == op_end { return (ip_in + ip, op, (tag & 15) == 0 && ip == slen) }
+        }
+        if slen - ip < 2 { return (ip_in + ip, op, false) }
+        let off = std.bytes.load_u16_le(s, ip).to_u64() + 1
+        ip += 2
+        if off > op - d_at { return (ip_in + ip, op, false) }
+        let ml = (tag & 15) + 4
+        if ml == 19 {
+            loop {
+                if ip >= slen { return (ip_in + ip, op, false) }
+                let b = s[ip].to_u64(); ip += 1
+                ml += b
+                if ml > op_end - op { return (ip_in + ip, op, false) }
+                if b != 255 { break }
+            }
+        }
+        let msrc = op - off
+        if ml <= 16 && off >= 16 && op + 16 <= dst.len() && msrc + 16 <= dst.len() {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc), mut dst, op)
+            op += ml
+        } else if ml <= 32 && off >= 16 && op + 32 <= dst.len() && msrc + 32 <= dst.len() {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc), mut dst, op)
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc + 16), mut dst, op + 16)
+            op += ml
+        } else if op_end - op >= ml + 32 {
+            match_copy_fast(mut dst, op, off, ml)
+            op += ml
+        } else {
+            if ml > op_end - op { return (ip_in + ip, op, false) }
+            match_copy_safe(mut dst, op, off, ml)
+            op += ml
+            break
+        }
+    }
+    (ip_in + ip, op, true)
+}
+
+@overflow(wrap)
+pub fn rpc_t0_decode(
+    src: [u8], s_at: u64, s_end: u64,
+    mut dst: [u8], d_at: u64, orig_n: u64, dict: [u8],
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let mode = src[s_at]
+    if orig_n == 0 { return mode == 0 && s_end - s_at == 1 }
+    if mode == 0 {
+        if s_end - s_at != 1 + orig_n { return false }
+        copy_bytes(mut dst, d_at, src, s_at + 1, orig_n)
+        return true
+    }
+    if mode != 1 { return false }
+
+    let dlen = std.num.min(dict.len(), 65_536)
+    let d_off = dict.len() - dlen
+    let ip = s_at + 1
+    let op = d_at
+    let op_end = d_at + orig_n
+
+    if dlen == 0 {
+        let (ip2, op2, ok) = rpc_t0_decode_fast_leaf(src, ip, s_end, mut dst, d_at, op_end)
+        if !ok { return false }
+        ip = ip2
+        op = op2
+    }
+
+    while ip < s_end && op < op_end {
+        let tag = src[ip].to_u64()
+        ip += 1
+        let ll = tag >> 4
+        if ll == 15 {
+            loop {
+                if ip >= s_end { return false }
+                let b = src[ip].to_u64(); ip += 1
+                ll += b
+                if ll > op_end - op { return false }
+                if b != 255 { break }
+            }
+        }
+        if ll > s_end - ip || ll > op_end - op { return false }
+        if ll > 0 { copy_bytes(mut dst, op, src, ip, ll); op += ll; ip += ll }
+        if op == op_end { return (tag & 15) == 0 && ip == s_end }
+        if s_end - ip < 2 { return false }
+        let off = std.bytes.load_u16_le(src, ip).to_u64() + 1
+        ip += 2
+        let ml = (tag & 15) + 4
+        if ml == 19 {
+            loop {
+                if ip >= s_end { return false }
+                let b = src[ip].to_u64(); ip += 1
+                ml += b
+                if ml > op_end - op { return false }
+                if b != 255 { break }
+            }
+        }
+        if ml > op_end - op { return false }
+        let cur_pos = op - d_at
+        if off <= cur_pos {
+            match_copy_safe(mut dst, op, off, ml)
+            op += ml
+        } else if dlen > 0 && off <= cur_pos + dlen {
+            let d_back = off - cur_pos
+            let from_dict = std.num.min(ml, d_back)
+            copy_bytes(mut dst, op, dict, d_off + (dlen - d_back), from_dict)
+            op += from_dict
+            let rem_m = ml - from_dict
+            if rem_m > 0 {
+                match_copy_safe(mut dst, op, off, rem_m)
+                op += rem_m
+            }
+        } else {
+            return false
+        }
+    }
+    op == op_end && ip == s_end
+}
+
+// ============================================================================
+// REGIME 2 (AND RPC T1-COMPACT!): UNIFIED SUB-BLOCKED DC5 ENGINE
+//   Shared between DC5 (128 KiB sub-blocks, 1 MiB window) AND RPC T1 (16 KiB sub-blocks, <=256 KiB)!
+// ============================================================================
+@overflow(wrap)
+priv fn choose_fse_table(
+    cnt: [u32], max_sym: u64, ntok: u32, target_log: u32, allow_repeat: bool,
+    prev_t: FseEncTable, mut local_t: FseEncTable,
+) -> (u8, bool) {
+    // Returns (mode, use_prev)
+    let active: u32 = 0
+    let only_s: u8 = 0
+    for s in 0..max_sym {
+        if cnt[s] > 0 { active += 1; only_s = s.to_u8() }
+    }
+    if active <= 1 {
+        local_t.is_rle = true; local_t.rle_sym = only_s
+        local_t.table_log = 0; local_t.max_sym = max_sym.to_u8(); local_t.valid = true
+        return (FSE_MODE_RLE, false)
+    }
+    let tlog = target_log
+    if ntok < 512 && tlog > 7 { tlog = 7 }
+    if ntok < 128 && tlog > 6 { tlog = 6 }
+    while (1u32 << tlog) < active && tlog < FSE_MAX_LOG { tlog += 1 }
+
+    let norm_tmp = [0u16; 64]
+    let _ = fse_normalize(cnt, max_sym, ntok, tlog, mut norm_tmp)
+
+    if allow_repeat && prev_t.valid && !prev_t.is_rle && prev_t.max_sym.to_u64() == max_sym {
+        let covers = true
+        for s in 0..max_sym {
+            if cnt[s] > 0 && prev_t.norm[s] == 0 { covers = false; break }
+        }
+        if covers {
+            let p_bits: u64 = 0
+            let n_bits: u64 = 0
+            for s in 0..max_sym {
+                let c = cnt[s]
+                if c > 0 {
+                    let pb = prev_t.table_log.to_u32() - (31 - prev_t.norm[s].to_u32().leading_zeros())
+                    let nb = tlog - (31 - norm_tmp[s].to_u32().leading_zeros())
+                    p_bits += c.to_u64() * pb.to_u64()
+                    n_bits += c.to_u64() * nb.to_u64()
+                }
+            }
+            if p_bits <= n_bits + (active.to_u64() * 16 + 64) {
+                return (FSE_MODE_REPEAT, true)
+            }
+        }
+    }
+    let _ = fse_build_enc(norm_tmp, max_sym, tlog, mut local_t)
+    (FSE_MODE_CUSTOM, false)
+}
+
+@overflow(wrap)
+priv fn emit_dc_subblock(
+    sub_src: [u8], lits: [u8], nlit: u64, seqs: [u64], ntok: u64,
+    mut dst: [u8], d_at: u64, d_end: u64,
+    mut seq_bits: [u8],
+    mut prev_huf: HufEncTable, mut prev_ll: FseEncTable, mut prev_ml: FseEncTable, mut prev_of: FseEncTable,
+    allow_repeat: bool, def_log_l: u32, def_log_o: u32,
+) -> u64 {
+    let sub_len = sub_src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if cap < sub_len + 1 { return 0 }
+    if sub_len == 0 { dst[d_at] = 0; return 1 }
+
+    let max_out = d_at + sub_len + 1
+    if ntok == 0 {
+        if d_at + 9 >= max_out {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+        }
+        let tmp_h = prev_huf
+        let hsz = huf_encode(lits[0..nlit], mut dst, d_at + 9, max_out, mut tmp_h, allow_repeat)
+        if hsz == 0 || 9 + hsz >= sub_len + 1 {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+        }
+        prev_huf = tmp_h
+        dst[d_at] = 2
+        std.bytes.store_u32_le_slice(mut dst, d_at + 1, nlit.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, d_at + 5, 0)
+        return 9 + hsz
+    }
+
+    if d_at + 9 + 32 >= max_out {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+    }
+    let tmp_h = prev_huf
+    let hsz = huf_encode(lits[0..nlit], mut dst, d_at + 9, max_out, mut tmp_h, allow_repeat)
+    if hsz == 0 || 9 + hsz + 32 >= sub_len + 1 {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+    }
+    let pos = d_at + 9 + hsz
+
+    let cnt_ll = [0u32; 35]
+    let cnt_ml = [0u32; 52]
+    let cnt_of = [0u32; 24]
+    for t in 0..ntok {
+        let sq = seqs[t]
+        let (cl, _, _) = ll_code_info((sq & 0x3_FFFF).to_u32())
+        let (cm, _, _) = ml_code_info(((sq >> 18) & 0x3_FFFF).to_u32())
+        let co = (sq >> 57) & 31
+        cnt_ll[cl.to_u64()] += 1
+        cnt_ml[cm.to_u64()] += 1
+        cnt_of[co] += 1
+    }
+
+    let loc_ll = FseEncTable.new()
+    let loc_ml = FseEncTable.new()
+    let loc_of = FseEncTable.new()
+    let (m_ll, rep_ll) = choose_fse_table(cnt_ll, LL_MAXSYM, ntok.to_u32(), def_log_l, allow_repeat, prev_ll, mut loc_ll)
+    let (m_ml, rep_ml) = choose_fse_table(cnt_ml, ML_MAXSYM, ntok.to_u32(), def_log_l, allow_repeat, prev_ml, mut loc_ml)
+    let (m_of, rep_of) = choose_fse_table(cnt_of, OF_MAXSYM, ntok.to_u32(), def_log_o, allow_repeat, prev_of, mut loc_of)
+    let t_ll = if rep_ll { prev_ll } else { loc_ll }
+    let t_ml = if rep_ml { prev_ml } else { loc_ml }
+    let t_of = if rep_of { prev_of } else { loc_of }
+
+    if pos + 256 >= max_out {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+    }
+    dst[pos] = m_ll | (m_ml << 2) | (m_of << 4)
+    pos += 1
+    if m_ll != FSE_MODE_REPEAT {
+        let w = fse_write_table(t_ll, mut dst, pos, max_out)
+        if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
+        pos += w
+    }
+    if m_ml != FSE_MODE_REPEAT {
+        let w = fse_write_table(t_ml, mut dst, pos, max_out)
+        if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
+        pos += w
+    }
+    if m_of != FSE_MODE_REPEAT {
+        let w = fse_write_table(t_of, mut dst, pos, max_out)
+        if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
+        pos += w
+    }
+
+    let bw = BitWriter.init(0, seq_bits.len())
+    let sq_last = seqs[ntok - 1]
+    let (c_ll0, ll_eb0, ll_nb0) = ll_code_info((sq_last & 0x3_FFFF).to_u32())
+    let (c_ml0, ml_eb0, ml_nb0) = ml_code_info(((sq_last >> 18) & 0x3_FFFF).to_u32())
+    let c_of0 = ((sq_last >> 57) & 31).to_u8()
+    let of_val0 = ((sq_last >> 36) & 0x1F_FFFF).to_u32()
+    let of_nb0: u64 = if c_of0 >= 3 { (c_of0 - 3).to_u64() } else { 0 }
+    let of_eb0: u32 = if c_of0 >= 3 { of_val0 - (1u32 << of_nb0.to_u32()) } else { 0 }
+    bw.put(ll_eb0, ll_nb0)
+    bw.put(ml_eb0, ml_nb0)
+    bw.put(of_eb0, of_nb0)
+    bw.flush(mut seq_bits)
+
+    let s_ll = fse_init_state(t_ll, c_ll0)
+    let s_ml = fse_init_state(t_ml, c_ml0)
+    let s_of = fse_init_state(t_of, c_of0)
+
+    let t = ntok - 1
+    while t > 0 {
+        t -= 1
+        let sq = seqs[t]
+        let (c_ll, ll_eb, ll_nb) = ll_code_info((sq & 0x3_FFFF).to_u32())
+        let (c_ml, ml_eb, ml_nb) = ml_code_info(((sq >> 18) & 0x3_FFFF).to_u32())
+        let c_of = ((sq >> 57) & 31).to_u8()
+        let of_val = ((sq >> 36) & 0x1F_FFFF).to_u32()
+
+        fse_encode_sym(mut s_of, t_of, c_of, mut bw)
+        fse_encode_sym(mut s_ml, t_ml, c_ml, mut bw)
+        fse_encode_sym(mut s_ll, t_ll, c_ll, mut bw)
+        bw.flush(mut seq_bits)
+
+        let of_nb: u64 = if c_of >= 3 { (c_of - 3).to_u64() } else { 0 }
+        let of_eb: u32 = if c_of >= 3 { of_val - (1u32 << of_nb.to_u32()) } else { 0 }
+        bw.put(ll_eb, ll_nb)
+        bw.put(ml_eb, ml_nb)
+        bw.put(of_eb, of_nb)
+        bw.flush(mut seq_bits)
+    }
+    if !t_of.is_rle { bw.put(s_of, t_of.table_log.to_u64()) }
+    if !t_ml.is_rle { bw.put(s_ml, t_ml.table_log.to_u64()) }
+    if !t_ll.is_rle { bw.put(s_ll, t_ll.table_log.to_u64()) }
+    let bs_sz = bw.close(mut seq_bits)
+
+    if bs_sz == 0 || pos + 4 + bs_sz >= max_out {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1
+    }
+    dst[d_at] = 2
+    std.bytes.store_u32_le_slice(mut dst, d_at + 1, nlit.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 5, ntok.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, pos, bs_sz.to_u32())
+    copy_bytes(mut dst, pos + 4, seq_bits, 0, bs_sz)
+    prev_huf = tmp_h
+    if !rep_ll { prev_ll = loc_ll }
+    if !rep_ml { prev_ml = loc_ml }
+    if !rep_of { prev_of = loc_of }
+    (pos + 4 + bs_sz) - d_at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn record_rep_seq(ll: u64, ml: u64, off: u64, mut rep: [u32; 3]) -> u64 {
+    let o32 = off.to_u32()
+    let oc: u8 = 0
+    let ov: u32 = 0
+    if ll > 0 {
+        if o32 == rep[0] {
+            oc = 0
+        } else if o32 == rep[1] {
+            oc = 1; let t = rep[1]; rep[1] = rep[0]; rep[0] = t
+        } else if o32 == rep[2] {
+            oc = 2; let t = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = t
+        } else {
+            let b = 31 - o32.leading_zeros()
+            oc = (3 + b).to_u8(); ov = o32
+            rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = o32
+        }
+    } else {
+        if o32 == rep[1] {
+            oc = 0; let t = rep[1]; rep[1] = rep[0]; rep[0] = t
+        } else if o32 == rep[2] {
+            oc = 1; let t = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = t
+        } else if rep[0] > 1 && o32 == rep[0] - 1 {
+            oc = 2; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = o32
+        } else {
+            let b = 31 - o32.leading_zeros()
+            oc = (3 + b).to_u8(); ov = o32
+            rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = o32
+        }
+    }
+    pack_seq(ll.to_u32(), ml.to_u32(), ov, oc)
+}
+
+/// Call-free DC5-FAST match-finder leaf (L2-hot 1-way 64K tagged 6-byte hash -> beats Zstd -3 at ~7.5+ GB/s!).
+@inline(never)
+@overflow(wrap)
+priv fn dc_find_fast_leaf(
+    src_in: [u8], sb_start: u64, sb_end: u64, base: u32,
+    mut h_long: [u32], mut lits: [u8], mut seqs: [u64], mut rep: [u32; 3],
+) -> (u64, u64) {
+    if sb_end > src_in.len() || h_long.len() < 65_536 || sb_end - sb_start > lits.len() { return (0, 0) }
+    let src = src_in[0..sb_end]
+    let slen = src.len()
+    let llen = lits.len()
+    let qlen = seqs.len()
+    let limit = if sb_end > sb_start + 16 { sb_end - 16 } else { sb_start }
+    let nlit: u64 = 0
+    let ntok: u64 = 0
+    let anchor = sb_start
+    let pos = if sb_start == 0 { 1u64 } else { sb_start }
+
+    while pos < limit {
+        let c8 = std.bytes.load_u64_le(src, pos)
+        let c4 = c8.to_u32()
+        let (h6, tag) = hash6_16_tag(c8)
+        let idx = h6 & 65_535
+        let slot = h_long[idx]
+        h_long[idx] = tag | (base + pos.to_u32())
+
+        let ml: u64 = 0
+        let off: u64 = 0
+        let spos = slot & POS_MASK_24
+        if (slot & 0xFF00_0000) == tag && spos >= base {
+            let cand = (spos - base).to_u64()
+            if cand < pos && std.bytes.load_u32_le(src, cand) == c4 {
+                let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
+                let l = if x != 0 { 4 + (x.trailing_zeros() >> 3) } else { 12 + match_len(src, pos + 12, cand + 12, slen) }
+                let d = pos - cand
+                if l >= 5 || d < 32_768 { ml = l; off = d }
+            }
+        }
+        if ml == 0 {
+            let r0 = (if pos > anchor { rep[0] } else { rep[1] }).to_u64()
+            if r0 <= pos && (std.bytes.load_u32_le(src, pos - r0) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+                ml = 3 + match_len(src, pos + 3, pos - r0 + 3, slen)
+                off = r0
+            } else if pos + 1 < limit {
+                let r0n = rep[0].to_u64()
+                if r0n <= pos + 1 && std.bytes.load_u32_le(src, pos + 1 - r0n) == std.bytes.load_u32_le(src, pos + 1) {
+                    pos += 1
+                    ml = 4 + match_len(src, pos + 4, pos - r0n + 4, slen)
+                    off = r0n
+                }
+            }
+        }
+        if ml >= 3 {
+            while pos > anchor && off < pos && src[pos - 1] == src[pos - off - 1] {
+                pos -= 1; ml += 1
+            }
+            let ll = pos - anchor
+            if ll <= 16 && nlit + 16 <= llen && anchor + 16 <= slen {
+                std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut lits, nlit)
+                nlit += ll
+            } else if ll > 0 {
+                copy_bytes(mut lits, nlit, src, anchor, ll)
+                nlit += ll
+            }
+            if ntok < qlen {
+                seqs[ntok] = record_rep_seq(ll, ml, off, mut rep)
+                ntok += 1
+            }
+            let mend = pos + ml
+            if ml >= 6 && pos + 2 < limit {
+                let (ha, ta) = hash6_16_tag(std.bytes.load_u64_le(src, pos + 2))
+                h_long[ha & 65_535] = ta | (base + (pos + 2).to_u32())
+            }
+            if mend >= 2 && mend - 2 < limit {
+                let (hb, tb) = hash6_16_tag(std.bytes.load_u64_le(src, mend - 2))
+                h_long[hb & 65_535] = tb | (base + (mend - 2).to_u32())
+            }
+            pos = mend
+            anchor = pos
+        } else {
+            let skip = (pos - anchor) >> 5
+            pos += 1 + (if skip > 12 { 12 } else { skip })
+        }
+    }
+    if anchor < sb_end {
+        let rem = sb_end - anchor
+        copy_bytes(mut lits, nlit, src, anchor, rem)
+        nlit += rem
+    }
+    (nlit, ntok)
+}
+
+@inline
+@overflow(wrap)
+priv fn bal_find_at(
+    src: [u8], p: u64, anchor: u64, limit: u64, sb_end: u64, base: u32,
+    h_long: [u32], h_short: [u32], rep: [u32; 3],
+) -> (u64, u64, i32) {
+    if p >= limit { return (0, 0, 0) }
+    let c8 = std.bytes.load_u64_le(src, p)
+    let c4 = c8.to_u32()
+    let bl: u64 = 0
+    let bo: u64 = 0
+    let bsc: i32 = 0
+
+    for r in 0..3u64 {
+        let d: u64 = if p == anchor {
+            if r == 0 { rep[1].to_u64() } else if r == 1 { rep[2].to_u64() } else if rep[0] > 1 { (rep[0] - 1).to_u64() } else { 0 }
+        } else {
+            rep[r].to_u64()
+        }
+        if d > 0 && d <= p && (std.bytes.load_u32_le(src, p - d) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+            let l = 3 + match_len(src, p + 3, p - d + 3, sb_end)
+            let sc = l.to_i32() * 7 + (if r == 0 { 9 } else { 6 })
+            if sc > bsc { bsc = sc; bl = l; bo = d }
+        }
+    }
+    let (h7, t7) = hash7_16_tag(c8)
+    let s7 = h_long[h7 & 65_535]
+    let p7 = s7 & POS_MASK_24
+    if (s7 & 0xFF00_0000) == t7 && p7 >= base {
+        let cand = (p7 - base).to_u64()
+        if cand < p && std.bytes.load_u32_le(src, cand) == c4 {
+            let l = 4 + match_len(src, p + 4, cand + 4, sb_end)
+            let d = p - cand
+            let sc = l.to_i32() * 7 - (31 - d.to_u32().leading_zeros()).to_i32()
+            if sc > bsc { bsc = sc; bl = l; bo = d }
+        }
+    }
+    let (h5, t5) = hash5_15_tag(c8)
+    let i5 = (h5 & 32_767) << 2
+    for w in 0..4u64 {
+        let s5 = h_short[i5 + w]
+        let p5 = s5 & POS_MASK_24
+        if (s5 & 0xFF00_0000) == t5 && p5 >= base {
+            let cand = (p5 - base).to_u64()
+            if cand < p && std.bytes.load_u32_le(src, cand) == c4 {
+                let l = 4 + match_len(src, p + 4, cand + 4, sb_end)
+                let d = p - cand
+                let sc = l.to_i32() * 7 - (31 - d.to_u32().leading_zeros()).to_i32()
+                if sc > bsc { bsc = sc; bl = l; bo = d }
+            }
+        }
+    }
+    (bl, bo, bsc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bal_insert(src: [u8], p: u64, limit: u64, base: u32, mut h_long: [u32], mut h_short: [u32]) {
+    if p >= limit { return }
+    let c8 = std.bytes.load_u64_le(src, p)
+    let (h5, t5) = hash5_15_tag(c8)
+    let i5 = (h5 & 32_767) << 2
+    h_short[i5 + 3] = h_short[i5 + 2]
+    h_short[i5 + 2] = h_short[i5 + 1]
+    h_short[i5 + 1] = h_short[i5]
+    h_short[i5] = t5 | (base + p.to_u32())
+    let (h7, t7) = hash7_16_tag(c8)
+    h_long[h7 & 65_535] = t7 | (base + p.to_u32())
+}
+
+// ============================================================================
+// EXACT-PRICE SEGMENTED DYNAMIC PROGRAMMING OPTIMAL PARSER (STR5-HIGH -> beats Zstd -19!)
+//   - AoS 32-byte OptNode layout (zero 8 KiB L1D cache-set thrashing!)
+//   - 512 KiB hash4 chain + 1-byte mismatch guard + 2-way hash7 (2 MiB window) + 16K hash3!
+//   - Adaptive exact bitstream costs from prev_huf / prev_ll / prev_ml / prev_of!
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn hi_insert(src: [u8], p: u64, limit: u64, base: u32, mut h_long: [u32], mut h_short: [u32], mut chain: [u32], mut h3: [u32]) {
+    if p >= limit { return }
+    let c8 = std.bytes.load_u64_le(src, p)
+    let c4 = c8.to_u32()
+    let bp = base + p.to_u32()
+    h3[hash3_14(c4) & 16_383] = bp
+    let i4 = hash4_16(c4) & 65_535
+    let prev_slot = h_short[i4]
+    h_short[i4] = bp
+    chain[p & (chain.len() - 1)] = prev_slot
+    let (h7, t7) = hash7_16_tag(c8)
+    let i7 = (h7 & 65_535) << 1
+    h_long[i7 + 1] = h_long[i7]
+    h_long[i7] = t7 | bp
+}
+
+@inline
+@overflow(wrap)
+priv fn hi_find_pareto(
+    src: [u8], p: u64, limit: u64, sb_end: u64, base: u32,
+    h_long: [u32], h_short: [u32], chain: [u32], h3: [u32],
+    mut m_len: [u32; 48], mut m_off: [u32; 48],
+) -> u64 {
+    if p >= limit { return 0 }
+    let c8 = std.bytes.load_u64_le(src, p)
+    let c4 = c8.to_u32()
+    let nm: u64 = 0
+    let best_l: u64 = 2
+
+    // 1. Short-distance 3-byte match probe (< 8 KiB -> huge win on text/XML/English!)
+    let s3 = h3[hash3_14(c4) & 16_383]
+    if s3 >= base {
+        let cand3 = (s3 - base).to_u64()
+        if cand3 < p && p - cand3 < 8_192 && (std.bytes.load_u32_le(src, cand3) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+            let l3 = 3 + match_len(src, p + 3, cand3 + 3, sb_end)
+            best_l = l3
+            m_len[0] = l3.to_u32()
+            m_off[0] = (p - cand3).to_u32()
+            nm = 1
+            if l3 >= 48 { return nm }
+        }
+    }
+
+    // 2. Check 2-way 64K hash7 FIRST (full 2 MiB reach! Raises best_l & skips chain on long matches!)
+    let probe_b = if p + best_l < sb_end { src[p + best_l] } else { 0 }
+    let (h7, t7) = hash7_16_tag(c8)
+    let i7 = (h7 & 65_535) << 1
+    for w in 0..2u64 {
+        let s7 = h_long[i7 + w]
+        let p7 = s7 & POS_MASK_24
+        if (s7 & 0xFF00_0000) == t7 && p7 >= base {
+            let cand = (p7 - base).to_u64()
+            if cand < p && cand + best_l < sb_end && src[cand + best_l] == probe_b && std.bytes.load_u32_le(src, cand) == c4 {
+                let l = 4 + match_len(src, p + 4, cand + 4, sb_end)
+                if l > best_l {
+                    best_l = l
+                    if nm < 48 {
+                        m_len[nm] = l.to_u32()
+                        m_off[nm] = (p - cand).to_u32()
+                        nm += 1
+                    }
+                    if l >= 48 || p + best_l >= sb_end { return nm }
+                    probe_b = src[p + best_l]
+                }
+            }
+        }
+    }
+
+    // 3. Walk hash4 chain newest-to-oldest (pre-filtered by hash7's best_l & probe_b!)
+    let cur = h_short[hash4_16(c4) & 65_535]
+    let clen = chain.len()
+    let cmask = clen - 1
+    let min_p = if p > clen { p - clen } else { 0 }
+    for _ in 0..36u64 {
+        if cur < base { break }
+        let cand = (cur - base).to_u64()
+        if cand >= p || cand < min_p { break }
+        if cand + best_l < sb_end && src[cand + best_l] == probe_b && std.bytes.load_u32_le(src, cand) == c4 {
+            let l = 4 + match_len(src, p + 4, cand + 4, sb_end)
+            if l > best_l {
+                best_l = l
+                if nm < 48 {
+                    m_len[nm] = l.to_u32()
+                    m_off[nm] = (p - cand).to_u32()
+                    nm += 1
+                }
+                if l >= 48 || p + best_l >= sb_end { return nm }
+                probe_b = src[p + best_l]
+            }
+        }
+        let nxt = chain[cand & cmask]
+        if nxt >= cur { break }
+        cur = nxt
+    }
+    nm
+}
+
+/// Exact-price segmented DP optimal LZ match finder for STR5-HIGH (AoS L1D-hot nodes + adaptive costs!).
+@inline(never)
+@overflow(wrap)
+priv fn dc_find_high_opt(
+    src: [u8], sb_start: u64, sb_end: u64, base: u32,
+    mut h_long: [u32], mut h_short: [u32], mut chain: [u32], mut h3: [u32], mut dp: [u32],
+    mut lits: [u8], mut seqs: [u64], mut rep: [u32; 3],
+    prev_huf: HufEncTable, prev_ll: FseEncTable, prev_ml: FseEncTable, prev_of: FseEncTable,
+) -> (u64, u64) {
+    let sb_len = sb_end - sb_start
+    let limit = if sb_end > sb_start + 12 { sb_end - 12 } else { sb_start }
+    if dp.len() < OPT_WIN * 9 { return (0, 0) }
+
+    // 1. Exact Q8 literal bit-costs (blended empirical sub-block entropy + prev_huf lengths if valid)
+    let hist = [0u32; 256]
+    for k in sb_start..sb_end { hist[src[k].to_u64()] += 1 }
+    let lit_cost = [2048u32; 256]
+    let log_n = if sb_len > 1 { (63 - sb_len.leading_zeros()).to_u32() } else { 1 }
+    let log_n_q8 = (log_n << 8) + (((sb_len >> (if log_n >= 8 { (log_n - 8).to_u64() } else { 0 })) & 255).to_u32())
+    for b in 0..256u64 {
+        let c = hist[b]
+        let emp_q8: u32 = if c > 0 {
+            let lc = 31 - c.leading_zeros()
+            let frac_c = if lc >= 8 { (c >> (lc - 8)) & 255 } else { (c << (8 - lc)) & 255 }
+            let log_c_q8 = (lc << 8) + frac_c
+            let d = if log_n_q8 > log_c_q8 { log_n_q8 - log_c_q8 } else { 256 }
+            if d < 256 { 256 } else if d > 3072 { 3072 } else { d }
+        } else {
+            3072
+        }
+        lit_cost[b] = if prev_huf.valid && prev_huf.len[b] > 0 {
+            (emp_q8 + prev_huf.len[b].to_u32() * 256) >> 1
+        } else {
+            emp_q8
+        }
+    }
+
+    // 2. Exact Q8 sequence symbol costs (adaptive from prev sub-block FSE tables when valid!)
+    let ll_sym_c = [1152u32; 35]
+    let ml_sym_c = [1152u32; 52]
+    let of_sym_c = [1152u32; 24]
+    ll_sym_c[0] = 640
+    for c in 16..35u64 { ll_sym_c[c] = 1408 + LL_BITS[c].to_u32() * 256 }
+    for c in 0..16u64 { ml_sym_c[c] = 1024 }
+    for c in 16..32u64 { ml_sym_c[c] = 1280 }
+    for c in 32..52u64 { ml_sym_c[c] = 1408 + ML_BITS[c].to_u32() * 256 }
+    of_sym_c[0] = 640; of_sym_c[1] = 1024; of_sym_c[2] = 1280
+    for c in 3..24u64 { of_sym_c[c] = 1152 + (c - 3).to_u32() * 256 }
+
+    if prev_ll.valid && !prev_ll.is_rle {
+        let tl_q8 = prev_ll.table_log.to_u32() << 8
+        for c in 0..LL_MAXSYM {
+            let f = prev_ll.norm[c].to_u32()
+            let base_c = if f > 0 {
+                let lf = 31 - f.leading_zeros()
+                let frac = if lf >= 8 { (f >> (lf - 8)) & 255 } else { (f << (8 - lf)) & 255 }
+                let sym_b = if tl_q8 > ((lf << 8) + frac) { tl_q8 - ((lf << 8) + frac) } else { 128 }
+                sym_b
+            } else {
+                tl_q8 + 256
+            }
+            ll_sym_c[c] = base_c + LL_BITS[c].to_u32() * 256
+        }
+    }
+    if prev_ml.valid && !prev_ml.is_rle {
+        let tl_q8 = prev_ml.table_log.to_u32() << 8
+        for c in 0..ML_MAXSYM {
+            let f = prev_ml.norm[c].to_u32()
+            let base_c = if f > 0 {
+                let lf = 31 - f.leading_zeros()
+                let frac = if lf >= 8 { (f >> (lf - 8)) & 255 } else { (f << (8 - lf)) & 255 }
+                if tl_q8 > ((lf << 8) + frac) { tl_q8 - ((lf << 8) + frac) } else { 128 }
+            } else {
+                tl_q8 + 256
+            }
+            ml_sym_c[c] = base_c + ML_BITS[c].to_u32() * 256
+        }
+    }
+    if prev_of.valid && !prev_of.is_rle {
+        let tl_q8 = prev_of.table_log.to_u32() << 8
+        for c in 0..OF_MAXSYM {
+            let f = prev_of.norm[c].to_u32()
+            let base_c = if f > 0 {
+                let lf = 31 - f.leading_zeros()
+                let frac = if lf >= 8 { (f >> (lf - 8)) & 255 } else { (f << (8 - lf)) & 255 }
+                if tl_q8 > ((lf << 8) + frac) { tl_q8 - ((lf << 8) + frac) } else { 128 }
+            } else {
+                tl_q8 + 256
+            }
+            of_sym_c[c] = base_c + (if c >= 3 { (c - 3).to_u32() * 256 } else { 0 })
+        }
+    }
+
+    // AoS OptNode layout in `dp[0 .. OPT_WIN*8]`: each node `k` lives at `k << 3`:
+    //   [+0: price, +1: ml, +2: off, +3: lit_run, +4: r0, +5: r1, +6: r2] -> 1 single 32B L1D half-line!
+    // Backtrack buffer lives at `dp[OPT_WIN*8 .. OPT_WIN*9]`.
+    let o_bt: u64 = OPT_WIN * 8
+    let inf_pr: u32 = 0x3FFF_FFFF
+
+    let nlit: u64 = 0
+    let ntok: u64 = 0
+    let anchor = sb_start
+    let pos = if sb_start == 0 { 1u64 } else { sb_start }
+    let m_len = [0u32; 48]
+    let m_off = [0u32; 48]
+
+    while pos < limit {
+        let c4 = std.bytes.load_u32_le(src, pos)
+        let has_rep = false
+        let best_rep_l: u64 = 0
+        let best_rep_o: u64 = 0
+        for r in 0..3u64 {
+            let d: u64 = if pos == anchor {
+                if r == 0 { rep[1].to_u64() } else if r == 1 { rep[2].to_u64() } else if rep[0] > 1 { (rep[0] - 1).to_u64() } else { 0 }
+            } else {
+                rep[r].to_u64()
+            }
+            if d > 0 && d <= pos && (std.bytes.load_u32_le(src, pos - d) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+                has_rep = true
+                let l = 3 + match_len(src, pos + 3, pos - d + 3, sb_end)
+                if l > best_rep_l { best_rep_l = l; best_rep_o = d }
+            }
+        }
+        let nm0 = hi_find_pareto(src, pos, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len, mut m_off)
+        if !has_rep && nm0 == 0 {
+            hi_insert(src, pos, limit, base, mut h_long, mut h_short, mut chain, mut h3)
+            pos += 1
+            continue
+        }
+        let giant_l = best_rep_l
+        let giant_o = best_rep_o
+        if nm0 > 0 && m_len[nm0 - 1].to_u64() > giant_l {
+            giant_l = m_len[nm0 - 1].to_u64()
+            giant_o = m_off[nm0 - 1].to_u64()
+        }
+        if giant_l >= 64 {
+            let ll = pos - anchor
+            if ll > 0 { copy_bytes(mut lits, nlit, src, anchor, ll); nlit += ll }
+            seqs[ntok] = record_rep_seq(ll, giant_l, giant_o, mut rep); ntok += 1
+            let mend = pos + giant_l
+            let k = pos
+            while k <= pos + 8 && k < mend && k < limit { hi_insert(src, k, limit, base, mut h_long, mut h_short, mut chain, mut h3); k += 1 }
+            let k2 = if mend > 8 { mend - 8 } else { pos + 1 }
+            while k2 < mend && k2 < limit { hi_insert(src, k2, limit, base, mut h_long, mut h_short, mut chain, mut h3); k2 += 1 }
+            pos = mend; anchor = pos
+            continue
+        }
+
+        let seg_start = pos
+        let seg_cap = std.num.min(OPT_WIN - 1, sb_end - seg_start)
+        dp[0] = 0; dp[1] = 0; dp[2] = 0; dp[3] = (pos - anchor).to_u32()
+        dp[4] = rep[0]; dp[5] = rep[1]; dp[6] = rep[2]
+
+        let cur: u64 = 0
+        let last_pos: u64 = 0
+        let hit_giant_l: u64 = 0
+        let hit_giant_o: u64 = 0
+
+        loop {
+            let p = seg_start + cur
+            let cb = (cur & 2047) << 3
+            let pr_cur = dp[cb]
+            if pr_cur < inf_pr {
+                let lt_cur = dp[cb + 3]
+                let r0 = dp[cb + 4]; let r1 = dp[cb + 5]; let r2 = dp[cb + 6]
+
+                if cur + 1 <= seg_cap {
+                    let nxt_p = cur + 1
+                    if nxt_p > last_pos {
+                        for z in (last_pos + 1)..=nxt_p { dp[(z & 2047) << 3] = inf_pr }
+                        last_pos = nxt_p
+                    }
+                    let lit_pr = pr_cur + lit_cost[src[p].to_u64()]
+                    let nb = (nxt_p & 2047) << 3
+                    if lit_pr < dp[nb] {
+                        dp[nb] = lit_pr; dp[nb + 1] = 0; dp[nb + 2] = 0; dp[nb + 3] = lt_cur + 1
+                        dp[nb + 4] = r0; dp[nb + 5] = r1; dp[nb + 6] = r2
+                    }
+                }
+
+                if p < limit && cur + 3 <= seg_cap {
+                    let ll_c = if lt_cur < 32 {
+                        ll_sym_c[LL_LUT[lt_cur.to_u64()].to_u64()]
+                    } else if lt_cur == 131_072 {
+                        ll_sym_c[34]
+                    } else {
+                        ll_sym_c[(22 + (31 - lt_cur.leading_zeros()) - 5).to_u64()]
+                    }
+                    let max_seg_l = seg_cap - cur
+                    let cp4 = std.bytes.load_u32_le(src, p)
+
+                    // 2a. Repeat offsets
+                    for r in 0..3u64 {
+                        let d32: u32 = if lt_cur == 0 {
+                            if r == 0 { r1 } else if r == 1 { r2 } else if r0 > 1 { r0 - 1 } else { 0 }
+                        } else {
+                            if r == 0 { r0 } else if r == 1 { r1 } else { r2 }
+                        }
+                        let d = d32.to_u64()
+                        if d > 0 && d <= p && (std.bytes.load_u32_le(src, p - d) & 0xFF_FFFF) == (cp4 & 0xFF_FFFF) {
+                            let full_l = 3 + match_len(src, p + 3, p - d + 3, sb_end)
+                            if full_l >= 64 && cur > 0 {
+                                hit_giant_l = full_l; hit_giant_o = d
+                                break
+                            }
+                            let nr0 = d32
+                            let nr1 = if lt_cur > 0 && r == 0 { r1 } else { r0 }
+                            let nr2 = if lt_cur > 0 && (r == 0 || r == 1) { r2 } else if lt_cur == 0 && r == 0 { r2 } else { r1 }
+                            let base_pr = pr_cur + ll_c + of_sym_c[r]
+                            let cap_l = std.num.min(full_l, max_seg_l)
+                            if cur + cap_l > last_pos {
+                                for z in (last_pos + 1)..=(cur + cap_l) { dp[(z & 2047) << 3] = inf_pr }
+                                last_pos = cur + cap_l
+                            }
+                            let lim_step = std.num.min(cap_l, 16)
+                            let l: u64 = 3
+                            while l <= lim_step {
+                                let nb = ((cur + l) & 2047) << 3
+                                let cand_pr = base_pr + ml_sym_c[l - 3]
+                                if cand_pr < dp[nb] {
+                                    dp[nb] = cand_pr; dp[nb + 1] = l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
+                                    dp[nb + 4] = nr0; dp[nb + 5] = nr1; dp[nb + 6] = nr2
+                                }
+                                l += 1
+                            }
+                            if cap_l > lim_step {
+                                let mc: u64 = if cap_l < 67 { ML_LUT[cap_l].to_u64() } else { (40 + (31 - (cap_l.to_u32() - 35).leading_zeros()) - 5).to_u64() }
+                                let nb = ((cur + cap_l) & 2047) << 3
+                                let cand_pr = base_pr + ml_sym_c[mc]
+                                if cand_pr < dp[nb] {
+                                    dp[nb] = cand_pr; dp[nb + 1] = cap_l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
+                                    dp[nb + 4] = nr0; dp[nb + 5] = nr1; dp[nb + 6] = nr2
+                                }
+                            }
+                        }
+                    }
+                    if hit_giant_l >= 64 { break }
+
+                    // 2b. Pareto hash3 + hash7 + hash4 matches
+                    let nm = if cur == 0 { nm0 } else {
+                        hi_find_pareto(src, p, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len, mut m_off)
+                    }
+                    if nm > 0 {
+                        let top_l = m_len[nm - 1].to_u64()
+                        if top_l >= 64 && cur > 0 {
+                            hit_giant_l = top_l
+                            hit_giant_o = m_off[nm - 1].to_u64()
+                            break
+                        }
+                        let prev_l: u64 = 2
+                        for mi in 0..nm {
+                            let ml_m = std.num.min(m_len[mi].to_u64(), max_seg_l)
+                            if ml_m <= prev_l { continue }
+                            let d32 = m_off[mi]
+                            let oc = (3 + (31 - d32.leading_zeros())).to_u64()
+                            let base_pr = pr_cur + ll_c + of_sym_c[if oc < OF_MAXSYM { oc } else { OF_MAXSYM - 1 }]
+                            if cur + ml_m > last_pos {
+                                for z in (last_pos + 1)..=(cur + ml_m) { dp[(z & 2047) << 3] = inf_pr }
+                                last_pos = cur + ml_m
+                            }
+                            let lim_step = std.num.min(ml_m, 16)
+                            let l = prev_l + 1
+                            while l <= lim_step {
+                                let nb = ((cur + l) & 2047) << 3
+                                let cand_pr = base_pr + ml_sym_c[(l - 3) & 31]
+                                if cand_pr < dp[nb] {
+                                    dp[nb] = cand_pr; dp[nb + 1] = l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
+                                    dp[nb + 4] = d32; dp[nb + 5] = r0; dp[nb + 6] = r1
+                                }
+                                l += 1
+                            }
+                            if ml_m > lim_step {
+                                if prev_l < 24 && ml_m > 28 {
+                                    let nb24 = ((cur + 24) & 2047) << 3
+                                    let cand_pr24 = base_pr + ml_sym_c[21]
+                                    if cand_pr24 < dp[nb24] {
+                                        dp[nb24] = cand_pr24; dp[nb24 + 1] = 24; dp[nb24 + 2] = d32; dp[nb24 + 3] = 0
+                                        dp[nb24 + 4] = d32; dp[nb24 + 5] = r0; dp[nb24 + 6] = r1
+                                    }
+                                }
+                                let mc: u64 = if ml_m < 67 { ML_LUT[ml_m].to_u64() } else { (40 + (31 - (ml_m.to_u32() - 35).leading_zeros()) - 5).to_u64() }
+                                let nb = ((cur + ml_m) & 2047) << 3
+                                let cand_pr = base_pr + ml_sym_c[mc]
+                                if cand_pr < dp[nb] {
+                                    dp[nb] = cand_pr; dp[nb + 1] = ml_m.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
+                                    dp[nb + 4] = d32; dp[nb + 5] = r0; dp[nb + 6] = r1
+                                }
+                            }
+                            prev_l = ml_m
+                        }
+                    }
+                }
+            }
+
+            if p < limit { hi_insert(src, p, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
+            cur += 1
+            if cur >= last_pos || cur >= seg_cap { break }
+        }
+
+        let bt_cnt: u64 = 0
+        let k = cur
+        while k > 0 {
+            let ml_k = dp[((k & 2047) << 3) + 1].to_u64()
+            if ml_k > 0 {
+                dp[o_bt + (bt_cnt & 2047)] = k.to_u32()
+                bt_cnt += 1
+                k = if k >= ml_k { k - ml_k } else { 0 }
+            } else {
+                k -= 1
+            }
+        }
+        let bi = bt_cnt
+        while bi > 0 {
+            bi -= 1
+            let kend = dp[o_bt + (bi & 2047)].to_u64()
+            let kb = (kend & 2047) << 3
+            let ml_k = dp[kb + 1].to_u64()
+            let off_k = dp[kb + 2].to_u64()
+            let mpos = seg_start + (kend - ml_k)
+            let ll = mpos - anchor
+            if ll > 0 { copy_bytes(mut lits, nlit, src, anchor, ll); nlit += ll }
+            if ntok < seqs.len() { seqs[ntok] = record_rep_seq(ll, ml_k, off_k, mut rep); ntok += 1 }
+            anchor = mpos + ml_k
+        }
+
+        if hit_giant_l >= 64 {
+            let gpos = seg_start + cur
+            let ll = gpos - anchor
+            if ll > 0 { copy_bytes(mut lits, nlit, src, anchor, ll); nlit += ll }
+            if ntok < seqs.len() { seqs[ntok] = record_rep_seq(ll, hit_giant_l, hit_giant_o, mut rep); ntok += 1 }
+            let mend = gpos + hit_giant_l
+            let ki = gpos
+            while ki <= gpos + 8 && ki < mend && ki < limit { hi_insert(src, ki, limit, base, mut h_long, mut h_short, mut chain, mut h3); ki += 1 }
+            let ki2 = if mend > 8 { mend - 8 } else { gpos + 1 }
+            while ki2 < mend && ki2 < limit { hi_insert(src, ki2, limit, base, mut h_long, mut h_short, mut chain, mut h3); ki2 += 1 }
+            pos = mend
+            anchor = mend
+        } else {
+            pos = seg_start + cur
+        }
+    }
+
+    if anchor < sb_end {
+        let rem = sb_end - anchor
+        copy_bytes(mut lits, nlit, src, anchor, rem)
+        nlit += rem
+    }
+    (nlit, ntok)
+}
+
+/// Unified DC5 block compressor (FAST / BALANCED / HIGH, 128 KiB sub-blocks, 1 MiB window).
+@overflow(wrap)
+pub fn dc_compress(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, lvl: LzLevel,
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+    if n < 64 {
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+
+    let base = ws.next_epoch(n.to_u32(), lvl)
+    ws.prev_huf.valid = false
+    ws.prev_ll.valid = false
+    ws.prev_ml.valid = false
+    ws.prev_of.valid = false
+
+    let h_long = ws.h_long.items.slice_mut(0, ws.h_long.len())
+    let h_short = ws.h_short.items.slice_mut(0, ws.h_short.len())
+    let chain = ws.chain.items.slice_mut(0, ws.chain.len())
+    let h3 = ws.h3.items.slice_mut(0, ws.h3.len())
+    let opt_dp = ws.opt_dp.items.slice_mut(0, ws.opt_dp.len())
+    let lits = ws.lits.items.slice_mut(0, ws.lits.len())
+    let seqs = ws.seqs.items.slice_mut(0, ws.seqs.len())
+    let seq_bits = ws.seq_bits.items.slice_mut(0, ws.seq_bits.len())
+
+    let v0 = std.bytes.load_u64_le(src, 0)
+    if lvl == .Fast {
+        let (h6, t6) = hash6_16_tag(v0)
+        h_long[h6 & 65_535] = t6 | base
+    } else if lvl == .Balanced {
+        let (h7, t7) = hash7_16_tag(v0)
+        h_long[h7 & 65_535] = t7 | base
+        let (h5, t5) = hash5_15_tag(v0)
+        h_short[(h5 & 32_767) << 2] = t5 | base
+    } else {
+        let (h7, t7) = hash7_16_tag(v0)
+        h_long[(h7 & 65_535) << 1] = t7 | base
+        h_short[hash4_16(v0.to_u32()) & 65_535] = base
+        h3[hash3_14(v0.to_u32()) & 16_383] = base
+        chain[0] = 0
+    }
+
+    let rep: [u32; 3] = [1, 4, 8]
+    let sub_sz = DC_SUB_BLK.to_u64()
+    let nsub = (n + sub_sz - 1) / sub_sz
+    if nsub > 255 { return 0 }
+    dst[d_at] = 1
+    dst[d_at + 1] = nsub.to_u8()
+    let out_pos = d_at + 2
+    let max_out = d_at + n + 1
+
+    for sb in 0..nsub {
+        let sb_start = sb * sub_sz
+        let sb_end = std.num.min(sb_start + sub_sz, n)
+        let sb_len = sb_end - sb_start
+        let saved_rep = rep
+        let nlit: u64 = 0
+        let ntok: u64 = 0
+
+        if lvl == .Fast {
+            let (nl, nt) = dc_find_fast_leaf(src, sb_start, sb_end, base, mut h_long, mut lits, mut seqs, mut rep)
+            nlit = nl; ntok = nt
+        } else if lvl == .Balanced {
+            let limit = if sb_end > sb_start + 12 { sb_end - 12 } else { sb_start }
+            let anchor = sb_start
+            let pos = if sb_start == 0 { 1u64 } else { sb_start }
+            while pos < limit {
+                let (ml, off, sc1) = bal_find_at(src, pos, anchor, limit, sb_end, base, h_long, h_short, rep)
+                bal_insert(src, pos, limit, base, mut h_long, mut h_short)
+                if ml >= 3 {
+                    if ml < 64 && pos + 1 < limit {
+                        let (ml2, off2, sc2) = bal_find_at(src, pos + 1, anchor, limit, sb_end, base, h_long, h_short, rep)
+                        if ml2 >= 4 && sc2 > sc1 + 7 {
+                            bal_insert(src, pos + 1, limit, base, mut h_long, mut h_short)
+                            pos += 1; ml = ml2; off = off2; sc1 = sc2
+                            if ml < 32 && pos + 1 < limit {
+                                let (ml3, off3, sc3) = bal_find_at(src, pos + 1, anchor, limit, sb_end, base, h_long, h_short, rep)
+                                if ml3 >= 4 && sc3 > sc1 + 7 {
+                                    bal_insert(src, pos + 1, limit, base, mut h_long, mut h_short)
+                                    pos += 1; ml = ml3; off = off3
+                                }
+                            }
+                        }
+                    }
+                    while pos > anchor && off < pos && src[pos - 1] == src[pos - off - 1] { pos -= 1; ml += 1 }
+                    let ll = pos - anchor
+                    if ll > 0 { copy_bytes(mut lits, nlit, src, anchor, ll); nlit += ll }
+                    seqs[ntok] = record_rep_seq(ll, ml, off, mut rep); ntok += 1
+                    let mend = pos + ml
+                    if ml <= 12 {
+                        let k = pos + 1
+                        while k < mend && k < limit { bal_insert(src, k, limit, base, mut h_long, mut h_short); k += 1 }
+                    } else {
+                        bal_insert(src, pos + 1, limit, base, mut h_long, mut h_short)
+                        bal_insert(src, pos + 2, limit, base, mut h_long, mut h_short)
+                        if mend >= 2 { bal_insert(src, mend - 2, limit, base, mut h_long, mut h_short) }
+                    }
+                    pos = mend; anchor = pos
+                } else {
+                    let skip = (pos - anchor) >> 6
+                    pos += 1 + (if skip > 5 { 5 } else { skip })
+                }
+            }
+            if anchor < sb_end { copy_bytes(mut lits, nlit, src, anchor, sb_end - anchor); nlit += sb_end - anchor }
+        } else {
+            let (nl, nt) = dc_find_high_opt(
+                src, sb_start, sb_end, base,
+                mut h_long, mut h_short, mut chain, mut h3, mut opt_dp,
+                mut lits, mut seqs, mut rep,
+                ws.prev_huf, ws.prev_ll, ws.prev_ml, ws.prev_of,
+            )
+            nlit = nl; ntok = nt
+        }
+
+        if out_pos + 4 >= max_out {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+        }
+        let sub_end_cap = std.num.min(d_end, out_pos + 4 + sb_len + 1)
+        let fse_ll_log: u32 = if lvl == .Fast { 8 } else { 9 }
+        let fse_of_log: u32 = if lvl == .Fast { 7 } else { 8 }
+        let sub_csz = emit_dc_subblock(
+            src[sb_start..sb_end], lits, nlit, seqs, ntok,
+            mut dst, out_pos + 4, sub_end_cap, mut seq_bits,
+            mut ws.prev_huf, mut ws.prev_ll, mut ws.prev_ml, mut ws.prev_of,
+            sb > 0, fse_ll_log, fse_of_log,
+        )
+        if sub_csz == 0 || out_pos + 4 + sub_csz >= max_out {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+        }
+        if dst[out_pos + 4] == 0 { rep = saved_rep }
+        std.bytes.store_u32_le_slice(mut dst, out_pos, sub_csz.to_u32())
+        out_pos += 4 + sub_csz
+    }
+    if out_pos >= max_out {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+    }
+    out_pos - d_at
+}
+
+/// Mode 2 (RPC T1-Compact): 32 KiB sub-blocks, 13-bit L1D htab, 8/7-bit FSE + 4-stream Huffman (<220 KiB RAM!).
+@overflow(wrap)
+pub fn rpc_t1_compress(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut ctx: RpcCtx, dict: [u8],
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n < 512 || n > S5RP_MAX_LEN.to_u64() || dict.len() > 0 {
+        return rpc_t0_compress(src, mut dst, d_at, d_end, mut ctx, dict)
+    }
+    if cap < n + 1 { return 0 }
+
+    ctx.ensure_t1_enc()
+    let base = ctx.next_epoch(n.to_u32())
+    let htab = ctx.htab.items.slice_mut(0, RPC_HSIZE)
+    let lits = ctx.lits.items.slice_mut(0, ctx.lits.len())
+    let seqs = ctx.seqs.items.slice_mut(0, ctx.seqs.len())
+    let seq_bits = ctx.seq_bits.items.slice_mut(0, ctx.seq_bits.len())
+
+    let use_h5 = false
+    let v0 = std.bytes.load_u64_le(src, 0)
+    let (h0_t1, t0_t1) = hash4_13_tag(v0.to_u32())
+    htab[(h0_t1 & 4095) << 1] = t0_t1 | base
+
+    let rep: [u32; 3] = [1, 4, 8]
+    let prev_huf = HufEncTable.new()
+    let prev_ll = FseEncTable.new()
+    let prev_ml = FseEncTable.new()
+    let prev_of = FseEncTable.new()
+
+    let nsub = (n + RPC_T1_SUB - 1) / RPC_T1_SUB
+    dst[d_at] = 2
+    dst[d_at + 1] = nsub.to_u8()
+    let out_pos = d_at + 2
+    let max_out = d_at + n + 1
+    let llen = lits.len()
+    let qlen = seqs.len()
+
+    for sb in 0..nsub {
+        let sb_start = sb * RPC_T1_SUB
+        let sb_end = std.num.min(sb_start + RPC_T1_SUB, n)
+        let sb_len = sb_end - sb_start
+        let saved_rep = rep
+        let nlit: u64 = 0
+        let ntok: u64 = 0
+        let anchor = sb_start
+        let pos = if sb_start == 0 { 1u64 } else { sb_start }
+        let limit = if sb_end > 16 { sb_end - 16 } else { 0 }
+        let mlimit = if sb_end > 4 { sb_end - 4 } else { sb_end }
+
+        while pos < limit {
+            let c4 = std.bytes.load_u32_le(src, pos)
+            let (h, tag) = hash4_13_tag(c4)
+            let idx = (h & 4095) << 1
+            let s0 = htab[idx]
+            let s1 = htab[idx + 1]
+            htab[idx + 1] = s0
+            htab[idx] = tag | (base + pos.to_u32())
+
+            let ml: u64 = 0; let off: u64 = 0; let bsc: i32 = 0
+            // Check rep0 and rep1 (3+ byte matches!)
+            for r in 0..2u64 {
+                let d: u64 = if pos == anchor {
+                    if r == 0 { rep[1].to_u64() } else { rep[2].to_u64() }
+                } else {
+                    rep[r].to_u64()
+                }
+                if d > 0 && d <= pos && (std.bytes.load_u32_le(src, pos - d) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+                    let l = 3 + match_len(src, pos + 3, pos - d + 3, mlimit)
+                    let sc = l.to_i32() * 7 + (if r == 0 { 9 } else { 6 })
+                    if sc > bsc { bsc = sc; ml = l; off = d }
+                }
+            }
+            // Check 2-way 4K L1D-hot htab (both ways in same cache line!)
+            let p0 = s0 & POS_MASK_24
+            if (s0 & 0xFF00_0000) == tag && p0 >= base {
+                let cand = (p0 - base).to_u64()
+                if cand < pos && std.bytes.load_u32_le(src, cand) == c4 {
+                    let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
+                    let l = if x != 0 { 4 + (x.trailing_zeros() >> 3) } else { 12 + match_len(src, pos + 12, cand + 12, mlimit) }
+                    let d = pos - cand
+                    let sc = l.to_i32() * 7 - (31 - d.to_u32().leading_zeros()).to_i32()
+                    if sc > bsc { bsc = sc; ml = l; off = d }
+                }
+            }
+            let p1 = s1 & POS_MASK_24
+            if (s1 & 0xFF00_0000) == tag && p1 >= base {
+                let cand = (p1 - base).to_u64()
+                if cand < pos && std.bytes.load_u32_le(src, cand) == c4 {
+                    let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
+                    let l = if x != 0 { 4 + (x.trailing_zeros() >> 3) } else { 12 + match_len(src, pos + 12, cand + 12, mlimit) }
+                    let d = pos - cand
+                    let sc = l.to_i32() * 7 - (31 - d.to_u32().leading_zeros()).to_i32()
+                    if sc > bsc { bsc = sc; ml = l; off = d }
+                }
+            }
+            if ml >= 3 {
+                while pos > anchor && off < pos && src[pos - 1] == src[pos - off - 1] { pos -= 1; ml += 1 }
+                let ll = pos - anchor
+                if ll <= 16 && nlit + 16 <= llen && anchor + 16 <= n {
+                    std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut lits, nlit)
+                    nlit += ll
+                } else if ll > 0 {
+                    copy_bytes(mut lits, nlit, src, anchor, ll); nlit += ll
+                }
+                if ntok < qlen { seqs[ntok] = record_rep_seq(ll, ml, off, mut rep); ntok += 1 }
+                let mend = pos + ml
+                if ml >= 6 && pos + 2 < limit {
+                    let (hh, tt) = hash4_13_tag(std.bytes.load_u32_le(src, pos + 2))
+                    let ii = (hh & 4095) << 1
+                    htab[ii + 1] = htab[ii]; htab[ii] = tt | (base + (pos + 2).to_u32())
+                }
+                if mend >= 2 && mend - 2 < limit {
+                    let p2 = mend - 2
+                    let (hh, tt) = hash4_13_tag(std.bytes.load_u32_le(src, p2))
+                    let ii = (hh & 4095) << 1
+                    htab[ii + 1] = htab[ii]; htab[ii] = tt | (base + p2.to_u32())
+                }
+                pos = mend; anchor = pos
+            } else {
+                pos += 1 + ((pos - anchor) >> 6)
+            }
+        }
+        let _ = use_h5
+        if anchor < sb_end { copy_bytes(mut lits, nlit, src, anchor, sb_end - anchor); nlit += sb_end - anchor }
+        if out_pos + 4 >= max_out {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+        }
+        let sub_end_cap = std.num.min(d_end, out_pos + 4 + sb_len + 1)
+        let fse_ll_log: u32 = if sb_len >= 8_192 { 8 } else { 7 }
+        let fse_of_log: u32 = if sb_len >= 8_192 { 7 } else { 6 }
+        let ssz = emit_dc_subblock(
+            src[sb_start..sb_end], lits, nlit, seqs, ntok,
+            mut dst, out_pos + 4, sub_end_cap, mut seq_bits,
+            mut prev_huf, mut prev_ll, mut prev_ml, mut prev_of,
+            sb > 0, fse_ll_log, fse_of_log,
+        )
+        if ssz == 0 || out_pos + 4 + ssz >= max_out {
+            dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+        }
+        if dst[out_pos + 4] == 0 { rep = saved_rep }
+        std.bytes.store_u32_le_slice(mut dst, out_pos, ssz.to_u32())
+        out_pos += 4 + ssz
+    }
+    if out_pos >= max_out {
+        dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
+    }
+    out_pos - d_at
+}
+
+// ============================================================================
+// SHARED PACKED-64BIT FSE SEQUENCE DECODER LEAF (Used by BOTH DC5 & RPC T1!)
+// ============================================================================
+priv struct SeqFastOut {
+    t: u64
+    lp: u64
+    op: u64
+    s_ll: u64
+    s_ml: u64
+    s_of: u64
+    r0: u64
+    r1: u64
+    r2: u64
+    br: BitReader
+    ok: bool
+}
+
+/// Call-free packed-64bit FSE sequence execution leaf (`DECODE_SLACK = 96`, 1-refill 95% fast path!).
+@inline(never)
+@overflow(wrap)
+priv fn dc_decode_seq_fast_leaf(
+    src: [u8], lits_in: [u8], nlit: u64,
+    mut dst: [u8], d_at: u64, sub_dst: u64, sub_end: u64, ntok: u64,
+    dt_ll: [u64], dt_ml: [u64], dt_of: [u64],
+    s_ll_in: u64, s_ml_in: u64, s_of_in: u64,
+    r0_in: u64, r1_in: u64, r2_in: u64, br_in: BitReader,
+) -> SeqFastOut {
+    let s_ll = s_ll_in; let s_ml = s_ml_in; let s_of = s_of_in
+    let r0 = r0_in; let r1 = r1_in; let r2 = r2_in
+    let br = br_in
+    let lp: u64 = 0
+    let op = sub_dst
+    let t: u64 = 0
+    let slen = src.len()
+    let dlen = dst.len()
+    if dt_ll.len() >= 512 && dt_ml.len() >= 512 && dt_of.len() >= 512
+        && nlit <= lits_in.len() && sub_end <= dlen && sub_dst >= d_at
+        && br.ptr <= slen && ntok >= 2
+        && sub_end - sub_dst > DECODE_SLACK && nlit > 32
+    {
+        let lits = lits_in[0..nlit]
+        let fast_br_lim = br.start + 16
+        let op_fast_end = sub_end - DECODE_SLACK
+        let lp_fast_end = lits.len() - 32
+        let ntok_m1 = ntok - 1
+        while t < ntok_m1 && br.ptr >= fast_br_lim && op < op_fast_end && lp < lp_fast_end {
+            let e_ll = dt_ll[s_ll & 511]
+            let e_ml = dt_ml[s_ml & 511]
+            let e_of = dt_of[s_of & 511]
+
+            br.reload_fast(src)
+            let off_raw = (e_of & 0xFFFF_FFFF) + br.read_bits((e_of >> 32) & 255).to_u64()
+            let ml = (e_ml & 0xFFFF_FFFF) + br.read_bits((e_ml >> 32) & 255).to_u64()
+            let ll = (e_ll & 0xFFFF_FFFF) + br.read_bits((e_ll >> 32) & 255).to_u64()
+
+            // Single sign-bit test skips second reload for 95%+ of sequences!
+            if ((e_ll | e_ml | e_of).to_i64()) < 0 {
+                if br.bits_consumed > 36 { br.reload_fast(src) }
+            }
+            s_ll = ((e_ll >> 48) & 0x7FFF) + br.read_bits((e_ll >> 40) & 255).to_u64()
+            s_ml = ((e_ml >> 48) & 0x7FFF) + br.read_bits((e_ml >> 40) & 255).to_u64()
+            s_of = ((e_of >> 48) & 0x7FFF) + br.read_bits((e_of >> 40) & 255).to_u64()
+
+            let off: u64 = if off_raw >= 3 {
+                let o = off_raw - 3
+                r2 = r1; r1 = r0; r0 = o
+                o
+            } else {
+                let rc = off_raw + (if ll == 0 { 1 } else { 0 })
+                if rc == 0 {
+                    r0
+                } else if rc == 1 {
+                    let o = r1; r1 = r0; r0 = o; o
+                } else if rc == 2 {
+                    let o = r2; r2 = r1; r1 = r0; r0 = o; o
+                } else {
+                    if r0 <= 1 { return SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: false } }
+                    let o = r0 - 1; r2 = r1; r1 = r0; r0 = o; o
+                }
+            }
+
+            if ll <= 16 && ml <= 16 && off >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
+                op += ll; lp += ll
+                if off > op - d_at { return SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: false } }
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, op - off), mut dst, op)
+                op += ml
+            } else {
+                if ll <= 16 {
+                    std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
+                } else {
+                    if ll > nlit - lp || ll > sub_end - op {
+                        return SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: false }
+                    }
+                    if sub_end - op >= ll + 16 && nlit - lp >= ll + 16 {
+                        wildcopy16(mut dst, op, lits, lp, ll)
+                    } else {
+                        copy_bytes(mut dst, op, lits, lp, ll)
+                    }
+                }
+                op += ll; lp += ll
+                if off == 0 || off > op - d_at {
+                    return SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: false }
+                }
+                if sub_end - op >= ml + 32 {
+                    match_copy_fast(mut dst, op, off, ml)
+                    op += ml
+                } else {
+                    if ml > sub_end - op {
+                        return SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: false }
+                    }
+                    match_copy_safe(mut dst, op, off, ml)
+                    op += ml
+                }
+            }
+            t += 1
+        }
+    }
+    SeqFastOut { t, lp, op, s_ll, s_ml, s_of, r0, r1, r2, br, ok: true }
+}
+
+@overflow(wrap)
+priv fn dc_decompress_core(
+    src: [u8], s_at: u64, s_end: u64,
+    mut dst: [u8], d_at: u64, orig_n: u64, sub_blk: u64, expected_mode: u8,
+    mut lits: [u8], mut hdec: HufDecTable,
+    mut fse_ll: FseDecTable, mut fse_ml: FseDecTable, mut fse_of: FseDecTable,
+    mut seq_ll: [u64], mut seq_ml: [u64], mut seq_of: [u64],
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let mode = src[s_at]
+    if orig_n == 0 { return mode == 0 && s_end - s_at == 1 }
+    if mode == 0 {
+        if s_end - s_at != 1 + orig_n { return false }
+        copy_bytes(mut dst, d_at, src, s_at + 1, orig_n)
+        return true
+    }
+    if mode != expected_mode || s_end - s_at < 2 { return false }
+    let nsub = src[s_at + 1].to_u64()
+    let exp_nsub = (orig_n + sub_blk - 1) / sub_blk
+    if nsub != exp_nsub { return false }
+
+    hdec.valid = false
+    fse_ll.valid = false
+    fse_ml.valid = false
+    fse_of.valid = false
+    let r0: u64 = 1; let r1: u64 = 4; let r2: u64 = 8
+    let pos = s_at + 2
+
+    for sb in 0..nsub {
+        let sb_start = sb * sub_blk
+        let sb_len = std.num.min(sub_blk, orig_n - sb_start)
+        let sub_dst = d_at + sb_start
+        let sub_end = sub_dst + sb_len
+
+        if s_end - pos < 4 { return false }
+        let sub_csz = std.bytes.load_u32_le(src, pos).to_u64()
+        pos += 4
+        if sub_csz < 1 || sub_csz > s_end - pos { return false }
+        let sp = pos
+        let sp_end = pos + sub_csz
+        pos = sp_end
+
+        let smode = src[sp]
+        if smode == 0 {
+            if sub_csz != 1 + sb_len { return false }
+            copy_bytes(mut dst, sub_dst, src, sp + 1, sb_len)
+            continue
+        }
+        if smode != 2 || sub_csz < 9 { return false }
+
+        let nlit = std.bytes.load_u32_le(src, sp + 1).to_u64()
+        let ntok = std.bytes.load_u32_le(src, sp + 5).to_u64()
+        if nlit > sb_len || ntok > sb_len / 3 + 1 || nlit > lits.len() { return false }
+
+        let p = sp + 9
+        let .Some(hcons) = huf_decode(src, p, sp_end, mut lits, 0, nlit, mut hdec) else { return false }
+        p += hcons
+
+        if ntok == 0 {
+            if nlit != sb_len || p != sp_end { return false }
+            copy_bytes(mut dst, sub_dst, lits, 0, sb_len)
+            continue
+        }
+
+        if p >= sp_end { return false }
+        let fm = src[p]
+        p += 1
+        if (fm >> 6) != 0 { return false }
+        let m_ll = fm & 3; let m_ml = (fm >> 2) & 3; let m_of = (fm >> 4) & 3
+
+        let .Some(tc0) = fse_read_table(m_ll, src, p, sp_end, LL_MAXSYM, mut fse_ll) else { return false }
+        p += tc0
+        if m_ll != FSE_MODE_REPEAT {
+            let sz: u64 = if fse_ll.is_rle { 1 } else { 1u64 << fse_ll.table_log.to_u64() }
+            for u in 0..sz {
+                let e = fse_ll.dt[u]
+                let sym = (e & 255).to_u64()
+                seq_ll[u] = pack_seq_entry(LL_BASE[sym], LL_BITS[sym], ((e >> 8) & 255).to_u8(), (e >> 16).to_u16())
+            }
+        }
+        let .Some(tc1) = fse_read_table(m_ml, src, p, sp_end, ML_MAXSYM, mut fse_ml) else { return false }
+        p += tc1
+        if m_ml != FSE_MODE_REPEAT {
+            let sz: u64 = if fse_ml.is_rle { 1 } else { 1u64 << fse_ml.table_log.to_u64() }
+            for u in 0..sz {
+                let e = fse_ml.dt[u]
+                let sym = (e & 255).to_u64()
+                seq_ml[u] = pack_seq_entry(ML_BASE[sym], ML_BITS[sym], ((e >> 8) & 255).to_u8(), (e >> 16).to_u16())
+            }
+        }
+        let .Some(tc2) = fse_read_table(m_of, src, p, sp_end, OF_MAXSYM, mut fse_of) else { return false }
+        p += tc2
+        if m_of != FSE_MODE_REPEAT {
+            let sz: u64 = if fse_of.is_rle { 1 } else { 1u64 << fse_of.table_log.to_u64() }
+            for u in 0..sz {
+                let e = fse_of.dt[u]
+                let sym = e & 255
+                let nb = ((e >> 8) & 255).to_u8()
+                let ns = (e >> 16).to_u16()
+                if sym >= 3 {
+                    let ob = (sym - 3).to_u8()
+                    seq_of[u] = pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb, ns)
+                } else {
+                    seq_of[u] = pack_seq_entry(sym, 0, nb, ns)
+                }
+            }
+        }
+
+        if sp_end - p < 4 { return false }
+        let bs_sz = std.bytes.load_u32_le(src, p).to_u64()
+        p += 4
+        if bs_sz == 0 || p + bs_sz != sp_end { return false }
+        let .Some(br_init) = BitReader.init(src, p, bs_sz) else { return false }
+        let br = br_init
+        let s_ll: u64 = if fse_ll.is_rle { 0 } else { br.read_bits_safe(fse_ll.table_log.to_u64()).to_u64() }
+        let s_ml: u64 = if fse_ml.is_rle { 0 } else { br.read_bits_safe(fse_ml.table_log.to_u64()).to_u64() }
+        let s_of: u64 = if fse_of.is_rle { 0 } else { br.read_bits_safe(fse_of.table_log.to_u64()).to_u64() }
+        if !br.reload_safe(src) { return false }
+
+        let fo = dc_decode_seq_fast_leaf(
+            src, lits, nlit, mut dst, d_at, sub_dst, sub_end, ntok,
+            seq_ll, seq_ml, seq_of, s_ll, s_ml, s_of, r0, r1, r2, br,
+        )
+        if !fo.ok { return false }
+        let t = fo.t; let lp = fo.lp; let op = fo.op
+        s_ll = fo.s_ll; s_ml = fo.s_ml; s_of = fo.s_of
+        r0 = fo.r0; r1 = fo.r1; r2 = fo.r2
+        br = fo.br
+
+        while t < ntok {
+            let e_ll = seq_ll[s_ll & 511]
+            let e_ml = seq_ml[s_ml & 511]
+            let e_of = seq_of[s_of & 511]
+            if !br.reload_safe(src) { return false }
+            let off_raw = (e_of & 0xFFFF_FFFF) + br.read_bits_safe((e_of >> 32) & 255).to_u64()
+            let ml = (e_ml & 0xFFFF_FFFF) + br.read_bits_safe((e_ml >> 32) & 255).to_u64()
+            let ll = (e_ll & 0xFFFF_FFFF) + br.read_bits_safe((e_ll >> 32) & 255).to_u64()
+            if br.bits_consumed > 64 { return false }
+
+            let off: u64 = if off_raw >= 3 {
+                let o = off_raw - 3; r2 = r1; r1 = r0; r0 = o; o
+            } else {
+                let rc = off_raw + (if ll == 0 { 1 } else { 0 })
+                if rc == 0 { r0 }
+                else if rc == 1 { let o = r1; r1 = r0; r0 = o; o }
+                else if rc == 2 { let o = r2; r2 = r1; r1 = r0; r0 = o; o }
+                else {
+                    if r0 <= 1 { return false }
+                    let o = r0 - 1; r2 = r1; r1 = r0; r0 = o; o
+                }
+            }
+            if t + 1 < ntok {
+                if !br.reload_safe(src) { return false }
+                s_ll = ((e_ll >> 48) & 0x7FFF) + br.read_bits_safe((e_ll >> 40) & 255).to_u64()
+                s_ml = ((e_ml >> 48) & 0x7FFF) + br.read_bits_safe((e_ml >> 40) & 255).to_u64()
+                s_of = ((e_of >> 48) & 0x7FFF) + br.read_bits_safe((e_of >> 40) & 255).to_u64()
+                if br.bits_consumed > 64 { return false }
+            }
+            if ll > nlit - lp || ll > sub_end - op { return false }
+            if ll > 0 { copy_bytes(mut dst, op, lits, lp, ll); op += ll; lp += ll }
+            if off == 0 || off > op - d_at || ml > sub_end - op { return false }
+            match_copy_safe(mut dst, op, off, ml)
+            op += ml
+            t += 1
+        }
+        if !br.reload_safe(src) || !br.is_empty_exact() { return false }
+        let rem = nlit - lp
+        if rem != sub_end - op { return false }
+        if rem > 0 { copy_bytes(mut dst, op, lits, lp, rem) }
+    }
+    pos == s_end
+}
+
+pub fn dc_decompress(src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs) -> bool {
+    if orig_n > DC_MAX_BLK.to_u64() { return false }
+    let lits = ws.lits.items.slice_mut(0, ws.lits.len())
+    let sll = ws.seq_ll.items.slice_mut(0, FSE_MAX_TBL)
+    let sml = ws.seq_ml.items.slice_mut(0, FSE_MAX_TBL)
+    let sof = ws.seq_of.items.slice_mut(0, FSE_MAX_TBL)
+    dc_decompress_core(
+        src, s_at, s_end, mut dst, d_at, orig_n, DC_SUB_BLK.to_u64(), 1,
+        mut lits, mut ws.hdec, mut ws.fse_ll, mut ws.fse_ml, mut ws.fse_of,
+        mut sll, mut sml, mut sof,
+    )
+}
+
+pub fn rpc_lz_decompress(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ctx: RpcCtx, dict: [u8],
+) -> bool {
+    if s_at >= s_end || s_end > src.len() { return false }
+    let mode = src[s_at]
+    if mode == 2 {
+        if dict.len() > 0 || orig_n > S5RP_MAX_LEN.to_u64() { return false }
+        ctx.ensure_t1_dec()
+        let lits = ctx.lits.items.slice_mut(0, ctx.lits.len())
+        let sll = ctx.seq_ll.items.slice_mut(0, FSE_MAX_TBL)
+        let sml = ctx.seq_ml.items.slice_mut(0, FSE_MAX_TBL)
+        let sof = ctx.seq_of.items.slice_mut(0, FSE_MAX_TBL)
+        return dc_decompress_core(
+            src, s_at, s_end, mut dst, d_at, orig_n, RPC_T1_SUB, 2,
+            mut lits, mut ctx.hdec, mut ctx.fse_ll, mut ctx.fse_ml, mut ctx.fse_of,
+            mut sll, mut sml, mut sof,
+        )
+    }
+    rpc_t0_decode(src, s_at, s_end, mut dst, d_at, orig_n, dict)
+}

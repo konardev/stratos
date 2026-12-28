@@ -1,0 +1,2737 @@
+/// Universal STRATOS Container (`STR5`, `S5RP`, `S5PK`, `STSK`), Parallel Worker Engine,
+/// Bounded Streaming (`CStream` / `DStream`), `O(1)` Seek Index, `XOR(K,1)` FEC,
+/// Raw-Prefix Dictionaries, Adaptive Link Selector, and `@export` C11 ABI.
+namespace stratos
+
+pub const S5PK_SYNC_0: u8 = 0x53
+pub const S5PK_SYNC_1: u8 = 0x35
+pub const S5PK_SYNC_2: u8 = 0xA7
+pub const S5PK_SYNC_3: u8 = 0x5A
+pub const S5PK_FLAG_LAST: u8 = 0x20
+pub const S5PK_FLAG_DICT: u8 = 0x40
+pub const S5PK_FLAG_PARITY: u8 = 0x80
+
+pub const CODEC_RAW: u8 = 0
+pub const CODEC_RPC: u8 = 1
+pub const CODEC_DC_AST: u8 = 2
+pub const CODEC_ARCH_FAST: u8 = 3
+pub const CODEC_ARCH_MAX: u8 = 4
+pub const CODEC_EOS: u8 = 0xFF
+
+priv const HDR_HASH_SEED: u64 = 0x5752_3548_4452_3131
+priv const PKT_HDR_SEED: u64 = 0x5335_504B_4844_5231
+priv const FRAME_HASH_SEED: u64 = 0x9E37_79B1_85EB_CA87
+priv const STSK_FOOT_SEED: u64 = 0x5354_534B_464F_4F54
+priv const STSK_DIR_SEED: u64 = 0x5354_534B_4449_5231
+
+@inline
+@overflow(wrap)
+priv fn str5_hdr_hash16(hdr: [u8], at: u64) -> u16 {
+    let tmp = [0u8; 30]
+    copy_bytes(mut tmp, 0, hdr, at, 10)
+    copy_bytes(mut tmp, 10, hdr, at + 12, 20)
+    hash64(tmp, HDR_HASH_SEED).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn s5pk_hdr_hash16(hdr: [u8], at: u64) -> u16 {
+    let tmp = [0u8; 26]
+    copy_bytes(mut tmp, 0, hdr, at, 6)
+    copy_bytes(mut tmp, 6, hdr, at + 8, 20)
+    hash64(tmp, PKT_HDR_SEED).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn frame_hash64(data: [u8], seq: u32) -> u64 {
+    hash64(data, FRAME_HASH_SEED ^ seq.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn frame_hash32(data: [u8], seq: u32) -> u32 {
+    frame_hash64(data, seq).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn is_magic4(src: [u8], at: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    at + 4 <= src.len() && src[at] == b0 && src[at + 1] == b1 && src[at + 2] == b2 && src[at + 3] == b3
+}
+
+// ============================================================================
+// 1. PERSISTENT RAW-PREFIX DICTIONARY (32-bit dict_id, fail-closed!)
+// ============================================================================
+pub fn Dict.empty() -> Dict { Dict { data: [], id: 0 } }
+
+pub fn Dict.from_bytes(raw: [u8]) -> Option<Dict> {
+    if raw.len() == 0 || raw.len() > RPC_MAX_BLOCK.to_u64() { return .None }
+    let data = Vec.filled(raw.len(), 0u8)
+    let dm = data.items.slice_mut(0, raw.len())
+    copy_bytes(mut dm, 0, raw, 0, raw.len())
+    let h = hash64(raw, 0xD1C7_575A_5000_0001).to_u32()
+    let id: u32 = if h == 0 { 1 } else { h }
+    .Some(Dict { data, id })
+}
+
+@derive(Copy)
+priv struct ChunkEnt {
+    count: u32
+    si: u32
+    off: u32
+}
+
+/// Train raw-prefix dictionary from samples (hottest 32B chunks placed at END for shortest offsets!).
+@overflow(wrap)
+pub fn Dict.train(samples: Vec<Vec<u8>>, max_bytes_in: u64) -> Option<Dict> {
+    let ns = samples.len()
+    if ns == 0 { return .None }
+    let max_bytes = if max_bytes_in == 0 || max_bytes_in > RPC_MAX_BLOCK.to_u64() {
+        RPC_MAX_BLOCK.to_u64()
+    } else {
+        max_bytes_in
+    }
+    let chunk: u64 = 32
+    let freq: Map<u64, ChunkEnt> = Map.new()
+    for si in 0..ns {
+        let p = samples[si].view_of()
+        let len = p.len()
+        if len < chunk { continue }
+        let step: u64 = if len > 4_096 { 16 } else { 8 }
+        let off: u64 = 0
+        while off + chunk <= len {
+            let h = hash64(p[off..off + chunk], 0x517C_C1B7_2722_0A95)
+            if freq.lookup(h) is .Some(ent) {
+                freq.insert(h, ChunkEnt { count: ent.count + 1, si: ent.si, off: ent.off })
+            } else if freq.len() < 65_536 {
+                freq.insert(h, ChunkEnt { count: 1, si: si.to_u32(), off: off.to_u32() })
+            }
+            off += step
+        }
+    }
+    let ranked: Vec<ChunkEnt> = []
+    let keys = freq.keys_view()
+    for ki in 0..keys.len() {
+        if freq.lookup(keys[ki]) is .Some(ent) {
+            if ent.count >= 2 { ranked.push(ent) }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        if a.count > b.count { Ordering.Less }
+        else if a.count < b.count { Ordering.Greater }
+        else { Ordering.Equal }
+    })
+    let max_chunks = max_bytes / chunk
+    let take_n = std.num.min(ranked.len(), max_chunks)
+    let buf = std.bytes.Bytes.with_capacity(take_n * chunk)
+    let i = take_n
+    while i > 0 {
+        i -= 1
+        let ent = ranked[i]
+        let sp = samples[ent.si.to_u64()].view_of()
+        buf.push_bytes(sp[ent.off.to_u64()..ent.off.to_u64() + chunk])
+    }
+    if buf.len() == 0 {
+        for si in 0..ns {
+            if buf.len() >= max_bytes { break }
+            let sp = samples[si].view_of()
+            let take = std.num.min(sp.len(), max_bytes - buf.len())
+            if take > 0 { buf.push_bytes(sp[0..take]) }
+        }
+    }
+    if buf.len() == 0 { return .None }
+    Dict.from_bytes(buf.view_of())
+}
+
+// ============================================================================
+// 2. COMPRESS BOUND & FRAME INSPECTION
+// ============================================================================
+pub fn compress_bound(src_size: u64, params: Params) -> u64 {
+    let prof = if params.profile == .Auto {
+        if src_size <= S5RP_MAX_LEN.to_u64() { Profile.Rpc } else { Profile.Fast }
+    } else {
+        params.profile
+    }
+    if params.tx_mode == .RpcCompact {
+        return src_size + 64
+    }
+    let bsz = effective_block_size(prof, params.tx_mode, params.block_size, src_size, false).to_u64()
+    let nb: u64 = if src_size == 0 { 1 } else { (src_size + bsz - 1) / bsz }
+    if params.tx_mode == .PacketResync || params.tx_mode == .FecGroup {
+        let fec_k: u64 = if params.tx_mode == .FecGroup {
+            if params.fec_group_k > 0 { std.num.clamp(params.fec_group_k.to_u64(), 2, 32) } else { 8 }
+        } else {
+            0
+        }
+        let data_bytes = src_size + nb * (S5PK_HDR_BYTES + 16)
+        if fec_k == 0 { return data_bytes + 64 }
+        let ng = (nb + fec_k - 1) / fec_k
+        return data_bytes + ng * (S5PK_HDR_BYTES + 12 + bsz + 64) + 64
+    }
+    let seek_extra: u64 = if (params.flags & FLAG_WRITE_SEEK_TBL) != 0 { 8 + nb * 12 + STSK_LOCATOR_BYTES } else { 0 }
+    STR5_HDR_BYTES + src_size + nb * (STR5_FRAME_HDR + 16) + STR5_FRAME_HDR + 8 + seek_extra + 64
+}
+
+@overflow(wrap)
+pub fn inspect_frame(src: [u8]) -> Result<FrameInfo, Status> {
+    let n = src.len()
+    if n < 4 { return .Err(.Truncated) }
+    if is_magic4(src, 0, 0x53, 0x35, 0x52, 0x50) { // "S5RP"
+        if n < 8 { return .Err(.Truncated) }
+        let fl = src[4]
+        if (fl >> 3) != 0 { return .Err(.CorruptHeader) }
+        let orig_len = src[5].to_u64() | (src[6].to_u64() << 8) | (src[7].to_u64() << 16)
+        let did: u32 = 0
+        let hbytes: u32 = 8
+        if (fl & 2) != 0 {
+            if n < 12 { return .Err(.Truncated) }
+            did = std.bytes.load_u32_le(src, 8)
+            hbytes = 12
+        }
+        return .Ok(FrameInfo {
+            format: .S5rp,
+            version: STR5_VERSION,
+            profile: if (fl & 4) != 0 { .RpcRatio } else { .Rpc },
+            tx_mode: .RpcCompact,
+            block_size: RPC_MAX_BLOCK,
+            dict_id: did,
+            header_bytes: hbytes,
+            flags: if (fl & 1) != 0 { FLAG_FRAME_CHECK_32 } else { 0 },
+            content_size: orig_len,
+            stream_id: 0,
+        })
+    }
+    if is_magic4(src, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) {
+        if n < S5PK_HDR_BYTES { return .Err(.Truncated) }
+        if src[4] != STR5_VERSION { return .Err(.UnsupportedVersion) }
+        if s5pk_hdr_hash16(src, 0) != std.bytes.load_u16_le(src, 6) { return .Err(.CorruptHeader) }
+        let ptype = src[5]
+        let sid = std.bytes.load_u32_le(src, 8).to_u64()
+        let did: u32 = 0
+        if ptype != S5PK_FLAG_PARITY && (ptype & S5PK_FLAG_DICT) != 0 {
+            if n < S5PK_HDR_BYTES + 4 { return .Err(.Truncated) }
+            did = std.bytes.load_u32_le(src, S5PK_HDR_BYTES)
+        }
+        return .Ok(FrameInfo {
+            format: .S5pk,
+            version: src[4],
+            profile: .Fast,
+            tx_mode: if src[18] >= 1 || ptype == S5PK_FLAG_PARITY { .FecGroup } else { .PacketResync },
+            block_size: 0,
+            dict_id: did,
+            header_bytes: S5PK_HDR_BYTES.to_u32(),
+            flags: 0,
+            content_size: std.u64.MAX,
+            stream_id: sid,
+        })
+    }
+    if is_magic4(src, 0, 0x53, 0x54, 0x52, 0x35) { // "STR5"
+        if n < STR5_HDR_BYTES { return .Err(.Truncated) }
+        if src[4] != STR5_VERSION { return .Err(.UnsupportedVersion) }
+        if str5_hdr_hash16(src, 0) != std.bytes.load_u16_le(src, 10) { return .Err(.CorruptHeader) }
+        let .Some(prof) = profile_from_u8(src[5]) else { return .Err(.CorruptHeader) }
+        let .Some(tx) = tx_mode_from_u8(src[6]) else { return .Err(.CorruptHeader) }
+        let b_log = src[7].to_u32()
+        if b_log < 12 || b_log > 22 { return .Err(.CorruptHeader) }
+        let hfl = std.bytes.load_u16_le(src, 8)
+        if (hfl >> 4) != 0 { return .Err(.CorruptHeader) }
+        return .Ok(FrameInfo {
+            format: .Str5,
+            version: src[4],
+            profile: prof,
+            tx_mode: tx,
+            block_size: 1u32 << b_log,
+            dict_id: std.bytes.load_u32_le(src, 12),
+            header_bytes: STR5_HDR_BYTES.to_u32(),
+            flags: hfl.to_u32(),
+            content_size: std.bytes.load_u64_le(src, 16),
+            stream_id: std.bytes.load_u64_le(src, 24),
+        })
+    }
+    .Err(.CorruptHeader)
+}
+
+// ============================================================================
+// 3. COMPACT 8-BYTE RPC CONTAINER ("S5RP", <= 256 KiB, < 200 KiB LIVE RAM!)
+// ============================================================================
+@overflow(wrap)
+pub fn s5rp_compress(
+    src: [u8], mut dst: [u8], params: Params, dict: Dict, mut rctx: RpcCtx,
+) -> Result<u64, Status> {
+    let n = src.len()
+    if n > S5RP_MAX_LEN.to_u64() { return .Err(.FrameTooLarge) }
+    let use_t1 = params.profile == .RpcRatio
+    let has_h32 = (params.flags & FLAG_FRAME_CHECK_32) != 0
+    let has_dict = dict.data.len() > 0 && dict.id != 0
+    let f_stride: u32 = if (params.flags & FLAG_FORCE_STRIDE) != 0 { params.force_stride.to_u32() } else { 0 }
+
+    let hdr_sz: u64 = 8 + (if has_dict { 4 } else { 0 })
+    let trl_sz: u64 = if has_h32 { 4 } else { 0 }
+    if dst.len() < hdr_sz + trl_sz + 1 { return .Err(.DstTooSmall) }
+
+    dst[0] = 0x53; dst[1] = 0x35; dst[2] = 0x52; dst[3] = 0x50
+    dst[4] = (if has_h32 { 1 } else { 0 }) | (if has_dict { 2 } else { 0 }) | (if use_t1 { 4 } else { 0 })
+    dst[5] = n.to_u8(); dst[6] = (n >> 8).to_u8(); dst[7] = (n >> 16).to_u8()
+    let pos: u64 = 8
+    if has_dict { std.bytes.store_u32_le_slice(mut dst, pos, dict.id); pos += 4 }
+
+    let dp = dict.data.view_of()
+    let cap_end = dst.len() - trl_sz
+    if n <= RPC_MAX_BLOCK.to_u64() || !has_dict {
+        let cs = rpc_compress_auto(src, mut dst, pos, cap_end, mut rctx, use_t1, dp, f_stride)
+        if cs == 0 { return .Err(.DstTooSmall) }
+        pos += cs
+    } else {
+        let off: u64 = 0
+        while off < n {
+            let clen = std.num.min(RPC_MAX_BLOCK.to_u64(), n - off)
+            if pos + 4 >= cap_end { return .Err(.DstTooSmall) }
+            let cs = rpc_compress_auto(src[off..off + clen], mut dst, pos + 4, cap_end, mut rctx, use_t1, dp, f_stride)
+            if cs == 0 { return .Err(.DstTooSmall) }
+            std.bytes.store_u32_le_slice(mut dst, pos, cs.to_u32())
+            pos += 4 + cs
+            off += clen
+        }
+    }
+    if has_h32 {
+        std.bytes.store_u32_le_slice(mut dst, pos, frame_hash32(src, 0))
+        pos += 4
+    }
+    .Ok(pos)
+}
+
+@overflow(wrap)
+pub fn s5rp_decompress(src: [u8], mut dst: [u8], dict: Dict, mut rctx: RpcCtx) -> Result<u64, Status> {
+    let n = src.len()
+    if n < 8 || !is_magic4(src, 0, 0x53, 0x35, 0x52, 0x50) { return .Err(.CorruptHeader) }
+    let fl = src[4]
+    if (fl >> 3) != 0 { return .Err(.CorruptHeader) }
+    let has_h32 = (fl & 1) != 0
+    let has_dict = (fl & 2) != 0
+    let orig_len = src[5].to_u64() | (src[6].to_u64() << 8) | (src[7].to_u64() << 16)
+    if orig_len > S5RP_MAX_LEN.to_u64() { return .Err(.FrameTooLarge) }
+    if orig_len > dst.len() { return .Err(.DstTooSmall) }
+
+    let pos: u64 = 8
+    let end_pos = n
+    if has_h32 {
+        if n < pos + 4 { return .Err(.Truncated) }
+        end_pos -= 4
+    }
+    let dp: [u8] = []
+    if has_dict {
+        if pos + 4 > end_pos { return .Err(.Truncated) }
+        let did = std.bytes.load_u32_le(src, pos); pos += 4
+        if dict.data.len() == 0 || dict.id == 0 { return .Err(.MissingDict) }
+        if dict.id != did { return .Err(.DictMismatch) }
+        dp = dict.data.view_of()
+    }
+    if orig_len <= RPC_MAX_BLOCK.to_u64() || !has_dict {
+        if !rpc_decompress_auto(src, pos, end_pos, mut dst, 0, orig_len, mut rctx, dp) {
+            return .Err(.CorruptPayload)
+        }
+    } else {
+        let off: u64 = 0
+        while off < orig_len {
+            let clen = std.num.min(RPC_MAX_BLOCK.to_u64(), orig_len - off)
+            if pos + 4 > end_pos { return .Err(.Truncated) }
+            let c32 = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+            if c32 > end_pos - pos { return .Err(.Truncated) }
+            if !rpc_decompress_auto(src, pos, pos + c32, mut dst, off, clen, mut rctx, dp) {
+                return .Err(.CorruptPayload)
+            }
+            pos += c32; off += clen
+        }
+        if pos != end_pos { return .Err(.CorruptPayload) }
+    }
+    if has_h32 {
+        let exp_h = std.bytes.load_u32_le(src, end_pos)
+        if frame_hash32(dst[0..orig_len], 0) != exp_h { return .Err(.ChecksumMismatch) }
+    }
+    .Ok(orig_len)
+}
+
+// ============================================================================
+// 4. WHOLE-FRAME XOR(K,1) FEC HELPERS (SIMD 32-byte XOR!)
+// ============================================================================
+@inline(never)
+@overflow(wrap)
+priv fn xor_slices_into(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, len: u64) {
+    let i: u64 = 0
+    if len >= 32 && d_at + len <= dst.len() && s_at + len <= src.len() {
+        let lim = len - 32
+        while i <= lim {
+            let a = std.simd.u8x32.load(dst, d_at + i)
+            let b = std.simd.u8x32.load(src, s_at + i)
+            std.simd.u8x32.store(a ^ b, mut dst, d_at + i)
+            i += 32
+        }
+    }
+    while i < len {
+        dst[d_at + i] ^= src[s_at + i]
+        i += 1
+    }
+}
+
+/// Build whole-frame S5PK `XOR(K,1)` parity packet for `k in 1..=32` data packets.
+@overflow(wrap)
+pub fn fec_xor_parity(pkts: Vec<Vec<u8>>, mut out_par: [u8], out_at: u64) -> Result<u64, Status> {
+    let k = pkts.len()
+    if k < 1 || k > 32 { return .Err(.InvalidArg) }
+    let max_len: u64 = 0
+    let xor_len: u32 = 0
+    for i in 0..k {
+        let pl = pkts[i].len()
+        if pl == 0 || pl > 8_388_608 { return .Err(.InvalidArg) }
+        if pl > max_len { max_len = pl }
+        xor_len ^= pl.to_u32()
+    }
+    let total_payload = 8 + max_len
+    let total_pkt = S5PK_HDR_BYTES + total_payload + 4
+    if out_at > out_par.len() || total_pkt > out_par.len() - out_at { return .Err(.DstTooSmall) }
+
+    fill_bytes(mut out_par, out_at, total_pkt, 0)
+    out_par[out_at] = S5PK_SYNC_0; out_par[out_at + 1] = S5PK_SYNC_1
+    out_par[out_at + 2] = S5PK_SYNC_2; out_par[out_at + 3] = S5PK_SYNC_3
+    out_par[out_at + 4] = STR5_VERSION
+    out_par[out_at + 5] = S5PK_FLAG_PARITY
+    let p0 = pkts[0].view_of()
+    if p0.len() >= S5PK_HDR_BYTES && is_magic4(p0, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) {
+        copy_bytes(mut out_par, out_at + 8, p0, 8, 4)
+        copy_bytes(mut out_par, out_at + 16, p0, 16, 2)
+    }
+    out_par[out_at + 18] = k.to_u8()
+    out_par[out_at + 19] = k.to_u8()
+    std.bytes.store_u32_le_slice(mut out_par, out_at + 20, max_len.to_u32())
+    std.bytes.store_u32_le_slice(mut out_par, out_at + 24, total_payload.to_u32())
+    std.bytes.store_u16_le_slice(mut out_par, out_at + 6, s5pk_hdr_hash16(out_par, out_at))
+
+    let pay_at = out_at + S5PK_HDR_BYTES
+    std.bytes.store_u32_le_slice(mut out_par, pay_at, max_len.to_u32())
+    std.bytes.store_u32_le_slice(mut out_par, pay_at + 4, xor_len)
+    for i in 0..k {
+        let p = pkts[i].view_of()
+        xor_slices_into(mut out_par, pay_at + 8, p, 0, p.len())
+    }
+    let ph = frame_hash32(out_par[out_at..out_at + S5PK_HDR_BYTES + total_payload], 0xFEC0_0001)
+    std.bytes.store_u32_le_slice(mut out_par, out_at + S5PK_HDR_BYTES + total_payload, ph)
+    .Ok(total_pkt)
+}
+
+/// Recover 1 missing S5PK packet from `k-1` surviving packets + 1 parity packet (strictly verified!).
+@overflow(wrap)
+pub fn fec_xor_recover(avail: Vec<Vec<u8>>, parity: [u8], mut out_rec: [u8]) -> Result<u64, Status> {
+    let km1 = avail.len()
+    if km1 > 31 { return .Err(.InvalidArg) }
+    let par_len = parity.len()
+    if par_len < S5PK_HDR_BYTES + 12 || !is_magic4(parity, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) {
+        return .Err(.CorruptHeader)
+    }
+    if parity[4] != STR5_VERSION || parity[5] != S5PK_FLAG_PARITY { return .Err(.CorruptHeader) }
+    if s5pk_hdr_hash16(parity, 0) != std.bytes.load_u16_le(parity, 6) { return .Err(.CorruptHeader) }
+    let plen = std.bytes.load_u32_le(parity, 24).to_u64()
+    if S5PK_HDR_BYTES + plen + 4 != par_len || plen < 8 { return .Err(.Truncated) }
+    let exp_ph = std.bytes.load_u32_le(parity, S5PK_HDR_BYTES + plen)
+    if frame_hash32(parity[0..S5PK_HDR_BYTES + plen], 0xFEC0_0001) != exp_ph { return .Err(.ChecksumMismatch) }
+    if parity[18].to_u64() != km1 + 1 { return .Err(.FecUnrecoverable) }
+
+    let max_len = std.bytes.load_u32_le(parity, S5PK_HDR_BYTES).to_u64()
+    let xor_len = std.bytes.load_u32_le(parity, S5PK_HDR_BYTES + 4)
+    if max_len + 8 != plen { return .Err(.CorruptPayload) }
+
+    let rec_len32 = xor_len
+    for i in 0..km1 {
+        let pl = avail[i].len()
+        if pl == 0 || pl > max_len { return .Err(.FecUnrecoverable) }
+        rec_len32 ^= pl.to_u32()
+    }
+    let rec_len = rec_len32.to_u64()
+    if rec_len == 0 || rec_len > max_len { return .Err(.FecUnrecoverable) }
+    if rec_len > out_rec.len() { return .Err(.DstTooSmall) }
+
+    copy_bytes(mut out_rec, 0, parity, S5PK_HDR_BYTES + 8, rec_len)
+    for i in 0..km1 {
+        let p = avail[i].view_of()
+        xor_slices_into(mut out_rec, 0, p, 0, std.num.min(p.len(), rec_len))
+    }
+    // Strictly validate recovered packet sync + version + hdr_hash16 + pkt_hash32!
+    if rec_len < S5PK_HDR_BYTES + 4 || !is_magic4(out_rec, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) || out_rec[4] != STR5_VERSION {
+        return .Err(.FecUnrecoverable)
+    }
+    let rpl = std.bytes.load_u32_le(out_rec, 24).to_u64()
+    if s5pk_hdr_hash16(out_rec, 0) != std.bytes.load_u16_le(out_rec, 6) || S5PK_HDR_BYTES + rpl + 4 != rec_len {
+        return .Err(.FecUnrecoverable)
+    }
+    let rph = std.bytes.load_u32_le(out_rec, S5PK_HDR_BYTES + rpl)
+    if frame_hash32(out_rec[0..S5PK_HDR_BYTES + rpl], 0x5335_504B) != rph { return .Err(.FecUnrecoverable) }
+    .Ok(rec_len)
+}
+
+// ============================================================================
+// 5. UNIFIED SINGLE-BLOCK WORKER DISPATCH
+// ============================================================================
+pub struct WorkerEnc {
+    pub rpc: Option<RpcCtx>
+    pub dc: Option<DcEncWs>
+    pub arch: Option<ArchEncWs>
+    pub scratch: Vec<u8>
+}
+
+pub fn WorkerEnc.new() -> WorkerEnc {
+    WorkerEnc { rpc: .None, dc: .None, arch: .None, scratch: [] }
+}
+
+pub fn WorkerEnc.allocated_bytes(w: WorkerEnc) -> u64 {
+    let s = w.scratch.len()
+    if w.rpc is .Some(r) { s += r.live_bytes() }
+    if w.dc is .Some(d) { s += d.allocated_bytes() }
+    if w.arch is .Some(a) { s += a.allocated_bytes() }
+    s
+}
+
+pub struct WorkerDec {
+    pub rpc: Option<RpcCtx>
+    pub dc: Option<DcDecWs>
+    pub arch: Option<ArchDecWs>
+}
+
+pub fn WorkerDec.new() -> WorkerDec {
+    WorkerDec { rpc: .None, dc: .None, arch: .None }
+}
+
+pub fn WorkerDec.allocated_bytes(w: WorkerDec) -> u64 {
+    let s: u64 = 0
+    if w.rpc is .Some(r) { s += r.live_bytes() }
+    if w.dc is .Some(d) { s += d.allocated_bytes() }
+    if w.arch is .Some(a) { s += a.allocated_bytes() }
+    s
+}
+
+@overflow(wrap)
+priv fn compress_one_frame_payload(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool,
+) -> (u64, u8) needs { std.tasks.Tasks } {
+    let n = src.len()
+    if n == 0 { return (0, CODEC_RAW) }
+    let f_stride: u32 = if (params.flags & FLAG_FORCE_STRIDE) != 0 { params.force_stride.to_u32() } else { 0 }
+    let dp = dict.data.view_of()
+
+    if is_rpc_profile(prof) && n <= RPC_MAX_BLOCK.to_u64() {
+        let rctx = match std.mem.take(mut w.rpc) { .Some(r) => r, .None => RpcCtx.new() }
+        let cs = rpc_compress_auto(src, mut dst, d_at, d_end, mut rctx, prof == .RpcRatio, dp, f_stride)
+        w.rpc = .Some(move rctx)
+        if cs > 0 && cs < n { return (cs, CODEC_RPC) }
+        if d_end - d_at < n { return (0, CODEC_RAW) }
+        copy_bytes(mut dst, d_at, src, 0, n)
+        return (n, CODEC_RAW)
+    }
+
+    if is_arch_profile(prof) {
+        let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchEncWs.new() }
+        let am = if prof == .ArchivalMax { ArchMode.Max } else { ArchMode.Fast }
+        let cs = arch_compress_block(src, mut dst, d_at, d_end, mut aws, am, inner_par, f_stride)
+        w.arch = .Some(move aws)
+        if cs > 0 && cs < n {
+            return (cs, if am == .Max { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+        }
+        if d_end - d_at < n { return (0, CODEC_RAW) }
+        copy_bytes(mut dst, d_at, src, 0, n)
+        return (n, CODEC_RAW)
+    }
+
+    let dws = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcEncWs.new() }
+    let lvl = match prof { .Balanced => LzLevel.Balanced, .High => LzLevel.High, _ => LzLevel.Fast }
+    let sbias = prof == .Structured
+    let cs = dc_ast_compress_block(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias)
+    w.dc = .Some(move dws)
+    if cs > 0 && cs < n { return (cs, CODEC_DC_AST) }
+    if d_end - d_at < n { return (0, CODEC_RAW) }
+    copy_bytes(mut dst, d_at, src, 0, n)
+    (n, CODEC_RAW)
+}
+
+@overflow(wrap)
+priv fn decompress_one_frame_payload(
+    ctf: u8, src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    dict: Dict, mut w: WorkerDec, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if orig_n == 0 { return ctf == CODEC_RAW && s_end == s_at }
+    if ctf == CODEC_RAW {
+        if s_end - s_at != orig_n { return false }
+        copy_bytes(mut dst, d_at, src, s_at, orig_n)
+        return true
+    }
+    if ctf == CODEC_RPC {
+        let rctx = match std.mem.take(mut w.rpc) { .Some(r) => r, .None => RpcCtx.new() }
+        let ok = rpc_decompress_auto(src, s_at, s_end, mut dst, d_at, orig_n, mut rctx, dict.data.view_of())
+        w.rpc = .Some(move rctx)
+        return ok
+    }
+    if ctf == CODEC_DC_AST {
+        let dws = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcDecWs.new() }
+        let ok = dc_ast_decompress_block(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+        w.dc = .Some(move dws)
+        return ok
+    }
+    if ctf == CODEC_ARCH_FAST || ctf == CODEC_ARCH_MAX {
+        let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchDecWs.new() }
+        let ok = arch_decompress_block(src, s_at, s_end, mut dst, d_at, orig_n, mut aws, inner_par)
+        w.arch = .Some(move aws)
+        return ok
+    }
+    false
+}
+
+// ============================================================================
+// 6. STSK SEEK TABLE: WRITE, FULL ENTRY/BOUNDARY/CHECKSUM VALIDATION, O(1) RANGE READ
+// ============================================================================
+pub struct SeekIndex {
+    pub entries: Vec<SeekEntry>
+    pub total_uncomp_size: u64
+    pub uniform_blk_size: u32
+    pub dict_id: u32
+    pub hdr_flags: u32
+    pub profile: Profile
+}
+
+@overflow(wrap)
+priv fn write_stsk_footer(entries: [SeekEntry], total_uncomp: u64, mut dst: [u8], d_at: u64) -> u64 {
+    let nf = entries.len()
+    let total_sz = 8 + nf * 12 + STSK_LOCATOR_BYTES
+    if d_at > dst.len() || total_sz > dst.len() - d_at { return 0 }
+    let ublk: u32 = 0
+    if nf >= 1 {
+        ublk = entries[0].uncomp_size
+        for i in 1..nf {
+            if i + 1 < nf && entries[i].uncomp_size != ublk { ublk = 0; break }
+            if i + 1 == nf && entries[i].uncomp_size > ublk { ublk = 0; break }
+        }
+    }
+    let p = d_at
+    dst[p] = 0x53; dst[p + 1] = 0x54; dst[p + 2] = 0x53; dst[p + 3] = 0x4B // "STSK"
+    std.bytes.store_u32_le_slice(mut dst, p + 4, nf.to_u32())
+    p += 8
+    for i in 0..nf {
+        std.bytes.store_u32_le_slice(mut dst, p, entries[i].comp_size)
+        std.bytes.store_u32_le_slice(mut dst, p + 4, entries[i].uncomp_size)
+        std.bytes.store_u32_le_slice(mut dst, p + 8, entries[i].flags)
+        p += 12
+    }
+    dst[p] = 0x53; dst[p + 1] = 0x35; dst[p + 2] = 0x53; dst[p + 3] = 0x4B // "S5SK"
+    std.bytes.store_u32_le_slice(mut dst, p + 4, total_sz.to_u32())
+    std.bytes.store_u64_le_slice(mut dst, p + 8, total_uncomp)
+    std.bytes.store_u32_le_slice(mut dst, p + 16, nf.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, p + 20, ublk)
+    std.bytes.store_u32_le_slice(mut dst, p + 24, STR5_HDR_BYTES.to_u32())
+    let th = hash64(dst[d_at..d_at + total_sz - 4], STSK_FOOT_SEED).to_u32()
+    std.bytes.store_u32_le_slice(mut dst, p + 28, th)
+    total_sz
+}
+
+/// Complete STSK footer validator (every entry, exact frame-boundary digest, `ublk` & checksum!).
+@overflow(wrap)
+priv fn validate_stsk_buf(
+    stsk: [u8], exp_nf: u64, exp_uncomp: u64, frames_end_off: u64, exp_dir_hash: u64,
+) -> Status {
+    let slen = stsk.len()
+    if slen < 8 + STSK_LOCATOR_BYTES { return .CorruptHeader }
+    if !is_magic4(stsk, 0, 0x53, 0x54, 0x53, 0x4B) { return .CorruptHeader }
+    if std.bytes.load_u32_le(stsk, 4).to_u64() != exp_nf { return .CorruptHeader }
+    let loc = slen - STSK_LOCATOR_BYTES
+    if !is_magic4(stsk, loc, 0x53, 0x35, 0x53, 0x4B) { return .CorruptHeader }
+    let stsk_tot = std.bytes.load_u32_le(stsk, loc + 4).to_u64()
+    let tot_u = std.bytes.load_u64_le(stsk, loc + 8)
+    let nf_loc = std.bytes.load_u32_le(stsk, loc + 16).to_u64()
+    let ublk = std.bytes.load_u32_le(stsk, loc + 20)
+    let first_off = std.bytes.load_u32_le(stsk, loc + 24).to_u64()
+    let exp_th = std.bytes.load_u32_le(stsk, loc + 28)
+    if stsk_tot != slen || nf_loc != exp_nf || tot_u != exp_uncomp || first_off != STR5_HDR_BYTES {
+        return .CorruptHeader
+    }
+    if 8 + exp_nf * 12 + STSK_LOCATOR_BYTES != slen { return .CorruptHeader }
+    let got_th = hash64(stsk[0..slen - 4], STSK_FOOT_SEED).to_u32()
+    if got_th != exp_th { return .ChecksumMismatch }
+
+    let dir_h = Hash64Stream.new(STSK_DIR_SEED)
+    let uoff: u64 = 0
+    let coff = first_off
+    let p: u64 = 8
+    for i in 0..exp_nf {
+        let csz = std.bytes.load_u32_le(stsk, p).to_u64()
+        let usz = std.bytes.load_u32_le(stsk, p + 4)
+        dir_h.update(stsk[p..p + 8])
+        p += 12
+        if csz < STR5_FRAME_HDR || usz > STR5_MAX_BLK || (exp_nf > 1 && usz == 0) || coff + csz > frames_end_off {
+            return .CorruptHeader
+        }
+        if ublk != 0 {
+            if i + 1 < exp_nf && usz != ublk { return .CorruptHeader }
+            if i + 1 == exp_nf && usz > ublk { return .CorruptHeader }
+        }
+        uoff += usz.to_u64()
+        coff += csz
+    }
+    if uoff != exp_uncomp || coff != frames_end_off || dir_h.finish() != exp_dir_hash {
+        return .CorruptHeader
+    }
+    .Ok
+}
+
+@overflow(wrap)
+pub fn seek_index_load(archive: [u8]) -> Result<SeekIndex, Status> {
+    let alen = archive.len()
+    if alen < STR5_HDR_BYTES + STSK_LOCATOR_BYTES { return .Err(.NoSeekTable) }
+    let info = match inspect_frame(archive[0..STR5_HDR_BYTES]) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    if info.format != .Str5 { return .Err(.CorruptHeader) }
+    let loc = alen - STSK_LOCATOR_BYTES
+    if !is_magic4(archive, loc, 0x53, 0x35, 0x53, 0x4B) { return .Err(.NoSeekTable) }
+    let stsk_tot = std.bytes.load_u32_le(archive, loc + 4).to_u64()
+    let tot_u = std.bytes.load_u64_le(archive, loc + 8)
+    let nf = std.bytes.load_u32_le(archive, loc + 16).to_u64()
+    let ublk = std.bytes.load_u32_le(archive, loc + 20)
+    let first_off = std.bytes.load_u32_le(archive, loc + 24).to_u64()
+    let exp_th = std.bytes.load_u32_le(archive, loc + 28)
+
+    if stsk_tot < 8 + STSK_LOCATOR_BYTES || stsk_tot > alen - STR5_HDR_BYTES { return .Err(.CorruptHeader) }
+    if nf > 4_000_000 || 8 + nf * 12 + STSK_LOCATOR_BYTES != stsk_tot { return .Err(.CorruptHeader) }
+    if first_off != STR5_HDR_BYTES || tot_u > STR5_MAX_OUT { return .Err(.CorruptHeader) }
+
+    let stsk_start = alen - stsk_tot
+    if !is_magic4(archive, stsk_start, 0x53, 0x54, 0x53, 0x4B) { return .Err(.CorruptHeader) }
+    let got_th = hash64(archive[stsk_start..alen - 4], STSK_FOOT_SEED).to_u32()
+    if got_th != exp_th { return .Err(.ChecksumMismatch) }
+    if std.bytes.load_u32_le(archive, stsk_start + 4).to_u64() != nf { return .Err(.CorruptHeader) }
+
+    let trailer_b = STR5_FRAME_HDR + (if (info.flags & 4) != 0 { 8 } else { 0 })
+    if alen - stsk_tot < STR5_HDR_BYTES + trailer_b { return .Err(.CorruptHeader) }
+    let frames_end = alen - stsk_tot - trailer_b
+
+    let entries: Vec<SeekEntry> = Vec.with_capacity(nf)
+    let uoff: u64 = 0
+    let coff = first_off
+    let p = stsk_start + 8
+    for i in 0..nf {
+        let csz = std.bytes.load_u32_le(archive, p)
+        let usz = std.bytes.load_u32_le(archive, p + 4)
+        let fl = std.bytes.load_u32_le(archive, p + 8)
+        p += 12
+        if csz.to_u64() < STR5_FRAME_HDR || usz > STR5_MAX_BLK || (nf > 1 && usz == 0) || coff + csz.to_u64() > frames_end {
+            return .Err(.CorruptHeader)
+        }
+        // Verify exact frame-header alignment at every indexed boundary (rejects shifted boundaries!)
+        let fclen = std.bytes.load_u32_le(archive, coff).to_u64()
+        let fulen = std.bytes.load_u32_le(archive, coff + 4)
+        let fctf = archive[coff + 8]; let fffl = archive[coff + 9]
+        let fseq = std.bytes.load_u16_le(archive, coff + 10)
+        if fctf == CODEC_EOS || (fffl >> 2) != 0 || STR5_FRAME_HDR + fclen != csz.to_u64()
+            || fulen != usz || fseq != (i & 0xFFFF).to_u16()
+        {
+            return .Err(.CorruptHeader)
+        }
+        if ublk != 0 {
+            if i + 1 < nf && usz != ublk { return .Err(.CorruptHeader) }
+            if i + 1 == nf && usz > ublk { return .Err(.CorruptHeader) }
+        }
+        entries.push(SeekEntry { uncomp_offset: uoff, comp_offset: coff, uncomp_size: usz, comp_size: csz, flags: fl })
+        uoff += usz.to_u64()
+        coff += csz.to_u64()
+    }
+    if uoff != tot_u || coff != frames_end { return .Err(.CorruptHeader) }
+    // Verify EOS marker immediately follows the last indexed frame
+    if std.bytes.load_u32_le(archive, frames_end) != 0 || std.bytes.load_u32_le(archive, frames_end + 4) != 0
+        || archive[frames_end + 8] != CODEC_EOS || archive[frames_end + 9] != 0
+        || std.bytes.load_u16_le(archive, frames_end + 10) != (nf & 0xFFFF).to_u16()
+    {
+        return .Err(.CorruptHeader)
+    }
+    .Ok(SeekIndex {
+        entries,
+        total_uncomp_size: tot_u,
+        uniform_blk_size: ublk,
+        dict_id: info.dict_id,
+        hdr_flags: info.flags,
+        profile: info.profile,
+    })
+}
+
+/// `O(1)` lookup for uniform archives, `O(log N)` binary search for variable archives.
+pub fn seek_index_lookup(idx: SeekIndex, uncomp_offset: u64) -> Result<(SeekEntry, u32), Status> {
+    let nf = idx.entries.len()
+    if nf == 0 || uncomp_offset >= idx.total_uncomp_size { return .Err(.SeekOutOfRange) }
+    let fi: u64 = if idx.uniform_blk_size > 0 {
+        let g = uncomp_offset / idx.uniform_blk_size.to_u64()
+        if g >= nf { nf - 1 } else { g }
+    } else {
+        let lo: u64 = 0
+        let hi = nf
+        while lo + 1 < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if idx.entries[mid].uncomp_offset <= uncomp_offset { lo = mid } else { hi = mid }
+        }
+        lo
+    }
+    .Ok((idx.entries[fi], fi.to_u32()))
+}
+
+@overflow(wrap)
+pub fn seek_read_range(
+    archive: [u8], idx: SeekIndex, offset: u64, len: u64, mut dst: [u8], dict: Dict,
+) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    if offset > idx.total_uncomp_size { return .Err(.SeekOutOfRange) }
+    if len > dst.len() { return .Err(.DstTooSmall) }
+    if idx.dict_id != 0 {
+        if dict.data.len() == 0 || dict.id == 0 { return .Err(.MissingDict) }
+        if dict.id != idx.dict_id { return .Err(.DictMismatch) }
+    }
+    let want = std.num.min(len, idx.total_uncomp_size - offset)
+    if want == 0 { return .Ok(0) }
+    let (_, fi0) = match seek_index_lookup(idx, offset) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let fi = fi0.to_u64()
+    let dec = WorkerDec.new()
+    let raw_blk: Vec<u8> = []
+    let done: u64 = 0
+    while done < want && fi < idx.entries.len() {
+        let e = idx.entries[fi]
+        let coff = e.comp_offset
+        let ctot = e.comp_size.to_u64()
+        if coff + ctot > archive.len() || ctot < STR5_FRAME_HDR { return .Err(.CorruptHeader) }
+        let clen = std.bytes.load_u32_le(archive, coff).to_u64()
+        let ulen = std.bytes.load_u32_le(archive, coff + 4).to_u64()
+        let ctf = archive[coff + 8]
+        let ffl = archive[coff + 9]
+        let fseq = std.bytes.load_u16_le(archive, coff + 10)
+        let fh32 = std.bytes.load_u32_le(archive, coff + 12)
+        if (ffl >> 2) != 0 || STR5_FRAME_HDR + clen != ctot || ulen != e.uncomp_size.to_u64() { return .Err(.CorruptHeader) }
+        if fseq != (fi & 0xFFFF).to_u16() { return .Err(.CorruptHeader) }
+        if raw_blk.len() < ulen { raw_blk = Vec.filled(ulen, 0u8) }
+        let rm = raw_blk.items.slice_mut(0, ulen)
+        if !decompress_one_frame_payload(ctf, archive, coff + STR5_FRAME_HDR, coff + ctot, mut rm, 0, ulen, dict, mut dec, false) {
+            return .Err(.CorruptPayload)
+        }
+        if (ffl & 2) != 0 {
+            if frame_hash32(raw_blk[0..ulen], fi.to_u32()) != fh32 { return .Err(.ChecksumMismatch) }
+        }
+        let cur_off = offset + done
+        if cur_off < e.uncomp_offset || cur_off - e.uncomp_offset >= ulen { return .Err(.CorruptHeader) }
+        let in_blk = cur_off - e.uncomp_offset
+        let take = std.num.min(want - done, ulen - in_blk)
+        copy_bytes(mut dst, done, raw_blk, in_blk, take)
+        done += take
+        fi += 1
+    }
+    .Ok(done)
+}
+
+// ============================================================================
+// 7. REUSABLE ZERO-ALLOC PARALLEL ENGINE (STR5 / S5RP / S5PK ONE-SHOT!)
+// ============================================================================
+pub struct Engine {
+    pub rpc: RpcCtx
+    pub dc_enc: Vec<WorkerEnc>
+    pub dc_dec: Vec<WorkerDec>
+    pub arch_enc: Vec<WorkerEnc>
+    pub arch_ent: Vec<ArchEntWs> // up to 16 x 4.4 MiB = <= 71 MiB (16x parallel QLFC!)
+    pub arch_bwt: Vec<ArchBwtWs> // strictly <= 2 x 20.5 MiB = <= 41 MiB (total <= 112 MiB < 128 MiB!)
+    pub wave_flat: Vec<u8>       // reusable zero-alloc parallel wave output staging buffer!
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { rpc: RpcCtx.new(), dc_enc: [], dc_dec: [], arch_enc: [], arch_ent: [], arch_bwt: [], wave_flat: [] }
+}
+
+@derive(Copy)
+priv struct FrameRef {
+    pay_at: u64
+    clen: u32
+    ulen: u32
+    fh32: u32
+    out_off: u64
+    ctf: u8
+    ffl: u8
+}
+
+priv struct EncBlkOut {
+    data: Vec<u8>
+    csz: u32
+    ctf: u8
+    fh32: u32
+    fh64: u64
+}
+
+@overflow(wrap)
+priv fn s5pk_compress_oneshot(
+    src: [u8], mut dst: [u8], prof: Profile, params: Params, dict: Dict,
+) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let n = src.len()
+    let bsz = effective_block_size(prof, params.tx_mode, params.block_size, n, false).to_u64()
+    let fec_k: u64 = if params.tx_mode == .FecGroup {
+        if params.fec_group_k > 0 { std.num.clamp(params.fec_group_k.to_u64(), 2, 32) } else { 8 }
+    } else {
+        0
+    }
+    let has_dict = dict.data.len() > 0 && dict.id != 0
+    let w = WorkerEnc.new()
+    let pbuf = Vec.filled(bsz + 65_536, 0u8)
+    let grp: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    let seq: u32 = 0
+    let gid: u16 = 0
+    let off: u64 = 0
+    loop {
+        let len: u64 = if n == 0 { 0 } else { std.num.min(bsz, n - off) }
+        let pm_len = pbuf.len()
+        let pm = pbuf.items.slice_mut(0, pm_len)
+        let (csz, ctf) = compress_one_frame_payload(src[off..off + len], mut pm, 0, pm_len, prof, params, dict, mut w, false)
+        if len > 0 && csz == 0 { return .Err(.Internal) }
+        let did_b: u64 = if has_dict { 4 } else { 0 }
+        let wire_plen = did_b + csz
+        let pkt_sz = S5PK_HDR_BYTES + wire_plen + 4
+        if pos + pkt_sz > dst.len() { return .Err(.DstTooSmall) }
+
+        let is_last = off + len >= n
+        dst[pos] = S5PK_SYNC_0; dst[pos + 1] = S5PK_SYNC_1
+        dst[pos + 2] = S5PK_SYNC_2; dst[pos + 3] = S5PK_SYNC_3
+        dst[pos + 4] = STR5_VERSION
+        dst[pos + 5] = ctf | (if has_dict { S5PK_FLAG_DICT } else { 0 }) | (if is_last { S5PK_FLAG_LAST } else { 0 })
+        std.bytes.store_u32_le_slice(mut dst, pos + 8, params.stream_id.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, pos + 12, seq)
+        std.bytes.store_u16_le_slice(mut dst, pos + 16, gid)
+        dst[pos + 18] = fec_k.to_u8()
+        dst[pos + 19] = if fec_k > 0 { grp.len().to_u8() } else { 0 }
+        std.bytes.store_u32_le_slice(mut dst, pos + 20, len.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, pos + 24, wire_plen.to_u32())
+        std.bytes.store_u16_le_slice(mut dst, pos + 6, s5pk_hdr_hash16(dst, pos))
+        if has_dict { std.bytes.store_u32_le_slice(mut dst, pos + S5PK_HDR_BYTES, dict.id) }
+        if csz > 0 { copy_bytes(mut dst, pos + S5PK_HDR_BYTES + did_b, pbuf, 0, csz) }
+        let ph = frame_hash32(dst[pos..pos + S5PK_HDR_BYTES + wire_plen], 0x5335_504B)
+        std.bytes.store_u32_le_slice(mut dst, pos + S5PK_HDR_BYTES + wire_plen, ph)
+
+        if fec_k > 0 {
+            let cp = Vec.filled(pkt_sz, 0u8)
+            let cm = cp.items.slice_mut(0, pkt_sz)
+            copy_bytes(mut cm, 0, dst, pos, pkt_sz)
+            grp.push(move cp)
+        }
+        pos += pkt_sz; off += len; seq += 1
+
+        if fec_k > 0 && grp.len() == fec_k {
+            match fec_xor_parity(grp, mut dst, pos) {
+                .Ok(psz) => { pos += psz; grp.clear(); gid += 1 }
+                .Err(e) => return .Err(e)
+            }
+        }
+        if off >= n { break }
+    }
+    if fec_k > 0 && grp.len() > 0 {
+        match fec_xor_parity(grp, mut dst, pos) {
+            .Ok(psz) => { pos += psz }
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(pos)
+}
+
+@derive(Copy)
+priv struct PktView {
+    at: u64
+    raw_len: u64
+    sid_lo: u32
+    seq: u32
+    ulen: u32
+    plen: u32
+    gid: u16
+    ptype: u8
+    fec_k: u8
+    fec_idx: u8
+}
+
+@overflow(wrap)
+priv fn s5pk_decompress_oneshot(src: [u8], mut dst: [u8], dict: Dict) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let n = src.len()
+    let pkts: Vec<PktView> = []
+    let pos: u64 = 0
+    let stream_sid: u32 = 0
+    let have_sid = false
+    let is_fec = false
+    let mode_k: u8 = 0
+
+    while pos < n {
+        if n - pos < S5PK_HDR_BYTES + 4 { return .Err(.Truncated) }
+        if !is_magic4(src, pos, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) { return .Err(.CorruptHeader) }
+        if src[pos + 4] != STR5_VERSION { return .Err(.UnsupportedVersion) }
+        if s5pk_hdr_hash16(src, pos) != std.bytes.load_u16_le(src, pos + 6) { return .Err(.CorruptHeader) }
+        let sid_lo = std.bytes.load_u32_le(src, pos + 8)
+        let seq = std.bytes.load_u32_le(src, pos + 12)
+        let gid = std.bytes.load_u16_le(src, pos + 16)
+        let ulen = std.bytes.load_u32_le(src, pos + 20)
+        let plen = std.bytes.load_u32_le(src, pos + 24)
+        let ptype = src[pos + 5]; let fk = src[pos + 18]; let fidx = src[pos + 19]
+        if S5PK_HDR_BYTES + plen.to_u64() + 4 > n - pos { return .Err(.Truncated) }
+        let exp_ph = std.bytes.load_u32_le(src, pos + S5PK_HDR_BYTES + plen.to_u64())
+        let seed: u32 = if ptype == S5PK_FLAG_PARITY { 0xFEC0_0001 } else { 0x5335_504B }
+        if frame_hash32(src[pos..pos + S5PK_HDR_BYTES + plen.to_u64()], seed) != exp_ph { return .Err(.ChecksumMismatch) }
+        if !have_sid {
+            stream_sid = sid_lo; have_sid = true
+            is_fec = fk >= 2 || ptype == S5PK_FLAG_PARITY
+        } else if sid_lo != stream_sid { return .Err(.CorruptHeader) }
+        if ptype != S5PK_FLAG_PARITY && fk >= 2 && mode_k == 0 { mode_k = fk }
+        let rlen = S5PK_HDR_BYTES + plen.to_u64() + 4
+        pkts.push(PktView { at: pos, raw_len: rlen, sid_lo, seq, ulen, plen, gid, ptype, fec_k: fk, fec_idx: fidx })
+        pos += rlen
+    }
+    if pkts.len() == 0 { return .Err(.Truncated) }
+
+    let dec = WorkerDec.new()
+    let out_pos: u64 = 0
+    let saw_last = false
+
+    if !is_fec {
+        let exp_seq: u32 = 0
+        for i in 0..pkts.len() {
+            let pv = pkts[i]
+            if saw_last || pv.ptype == S5PK_FLAG_PARITY || pv.fec_k >= 1 { return .Err(.CorruptHeader) }
+            if pv.seq != exp_seq { return .Err(.Truncated) }
+            exp_seq += 1
+            let st = decode_s5pk_data_pkt(src, pv.at, pv.plen.to_u64(), pv.ulen.to_u64(), pv.ptype, mut dst, mut out_pos, mut saw_last, dict, mut dec)
+            if st != .Ok { return .Err(st) }
+        }
+        if !saw_last { return .Err(.Truncated) }
+        return .Ok(out_pos)
+    }
+
+    // Integrated FEC_GROUP decode with XOR(K,1) + trailing singleton XOR(1,1) + S5PK_FLAG_LAST!
+    let rec_buf: Vec<u8> = []
+    let exp_seq: u32 = 0
+    let exp_gid: u16 = 0
+    let idx: u64 = 0
+    while idx < pkts.len() {
+        if saw_last { return .Err(.CorruptHeader) }
+        let g = pkts[idx].gid
+        if g != exp_gid { return .Err(.FecUnrecoverable) }
+        let slot_idx = [std.u64.MAX; 32]
+        let par_idx = std.u64.MAX
+        let data_cnt: u64 = 0
+        let grp_k: u8 = 0
+        while idx < pkts.len() && pkts[idx].gid == g {
+            let pv = pkts[idx]
+            if pv.ptype == S5PK_FLAG_PARITY {
+                if par_idx != std.u64.MAX || pv.fec_k < 1 || pv.fec_k > 32 { return .Err(.CorruptHeader) }
+                par_idx = idx; grp_k = pv.fec_k
+            } else {
+                if pv.fec_k < 2 || (mode_k != 0 && pv.fec_k != mode_k) || pv.fec_idx >= 32 || slot_idx[pv.fec_idx.to_u64()] != std.u64.MAX {
+                    return .Err(.CorruptHeader)
+                }
+                if mode_k == 0 { mode_k = pv.fec_k }
+                slot_idx[pv.fec_idx.to_u64()] = idx
+                data_cnt += 1
+            }
+            idx += 1
+        }
+        let k_exp: u64 = if par_idx != std.u64.MAX {
+            grp_k.to_u64()
+        } else {
+            let contig = data_cnt >= 1
+            for s in 0..data_cnt { if slot_idx[s] == std.u64.MAX { contig = false } }
+            if contig && data_cnt == mode_k.to_u64() { mode_k.to_u64() }
+            else if contig && idx == pkts.len() && (pkts[slot_idx[data_cnt - 1]].ptype & S5PK_FLAG_LAST) != 0 { data_cnt }
+            else { return .Err(.FecUnrecoverable) }
+        }
+        if k_exp == 0 || k_exp > 32 { return .Err(.FecUnrecoverable) }
+        for s in k_exp..32u64 { if slot_idx[s] != std.u64.MAX { return .Err(.CorruptHeader) } }
+
+        let missing: i64 = -1
+        if data_cnt + 1 == k_exp && par_idx != std.u64.MAX {
+            let av: Vec<Vec<u8>> = []
+            for s in 0..k_exp {
+                let si = slot_idx[s]
+                if si != std.u64.MAX {
+                    let pv = pkts[si]
+                    let cp = Vec.filled(pv.raw_len, 0u8)
+                    let cm = cp.items.slice_mut(0, pv.raw_len)
+                    copy_bytes(mut cm, 0, src, pv.at, pv.raw_len)
+                    av.push(move cp)
+                } else { missing = s.to_i64() }
+            }
+            if missing < 0 || av.len() != k_exp - 1 { return .Err(.FecUnrecoverable) }
+            let pp = pkts[par_idx]
+            if rec_buf.len() < pp.raw_len + 64 { rec_buf = Vec.filled(pp.raw_len + 64, 0u8) }
+            let rm = rec_buf.items.slice_mut(0, rec_buf.len())
+            let rec_len = match fec_xor_recover(av, src[pp.at..pp.at + pp.raw_len], mut rm) {
+                .Ok(rl) => rl
+                .Err(_) => return .Err(.FecUnrecoverable)
+            }
+            let _ = rec_len
+            let rsid = std.bytes.load_u32_le(rec_buf, 8)
+            let rseq = std.bytes.load_u32_le(rec_buf, 12)
+            let rgid = std.bytes.load_u16_le(rec_buf, 16)
+            if rsid != stream_sid || rgid != g || rec_buf[19].to_i64() != missing || rseq != exp_seq + missing.to_u32() {
+                return .Err(.FecUnrecoverable)
+            }
+        } else if data_cnt != k_exp { return .Err(.FecUnrecoverable) }
+
+        for s in 0..k_exp {
+            if s.to_i64() == missing {
+                let rulen = std.bytes.load_u32_le(rec_buf, 20).to_u64()
+                let rplen = std.bytes.load_u32_le(rec_buf, 24).to_u64()
+                let st = decode_s5pk_data_pkt(rec_buf, 0, rplen, rulen, rec_buf[5], mut dst, mut out_pos, mut saw_last, dict, mut dec)
+                if st != .Ok { return .Err(st) }
+            } else {
+                let pv = pkts[slot_idx[s]]
+                if pv.seq != exp_seq { return .Err(.FecUnrecoverable) }
+                let st = decode_s5pk_data_pkt(src, pv.at, pv.plen.to_u64(), pv.ulen.to_u64(), pv.ptype, mut dst, mut out_pos, mut saw_last, dict, mut dec)
+                if st != .Ok { return .Err(st) }
+            }
+            exp_seq += 1
+        }
+        exp_gid += 1
+    }
+    if !saw_last { return .Err(.FecUnrecoverable) }
+    .Ok(out_pos)
+}
+
+@overflow(wrap)
+priv fn decode_s5pk_data_pkt(
+    buf: [u8], at: u64, plen: u64, ulen: u64, ptype: u8,
+    mut dst: [u8], mut out_pos: u64, mut saw_last: bool, dict: Dict, mut dec: WorkerDec,
+) -> Status needs { std.tasks.Tasks } {
+    if saw_last || (ptype & S5PK_FLAG_PARITY) != 0 { return .CorruptHeader }
+    if ulen > STR5_MAX_BLK.to_u64() { return .FrameTooLarge }
+    if out_pos + ulen > dst.len() { return .DstTooSmall }
+    let has_dict = (ptype & S5PK_FLAG_DICT) != 0
+    let is_last = (ptype & S5PK_FLAG_LAST) != 0
+    let ctf = ptype & 0x1F
+    if ctf > CODEC_ARCH_MAX { return .CorruptHeader }
+    let pay_at = at + S5PK_HDR_BYTES
+    let pay_len = plen
+    let use_dict = Dict.empty()
+    if has_dict {
+        if pay_len < 4 { return .Truncated }
+        let did = std.bytes.load_u32_le(buf, pay_at)
+        if dict.data.len() == 0 || dict.id == 0 { return .MissingDict }
+        if dict.id != did { return .DictMismatch }
+        pay_at += 4; pay_len -= 4
+        use_dict = Dict { data: dict.data.clone(), id: dict.id }
+    }
+    if !decompress_one_frame_payload(ctf, buf, pay_at, pay_at + pay_len, mut dst, out_pos, ulen, use_dict, mut dec, false) {
+        return .CorruptPayload
+    }
+    out_pos += ulen
+    if is_last { saw_last = true }
+    .Ok
+}
+
+/// One-shot compress using reusable `Engine` (zero per-call workspace allocations!).
+@overflow(wrap)
+pub fn Engine.compress(
+    mut eng: Engine, src: [u8], mut dst: [u8], params: Params, dict: Dict,
+) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let n = src.len()
+    if n > STR5_MAX_OUT || (params.max_out_bytes > 0 && n > params.max_out_bytes) {
+        return .Err(.OutLimitExceeded)
+    }
+    let prof = if params.profile == .Auto {
+        if n <= S5RP_MAX_LEN.to_u64() { Profile.Rpc } else { Profile.Fast }
+    } else {
+        params.profile
+    }
+    if params.tx_mode == .RpcCompact {
+        return s5rp_compress(src, mut dst, params, dict, mut eng.rpc)
+    }
+    if params.tx_mode == .PacketResync || params.tx_mode == .FecGroup {
+        return s5pk_compress_oneshot(src, mut dst, prof, params, dict)
+    }
+
+    let bsz32 = effective_block_size(prof, params.tx_mode, params.block_size, n, false)
+    let b_log = blk_log2(bsz32)
+    let bsz = (1u32 << b_log).to_u64()
+    let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
+    let frame_chk = (params.flags & FLAG_FRAME_CHECK_32) != 0
+    let stream_dig = (params.flags & FLAG_STREAM_DIGEST) != 0
+    let has_dict = dict.data.len() > 0 && dict.id != 0
+
+    if dst.len() < STR5_HDR_BYTES + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) {
+        return .Err(.DstTooSmall)
+    }
+    // 32B STR5 Header
+    fill_bytes(mut dst, 0, STR5_HDR_BYTES, 0)
+    dst[0] = 0x53; dst[1] = 0x54; dst[2] = 0x52; dst[3] = 0x35
+    dst[4] = STR5_VERSION
+    dst[5] = profile_to_u8(prof)
+    dst[6] = tx_mode_to_u8(params.tx_mode)
+    dst[7] = b_log.to_u8()
+    let hfl: u16 = (if write_seek { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 }) | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 })
+    std.bytes.store_u16_le_slice(mut dst, 8, hfl)
+    std.bytes.store_u32_le_slice(mut dst, 12, if has_dict { dict.id } else { 0 })
+    std.bytes.store_u64_le_slice(mut dst, 16, n)
+    std.bytes.store_u64_le_slice(mut dst, 24, params.stream_id)
+    std.bytes.store_u16_le_slice(mut dst, 10, str5_hdr_hash16(dst, 0))
+
+    let nb: u64 = if n == 0 { 0 } else { (n + bsz - 1) / bsz }
+    let hw = std.tasks.Tasks.width()
+    let is_arch = is_arch_profile(prof)
+    let nt: u64 = if is_rpc_profile(prof) || nb <= 1 {
+        1
+    } else if params.num_threads > 0 {
+        std.num.min(params.num_threads.to_u64(), nb)
+    } else {
+        std.num.min(hw, nb)
+    }
+    let nt = if nt < 1 { 1 } else { nt }
+
+    let wave_max = if is_arch {
+        std.num.min(nb, std.num.max(nt * 2, 32))
+    } else if nb <= 128 {
+        nb
+    } else {
+        let nwaves = (nb + 127) / 128
+        (nb + nwaves - 1) / nwaves
+    }
+    let seek_entries: Vec<SeekEntry> = if write_seek { Vec.with_capacity(nb) } else { [] }
+    let pos = STR5_HDR_BYTES
+    let stream_hash: u64 = 0
+    let force_st = (params.flags & FLAG_FORCE_STRIDE) != 0
+    let shared_hint = std.sync.Atomic.new<u64>(0)
+
+    let pool_vec: Vec<WorkerEnc> = if is_arch {
+        while eng.arch_enc.len() < nt { eng.arch_enc.push(WorkerEnc.new()) }
+        std.mem.take(mut eng.arch_enc)
+    } else {
+        while eng.dc_enc.len() < nt { eng.dc_enc.push(WorkerEnc.new()) }
+        std.mem.take(mut eng.dc_enc)
+    }
+    for i in 0..pool_vec.len() {
+        if pool_vec[i].dc is .Some(_) {
+            let d0 = std.mem.take(mut pool_vec[i].dc)
+            if d0 is .Some(d_val) {
+                d_val.hint_stride = 0; d_val.hint_med_w = 0
+                pool_vec[i].dc = .Some(move d_val)
+            }
+        }
+        if pool_vec[i].arch is .Some(_) {
+            let a0 = std.mem.take(mut pool_vec[i].arch)
+            if a0 is .Some(a_val) {
+                a_val.hint_stride = 0; a_val.hint_med_w = 0
+                pool_vec[i].arch = .Some(move a_val)
+            }
+        }
+    }
+    let pool_mu = std.sync.Mutex.new(move pool_vec)
+    let nt_sem = std.sync.Semaphore.new(nt)
+
+    // Pre-sized zero-alloc flat wave staging buffer
+    let slot_hdr: u64 = 24 // [0..16]=exact wire STR5 frame hdr, [16..24]=fh64
+    let slot_stride: u64 = slot_hdr + bsz + 16_384
+    let need_flat = wave_max * slot_stride
+    if !is_arch && eng.wave_flat.len() < need_flat {
+        eng.wave_flat = Vec.filled(need_flat, 0u8)
+    }
+
+    let base_b: u64 = 0
+    let failed = false
+    while base_b < nb && !failed {
+        let wcnt = std.num.min(wave_max, nb - base_b)
+        let inner_par = is_arch && wcnt == 1 && hw > 1 && params.num_threads != 1
+
+        if !is_arch && wcnt > 1 && nt > 1 {
+            // ZERO-ALLOC PARALLEL WAVE COMPRESS + PARALLEL DST ASSEMBLY!
+            let flat_m = eng.wave_flat.items.slice_mut(0, wcnt * slot_stride)
+            let cap_conc = nt < hw
+            std.tasks.par_for_chunks_mut(mut flat_m, slot_stride, |wi, mut slot_buf| {
+                if cap_conc { nt_sem.acquire(1) }
+                let b = base_b + wi
+                let off = b * bsz
+                let len = std.num.min(bsz, n - off)
+                let blk = src[off..off + len]
+                let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
+                let csz: u64 = 0
+                let ctf: u8 = CODEC_RAW
+                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                    csz = len; ctf = CODEC_RAW
+                } else {
+                    let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
+                    let sh = shared_hint.load(.Relaxed).to_u32()
+                    if sh >= 4 && w.dc is .Some(_) {
+                        let d0 = std.mem.take(mut w.dc)
+                        if d0 is .Some(d_val) {
+                            if d_val.hint_stride == 0 { d_val.hint_stride = sh }
+                            w.dc = .Some(move d_val)
+                        }
+                    }
+                    let (c1, t1) = compress_one_frame_payload(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut w, false)
+                    if w.dc is .Some(_) {
+                        let d1 = std.mem.take(mut w.dc)
+                        if d1 is .Some(d_val) {
+                            if d_val.hint_stride >= 4 { shared_hint.store(d_val.hint_stride.to_u64(), .Relaxed) }
+                            w.dc = .Some(move d_val)
+                        }
+                    }
+                    pool_mu.with(|mut p| { p.push(move w) })
+                    csz = c1; ctf = t1
+                }
+                std.bytes.store_u32_le_slice(mut slot_buf, 0, csz.to_u32())
+                std.bytes.store_u32_le_slice(mut slot_buf, 4, len.to_u32())
+                slot_buf[8] = ctf
+                slot_buf[9] = 1 | (if frame_chk { 2 } else { 0 })
+                std.bytes.store_u16_le_slice(mut slot_buf, 10, (b & 0xFFFF).to_u16())
+                std.bytes.store_u32_le_slice(mut slot_buf, 12, if frame_chk { h64.to_u32() } else { 0 })
+                std.bytes.store_u64_le_slice(mut slot_buf, 16, h64)
+                if cap_conc { nt_sem.release(1) }
+            })
+
+            // Prefix-sum frame offsets in 200 ns!
+            let f_dst_off = [0u64; 128]
+            let f_csz = [0u64; 128]
+            let f_ctf = [0u8; 128]
+            let wave_bytes: u64 = 0
+            for wi in 0..wcnt {
+                let sbase = wi * slot_stride
+                let csz = std.bytes.load_u32_le(eng.wave_flat, sbase).to_u64()
+                let len = std.bytes.load_u32_le(eng.wave_flat, sbase + 4).to_u64()
+                let ctf = eng.wave_flat[sbase + 8]
+                let fh64 = std.bytes.load_u64_le(eng.wave_flat, sbase + 16)
+                if len > 0 && csz == 0 { failed = true; break }
+                let fbytes = STR5_FRAME_HDR + csz
+                f_dst_off[wi] = wave_bytes
+                f_csz[wi] = csz
+                f_ctf[wi] = ctf
+                if write_seek {
+                    seek_entries.push(SeekEntry {
+                        uncomp_offset: (base_b + wi) * bsz,
+                        comp_offset: pos + wave_bytes,
+                        uncomp_size: len.to_u32(),
+                        comp_size: fbytes.to_u32(),
+                        flags: 1,
+                    })
+                }
+                if stream_dig { stream_hash ^= fh64 }
+                wave_bytes += fbytes
+            }
+            if failed || pos + wave_bytes + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
+                failed = true; break
+            }
+
+            // PARALLEL DDR5 BLAST into `mut dst[pos..pos + wave_bytes]`!
+            let nchunks = std.num.min(nt, std.num.max(1, wave_bytes / 131_072))
+            if nchunks > 1 {
+                let chunk_sz = (wave_bytes + nchunks - 1) / nchunks
+                std.tasks.par_for_chunks_mut(mut dst[pos..pos + wave_bytes], chunk_sz, |ci, mut dchunk| {
+                    let c_lo = ci * chunk_sz
+                    let c_hi = c_lo + dchunk.len()
+                    for wi in 0..wcnt {
+                        let f_lo = f_dst_off[wi]
+                        let f_hdr_end = f_lo + STR5_FRAME_HDR
+                        let f_hi = f_hdr_end + f_csz[wi]
+                        if f_hi <= c_lo { continue }
+                        if f_lo >= c_hi { break }
+                        // Copy header overlap
+                        let h_lo = std.num.max(c_lo, f_lo)
+                        let h_hi = std.num.min(c_hi, f_hdr_end)
+                        if h_lo < h_hi {
+                            copy_bytes(mut dchunk, h_lo - c_lo, eng.wave_flat, wi * slot_stride + (h_lo - f_lo), h_hi - h_lo)
+                        }
+                        // Copy payload overlap (directly from `src` for RAW, or `wave_flat` for compressed!)
+                        let p_lo = std.num.max(c_lo, f_hdr_end)
+                        let p_hi = std.num.min(c_hi, f_hi)
+                        if p_lo < p_hi {
+                            let pl_off = p_lo - f_hdr_end
+                            if f_ctf[wi] == CODEC_RAW {
+                                copy_bytes(mut dchunk, p_lo - c_lo, src, (base_b + wi) * bsz + pl_off, p_hi - p_lo)
+                            } else {
+                                copy_bytes(mut dchunk, p_lo - c_lo, eng.wave_flat, wi * slot_stride + slot_hdr + pl_off, p_hi - p_lo)
+                            }
+                        }
+                    }
+                })
+            } else {
+                for wi in 0..wcnt {
+                    let d_at = pos + f_dst_off[wi]
+                    copy_bytes(mut dst, d_at, eng.wave_flat, wi * slot_stride, STR5_FRAME_HDR)
+                    let csz = f_csz[wi]
+                    if csz > 0 {
+                        if f_ctf[wi] == CODEC_RAW {
+                            copy_bytes(mut dst, d_at + STR5_FRAME_HDR, src, (base_b + wi) * bsz, csz)
+                        } else {
+                            copy_bytes(mut dst, d_at + STR5_FRAME_HDR, eng.wave_flat, wi * slot_stride + slot_hdr, csz)
+                        }
+                    }
+                }
+            }
+            pos += wave_bytes
+            base_b += wcnt
+            continue
+        }
+
+        // Archival or 1T path
+        let outs: Vec<EncBlkOut> = if wcnt > 1 && nt > 1 {
+            std.tasks.for_n_bounded(wcnt, nt, |wi| {
+                let b = base_b + wi
+                let off = b * bsz
+                let len = std.num.min(bsz, n - off)
+                let blk = src[off..off + len]
+                let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
+                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                    EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 }
+                } else {
+                    let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
+                    let scratch = std.mem.take(mut w.scratch)
+                    if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
+                    let slen = scratch.len()
+                    let sm = scratch.items.slice_mut(0, slen)
+                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut w, inner_par)
+                    let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
+                        let v = Vec.filled(csz, 0u8)
+                        let vm = v.items.slice_mut(0, csz)
+                        copy_bytes(mut vm, 0, scratch, 0, csz)
+                        v
+                    } else { [] }
+                    w.scratch = move scratch
+                    pool_mu.with(|mut p| { p.push(move w) })
+                    EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 }
+                }
+            })
+        } else {
+            let v: Vec<EncBlkOut> = Vec.with_capacity(wcnt)
+            let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
+            let scratch = std.mem.take(mut w.scratch)
+            if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
+            let slen = scratch.len()
+            for wi in 0..wcnt {
+                let b = base_b + wi
+                let off = b * bsz
+                let len = std.num.min(bsz, n - off)
+                let blk = src[off..off + len]
+                let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
+                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                    v.push(EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
+                } else {
+                    let sm = scratch.items.slice_mut(0, slen)
+                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut w, inner_par)
+                    let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
+                        let d2 = Vec.filled(csz, 0u8)
+                        let vm = d2.items.slice_mut(0, csz)
+                        copy_bytes(mut vm, 0, scratch, 0, csz)
+                        d2
+                    } else { [] }
+                    v.push(EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 })
+                }
+            }
+            w.scratch = move scratch
+            pool_mu.with(|mut p| { p.push(move w) })
+            v
+        }
+
+        for wi in 0..wcnt {
+            let b = base_b + wi
+            let off = b * bsz
+            let len = std.num.min(bsz, n - off)
+            let o = outs[wi]
+            let csz = o.csz.to_u64()
+            if len > 0 && csz == 0 { failed = true; break }
+            let fbytes = STR5_FRAME_HDR + csz
+            if pos + fbytes + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
+                failed = true; break
+            }
+            if write_seek {
+                seek_entries.push(SeekEntry { uncomp_offset: off, comp_offset: pos, uncomp_size: len.to_u32(), comp_size: fbytes.to_u32(), flags: 1 })
+            }
+            if stream_dig { stream_hash ^= o.fh64 }
+            std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
+            std.bytes.store_u32_le_slice(mut dst, pos + 4, len.to_u32())
+            dst[pos + 8] = o.ctf
+            dst[pos + 9] = 1 | (if frame_chk { 2 } else { 0 })
+            std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
+            std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { o.fh32 } else { 0 })
+            if csz > 0 {
+                if o.ctf == CODEC_RAW {
+                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, off, csz)
+                } else {
+                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, o.data, 0, csz)
+                }
+            }
+            pos += fbytes
+        }
+        base_b += wcnt
+    }
+
+    let back_pool = std.sync.Mutex.into_inner(move pool_mu)
+    if is_arch { eng.arch_enc = move back_pool } else { eng.dc_enc = move back_pool }
+    if failed { return .Err(.DstTooSmall) }
+
+    if pos + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() { return .Err(.DstTooSmall) }
+    fill_bytes(mut dst, pos, STR5_FRAME_HDR, 0)
+    dst[pos + 8] = CODEC_EOS
+    std.bytes.store_u16_le_slice(mut dst, pos + 10, (nb & 0xFFFF).to_u16())
+    pos += STR5_FRAME_HDR
+    if stream_dig {
+        std.bytes.store_u64_le_slice(mut dst, pos, stream_hash)
+        pos += 8
+    }
+    if write_seek {
+        let ssz = write_stsk_footer(seek_entries, n, mut dst, pos)
+        if ssz == 0 { return .Err(.DstTooSmall) }
+        pos += ssz
+    }
+    .Ok(pos)
+}
+
+/// One-shot decompress using reusable `Engine`:
+///   - Zero-copy parallel direct decode via `par_for_chunks_mut` on uniform blocks!
+///   - Fixed `ARCH_WAVE_MAX = 64` wave directory + `<= 4` concurrent `ArchDecWs` (`<= 100 MiB < 128 MiB`)!
+@overflow(wrap)
+pub fn Engine.decompress(
+    mut eng: Engine, src: [u8], mut dst: [u8], dict: Dict, num_threads: u32,
+) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let n = src.len()
+    if n < 4 { return .Err(.Truncated) }
+    if is_magic4(src, 0, 0x53, 0x35, 0x52, 0x50) {
+        return s5rp_decompress(src, mut dst, dict, mut eng.rpc)
+    }
+    if is_magic4(src, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) {
+        return s5pk_decompress_oneshot(src, mut dst, dict)
+    }
+    let info = match inspect_frame(src) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    if info.format != .Str5 { return .Err(.CorruptHeader) }
+    if info.dict_id != 0 {
+        if dict.data.len() == 0 || dict.id == 0 { return .Err(.MissingDict) }
+        if dict.id != info.dict_id { return .Err(.DictMismatch) }
+    }
+    if info.content_size != std.u64.MAX && info.content_size > STR5_MAX_OUT { return .Err(.OutLimitExceeded) }
+    if info.content_size != std.u64.MAX && info.content_size > dst.len() { return .Err(.DstTooSmall) }
+
+    let stream_dig = (info.flags & 4) != 0
+    let has_seek = (info.flags & 1) != 0
+    let bsz = info.block_size.to_u64()
+
+    // Pass 1: Zero-allocation O(1)-RAM header/EOS/STSK validation (handles 1M+ frames in O(1) RAM!)
+    let pos = STR5_HDR_BYTES
+    let total_u: u64 = 0
+    let total_frames: u64 = 0
+    let saw_eos = false
+    let any_arch = false
+    let any_arch_max = false
+    let all_uniform = true
+    let actual_dir_h = Hash64Stream.new(STSK_DIR_SEED)
+    let frames_end_off = STR5_HDR_BYTES
+    let b8 = [0u8; 8]
+
+    while pos + STR5_FRAME_HDR <= n {
+        let clen = std.bytes.load_u32_le(src, pos)
+        let ulen = std.bytes.load_u32_le(src, pos + 4)
+        let ctf = src[pos + 8]; let ffl = src[pos + 9]
+        let fseq = std.bytes.load_u16_le(src, pos + 10)
+        pos += STR5_FRAME_HDR
+        if ctf == CODEC_EOS {
+            if clen != 0 || ulen != 0 || ffl != 0 || fseq != (total_frames & 0xFFFF).to_u16() { return .Err(.CorruptHeader) }
+            frames_end_off = pos - STR5_FRAME_HDR
+            saw_eos = true
+            break
+        }
+        if (ffl >> 2) != 0 { return .Err(.CorruptHeader) }
+        if ulen.to_u64() > bsz || ulen > STR5_MAX_BLK || clen.to_u64() > n - pos { return .Err(.Truncated) }
+        if fseq != (total_frames & 0xFFFF).to_u16() { return .Err(.CorruptHeader) }
+        if total_u + ulen.to_u64() > STR5_MAX_OUT { return .Err(.OutLimitExceeded) }
+        if total_u + ulen.to_u64() > dst.len() { return .Err(.DstTooSmall) }
+        if ctf == CODEC_ARCH_FAST || ctf == CODEC_ARCH_MAX { any_arch = true }
+        if ctf == CODEC_ARCH_MAX { any_arch_max = true }
+        if total_frames > 0 && total_u != total_frames * bsz { all_uniform = false }
+        if has_seek {
+            std.bytes.store_u32_le_slice(mut b8, 0, (STR5_FRAME_HDR + clen.to_u64()).to_u32())
+            std.bytes.store_u32_le_slice(mut b8, 4, ulen)
+            actual_dir_h.update(b8)
+        }
+        pos += clen.to_u64()
+        total_u += ulen.to_u64()
+        total_frames += 1
+    }
+    if !saw_eos { return .Err(.Truncated) }
+    if info.content_size != std.u64.MAX && total_u != info.content_size { return .Err(.CorruptPayload) }
+    let exp_stream_hash: u64 = 0
+    if stream_dig {
+        if pos + 8 > n { return .Err(.Truncated) }
+        exp_stream_hash = std.bytes.load_u64_le(src, pos); pos += 8
+    }
+    if has_seek {
+        let sst = validate_stsk_buf(src[pos..n], total_frames, total_u, frames_end_off, actual_dir_h.finish())
+        if sst != .Ok { return .Err(sst) }
+    } else if pos != n {
+        return .Err(.CorruptPayload)
+    }
+    if total_frames == 0 {
+        if stream_dig && exp_stream_hash != 0 { return .Err(.ChecksumMismatch) }
+        return .Ok(0)
+    }
+
+    let hw = std.tasks.Tasks.width()
+    let req_t: u64 = if num_threads > 0 { num_threads.to_u64() } else { hw }
+    let req_t = if is_rpc_profile(info.profile) || total_frames <= 1 { 1 } else if req_t < 1 { 1 } else { req_t }
+
+    // Fast path: uniform-size blocks -> ZERO-COPY direct parallel decode into `mut dst[0..total_u]`!
+    if all_uniform && !any_arch && req_t > 1 && total_frames > 1 && total_frames <= 4096 {
+        let frefs: Vec<FrameRef> = Vec.with_capacity(total_frames)
+        let sp = STR5_HDR_BYTES
+        let uo: u64 = 0
+        for _ in 0..total_frames {
+            let cl = std.bytes.load_u32_le(src, sp)
+            let ul = std.bytes.load_u32_le(src, sp + 4)
+            let ct = src[sp + 8]; let ff = src[sp + 9]
+            let fh = std.bytes.load_u32_le(src, sp + 12)
+            sp += STR5_FRAME_HDR
+            frefs.push(FrameRef { pay_at: sp, clen: cl, ulen: ul, fh32: fh, out_off: uo, ctf: ct, ffl: ff })
+            sp += cl.to_u64(); uo += ul.to_u64()
+        }
+        let nt = std.num.min(req_t, total_frames)
+        while eng.dc_dec.len() < nt { eng.dc_dec.push(WorkerDec.new()) }
+        let dpool = std.sync.Mutex.new(move std.mem.take(mut eng.dc_dec))
+        let err_a = std.sync.Atomic.new<u64>(0)
+        let chk_a = std.sync.Atomic.new<u64>(0)
+        let h_xor = std.sync.Atomic.new<u64>(0)
+
+        std.tasks.par_for_chunks_mut(mut dst[0..total_u], bsz, |b, mut out_chunk| {
+            let fr = frefs[b]
+            let w = dpool.with(|mut p| { p.pop() catch { NotFound {} => WorkerDec.new() } })
+            let ok = decompress_one_frame_payload(
+                fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
+                mut out_chunk, 0, fr.ulen.to_u64(), dict, mut w, false,
+            )
+            dpool.with(|mut p| { p.push(move w) })
+            if !ok {
+                err_a.store(1, .Relaxed)
+            } else if (fr.ffl & 2) != 0 || stream_dig {
+                let h64 = frame_hash64(out_chunk[0..fr.ulen.to_u64()], b.to_u32())
+                if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
+                if stream_dig {
+                    // Atomic XOR via CAS loop
+                    loop {
+                        let cur = h_xor.load(.Relaxed)
+                        let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
+                        if won { break }
+                    }
+                }
+            }
+        })
+        eng.dc_dec = std.sync.Mutex.into_inner(move dpool)
+        if err_a.load(.Acquire) != 0 { return .Err(.CorruptPayload) }
+        if chk_a.load(.Acquire) != 0 || (stream_dig && h_xor.load(.Acquire) != exp_stream_hash) {
+            return .Err(.ChecksumMismatch)
+        }
+        return .Ok(total_u)
+    }
+
+    // Wave-bounded path (used for Archival <= 100 MiB RAM cap, 1T, or variable-frame streams incl. 1M+ frames!):
+    // Fixed 64-entry wave directory -> strictly O(1) RAM even on 1,000,000 frames!
+    let wave_cap: u64 = 64
+    let wave = [FrameRef { pay_at: 0, clen: 0, ulen: 0, fh32: 0, out_off: 0, ctf: 0, ffl: 0 }; 64]
+    let scan_pos = STR5_HDR_BYTES
+    let scan_uoff: u64 = 0
+    let scan_idx: u64 = 0
+    let got_stream_hash: u64 = 0
+
+    // Archival receiver strictly bounded <= 112 MiB < 128 MiB:
+    //   - ARCH-MAX (single-threaded QLFC + parallel LZP Phase-3): 16 x 4.45 MiB ent + 2 x 20.0 MiB bwt = 111.2 MiB!
+    //   - ARCH-FAST (32-tile parallel rANS): 4 x 4.4 MiB ent + 4 x 20.0 MiB bwt = 97.6 MiB!
+    let max_ent_w: u64 = if any_arch && req_t > 1 && total_frames >= 2 {
+        let cap_e: u64 = if any_arch_max { 16 } else { 4 }
+        std.num.min(cap_e, std.num.min(req_t, total_frames))
+    } else { 1 }
+    let max_bwt_w: u64 = if any_arch && req_t > 1 && total_frames >= 2 {
+        if any_arch_max { 2 } else { std.num.min(4, max_ent_w) }
+    } else { 1 }
+    if any_arch {
+        while eng.arch_ent.len() < max_ent_w { eng.arch_ent.push(ArchEntWs.new()) }
+        while eng.arch_bwt.len() < max_bwt_w { eng.arch_bwt.push(ArchBwtWs.new()) }
+    } else if eng.dc_dec.len() == 0 {
+        eng.dc_dec.push(WorkerDec.new())
+    }
+
+    while scan_idx < total_frames {
+        let base_i = scan_idx
+        let wcnt: u64 = 0
+        let wave_u: u64 = 0
+        while wcnt < wave_cap && scan_idx < total_frames {
+            let cl = std.bytes.load_u32_le(src, scan_pos)
+            let ul = std.bytes.load_u32_le(src, scan_pos + 4)
+            let ct = src[scan_pos + 8]; let ff = src[scan_pos + 9]
+            let fh = std.bytes.load_u32_le(src, scan_pos + 12)
+            scan_pos += STR5_FRAME_HDR
+            wave[wcnt] = FrameRef { pay_at: scan_pos, clen: cl, ulen: ul, fh32: fh, out_off: scan_uoff, ctf: ct, ffl: ff }
+            scan_pos += cl.to_u64(); scan_uoff += ul.to_u64(); wave_u += ul.to_u64()
+            wcnt += 1; scan_idx += 1
+        }
+
+        if any_arch && max_ent_w > 1 && wcnt >= 2 && all_uniform {
+            // Split 2-stage bounded archival wave decode:
+            //   Stage 1 (QLFC/FastDec): <= 16 concurrent x 4.4 MiB = <= 71 MiB (4x faster ARCH-MAX!)
+            //   Stage 2 (InvBWT+InvAST): <= 2 concurrent x 20.5 MiB = <= 41 MiB (total <= 112 MiB < 128 MiB!)
+            let epool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_ent))
+            let bpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_bwt))
+            let esem = std.sync.Semaphore.new(max_ent_w)
+            let bsem = std.sync.Semaphore.new(max_bwt_w)
+            let err_a = std.sync.Atomic.new<u64>(0)
+            let chk_a = std.sync.Atomic.new<u64>(0)
+            let h_xor = std.sync.Atomic.new<u64>(0)
+            let wave_start_u = wave[0].out_off
+            let inner_p = req_t >= 4
+            std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bsz, |wi, mut out_chunk| {
+                let fr = wave[wi]
+                let ok: bool = if fr.ctf == CODEC_RAW {
+                    if fr.clen != fr.ulen { false }
+                    else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, fr.ulen.to_u64()); true }
+                } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
+                    let ent_par = fr.ctf == CODEC_ARCH_FAST && inner_p
+                    esem.acquire(1)
+                    let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
+                    let ph1 = arch_decode_phase1(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64(), mut ews, ent_par)
+                    let r: bool = match ph1 {
+                        .None => false
+                        .Some(hdr) => {
+                            if hdr.done {
+                                true
+                            } else {
+                                bsem.acquire(1)
+                                let bws = bpool.with(|mut p| { p.pop() catch { NotFound {} => ArchBwtWs.new() } })
+                                let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
+                                let r2 = arch_decode_phase2(src, hdr, mut bwt_lm, mut out_chunk, 0, fr.ulen.to_u64(), mut bws, inner_p)
+                                bpool.with(|mut p| { p.push(move bws) })
+                                bsem.release(1)
+                                if r2 { arch_decode_phase3_lzp(hdr, mut out_chunk, 0, fr.ulen.to_u64(), mut ews) } else { false }
+                            }
+                        }
+                    }
+                    epool.with(|mut p| { p.push(move ews) })
+                    esem.release(1)
+                    r
+                } else { false }
+                if !ok { err_a.store(1, .Relaxed) }
+                else if (fr.ffl & 2) != 0 || stream_dig {
+                    let h64 = frame_hash64(out_chunk[0..fr.ulen.to_u64()], (base_i + wi).to_u32())
+                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
+                    if stream_dig {
+                        loop {
+                            let cur = h_xor.load(.Relaxed)
+                            let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
+                            if won { break }
+                        }
+                    }
+                }
+            })
+            eng.arch_ent = std.sync.Mutex.into_inner(move epool)
+            eng.arch_bwt = std.sync.Mutex.into_inner(move bpool)
+            if err_a.load(.Acquire) != 0 { return .Err(.CorruptPayload) }
+            if chk_a.load(.Acquire) != 0 { return .Err(.ChecksumMismatch) }
+            got_stream_hash ^= h_xor.load(.Acquire)
+        } else {
+            let inner_p = any_arch && req_t > 1
+            for wi in 0..wcnt {
+                let fr = wave[wi]
+                let ok: bool = if any_arch && (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) {
+                    let ews = eng.arch_ent.pop() catch { NotFound {} => ArchEntWs.new() }
+                    let bws = eng.arch_bwt.pop() catch { NotFound {} => ArchBwtWs.new() }
+                    let ph1 = arch_decode_phase1(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, inner_p)
+                    let r: bool = match ph1 {
+                        .None => false
+                        .Some(hdr) => {
+                            let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
+                            if arch_decode_phase2(src, hdr, mut bwt_lm, mut dst, fr.out_off, fr.ulen.to_u64(), mut bws, inner_p) {
+                                arch_decode_phase3_lzp(hdr, mut dst, fr.out_off, fr.ulen.to_u64(), mut ews)
+                            } else { false }
+                        }
+                    }
+                    eng.arch_ent.push(move ews)
+                    eng.arch_bwt.push(move bws)
+                    r
+                } else {
+                    let w = eng.dc_dec.pop() catch { NotFound {} => WorkerDec.new() }
+                    let r = decompress_one_frame_payload(fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), dict, mut w, inner_p)
+                    eng.dc_dec.push(move w)
+                    r
+                }
+                if !ok { return .Err(.CorruptPayload) }
+                if (fr.ffl & 2) != 0 || stream_dig {
+                    let h64 = frame_hash64(dst[fr.out_off..fr.out_off + fr.ulen.to_u64()], (base_i + wi).to_u32())
+                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { return .Err(.ChecksumMismatch) }
+                    if stream_dig { got_stream_hash ^= h64 }
+                }
+            }
+        }
+    }
+    if stream_dig && got_stream_hash != exp_stream_hash { return .Err(.ChecksumMismatch) }
+    .Ok(total_u)
+}
+
+/// Stateless convenience one-shot compress / decompress.
+pub fn compress(src: [u8], mut dst: [u8], params: Params, dict: Dict) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let eng = Engine.new()
+    eng.compress(src, mut dst, params, dict)
+}
+
+pub fn decompress(src: [u8], mut dst: [u8], dict: Dict, num_threads: u32) -> Result<u64, Status> needs { std.tasks.Tasks } {
+    let eng = Engine.new()
+    eng.decompress(src, mut dst, dict, num_threads)
+}
+
+// ============================================================================
+// 8. BOUNDED STREAMING COMPRESSOR & DECOMPRESSOR (`CStream` / `DStream`)
+//    - 1-byte input feed & 1-byte output backpressure, Flush/SyncPoint/End/Resync
+//    - O(1)-RAM streaming STSK entry+boundary+checksum verification
+//    - Integrated streaming XOR(K,1) FEC + S5PK_FLAG_LAST + trailing parity consumption!
+// ============================================================================
+pub struct CStream {
+    pub params: Params
+    pub prof: Profile
+    pub blk_sz: u64
+    pub dict: Dict
+    pub worker: WorkerEnc
+    pub in_stage: std.bytes.Bytes
+    pub out_stage: std.bytes.Bytes
+    pub out_rd: u64
+    pub seek_entries: Vec<SeekEntry>
+    pub fec_xor_acc: Vec<u8>
+    pub fec_cnt: u32
+    pub fec_xor_len: u32
+    pub pledged_size: u64
+    pub total_in: u64
+    pub total_out_comp: u64
+    pub stream_hash: u64
+    pub frame_seq: u32
+    pub fec_gid: u16
+    pub fec_k: u32
+    pub pkt_mode: bool
+    pub pkt_sent_last: bool
+    pub initialized: bool
+    pub ended: bool
+    pub peak_bytes: u64
+}
+
+pub fn CStream.new() -> CStream {
+    CStream {
+        params: Params.default_for(.Fast),
+        prof: .Fast,
+        blk_sz: DC_MAX_BLK.to_u64(),
+        dict: Dict.empty(),
+        worker: WorkerEnc.new(),
+        in_stage: std.bytes.Bytes.new(),
+        out_stage: std.bytes.Bytes.new(),
+        out_rd: 0,
+        seek_entries: [],
+        fec_xor_acc: [],
+        fec_cnt: 0,
+        fec_xor_len: 0,
+        pledged_size: std.u64.MAX,
+        total_in: 0,
+        total_out_comp: 0,
+        stream_hash: 0,
+        frame_seq: 0,
+        fec_gid: 0,
+        fec_k: 0,
+        pkt_mode: false,
+        pkt_sent_last: false,
+        initialized: false,
+        ended: false,
+        peak_bytes: 0,
+    }
+}
+
+pub fn CStream.current_mem(cs: CStream) -> u64 {
+    cs.worker.allocated_bytes() + cs.in_stage.cap() + cs.out_stage.cap()
+        + cs.seek_entries.len() * 24 + cs.fec_xor_acc.len()
+}
+
+pub fn CStream.mem_stats(cs: CStream) -> MemStats {
+    let cur = cs.current_mem()
+    MemStats { current_arena_bytes: cur, peak_arena_bytes: std.num.max(cur, cs.peak_bytes) }
+}
+
+priv fn CStream.track_mem(mut cs: CStream) {
+    let cur = cs.current_mem()
+    if cur > cs.peak_bytes { cs.peak_bytes = cur }
+}
+
+pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Dict) -> Status {
+    if params.tx_mode == .RpcCompact { return .InvalidArg }
+    cs.params = params
+    cs.prof = if params.profile == .Auto { Profile.Fast } else { params.profile }
+    cs.dict = Dict { data: dict.data.clone(), id: dict.id }
+    cs.pkt_mode = params.tx_mode == .PacketResync || params.tx_mode == .FecGroup
+    cs.fec_k = if params.tx_mode == .FecGroup {
+        if params.fec_group_k > 0 { std.num.clamp(params.fec_group_k.to_u32(), 2, 32) } else { 8 }
+    } else { 0 }
+    cs.blk_sz = effective_block_size(cs.prof, params.tx_mode, params.block_size, 0, true).to_u64()
+    cs.in_stage = std.bytes.Bytes.with_capacity(cs.blk_sz)
+    cs.out_stage = std.bytes.Bytes.new()
+    cs.out_rd = 0
+    cs.seek_entries.clear()
+    cs.fec_xor_acc = []
+    cs.fec_cnt = 0; cs.fec_xor_len = 0; cs.pkt_sent_last = false
+    cs.pledged_size = pledged_size
+    cs.total_in = 0; cs.total_out_comp = 0; cs.stream_hash = 0
+    cs.frame_seq = 0; cs.fec_gid = 0
+    cs.initialized = true; cs.ended = false
+
+    if !cs.pkt_mode {
+        let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
+        let frame_chk = (params.flags & FLAG_FRAME_CHECK_32) != 0
+        let stream_dig = (params.flags & FLAG_STREAM_DIGEST) != 0
+        let has_dict = dict.data.len() > 0 && dict.id != 0
+        let hdr = [0u8; 32]
+        hdr[0] = 0x53; hdr[1] = 0x54; hdr[2] = 0x52; hdr[3] = 0x35
+        hdr[4] = STR5_VERSION
+        hdr[5] = profile_to_u8(cs.prof)
+        hdr[6] = tx_mode_to_u8(params.tx_mode)
+        hdr[7] = blk_log2(cs.blk_sz.to_u32()).to_u8()
+        let hfl: u16 = (if write_seek { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 }) | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 })
+        std.bytes.store_u16_le_slice(mut hdr, 8, hfl)
+        std.bytes.store_u32_le_slice(mut hdr, 12, if has_dict { dict.id } else { 0 })
+        std.bytes.store_u64_le_slice(mut hdr, 16, pledged_size)
+        std.bytes.store_u64_le_slice(mut hdr, 24, params.stream_id)
+        let hh = str5_hdr_hash16(hdr, 0)
+        std.bytes.store_u16_le_slice(mut hdr, 10, hh)
+        cs.out_stage.push_bytes(hdr)
+        cs.total_out_comp = STR5_HDR_BYTES
+    }
+    cs.track_mem()
+    .Ok
+}
+
+priv fn CStream.drain_out(mut cs: CStream, mut out: [u8], mut out_pos: u64) -> bool {
+    let avail = cs.out_stage.len() - cs.out_rd
+    if avail == 0 { return true }
+    let take = std.num.min(avail, out.len() - out_pos)
+    if take > 0 {
+        copy_bytes(mut out, out_pos, cs.out_stage.view_of(), cs.out_rd, take)
+        out_pos += take; cs.out_rd += take
+    }
+    if cs.out_rd == cs.out_stage.len() { cs.out_stage.clear(); cs.out_rd = 0; return true }
+    false
+}
+
+@overflow(wrap)
+priv fn CStream.xor_fold_pkt(mut cs: CStream, pkt: [u8]) {
+    let psz = pkt.len()
+    if cs.fec_xor_acc.len() < psz {
+        let nv = Vec.filled(psz, 0u8)
+        let nm = nv.items.slice_mut(0, psz)
+        if cs.fec_xor_acc.len() > 0 { copy_bytes(mut nm, 0, cs.fec_xor_acc, 0, cs.fec_xor_acc.len()) }
+        cs.fec_xor_acc = move nv
+    }
+    let xm = cs.fec_xor_acc.items.slice_mut(0, psz)
+    xor_slices_into(mut xm, 0, pkt, 0, psz)
+    cs.fec_xor_len ^= psz.to_u32()
+    cs.fec_cnt += 1
+}
+
+@overflow(wrap)
+priv fn CStream.emit_fec_parity(mut cs: CStream, force_partial: bool) {
+    if !cs.pkt_mode || cs.fec_k == 0 { return }
+    if (!force_partial && cs.fec_cnt < cs.fec_k) || (force_partial && cs.fec_cnt == 0) { return }
+    let max_l = cs.fec_xor_acc.len()
+    let total_payload = 8 + max_l
+    let par_sz = S5PK_HDR_BYTES + total_payload + 4
+    let old_sz = cs.out_stage.len()
+    cs.out_stage.resize(old_sz + par_sz, 0)
+    let om = cs.out_stage.slice_mut(old_sz, old_sz + par_sz)
+    om[0] = S5PK_SYNC_0; om[1] = S5PK_SYNC_1; om[2] = S5PK_SYNC_2; om[3] = S5PK_SYNC_3
+    om[4] = STR5_VERSION; om[5] = S5PK_FLAG_PARITY
+    std.bytes.store_u32_le_slice(mut om, 8, cs.params.stream_id.to_u32())
+    std.bytes.store_u16_le_slice(mut om, 16, cs.fec_gid)
+    om[18] = cs.fec_cnt.to_u8(); om[19] = cs.fec_cnt.to_u8()
+    std.bytes.store_u32_le_slice(mut om, 20, max_l.to_u32())
+    std.bytes.store_u32_le_slice(mut om, 24, total_payload.to_u32())
+    std.bytes.store_u16_le_slice(mut om, 6, s5pk_hdr_hash16(om, 0))
+    std.bytes.store_u32_le_slice(mut om, S5PK_HDR_BYTES, max_l.to_u32())
+    std.bytes.store_u32_le_slice(mut om, S5PK_HDR_BYTES + 4, cs.fec_xor_len)
+    if max_l > 0 { copy_bytes(mut om, S5PK_HDR_BYTES + 8, cs.fec_xor_acc, 0, max_l) }
+    let ph = frame_hash32(om[0..S5PK_HDR_BYTES + total_payload], 0xFEC0_0001)
+    std.bytes.store_u32_le_slice(mut om, S5PK_HDR_BYTES + total_payload, ph)
+    cs.total_out_comp += par_sz
+    cs.fec_xor_acc = []
+    cs.fec_cnt = 0; cs.fec_xor_len = 0; cs.fec_gid += 1
+    cs.track_mem()
+}
+
+@overflow(wrap)
+priv fn CStream.emit_empty_last_pkt(mut cs: CStream) {
+    let old_sz = cs.out_stage.len()
+    let pkt_sz = S5PK_HDR_BYTES + 4
+    cs.out_stage.resize(old_sz + pkt_sz, 0)
+    let om = cs.out_stage.slice_mut(old_sz, old_sz + pkt_sz)
+    om[0] = S5PK_SYNC_0; om[1] = S5PK_SYNC_1; om[2] = S5PK_SYNC_2; om[3] = S5PK_SYNC_3
+    om[4] = STR5_VERSION; om[5] = CODEC_RAW | S5PK_FLAG_LAST
+    std.bytes.store_u32_le_slice(mut om, 8, cs.params.stream_id.to_u32())
+    std.bytes.store_u32_le_slice(mut om, 12, cs.frame_seq)
+    std.bytes.store_u16_le_slice(mut om, 16, cs.fec_gid)
+    om[18] = cs.fec_k.to_u8(); om[19] = if cs.fec_k > 0 { cs.fec_cnt.to_u8() } else { 0 }
+    std.bytes.store_u16_le_slice(mut om, 6, s5pk_hdr_hash16(om, 0))
+    let ph = frame_hash32(om[0..S5PK_HDR_BYTES], 0x5335_504B)
+    std.bytes.store_u32_le_slice(mut om, S5PK_HDR_BYTES, ph)
+    if cs.fec_k > 0 {
+        let pkt_copy = Vec.filled(pkt_sz, 0u8)
+        let pm = pkt_copy.items.slice_mut(0, pkt_sz)
+        copy_bytes(mut pm, 0, cs.out_stage.view_of(), old_sz, pkt_sz)
+        cs.xor_fold_pkt(pkt_copy)
+        cs.emit_fec_parity(false)
+    }
+    cs.total_out_comp += pkt_sz; cs.frame_seq += 1; cs.pkt_sent_last = true
+    cs.track_mem()
+}
+
+@overflow(wrap)
+priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: bool) -> Status needs { std.tasks.Tasks } {
+    let len = cs.in_stage.len()
+    if len == 0 { return .Ok }
+    let old_sz = cs.out_stage.len()
+    if cs.pkt_mode {
+        let has_dict = cs.dict.data.len() > 0 && cs.dict.id != 0
+        let did_b: u64 = if has_dict { 4 } else { 0 }
+        let extra = len + 256
+        let need = old_sz + S5PK_HDR_BYTES + did_b + extra + 4
+        cs.out_stage.resize(need, 0)
+        let om = cs.out_stage.slice_mut(old_sz, need)
+        let (csz, ctf) = compress_one_frame_payload(
+            cs.in_stage.view_of(), mut om, S5PK_HDR_BYTES + did_b, S5PK_HDR_BYTES + did_b + extra,
+            cs.prof, cs.params, cs.dict, mut cs.worker, false,
+        )
+        if csz == 0 { return .Internal }
+        let wire_plen = did_b + csz
+        let pkt_sz = S5PK_HDR_BYTES + wire_plen + 4
+        cs.out_stage.truncate(old_sz + pkt_sz)
+        let hp = cs.out_stage.slice_mut(old_sz, old_sz + pkt_sz)
+        hp[0] = S5PK_SYNC_0; hp[1] = S5PK_SYNC_1; hp[2] = S5PK_SYNC_2; hp[3] = S5PK_SYNC_3
+        hp[4] = STR5_VERSION
+        hp[5] = ctf | (if has_dict { S5PK_FLAG_DICT } else { 0 }) | (if is_last { S5PK_FLAG_LAST } else { 0 })
+        std.bytes.store_u32_le_slice(mut hp, 8, cs.params.stream_id.to_u32())
+        std.bytes.store_u32_le_slice(mut hp, 12, cs.frame_seq)
+        std.bytes.store_u16_le_slice(mut hp, 16, cs.fec_gid)
+        hp[18] = cs.fec_k.to_u8(); hp[19] = if cs.fec_k > 0 { cs.fec_cnt.to_u8() } else { 0 }
+        std.bytes.store_u32_le_slice(mut hp, 20, len.to_u32())
+        std.bytes.store_u32_le_slice(mut hp, 24, wire_plen.to_u32())
+        std.bytes.store_u16_le_slice(mut hp, 6, s5pk_hdr_hash16(hp, 0))
+        if has_dict { std.bytes.store_u32_le_slice(mut hp, S5PK_HDR_BYTES, cs.dict.id) }
+        let ph = frame_hash32(hp[0..S5PK_HDR_BYTES + wire_plen], 0x5335_504B)
+        std.bytes.store_u32_le_slice(mut hp, S5PK_HDR_BYTES + wire_plen, ph)
+        if is_last { cs.pkt_sent_last = true }
+        if cs.fec_k > 0 {
+            let pcp = Vec.filled(pkt_sz, 0u8)
+            let pm = pcp.items.slice_mut(0, pkt_sz)
+            copy_bytes(mut pm, 0, cs.out_stage.view_of(), old_sz, pkt_sz)
+            cs.xor_fold_pkt(pcp)
+            cs.emit_fec_parity(false)
+        }
+        cs.total_in += len; cs.total_out_comp += pkt_sz; cs.frame_seq += 1
+        cs.in_stage.clear()
+        cs.track_mem()
+        return .Ok
+    }
+
+    let need = old_sz + STR5_FRAME_HDR + len + 256
+    cs.out_stage.resize(need, 0)
+    let om = cs.out_stage.slice_mut(old_sz, need)
+    let (csz, ctf) = compress_one_frame_payload(
+        cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
+        cs.prof, cs.params, cs.dict, mut cs.worker, false,
+    )
+    if csz == 0 { return .Internal }
+    cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)
+    let frame_chk = (cs.params.flags & FLAG_FRAME_CHECK_32) != 0
+    let stream_dig = (cs.params.flags & FLAG_STREAM_DIGEST) != 0
+    let write_seek = (cs.params.flags & FLAG_WRITE_SEEK_TBL) != 0
+    let h64: u64 = if frame_chk || stream_dig { frame_hash64(cs.in_stage.view_of(), cs.frame_seq) } else { 0 }
+    if stream_dig { cs.stream_hash ^= h64 }
+    let fh = cs.out_stage.slice_mut(old_sz, old_sz + STR5_FRAME_HDR)
+    std.bytes.store_u32_le_slice(mut fh, 0, csz.to_u32())
+    std.bytes.store_u32_le_slice(mut fh, 4, len.to_u32())
+    fh[8] = ctf
+    fh[9] = (if is_keyframe { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 })
+    std.bytes.store_u16_le_slice(mut fh, 10, (cs.frame_seq & 0xFFFF).to_u16())
+    std.bytes.store_u32_le_slice(mut fh, 12, if frame_chk { h64.to_u32() } else { 0 })
+    if write_seek {
+        cs.seek_entries.push(SeekEntry {
+            uncomp_offset: cs.total_in,
+            comp_offset: cs.total_out_comp,
+            uncomp_size: len.to_u32(),
+            comp_size: (STR5_FRAME_HDR + csz).to_u32(),
+            flags: if is_keyframe { 1 } else { 0 },
+        })
+    }
+    cs.total_in += len; cs.total_out_comp += STR5_FRAME_HDR + csz; cs.frame_seq += 1
+    cs.in_stage.clear()
+    cs.track_mem()
+    .Ok
+}
+
+pub fn CStream.step(
+    mut cs: CStream, mut out: [u8], mut out_pos: u64, src: [u8], mut in_pos: u64, op: EndOp,
+) -> Status needs { std.tasks.Tasks } {
+    if !cs.initialized || out_pos > out.len() || in_pos > src.len() { return .InvalidArg }
+    if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+    if cs.ended { return .StreamEnd }
+
+    while in_pos < src.len() {
+        let need = cs.blk_sz - cs.in_stage.len()
+        let take = std.num.min(need, src.len() - in_pos)
+        cs.in_stage.push_bytes(src[in_pos..in_pos + take])
+        in_pos += take
+        if cs.in_stage.len() == cs.blk_sz {
+            let last_now = cs.pkt_mode && op == .End && in_pos == src.len()
+            let st = cs.emit_staged_block(true, last_now)
+            if st != .Ok { return st }
+            if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+        }
+    }
+    if op == .Flush || op == .SyncPoint || op == .End {
+        if cs.in_stage.len() > 0 {
+            let st = cs.emit_staged_block(true, cs.pkt_mode && op == .End)
+            if st != .Ok { return st }
+            if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+        }
+    }
+    if op == .End {
+        if cs.pledged_size != std.u64.MAX && cs.total_in != cs.pledged_size { return .InvalidArg }
+        if cs.pkt_mode {
+            if !cs.pkt_sent_last { cs.emit_empty_last_pkt() }
+            cs.emit_fec_parity(true)
+        } else {
+            let stream_dig = (cs.params.flags & FLAG_STREAM_DIGEST) != 0
+            let write_seek = (cs.params.flags & FLAG_WRITE_SEEK_TBL) != 0
+            let eos = [0u8; 16]
+            eos[8] = CODEC_EOS
+            std.bytes.store_u16_le_slice(mut eos, 10, (cs.frame_seq & 0xFFFF).to_u16())
+            cs.out_stage.push_bytes(eos)
+            if stream_dig { cs.out_stage.push_u64_le(cs.stream_hash) }
+            if write_seek {
+                let old = cs.out_stage.len()
+                let need = 8 + cs.seek_entries.len() * 12 + STSK_LOCATOR_BYTES
+                cs.out_stage.resize(old + need, 0)
+                let om = cs.out_stage.slice_mut(old, old + need)
+                let w = write_stsk_footer(cs.seek_entries, cs.total_in, mut om, 0)
+                if w != need { return .Internal }
+            }
+        }
+        cs.ended = true
+        cs.track_mem()
+        if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+        return .StreamEnd
+    }
+    .Ok
+}
+
+// ============================================================================
+// 9. BOUNDED STREAMING DECOMPRESSOR (`DStream`)
+// ============================================================================
+@derive(std.Eq, Copy)
+priv enum DState {
+    Hdr, FrameHdr, FramePay, Digest, SeekHdr, SeekEntry, SeekLoc, PktHdr, PktPay, FecDrain, Done,
+}
+
+pub struct DStream {
+    st: DState
+    pub max_out_bytes: u64
+    pub dict: Dict
+    pub worker: WorkerDec
+    blk_sz: u64
+    hdr_flags: u16
+    pledged_size: u64
+    total_out: u64
+    stream_hash: u64
+    str5_bytes: u64
+    exp_seq: u32
+    cur_clen: u32
+    cur_ulen: u32
+    cur_fh32: u32
+    cur_ctf: u8
+    cur_ffl: u8
+    // O(1)-RAM STSK validator
+    seek_hasher: Hash64Stream
+    actual_dir_h: Hash64Stream
+    stsk_dir_h: Hash64Stream
+    seek_tot: u64
+    seek_nf: u32
+    seek_idx: u32
+    seek_first_u: u32
+    seek_last_u: u32
+    seek_uoff: u64
+    seek_coff: u64
+    seek_frames_end: u64
+    seek_uni_ok: bool
+    // Streaming S5PK + XOR(K,1) FEC state
+    pkt_started: bool
+    pkt_is_fec: bool
+    pkt_after_resync: bool
+    fec_saw_last: bool
+    pkt_sid_lo: u32
+    pkt_exp_seq: u32
+    fec_active_gid: u16
+    fec_mode_k: u8
+    fec_recv_mask: u32
+    fec_emitted: u32
+    fec_drain_end: u32
+    fec_xor_len: u32
+    fec_xor_acc: Vec<u8>
+    fec_held: Vec<Vec<u8>>
+    in_acc: std.bytes.Bytes
+    out_stage: std.bytes.Bytes
+    out_rd: u64
+    pub peak_bytes: u64
+}
+
+pub fn DStream.new(max_out: u64) -> DStream {
+    let held: Vec<Vec<u8>> = Vec.with_capacity(32)
+    for _ in 0..32u64 { held.push([]) }
+    DStream {
+        st: .Hdr,
+        max_out_bytes: if max_out > 0 { max_out } else { STR5_MAX_OUT },
+        dict: Dict.empty(),
+        worker: WorkerDec.new(),
+        blk_sz: DC_MAX_BLK.to_u64(),
+        hdr_flags: 0,
+        pledged_size: std.u64.MAX,
+        total_out: 0, stream_hash: 0, str5_bytes: 0, exp_seq: 0,
+        cur_clen: 0, cur_ulen: 0, cur_fh32: 0, cur_ctf: 0, cur_ffl: 0,
+        seek_hasher: Hash64Stream.new(STSK_FOOT_SEED),
+        actual_dir_h: Hash64Stream.new(STSK_DIR_SEED),
+        stsk_dir_h: Hash64Stream.new(STSK_DIR_SEED),
+        seek_tot: 0, seek_nf: 0, seek_idx: 0, seek_first_u: 0, seek_last_u: 0,
+        seek_uoff: 0, seek_coff: 0, seek_frames_end: STR5_HDR_BYTES, seek_uni_ok: true,
+        pkt_started: false, pkt_is_fec: false, pkt_after_resync: false, fec_saw_last: false,
+        pkt_sid_lo: 0, pkt_exp_seq: 0, fec_active_gid: 0, fec_mode_k: 0,
+        fec_recv_mask: 0, fec_emitted: 0, fec_drain_end: 0, fec_xor_len: 0,
+        fec_xor_acc: [], fec_held: held,
+        in_acc: std.bytes.Bytes.new(), out_stage: std.bytes.Bytes.new(), out_rd: 0, peak_bytes: 0,
+    }
+}
+
+pub fn DStream.current_mem(ds: DStream) -> u64 {
+    let fm = ds.fec_xor_acc.len()
+    for i in 0..ds.fec_held.len() { fm += ds.fec_held[i].len() }
+    ds.worker.allocated_bytes() + ds.in_acc.cap() + ds.out_stage.cap() + fm
+}
+
+pub fn DStream.mem_stats(ds: DStream) -> MemStats {
+    let cur = ds.current_mem()
+    MemStats { current_arena_bytes: cur, peak_arena_bytes: std.num.max(cur, ds.peak_bytes) }
+}
+
+priv fn DStream.track_mem(mut ds: DStream) {
+    let cur = ds.current_mem()
+    if cur > ds.peak_bytes { ds.peak_bytes = cur }
+}
+
+priv fn DStream.reset_fec_group(mut ds: DStream, next_gid: u16) {
+    ds.fec_active_gid = next_gid
+    ds.fec_recv_mask = 0; ds.fec_emitted = 0; ds.fec_drain_end = 0; ds.fec_xor_len = 0
+    ds.fec_xor_acc = []
+    for i in 0..ds.fec_held.len() { if ds.fec_held[i].len() > 0 { ds.fec_held[i] = [] } }
+}
+
+pub fn DStream.init(mut ds: DStream, dict: Dict) {
+    ds.dict = Dict { data: dict.data.clone(), id: dict.id }
+    ds.st = .Hdr
+    ds.blk_sz = DC_MAX_BLK.to_u64(); ds.hdr_flags = 0; ds.pledged_size = std.u64.MAX
+    ds.total_out = 0; ds.stream_hash = 0; ds.str5_bytes = 0; ds.exp_seq = 0
+    ds.actual_dir_h.reset(STSK_DIR_SEED); ds.stsk_dir_h.reset(STSK_DIR_SEED)
+    ds.pkt_started = false; ds.pkt_is_fec = false; ds.pkt_after_resync = false; ds.fec_saw_last = false
+    ds.pkt_sid_lo = 0; ds.pkt_exp_seq = 0; ds.fec_mode_k = 0
+    ds.reset_fec_group(0)
+    ds.in_acc.clear(); ds.out_stage.clear(); ds.out_rd = 0
+}
+
+priv fn DStream.drain_out(mut ds: DStream, mut out: [u8], mut out_pos: u64) -> bool {
+    let avail = ds.out_stage.len() - ds.out_rd
+    if avail == 0 { return true }
+    let take = std.num.min(avail, out.len() - out_pos)
+    if take > 0 {
+        copy_bytes(mut out, out_pos, ds.out_stage.view_of(), ds.out_rd, take)
+        out_pos += take; ds.out_rd += take
+    }
+    if ds.out_rd == ds.out_stage.len() { ds.out_stage.clear(); ds.out_rd = 0; return true }
+    false
+}
+
+priv fn DStream.feed_bytes(mut ds: DStream, src: [u8], mut in_pos: u64, target: u64) -> bool {
+    if ds.in_acc.len() >= target { return true }
+    let need = target - ds.in_acc.len()
+    let take = std.num.min(need, src.len() - in_pos)
+    if take > 0 {
+        ds.in_acc.push_bytes(src[in_pos..in_pos + take])
+        in_pos += take
+    }
+    ds.in_acc.len() >= target
+}
+
+priv fn DStream.xor_into_acc(mut ds: DStream, raw: [u8]) {
+    let len = raw.len()
+    if ds.fec_xor_acc.len() < len {
+        let nv = Vec.filled(len, 0u8)
+        let nm = nv.items.slice_mut(0, len)
+        if ds.fec_xor_acc.len() > 0 { copy_bytes(mut nm, 0, ds.fec_xor_acc, 0, ds.fec_xor_acc.len()) }
+        ds.fec_xor_acc = move nv
+    }
+    let xm = ds.fec_xor_acc.items.slice_mut(0, len)
+    xor_slices_into(mut xm, 0, raw, 0, len)
+    ds.fec_xor_len ^= len.to_u32()
+}
+
+@overflow(wrap)
+priv fn DStream.decode_s5pk_to_stage(mut ds: DStream, raw: [u8]) -> (Status, bool) needs { std.tasks.Tasks } {
+    let rlen = raw.len()
+    if rlen < S5PK_HDR_BYTES + 4 { return (.Truncated, false) }
+    let ptype = raw[5]
+    if (ptype & S5PK_FLAG_PARITY) != 0 { return (.CorruptHeader, false) }
+    let ulen = std.bytes.load_u32_le(raw, 20).to_u64()
+    let plen = std.bytes.load_u32_le(raw, 24).to_u64()
+    if S5PK_HDR_BYTES + plen + 4 != rlen { return (.CorruptHeader, false) }
+    if ulen > STR5_MAX_BLK.to_u64() { return (.FrameTooLarge, false) }
+    if ds.total_out + ulen > ds.max_out_bytes { return (.OutLimitExceeded, false) }
+    let has_dict = (ptype & S5PK_FLAG_DICT) != 0
+    let is_last = (ptype & S5PK_FLAG_LAST) != 0
+    let ctf = ptype & 0x1F
+    if ctf > CODEC_ARCH_MAX { return (.CorruptHeader, false) }
+    let pay_at = S5PK_HDR_BYTES
+    let pay_len = plen
+    let use_dict = Dict.empty()
+    if has_dict {
+        if pay_len < 4 { return (.Truncated, false) }
+        let did = std.bytes.load_u32_le(raw, pay_at)
+        if ds.dict.data.len() == 0 || ds.dict.id == 0 { return (.MissingDict, false) }
+        if ds.dict.id != did { return (.DictMismatch, false) }
+        pay_at += 4; pay_len -= 4
+        use_dict = Dict { data: ds.dict.data.clone(), id: ds.dict.id }
+    }
+    ds.out_stage.resize(ulen, 0); ds.out_rd = 0
+    let om = ds.out_stage.slice_mut(0, ulen)
+    if !decompress_one_frame_payload(ctf, raw, pay_at, pay_at + pay_len, mut om, 0, ulen, use_dict, mut ds.worker, false) {
+        return (.CorruptPayload, false)
+    }
+    ds.total_out += ulen
+    (.Ok, is_last)
+}
+
+@overflow(wrap)
+pub fn DStream.update(
+    mut ds: DStream, mut out: [u8], mut out_pos: u64, src: [u8], mut in_pos: u64,
+) -> Status needs { std.tasks.Tasks } {
+    if out_pos > out.len() || in_pos > src.len() { return .InvalidArg }
+    if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+    if ds.st == .Done { return .StreamEnd }
+
+    loop {
+        if ds.st == .FecDrain {
+            while ds.fec_emitted < ds.fec_drain_end {
+                let slot = ds.fec_emitted.to_u64()
+                let hp = std.mem.take(mut ds.fec_held[slot])
+                if hp.len() < S5PK_HDR_BYTES + 4 { return .FecUnrecoverable }
+                if std.bytes.load_u32_le(hp, 12) != ds.pkt_exp_seq { return .FecUnrecoverable }
+                let (rc, is_last) = ds.decode_s5pk_to_stage(hp)
+                if rc != .Ok { return rc }
+                ds.fec_emitted += 1; ds.pkt_exp_seq += 1
+                ds.track_mem()
+                if is_last {
+                    ds.reset_fec_group(ds.fec_active_gid + 1)
+                    ds.st = .Done
+                    if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+                    return .StreamEnd
+                }
+                if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+            }
+            ds.reset_fec_group(ds.fec_active_gid + 1)
+            ds.st = .PktHdr
+        } else if ds.st == .Hdr {
+            if ds.in_acc.len() < 4 && !ds.feed_bytes(src, mut in_pos, 4) { return .NeedMoreInput }
+            if is_magic4(ds.in_acc.view_of(), 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) {
+                ds.st = .PktHdr; continue
+            }
+            if !ds.feed_bytes(src, mut in_pos, STR5_HDR_BYTES) { return .NeedMoreInput }
+            let info = match inspect_frame(ds.in_acc.view_of()) {
+                .Ok(i) => i
+                .Err(e) => return e
+            }
+            if info.format != .Str5 { return .CorruptHeader }
+            if info.dict_id != 0 {
+                if ds.dict.data.len() == 0 || ds.dict.id == 0 { return .MissingDict }
+                if ds.dict.id != info.dict_id { return .DictMismatch }
+            }
+            ds.blk_sz = info.block_size.to_u64()
+            ds.hdr_flags = info.flags.to_u16()
+            ds.pledged_size = info.content_size
+            ds.str5_bytes = STR5_HDR_BYTES
+            ds.in_acc.clear()
+            ds.st = .FrameHdr
+        } else if ds.st == .PktHdr {
+            if !ds.feed_bytes(src, mut in_pos, S5PK_HDR_BYTES) { return .NeedMoreInput }
+            let h = ds.in_acc.view_of()
+            if !is_magic4(h, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) { return .CorruptHeader }
+            if h[4] != STR5_VERSION { return .UnsupportedVersion }
+            if s5pk_hdr_hash16(h, 0) != std.bytes.load_u16_le(h, 6) { return .CorruptHeader }
+            ds.cur_ctf = h[5]
+            if ds.cur_ctf != S5PK_FLAG_PARITY && (ds.cur_ctf & S5PK_FLAG_PARITY) != 0 { return .CorruptHeader }
+            ds.cur_ulen = std.bytes.load_u32_le(h, 20)
+            ds.cur_clen = std.bytes.load_u32_le(h, 24)
+            if ds.cur_ctf != S5PK_FLAG_PARITY && ds.cur_ulen > STR5_MAX_BLK { return .FrameTooLarge }
+            if ds.cur_clen.to_u64() > STR5_MAX_BLK.to_u64() + 65_536 { return .FrameTooLarge }
+            if ds.cur_ctf != S5PK_FLAG_PARITY && ds.total_out + ds.cur_ulen.to_u64() > ds.max_out_bytes { return .OutLimitExceeded }
+            ds.st = .PktPay
+        } else if ds.st == .PktPay {
+            let tot_pkt = S5PK_HDR_BYTES + ds.cur_clen.to_u64() + 4
+            if !ds.feed_bytes(src, mut in_pos, tot_pkt) { return .NeedMoreInput }
+            let raw = ds.in_acc.view_of()
+            let exp_ph = std.bytes.load_u32_le(raw, S5PK_HDR_BYTES + ds.cur_clen.to_u64())
+            let seed: u32 = if ds.cur_ctf == S5PK_FLAG_PARITY { 0xFEC0_0001 } else { 0x5335_504B }
+            if frame_hash32(raw[0..S5PK_HDR_BYTES + ds.cur_clen.to_u64()], seed) != exp_ph { return .ChecksumMismatch }
+
+            let sid_lo = std.bytes.load_u32_le(raw, 8)
+            let seq = std.bytes.load_u32_le(raw, 12)
+            let gid = std.bytes.load_u16_le(raw, 16)
+            let fk = raw[18]; let fidx = raw[19]
+
+            if !ds.pkt_started {
+                ds.pkt_started = true; ds.pkt_sid_lo = sid_lo
+                ds.pkt_is_fec = fk >= 2 || ds.cur_ctf == S5PK_FLAG_PARITY
+                if ds.pkt_after_resync {
+                    ds.pkt_exp_seq = if ds.cur_ctf == S5PK_FLAG_PARITY { 0 } else { seq }
+                    ds.fec_active_gid = gid; ds.pkt_after_resync = false
+                } else { ds.pkt_exp_seq = 0; ds.fec_active_gid = 0 }
+            } else if sid_lo != ds.pkt_sid_lo { return .CorruptHeader }
+
+            if !ds.pkt_is_fec {
+                if ds.cur_ctf == S5PK_FLAG_PARITY || fk >= 1 { return .CorruptHeader }
+                if seq != ds.pkt_exp_seq { return .Truncated }
+                let raw_cp = Vec.filled(tot_pkt, 0u8)
+                let rm = raw_cp.items.slice_mut(0, tot_pkt)
+                copy_bytes(mut rm, 0, ds.in_acc.view_of(), 0, tot_pkt)
+                ds.in_acc.clear()
+                let (rc, is_last) = ds.decode_s5pk_to_stage(raw_cp)
+                if rc != .Ok { return rc }
+                ds.pkt_exp_seq += 1; ds.track_mem()
+                if is_last {
+                    ds.st = .Done
+                    if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+                    return .StreamEnd
+                }
+                ds.st = .PktHdr
+                if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+            } else {
+                if gid != ds.fec_active_gid {
+                    let prev_done = ds.fec_mode_k >= 2 && ds.fec_emitted == ds.fec_mode_k.to_u32()
+                    if gid == ds.fec_active_gid + 1 && prev_done { ds.reset_fec_group(gid) }
+                    else { return .FecUnrecoverable }
+                }
+                if ds.cur_ctf == S5PK_FLAG_PARITY {
+                    if fk < 1 || fk > 32 || ds.cur_clen < 8 { return .CorruptHeader }
+                    let full_m: u32 = if fk == 32 { 0xFFFF_FFFF } else { (1u32 << fk.to_u32()) - 1 }
+                    if (ds.fec_recv_mask & ~full_m) != 0 { return .CorruptHeader }
+                    let rcnt: u32 = 0; let miss: i64 = -1
+                    for s in 0..fk.to_u64() {
+                        if (ds.fec_recv_mask & (1u32 << s.to_u32())) != 0 { rcnt += 1 } else { miss = s.to_i64() }
+                    }
+                    if rcnt == fk.to_u32() {
+                        ds.in_acc.clear()
+                        let done_now = ds.fec_saw_last
+                        if done_now && fk.to_u32() != ds.fec_emitted { return .CorruptHeader }
+                        ds.reset_fec_group(ds.fec_active_gid + 1)
+                        if done_now { ds.st = .Done; return .StreamEnd }
+                        ds.st = .PktHdr
+                    } else if rcnt + 1 == fk.to_u32() && miss >= 0 {
+                        let par_max = std.bytes.load_u32_le(raw, S5PK_HDR_BYTES).to_u64()
+                        let par_xor = std.bytes.load_u32_le(raw, S5PK_HDR_BYTES + 4)
+                        if par_max + 8 != ds.cur_clen.to_u64() { return .CorruptPayload }
+                        let rec_len = (par_xor ^ ds.fec_xor_len).to_u64()
+                        if rec_len < S5PK_HDR_BYTES + 4 || rec_len > par_max { return .FecUnrecoverable }
+                        let rec = Vec.filled(rec_len, 0u8)
+                        let rm = rec.items.slice_mut(0, rec_len)
+                        let keep = std.num.min(ds.fec_xor_acc.len(), rec_len)
+                        if keep > 0 { copy_bytes(mut rm, 0, ds.fec_xor_acc, 0, keep) }
+                        xor_slices_into(mut rm, 0, raw, S5PK_HDR_BYTES + 8, rec_len)
+                        ds.fec_xor_acc = []
+                        if !is_magic4(rec, 0, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) || rec[4] != STR5_VERSION {
+                            return .FecUnrecoverable
+                        }
+                        let rpl = std.bytes.load_u32_le(rec, 24).to_u64()
+                        if s5pk_hdr_hash16(rec, 0) != std.bytes.load_u16_le(rec, 6) || S5PK_HDR_BYTES + rpl + 4 != rec_len {
+                            return .FecUnrecoverable
+                        }
+                        if frame_hash32(rec[0..S5PK_HDR_BYTES + rpl], 0x5335_504B) != std.bytes.load_u32_le(rec, S5PK_HDR_BYTES + rpl) {
+                            return .FecUnrecoverable
+                        }
+                        let rsid = std.bytes.load_u32_le(rec, 8)
+                        let rseq = std.bytes.load_u32_le(rec, 12)
+                        let rgid = std.bytes.load_u16_le(rec, 16)
+                        if rsid != ds.pkt_sid_lo || rgid != ds.fec_active_gid || rec[19].to_i64() != miss
+                            || miss.to_u32() < ds.fec_emitted || rseq != ds.pkt_exp_seq + (miss.to_u32() - ds.fec_emitted)
+                        {
+                            return .FecUnrecoverable
+                        }
+                        ds.fec_held[miss.to_u64()] = move rec
+                        ds.in_acc.clear()
+                        ds.fec_drain_end = fk.to_u32()
+                        ds.st = .FecDrain
+                        ds.track_mem()
+                    } else { return .FecUnrecoverable }
+                } else {
+                    if ds.fec_saw_last || fk < 2 || fk > 32 || fidx >= fk { return .CorruptHeader }
+                    if ds.fec_mode_k == 0 { ds.fec_mode_k = fk } else if fk != ds.fec_mode_k { return .CorruptHeader }
+                    if (ds.fec_recv_mask & (1u32 << fidx.to_u32())) != 0 { return .CorruptHeader }
+                    ds.fec_recv_mask |= 1u32 << fidx.to_u32()
+                    let pkt_cp = Vec.filled(tot_pkt, 0u8)
+                    let pm = pkt_cp.items.slice_mut(0, tot_pkt)
+                    copy_bytes(mut pm, 0, ds.in_acc.view_of(), 0, tot_pkt)
+                    ds.in_acc.clear()
+                    ds.xor_into_acc(pkt_cp)
+                    if fidx.to_u32() == ds.fec_emitted {
+                        if seq != ds.pkt_exp_seq { return .FecUnrecoverable }
+                        let (rc, is_last) = ds.decode_s5pk_to_stage(pkt_cp)
+                        if rc != .Ok { return rc }
+                        ds.fec_emitted += 1; ds.pkt_exp_seq += 1; ds.track_mem()
+                        if is_last { ds.fec_saw_last = true } // consume trailing parity before StreamEnd!
+                        ds.st = .PktHdr
+                        if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+                    } else {
+                        ds.fec_held[fidx.to_u64()] = move pkt_cp
+                        ds.st = .PktHdr; ds.track_mem()
+                    }
+                }
+            }
+        } else if ds.st == .FrameHdr {
+            if !ds.feed_bytes(src, mut in_pos, STR5_FRAME_HDR) { return .NeedMoreInput }
+            let fh = ds.in_acc.view_of()
+            ds.cur_clen = std.bytes.load_u32_le(fh, 0)
+            ds.cur_ulen = std.bytes.load_u32_le(fh, 4)
+            ds.cur_ctf = fh[8]; ds.cur_ffl = fh[9]
+            let fseq = std.bytes.load_u16_le(fh, 10)
+            ds.cur_fh32 = std.bytes.load_u32_le(fh, 12)
+            ds.str5_bytes += STR5_FRAME_HDR
+            ds.in_acc.clear()
+
+            if ds.cur_ctf == CODEC_EOS {
+                if ds.cur_clen != 0 || ds.cur_ulen != 0 || ds.cur_ffl != 0 || fseq != (ds.exp_seq & 0xFFFF).to_u16() {
+                    return .CorruptHeader
+                }
+                if ds.pledged_size != std.u64.MAX && ds.total_out != ds.pledged_size { return .CorruptPayload }
+                ds.seek_frames_end = ds.str5_bytes - STR5_FRAME_HDR
+                ds.st = if (ds.hdr_flags & 4) != 0 { DState.Digest } else if (ds.hdr_flags & 1) != 0 { DState.SeekHdr } else { DState.Done }
+                if ds.st == .Done { return .StreamEnd }
+                continue
+            }
+            if (ds.cur_ffl >> 2) != 0 { return .CorruptHeader }
+            if ds.cur_ulen.to_u64() > ds.blk_sz || ds.cur_ulen > STR5_MAX_BLK || ds.cur_clen.to_u64() > ds.blk_sz + 65_536 {
+                return .FrameTooLarge
+            }
+            if fseq != (ds.exp_seq & 0xFFFF).to_u16() { return .CorruptHeader }
+            if ds.total_out + ds.cur_ulen.to_u64() > ds.max_out_bytes { return .OutLimitExceeded }
+            if (ds.hdr_flags & 1) != 0 {
+                let b8 = [0u8; 8]
+                std.bytes.store_u32_le_slice(mut b8, 0, (STR5_FRAME_HDR + ds.cur_clen.to_u64()).to_u32())
+                std.bytes.store_u32_le_slice(mut b8, 4, ds.cur_ulen)
+                ds.actual_dir_h.update(b8)
+            }
+            ds.st = .FramePay
+        } else if ds.st == .FramePay {
+            let cl = ds.cur_clen.to_u64(); let ul = ds.cur_ulen.to_u64()
+            if !ds.feed_bytes(src, mut in_pos, cl) { return .NeedMoreInput }
+            ds.out_stage.resize(ul, 0); ds.out_rd = 0
+            let om = ds.out_stage.slice_mut(0, ul)
+            if !decompress_one_frame_payload(ds.cur_ctf, ds.in_acc.view_of(), 0, cl, mut om, 0, ul, ds.dict, mut ds.worker, false) {
+                return .CorruptPayload
+            }
+            if (ds.cur_ffl & 2) != 0 || (ds.hdr_flags & 4) != 0 {
+                let h64 = frame_hash64(ds.out_stage.view_of(), ds.exp_seq)
+                if (ds.cur_ffl & 2) != 0 && h64.to_u32() != ds.cur_fh32 { return .ChecksumMismatch }
+                if (ds.hdr_flags & 4) != 0 { ds.stream_hash ^= h64 }
+            }
+            ds.str5_bytes += cl; ds.in_acc.clear(); ds.total_out += ul; ds.exp_seq += 1
+            ds.st = .FrameHdr; ds.track_mem()
+            if !ds.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+        } else if ds.st == .Digest {
+            if !ds.feed_bytes(src, mut in_pos, 8) { return .NeedMoreInput }
+            let exp_h = std.bytes.load_u64_le(ds.in_acc.view_of(), 0)
+            ds.str5_bytes += 8; ds.in_acc.clear()
+            if exp_h != ds.stream_hash { return .ChecksumMismatch }
+            ds.st = if (ds.hdr_flags & 1) != 0 { DState.SeekHdr } else { DState.Done }
+            if ds.st == .Done { return .StreamEnd }
+        } else if ds.st == .SeekHdr {
+            if !ds.feed_bytes(src, mut in_pos, 8) { return .NeedMoreInput }
+            let sh = ds.in_acc.view_of()
+            if !is_magic4(sh, 0, 0x53, 0x54, 0x53, 0x4B) { return .CorruptHeader }
+            let nf = std.bytes.load_u32_le(sh, 4)
+            if nf != ds.exp_seq { return .CorruptHeader }
+            ds.seek_hasher.reset(STSK_FOOT_SEED); ds.seek_hasher.update(sh[0..8])
+            ds.stsk_dir_h.reset(STSK_DIR_SEED)
+            ds.seek_nf = nf; ds.seek_idx = 0; ds.seek_first_u = 0; ds.seek_last_u = 0
+            ds.seek_uoff = 0; ds.seek_coff = STR5_HDR_BYTES; ds.seek_uni_ok = true
+            ds.seek_tot = 8 + nf.to_u64() * 12 + STSK_LOCATOR_BYTES
+            ds.in_acc.clear()
+            ds.st = if nf > 0 { DState.SeekEntry } else { DState.SeekLoc }
+        } else if ds.st == .SeekEntry {
+            if !ds.feed_bytes(src, mut in_pos, 12) { return .NeedMoreInput }
+            let se = ds.in_acc.view_of()
+            ds.seek_hasher.update(se[0..12]); ds.stsk_dir_h.update(se[0..8])
+            let csz = std.bytes.load_u32_le(se, 0).to_u64()
+            let usz = std.bytes.load_u32_le(se, 4)
+            ds.in_acc.clear()
+            if csz < STR5_FRAME_HDR || usz > STR5_MAX_BLK || (ds.seek_nf > 1 && usz == 0) || ds.seek_coff + csz > ds.seek_frames_end {
+                return .CorruptHeader
+            }
+            if ds.seek_idx == 0 { ds.seek_first_u = usz }
+            else if ds.seek_idx + 1 < ds.seek_nf && usz != ds.seek_first_u { ds.seek_uni_ok = false }
+            if ds.seek_idx + 1 == ds.seek_nf { ds.seek_last_u = usz }
+            ds.seek_uoff += usz.to_u64(); ds.seek_coff += csz; ds.seek_idx += 1
+            if ds.seek_idx == ds.seek_nf { ds.st = .SeekLoc }
+        } else if ds.st == .SeekLoc {
+            if !ds.feed_bytes(src, mut in_pos, STSK_LOCATOR_BYTES) { return .NeedMoreInput }
+            let loc = ds.in_acc.view_of()
+            if !is_magic4(loc, 0, 0x53, 0x35, 0x53, 0x4B) { return .CorruptHeader }
+            ds.seek_hasher.update(loc[0..STSK_LOCATOR_BYTES - 4])
+            let loc_tot = std.bytes.load_u32_le(loc, 4).to_u64()
+            let loc_u = std.bytes.load_u64_le(loc, 8)
+            let loc_nf = std.bytes.load_u32_le(loc, 16)
+            let loc_ublk = std.bytes.load_u32_le(loc, 20)
+            let loc_off = std.bytes.load_u32_le(loc, 24).to_u64()
+            let exp_th = std.bytes.load_u32_le(loc, 28)
+            ds.in_acc.clear()
+            if loc_tot != ds.seek_tot || loc_nf != ds.exp_seq || loc_u != ds.total_out
+                || ds.seek_uoff != ds.total_out || ds.seek_coff != ds.seek_frames_end || loc_off != STR5_HDR_BYTES
+                || ds.stsk_dir_h.finish() != ds.actual_dir_h.finish()
+            {
+                return .CorruptHeader
+            }
+            if loc_ublk != 0 {
+                if ds.seek_nf == 0 { return .CorruptHeader }
+                if ds.seek_nf == 1 { if ds.seek_first_u > loc_ublk { return .CorruptHeader } }
+                else if !ds.seek_uni_ok || loc_ublk != ds.seek_first_u || ds.seek_last_u > loc_ublk { return .CorruptHeader }
+            }
+            if ds.seek_hasher.finish().to_u32() != exp_th { return .ChecksumMismatch }
+            ds.st = .Done
+            return .StreamEnd
+        } else {
+            return .StreamEnd
+        }
+    }
+}
+
+pub fn DStream.resync(mut ds: DStream, src: [u8], mut in_pos: u64) -> (Status, u64) {
+    if in_pos > src.len() { return (.InvalidArg, 0) }
+    let skipped: u64 = 0
+    while src.len() - in_pos >= S5PK_HDR_BYTES {
+        if is_magic4(src, in_pos, S5PK_SYNC_0, S5PK_SYNC_1, S5PK_SYNC_2, S5PK_SYNC_3) && src[in_pos + 4] == STR5_VERSION {
+            if s5pk_hdr_hash16(src, in_pos) == std.bytes.load_u16_le(src, in_pos + 6) {
+                ds.in_acc.clear(); ds.out_stage.clear(); ds.out_rd = 0
+                ds.pkt_started = false; ds.pkt_after_resync = true; ds.fec_saw_last = false; ds.fec_mode_k = 0
+                ds.reset_fec_group(0)
+                ds.st = .PktHdr
+                return (.Ok, skipped)
+            }
+        }
+        in_pos += 1; skipped += 1
+    }
+    (.NeedMoreInput, skipped)
+}
+
+// ============================================================================
+// 10. ADAPTIVE LINK & TRANSMISSION SELECTOR
+// ============================================================================
+pub fn select_params(hint: LinkHint, sample: [u8]) -> Params {
+    let slen = std.num.min(sample.len(), 65_536)
+    let is_incomp = if slen >= 1_024 { is_block_incompressible(sample[0..slen]) } else { false }
+    let is_struct = if !is_incomp && slen >= 4_096 {
+        if slen >= 32_768 {
+            let (bs, sg) = detect_best_stride(sample[0..slen], 0)
+            bs >= 4 && sg >= 512
+        } else {
+            rpc_detect_stride_fast(sample[0..slen]) > 0
+        }
+    } else { false }
+
+    let prof: Profile = if hint.latency_budget_us > 0 && hint.latency_budget_us <= 500 {
+        if hint.link_mbps > 0 && hint.link_mbps <= 2_000 { Profile.RpcRatio } else { Profile.Rpc }
+    } else if hint.payload_bytes > 0 && hint.payload_bytes <= 262_144 {
+        if hint.link_mbps > 0 && hint.link_mbps <= 2_000 { Profile.RpcRatio } else { Profile.Rpc }
+    } else if is_incomp {
+        Profile.Fast
+    } else if hint.prefer_ratio == 2 || (hint.link_mbps > 0 && hint.link_mbps <= 150) {
+        Profile.ArchivalMax
+    } else if hint.link_mbps > 150 && hint.link_mbps <= 1_200 {
+        if is_struct { Profile.Structured } else { Profile.ArchivalFast }
+    } else if is_struct {
+        Profile.Structured
+    } else if hint.prefer_ratio == 1 || hint.link_mbps == 0 || hint.link_mbps >= 25_000 {
+        Profile.Fast
+    } else if hint.link_mbps >= 5_000 {
+        Profile.Balanced
+    } else {
+        Profile.High
+    }
+
+    let p = Params.default_for(prof)
+    if hint.loss_rate_ppm >= 100 {
+        p.tx_mode = .FecGroup
+        p.fec_group_k = if hint.loss_rate_ppm >= 5_000 { 4 } else { 8 }
+        p.block_size = if is_rpc_profile(prof) { 16_384 } else { 65_536 }
+    } else if hint.loss_rate_ppm > 0 {
+        p.tx_mode = .PacketResync
+        p.block_size = 32_768
+    } else if is_rpc_profile(prof) && (hint.payload_bytes == 0 || hint.payload_bytes <= S5RP_MAX_LEN) {
+        p.tx_mode = .RpcCompact
+    } else if hint.link_mbps > 0 {
+        p.tx_mode = .Stream
+        p.flags &= ~FLAG_WRITE_SEEK_TBL
+    } else {
+        p.tx_mode = .Storage
+        p.flags |= FLAG_WRITE_SEEK_TBL
+    }
+    p
+}
+
+// ============================================================================
+// 11. PURE-BLOOD C11 `@export` ABI (Zero unsafe, cdylib / staticlib ready!)
+// ============================================================================
+@export("stratos_abi_version")
+pub fn c_abi_version() -> u32 { ABI_VERSION }
+
+@export("stratos_compress_bound")
+pub fn c_compress_bound(src_len: u64, profile_id: u8, tx_mode_id: u8, flags: u32) -> u64 {
+    let prof = profile_from_u8(profile_id) ?? Profile.Fast
+    let tx = tx_mode_from_u8(tx_mode_id) ?? TxMode.Storage
+    let p = Params.default_for(prof)
+    p.tx_mode = tx
+    p.flags = flags
+    compress_bound(src_len, p)
+}
+
+/// Returns >= 0 compressed byte count, or negative `status_code` on error.
+@export("stratos_compress_buf")
+pub fn c_compress_buf(
+    src: [u8], mut dst: [u8], profile_id: u8, tx_mode_id: u8, flags: u32, num_threads: u32,
+) -> i64 {
+    let .Some(prof) = profile_from_u8(profile_id) else { return status_code(.InvalidArg).to_i64() }
+    let .Some(tx) = tx_mode_from_u8(tx_mode_id) else { return status_code(.InvalidArg).to_i64() }
+    let p = Params.default_for(prof)
+    p.tx_mode = tx
+    p.flags = flags
+    p.num_threads = num_threads
+    provide { std.tasks.PoolTasks } {
+        match compress(src, mut dst, p, Dict.empty()) {
+            .Ok(n) => n.to_i64()
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
+
+/// Returns >= 0 decompressed byte count, or negative `status_code` on error.
+@export("stratos_decompress_buf")
+pub fn c_decompress_buf(src: [u8], mut dst: [u8], num_threads: u32) -> i64 {
+    provide { std.tasks.PoolTasks } {
+        match decompress(src, mut dst, Dict.empty(), num_threads) {
+            .Ok(n) => n.to_i64()
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}

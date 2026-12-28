@@ -1,0 +1,711 @@
+/// Pure-Blood Zero-Unsafe O(n) SA-IS BWT Construction + Parallel 3-Pass Tiled LF & 8-Way Anchored InvBWT.
+///   - Zero C dependencies (`libsais` completely replaced by pure Blood induced sorting!)
+///   - Bit-exact anchored BWT layout: `L[0..n]` + `anchors[0..n_anc]` (`r = 8192`, `anchors[0] = p0`)
+///   - Parallel 3-pass tiled LF scatter + 8-way interleaved anchored inverse BWT via `std.tasks`!
+namespace stratos
+
+pub const ARCH_ANCHOR_R: u32 = 8_192
+
+priv const SA_EMPTY: i32 = -2_000_000_000
+
+// ============================================================================
+// 1. PURE-BLOOD O(n) SA-IS (Induced Sorting) SUFFIX ARRAY & ANCHORED BWT
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn bwt_get_t(bits: [u8], i: u64) -> bool {
+    (bits[i >> 3] & (1u32 << (i & 7).to_u32()).to_u8()) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bwt_set_t(mut bits: [u8], i: u64) {
+    bits[i >> 3] |= (1u32 << (i & 7).to_u32()).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bwt_is_lms(bits: [u8], i: u64) -> bool {
+    i > 0 && bwt_get_t(bits, i) && !bwt_get_t(bits, i - 1)
+}
+
+@overflow(wrap)
+priv fn sais_get_buckets_u8(s: [u8], n: u64, mut bkt: [u32; 256], end_bkt: bool) {
+    let cnt = [0u32; 256]
+    histogram256(s[0..n], mut cnt)
+    let sum: u32 = 0
+    for c in 0..256u64 {
+        let f = cnt[c]
+        if end_bkt {
+            sum += f
+            bkt[c] = sum
+        } else {
+            bkt[c] = sum
+            sum += f
+        }
+    }
+}
+
+/// Zero-`t_bits` `libsais`-style induced sorting with register-cached bucket pointer!
+/// When `lms_only == true`, erases non-LMS entries so positive entries in `sa[0..n]` after S-pass
+/// are EXACTLY the sorted LMS suffixes (eliminating `t_bits` completely from top-level SA-IS!).
+@inline(never)
+@overflow(wrap)
+priv fn sais_induce_u8(s: [u8], mut sa: [i32], mut bkt: [u32; 256], lms_only: bool) {
+    let n = s.len()
+    if n == 0 || sa.len() != n { return }
+    let n_neg = -(n.to_i32())
+
+    sais_get_buckets_u8(s, n, mut bkt, false)
+    let last_j = n - 1
+    let last_c = s[last_j]
+    let last_pos = bkt[last_c.to_u64()].to_u64()
+    bkt[last_c.to_u64()] += 1
+    if last_pos < n {
+        sa[last_pos] = if last_j > 0 && s[last_j - 1] >= last_c { last_j.to_i32() } else { ~last_j.to_i32() }
+    }
+
+    let prev_c: u64 = 256
+    let cur_b: u64 = 0
+    for i in 0..n {
+        let v = sa[i]
+        if v > 0 {
+            if lms_only { sa[i] = 0 }
+            let j = (v - 1).to_u64()
+            if j < n {
+                let c = s[j]
+                let cu = c.to_u64()
+                if cu != prev_c {
+                    if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+                    prev_c = cu
+                    cur_b = bkt[cu].to_u64()
+                }
+                let pos = cur_b
+                cur_b += 1
+                if pos < n {
+                    sa[pos] = if j > 0 && s[j - 1] >= c { j.to_i32() } else { ~j.to_i32() }
+                }
+            }
+        }
+    }
+    if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+
+    sais_get_buckets_u8(s, n, mut bkt, true)
+    prev_c = 256
+    cur_b = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = sa[i]
+        if v < 0 && v >= n_neg {
+            let u = (~v).to_u64()
+            sa[i] = if lms_only { 0 } else { u.to_i32() }
+            if u > 0 {
+                let j = u - 1
+                if j < n {
+                    let c = s[j]
+                    let cu = c.to_u64()
+                    if cu != prev_c {
+                        if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+                        prev_c = cu
+                        cur_b = bkt[cu].to_u64()
+                    }
+                    cur_b -= 1
+                    let pos = cur_b
+                    if pos < n {
+                        sa[pos] = if j > 0 && s[j - 1] <= c {
+                            ~j.to_i32()
+                        } else if lms_only {
+                            if j > 0 { j.to_i32() } else { 0 }
+                        } else {
+                            j.to_i32()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if prev_c < 256 { bkt[prev_c] = cur_b.to_u32() }
+}
+
+@overflow(wrap)
+priv fn sais_get_buckets_u32(
+    sa: [i32], s_off: u64, n: u64, k: u64, mut bkt: [u32], b_off: u64, end_bkt: bool,
+) {
+    for c in 0..k { bkt[b_off + c] = 0 }
+    for i in 0..n { bkt[b_off + sa[s_off + i].to_u64()] += 1 }
+    let sum: u32 = 0
+    for c in 0..k {
+        let f = bkt[b_off + c]
+        if end_bkt {
+            sum += f
+            bkt[b_off + c] = sum
+        } else {
+            bkt[b_off + c] = sum
+            sum += f
+        }
+    }
+}
+
+/// Zero-`t_bits`, zero-allocation in-place induced sort where `s` lives at `sa[s_off..s_off+n]`
+/// and output `SA` lives at `sa[0..n]` (disjoint because `s_off >= n`!). Register-cached bucket ptr + 100% proved!
+@inline(never)
+@overflow(wrap)
+priv fn sais_induce_u32(
+    mut sa: [i32], s_off: u64, n: u64, k: u64, mut bkt: [u32], b_off: u64,
+) {
+    let salen = sa.len()
+    let blen = bkt.len()
+    if n == 0 || k == 0 || n > salen || s_off > salen - n || b_off > blen || k > blen - b_off { return }
+    let n_neg = -(n.to_i32())
+
+    sais_get_buckets_u32(sa, s_off, n, k, mut bkt, b_off, false)
+    let last_j = n - 1
+    let last_c = sa[s_off + last_j]
+    let last_cu = last_c.to_u64()
+    if last_cu < k {
+        let last_pos = bkt[b_off + last_cu].to_u64()
+        bkt[b_off + last_cu] += 1
+        if last_pos < n {
+            sa[last_pos] = if last_j > 0 && sa[s_off + last_j - 1] >= last_c { last_j.to_i32() } else { ~last_j.to_i32() }
+        }
+    }
+
+    let prev_c = k
+    let cur_b: u64 = 0
+    for i in 0..n {
+        if i >= sa.len() { break }
+        let v = sa[i]
+        if v > 0 {
+            let j = (v - 1).to_u64()
+            if j < n && s_off + j < sa.len() {
+                let c = sa[s_off + j]
+                let cu = c.to_u64()
+                if cu < k {
+                    if cu != prev_c {
+                        if prev_c < k && b_off + prev_c < bkt.len() { bkt[b_off + prev_c] = cur_b.to_u32() }
+                        prev_c = cu
+                        cur_b = if b_off + cu < bkt.len() { bkt[b_off + cu].to_u64() } else { n }
+                    }
+                    let pos = cur_b
+                    cur_b += 1
+                    if pos < sa.len() {
+                        sa[pos] = if j > 0 && sa[s_off + j - 1] >= c { j.to_i32() } else { ~j.to_i32() }
+                    }
+                }
+            }
+        }
+    }
+    if prev_c < k && b_off + prev_c < bkt.len() { bkt[b_off + prev_c] = cur_b.to_u32() }
+
+    sais_get_buckets_u32(sa, s_off, n, k, mut bkt, b_off, true)
+    prev_c = k
+    cur_b = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        if i >= sa.len() { break }
+        let v = sa[i]
+        if v < 0 && v >= n_neg {
+            let u = (~v).to_u64()
+            sa[i] = u.to_i32()
+            if u > 0 {
+                let j = u - 1
+                if j < n && s_off + j < sa.len() {
+                    let c = sa[s_off + j]
+                    let cu = c.to_u64()
+                    if cu < k {
+                        if cu != prev_c {
+                            if prev_c < k && b_off + prev_c < bkt.len() { bkt[b_off + prev_c] = cur_b.to_u32() }
+                            prev_c = cu
+                            cur_b = if b_off + cu < bkt.len() { bkt[b_off + cu].to_u64() } else { 0 }
+                        }
+                        cur_b -= 1
+                        let pos = cur_b
+                        if pos < sa.len() {
+                            sa[pos] = if j > 0 && sa[s_off + j - 1] <= c { ~j.to_i32() } else { j.to_i32() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if prev_c < k && b_off + prev_c < bkt.len() { bkt[b_off + prev_c] = cur_b.to_u32() }
+}
+
+/// Recursive ZERO-ALLOCATION IN-PLACE SA-IS:
+///   - `s` lives at `sa[s_off .. s_off + n]` (strictly `>= n`, disjoint from `sa[0..n]`!)
+///   - `sa[0..n]` receives the suffix array of `s`
+///   - `t_bits` uses `t_bits[tb_off ..]` (geometric total <= n/4 bytes)
+///   - `bkt` uses `bkt[b_off .. b_off + k]` (geometric total <= n u32s)
+@overflow(wrap)
+priv fn sais_u32_inplace(
+    mut sa: [i32], s_off: u64, n: u64, k: u64,
+    mut t_bits: [u8], tb_off: u64, mut bkt: [u32], b_off: u64,
+) {
+    if n == 0 { return }
+    if n == 1 { sa[0] = 0; return }
+    let tb_bytes = (n + 8) >> 3
+    for i in 0..tb_bytes { t_bits[tb_off + i] = 0 }
+    let tb_bit0 = tb_off << 3
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let a = sa[s_off + i]; let b = sa[s_off + i + 1]
+        if a < b || (a == b && bwt_get_t(t_bits, tb_bit0 + i + 1)) { bwt_set_t(mut t_bits, tb_bit0 + i) }
+    }
+
+    sais_get_buckets_u32(sa, s_off, n, k, mut bkt, b_off, true)
+    for x in 0..n { sa[x] = SA_EMPTY }
+
+    let m: u64 = 0
+    for x in 1..n {
+        if bwt_get_t(t_bits, tb_bit0 + x) && !bwt_get_t(t_bits, tb_bit0 + x - 1) {
+            let c = sa[s_off + x].to_u64()
+            bkt[b_off + c] -= 1
+            sa[bkt[b_off + c].to_u64()] = x.to_i32()
+            m += 1
+        }
+    }
+    if m > 0 {
+        sais_induce_u32(mut sa, s_off, n, k, mut bkt, b_off)
+        let m_idx: u64 = 0
+        for x in 0..n {
+            let p = sa[x]
+            if p > 0 {
+                let pu = p.to_u64()
+                if bwt_get_t(t_bits, tb_bit0 + pu) && !bwt_get_t(t_bits, tb_bit0 + pu - 1) {
+                    sa[m_idx] = p
+                    m_idx += 1
+                }
+            }
+        }
+        for x in m..n { sa[x] = SA_EMPTY }
+        let name: u32 = 0
+        let prev: i32 = -1
+        for x in 0..m {
+            let pos = sa[x].to_u64()
+            let diff = false
+            if prev < 0 {
+                diff = true
+            } else {
+                let p0 = prev.to_u64()
+                let d: u64 = 0
+                loop {
+                    if pos + d >= n || p0 + d >= n {
+                        diff = true; break
+                    }
+                    if sa[s_off + pos + d] != sa[s_off + p0 + d]
+                        || bwt_get_t(t_bits, tb_bit0 + pos + d) != bwt_get_t(t_bits, tb_bit0 + p0 + d)
+                    {
+                        diff = true; break
+                    }
+                    if d > 0 {
+                        let l1 = bwt_get_t(t_bits, tb_bit0 + pos + d) && !bwt_get_t(t_bits, tb_bit0 + pos + d - 1)
+                        let l2 = bwt_get_t(t_bits, tb_bit0 + p0 + d) && !bwt_get_t(t_bits, tb_bit0 + p0 + d - 1)
+                        if l1 || l2 { break }
+                    }
+                    d += 1
+                }
+            }
+            if diff {
+                if prev >= 0 { name += 1 }
+                prev = pos.to_i32()
+            }
+            sa[m + (pos >> 1)] = name.to_i32()
+        }
+        // Pack reduced string `s1` IN-PLACE at `sa[n - m .. n]` (strictly >= m since m <= n/2!)
+        let s1_off = n - m
+        let wr = n
+        let rd = n
+        while rd > m {
+            rd -= 1
+            if sa[rd] >= 0 { wr -= 1; sa[wr] = sa[rd] }
+        }
+        let num_names = (name + 1).to_u64()
+        if num_names < m {
+            sais_u32_inplace(mut sa, s1_off, m, num_names, mut t_bits, tb_off + tb_bytes, mut bkt, b_off + k)
+        } else {
+            for x in 0..m { sa[sa[s1_off + x].to_u64()] = x.to_i32() }
+        }
+        // Store original LMS positions IN-PLACE at `sa[n - m .. n]` (overwriting s1, disjoint from sa[0..m]!)
+        let lp: u64 = 0
+        for x in 1..n {
+            if bwt_get_t(t_bits, tb_bit0 + x) && !bwt_get_t(t_bits, tb_bit0 + x - 1) {
+                sa[s1_off + lp] = x.to_i32(); lp += 1
+            }
+        }
+        for x in 0..m { sa[x] = sa[s1_off + sa[x].to_u64()] }
+        for x in m..n { sa[x] = SA_EMPTY }
+
+        sais_get_buckets_u32(sa, s_off, n, k, mut bkt, b_off, true)
+        let x = m
+        while x > 0 {
+            x -= 1
+            let p = sa[x].to_u64()
+            sa[x] = SA_EMPTY
+            let c = sa[s_off + p].to_u64()
+            bkt[b_off + c] -= 1
+            sa[bkt[b_off + c].to_u64()] = p.to_i32()
+        }
+    }
+    sais_induce_u32(mut sa, s_off, n, k, mut bkt, b_off)
+}
+
+/// Fast 8-byte-at-a-time equality check for two equal-length LMS substrings `src[a..=a+len]` vs `src[b..=b+len]`.
+@inline(always)
+@overflow(wrap)
+priv fn lms_bytes_equal(src: [u8], a: u64, b: u64, total: u64) -> bool {
+    let k: u64 = 0
+    while k + 8 <= total {
+        if std.bytes.load_u64_le(src, a + k) != std.bytes.load_u64_le(src, b + k) { return false }
+        k += 8
+    }
+    while k < total {
+        if src[a + k] != src[b + k] { return false }
+        k += 1
+    }
+    true
+}
+
+/// Top-level byte-alphabet ZERO-ALLOCATION, ZERO-`t_bits` O(n) SA-IS + exact anchored BWT!
+///   - Eliminates `t_bits` completely at top level via single backward `is_s` scan + `sais_induce_u8(..., true)`
+///     + exact O(1) LMS-length rejection & 8-byte `u64` LMS comparison!
+@overflow(wrap)
+pub fn bwt_encode_anchored_ws(
+    src: [u8], mut out_l: [u8], mut sa: [i32], r_step: u32, mut anchors: [u32],
+    mut t_bits: [u8], mut aux_u32: [u32],
+) -> u32 {
+    let n = src.len()
+    if n == 0 { return 0 }
+    if n == 1 {
+        out_l[0] = src[0]
+        anchors[0] = 1
+        return 1
+    }
+
+    let bkt = [0u32; 256]
+    sais_get_buckets_u8(src, n, mut bkt, true)
+    for x in 0..n { sa[x] = 0 }
+
+    // Single sequential backward pass: discover all LMS positions, place seeds in SA, record exact LMS length in aux_u32!
+    let m: u64 = 0
+    let is_s = false
+    let c1 = src[n - 1]
+    let prev_lms = n
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        let c0 = src[i]
+        let next_s = c0 < c1 || (c0 == c1 && is_s)
+        if is_s && !next_s {
+            let pos = i + 1
+            let cu = c1.to_u64()
+            bkt[cu] -= 1
+            sa[bkt[cu].to_u64()] = pos.to_i32()
+            aux_u32[pos >> 1] = (prev_lms - pos).to_u32()
+            prev_lms = pos
+            m += 1
+        }
+        is_s = next_s
+        c1 = c0
+    }
+
+    if m > 0 {
+        sais_induce_u8(src[0..n], mut sa[0..n], mut bkt, true)
+        let m_idx: u64 = 0
+        for x in 0..n {
+            let p = sa[x]
+            if p > 0 {
+                sa[m_idx] = p
+                m_idx += 1
+            }
+        }
+        for x in m..n { sa[x] = SA_EMPTY }
+
+        // Name sorted LMS substrings using O(1) length check + 8-byte u64 equality (ZERO t_bits!)
+        let name: u32 = 0
+        let prev: i32 = -1
+        let prev_len: u64 = 0
+        for x in 0..m {
+            let pos = sa[x].to_u64()
+            let cur_len = aux_u32[pos >> 1].to_u64()
+            let diff = true
+            if prev >= 0 && cur_len == prev_len {
+                let p0 = prev.to_u64()
+                if pos + cur_len < n && p0 + prev_len < n && lms_bytes_equal(src, pos, p0, cur_len + 1) {
+                    diff = false
+                }
+            }
+            if diff {
+                if prev >= 0 { name += 1 }
+                prev = pos.to_i32()
+                prev_len = cur_len
+            }
+            sa[m + (pos >> 1)] = name.to_i32()
+        }
+
+        // Pack reduced string `s1` IN-PLACE at `sa[n - m .. n]`!
+        let s1_off = n - m
+        let wr = n
+        let rd = n
+        while rd > m {
+            rd -= 1
+            if sa[rd] >= 0 { wr -= 1; sa[wr] = sa[rd] }
+        }
+        let num_names = (name + 1).to_u64()
+        if num_names < m {
+            sais_u32_inplace(mut sa, s1_off, m, num_names, mut t_bits, 0, mut aux_u32, 0)
+        } else {
+            for x in 0..m { sa[sa[s1_off + x].to_u64()] = x.to_i32() }
+        }
+
+        // Write original LMS positions IN-PLACE at `sa[n - m .. n]` via sequential backward scan (ZERO t_bits!)
+        let lp = m
+        let is_s2 = false
+        let c1_2 = src[n - 1]
+        let i2 = n - 1
+        while i2 > 0 {
+            i2 -= 1
+            let c0 = src[i2]
+            let next_s = c0 < c1_2 || (c0 == c1_2 && is_s2)
+            if is_s2 && !next_s {
+                lp -= 1
+                sa[s1_off + lp] = (i2 + 1).to_i32()
+            }
+            is_s2 = next_s
+            c1_2 = c0
+        }
+
+        for x in 0..m { sa[x] = sa[s1_off + sa[x].to_u64()] }
+        for x in m..n { sa[x] = 0 }
+
+        sais_get_buckets_u8(src, n, mut bkt, true)
+        let x = m
+        while x > 0 {
+            x -= 1
+            let p = sa[x].to_u64()
+            sa[x] = 0
+            let c = src[p].to_u64()
+            bkt[c] -= 1
+            sa[bkt[c].to_u64()] = p.to_i32()
+        }
+    }
+    sais_induce_u8(src[0..n], mut sa[0..n], mut bkt, false)
+
+    // Extract BWT column L[0..n] and exact anchor rows (r_mask = r_step - 1, power of 2!)
+    let r64 = r_step.to_u64()
+    let r_mask = r64 - 1
+    let r_shift = r64.trailing_zeros()
+    let n_anc = ((n - 1) / r64 + 1).to_u32()
+
+    out_l[0] = src[n - 1]
+    let p0_found = false
+    for j in 0..n {
+        let su = sa[j].to_u64()
+        let row = (j + 1).to_u32()
+        if (su & r_mask) == 0 {
+            anchors[su >> r_shift] = row
+        }
+        if su == 0 {
+            p0_found = true
+        } else if !p0_found {
+            out_l[j + 1] = src[su - 1]
+        } else {
+            out_l[j] = src[su - 1]
+        }
+    }
+    n_anc
+}
+
+/// Convenience wrapper allocating scratch (for standalone unit tests).
+priv fn bwt_encode_anchored(
+    src: [u8], mut out_l: [u8], mut sa: [i32], r_step: u32, mut anchors: [u32],
+) -> u32 {
+    let n = src.len()
+    let tb = Vec.filled((n >> 2) + 64, 0u8)
+    let aux = Vec.filled(n + 1024, 0u32)
+    let tbm = tb.items.slice_mut(0, tb.len())
+    let auxm = aux.items.slice_mut(0, aux.len())
+    bwt_encode_anchored_ws(src, mut out_l, mut sa, r_step, mut anchors, mut tbm, mut auxm)
+}
+
+// ============================================================================
+// 2. PARALLEL 3-PASS TILED LF + 8-WAY INTERLEAVED ANCHORED INV-BWT
+// ============================================================================
+/// Call-free 8-way interleaved anchored inverse BWT leaf (hides LLC latency via 8 independent chains!).
+@inline(never)
+@overflow(wrap)
+priv fn inv_bwt_8way_chunk(
+    lf_in: [u32], n: u64, p0: u32, r: u64,
+    anchors: [u32], a0: u64, mut dst_in: [u8],
+) -> bool {
+    if r > 65_536 { return false }
+    let gbytes = r * 8
+    if dst_in.len() < gbytes || lf_in.len() < n || anchors.len() < a0 + 9 { return false }
+    let lf = lf_in[0..n]
+    let anc = anchors[a0..a0 + 9]
+    let c0 = anc[1]; let c1 = anc[2]; let c2 = anc[3]; let c3 = anc[4]
+    let c4 = anc[5]; let c5 = anc[6]; let c6 = anc[7]; let c7 = anc[8]
+    let r2 = r * 2; let r3 = r * 3; let r4 = r * 4; let r5 = r * 5; let r6 = r * 6; let r7 = r * 7
+
+    for k in 0..r {
+        if c0 == p0 || c1 == p0 || c2 == p0 || c3 == p0 || c4 == p0 || c5 == p0 || c6 == p0 || c7 == p0 {
+            return false
+        }
+        let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
+        let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
+        let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
+        let u3 = (c3 - (if c3 > p0 { 1 } else { 0 })).to_u64()
+        let u4 = (c4 - (if c4 > p0 { 1 } else { 0 })).to_u64()
+        let u5 = (c5 - (if c5 > p0 { 1 } else { 0 })).to_u64()
+        let u6 = (c6 - (if c6 > p0 { 1 } else { 0 })).to_u64()
+        let u7 = (c7 - (if c7 > p0 { 1 } else { 0 })).to_u64()
+        if u0 >= n || u1 >= n || u2 >= n || u3 >= n || u4 >= n || u5 >= n || u6 >= n || u7 >= n {
+            return false
+        }
+        let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]; let e3 = lf[u3]
+        let e4 = lf[u4]; let e5 = lf[u5]; let e6 = lf[u6]; let e7 = lf[u7]
+
+        let base = r - 1 - k
+        if base + r7 >= dst_in.len() { return false }
+        dst_in[base] = e0.to_u8(); dst_in[base + r] = e1.to_u8()
+        dst_in[base + r2] = e2.to_u8(); dst_in[base + r3] = e3.to_u8()
+        dst_in[base + r4] = e4.to_u8(); dst_in[base + r5] = e5.to_u8()
+        dst_in[base + r6] = e6.to_u8(); dst_in[base + r7] = e7.to_u8()
+
+        c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8; c3 = e3 >> 8
+        c4 = e4 >> 8; c5 = e5 >> 8; c6 = e6 >> 8; c7 = e7 >> 8
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn inv_bwt_scalar_span(
+    lf: [u32], n: u64, p0: u32, row_in: u32, mut dst: [u8], s: u64, e_pos: u64,
+) -> bool {
+    let row = row_in
+    let n32 = n.to_u32()
+    let pos = e_pos
+    while pos > s {
+        pos -= 1
+        if row == p0 || row > n32 { return false }
+        let u_idx = (row - (if row > p0 { 1 } else { 0 })).to_u64()
+        let ev = lf[u_idx]
+        dst[pos] = ev.to_u8()
+        row = ev >> 8
+    }
+    true
+}
+
+/// Strictly bounded parallel 3-pass tiled LF + 8-way interleaved anchored inverse BWT!
+@overflow(wrap)
+pub fn bwt_decode_anchored(
+    l_col: [u8], n: u64, r_step: u32, anchors: [u32], n_anc: u32,
+    mut dst: [u8], d_at: u64, mut lf_buf: [u32], parallel: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if n == 0 { return true }
+    let r = r_step.to_u64()
+    if n > ARCH_MAX_BLK.to_u64() || r < 2 || (r & (r - 1)) != 0 { return false }
+    let exp_anc = ((n - 1) / r + 1).to_u32()
+    if n_anc != exp_anc || anchors.len() < n_anc.to_u64() || l_col.len() < n || lf_buf.len() < n {
+        return false
+    }
+    if d_at > dst.len() || n > dst.len() - d_at { return false }
+    if n == 1 {
+        if anchors[0] != 1 { return false }
+        dst[d_at] = l_col[0]
+        return true
+    }
+    let n32 = n.to_u32()
+    for a in 0..n_anc.to_u64() {
+        if anchors[a] == 0 || anchors[a] > n32 { return false }
+    }
+    let p0 = anchors[0]
+    let use_par = parallel && n >= 131_072 && std.tasks.Tasks.width() > 1
+
+    // Pass 1-3: Tiled LF construction
+    if !use_par {
+        let cnt = [0u32; 256]
+        histogram256(l_col[0..n], mut cnt)
+        let cur = [0u32; 256]
+        let sum: u32 = 1
+        for c in 0..256u64 { cur[c] = sum; sum += cnt[c] }
+        for i in 0..n {
+            let c = l_col[i].to_u64()
+            let v = cur[c]; cur[c] = v + 1
+            lf_buf[i] = (v << 8) | c.to_u32()
+        }
+    } else {
+        let tile_sz: u64 = 65_536
+        let ntiles = (n + tile_sz - 1) / tile_sz
+        let thist_v = Vec.filled(ntiles * 256, 0u32)
+        let thist = thist_v.items.slice_mut(0, ntiles * 256)
+        std.tasks.par_for_chunks_mut(mut thist, 256, |t, mut h_out| {
+            let s = t * tile_sz
+            let e = std.num.min(n, s + tile_sz)
+            let loc = [0u32; 256]
+            histogram256(l_col[s..e], mut loc)
+            for c in 0..256u64 { h_out[c] = loc[c] }
+        })
+        let tbase_v = Vec.filled(ntiles * 256, 0u32)
+        let tbase = tbase_v.items.slice_mut(0, ntiles * 256)
+        let sum: u32 = 1
+        for c in 0..256u64 {
+            for t in 0..ntiles {
+                tbase[t * 256 + c] = sum
+                sum += thist_v[t * 256 + c]
+            }
+        }
+        let lf_active = lf_buf[0..n]
+        let _ = lf_active
+        std.tasks.par_for_chunks_mut(mut lf_buf[0..n], tile_sz, |t, mut lf_tile| {
+            let s = t * tile_sz
+            let e = std.num.min(n, s + tile_sz)
+            let cur = [0u32; 256]
+            let tb_off = t * 256
+            for c in 0..256u64 { cur[c] = tbase_v[tb_off + c] }
+            let len_t = e - s
+            for k in 0..len_t {
+                let c = l_col[s + k].to_u64()
+                let v = cur[c]; cur[c] = v + 1
+                lf_tile[k] = (v << 8) | c.to_u32()
+            }
+        })
+    }
+
+    // Pass 4: 8-way interleaved anchored inverse BWT directly into `dst[d_at..d_at+n]`!
+    let n_full = if n_anc > 1 { (n_anc - 1).to_u64() } else { 0 }
+    let full_groups = n_full / 8
+    let full_group_bytes = full_groups * 8 * r
+    let err_flag = std.sync.Atomic.new<u64>(0)
+
+    if full_groups > 0 {
+        let group_bytes = 8 * r
+        if use_par && full_groups > 1 {
+            std.tasks.par_for_chunks_mut(mut dst[d_at..d_at + full_group_bytes], group_bytes, |g, mut chunk| {
+                if !inv_bwt_8way_chunk(lf_buf, n, p0, r, anchors, g * 8, mut chunk) {
+                    err_flag.store(1, .Relaxed)
+                }
+            })
+        } else {
+            for g in 0..full_groups {
+                let off = d_at + g * group_bytes
+                if !inv_bwt_8way_chunk(lf_buf, n, p0, r, anchors, g * 8, mut dst[off..off + group_bytes]) {
+                    return false
+                }
+            }
+        }
+    }
+    if err_flag.load(.Acquire) != 0 { return false }
+
+    // Remaining full anchors (< 8)
+    let rem_a = full_groups * 8
+    for a in rem_a..n_full {
+        let s = d_at + a * r
+        if !inv_bwt_scalar_span(lf_buf, n, p0, anchors[a + 1], mut dst, s, s + r) { return false }
+    }
+    // Final partial tail from row 0
+    let tail_s = d_at + n_full * r
+    inv_bwt_scalar_span(lf_buf, n, p0, 0, mut dst, tail_s, d_at + n)
+}
