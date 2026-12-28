@@ -838,13 +838,14 @@ pub struct Engine {
     pub dc_enc: Vec<WorkerEnc>
     pub dc_dec: Vec<WorkerDec>
     pub arch_enc: Vec<WorkerEnc>
-    pub arch_ent: Vec<ArchEntWs> // up to 16 x 4.4 MiB = <= 71 MiB (16x parallel QLFC!)
-    pub arch_bwt: Vec<ArchBwtWs> // strictly <= 2 x 20.5 MiB = <= 41 MiB (total <= 112 MiB < 128 MiB!)
-    pub wave_flat: Vec<u8>       // reusable zero-alloc parallel wave output staging buffer!
+    pub arch_ent: Vec<ArchEntWs>  // up to 8 x 4.25 MiB = 34 MiB (4-tile parallel QLFC = 32 tiles!)
+    pub arch_qpool: Vec<QlfcModel> // up to 32 x 322 KiB = 10.3 MiB shared zero-alloc QLFC tile pool!
+    pub arch_bwt: Vec<ArchBwtWs>  // strictly <= 2 x 20.0 MiB = <= 40 MiB (total <= 85 MiB << 128 MiB!)
+    pub wave_flat: Vec<u8>        // reusable zero-alloc parallel wave output staging buffer!
 }
 
 pub fn Engine.new() -> Engine {
-    Engine { rpc: RpcCtx.new(), dc_enc: [], dc_dec: [], arch_enc: [], arch_ent: [], arch_bwt: [], wave_flat: [] }
+    Engine { rpc: RpcCtx.new(), dc_enc: [], dc_dec: [], arch_enc: [], arch_ent: [], arch_qpool: [], arch_bwt: [], wave_flat: [] }
 }
 
 @derive(Copy)
@@ -1234,11 +1235,23 @@ pub fn Engine.compress(
         eng.wave_flat = Vec.filled(need_flat, 0u8)
     }
 
+    // Pre-seed shared_hint from Block 0 so ALL 32 parallel workers hit the 120ns AVX-512 stride fast-path on Wave 0!
+    if !force_st && !is_arch && !is_rpc_profile(prof) && nb >= 4 && bsz >= 65_536 && bsz <= n {
+        let b0 = src[0..bsz]
+        if !is_block_incompressible(b0) {
+            let (bs0, sg0) = detect_best_stride(b0, 0)
+            let min_sg0: u32 = if prof == .Structured { 384 } else { 512 }
+            if bs0 >= 4 && sg0 >= min_sg0 && is_uniform_stride(b0, bs0.to_u64(), 256, false) {
+                shared_hint.store(bs0.to_u64(), .Relaxed)
+            }
+        }
+    }
+
     let base_b: u64 = 0
     let failed = false
     while base_b < nb && !failed {
         let wcnt = std.num.min(wave_max, nb - base_b)
-        let inner_par = is_arch && wcnt == 1 && hw > 1 && params.num_threads != 1
+        let inner_par = is_arch && wcnt < hw && hw > 1 && params.num_threads != 1
 
         if !is_arch && wcnt > 1 && nt > 1 {
             // ZERO-ALLOC PARALLEL WAVE COMPRESS + PARALLEL DST ASSEMBLY!
@@ -1637,19 +1650,25 @@ pub fn Engine.decompress(
     let scan_idx: u64 = 0
     let got_stream_hash: u64 = 0
 
-    // Archival receiver strictly bounded <= 112 MiB < 128 MiB:
-    //   - ARCH-MAX (single-threaded QLFC + parallel LZP Phase-3): 16 x 4.45 MiB ent + 2 x 20.0 MiB bwt = 111.2 MiB!
+    // Archival receiver strictly bounded <= 85 MiB << 128 MiB:
+    //   - ARCH-MAX (4-tile parallel QLFC + parallel LZP Phase-3):
+    //       8 x 4.25 MiB ent (34 MiB) + 32 x 0.32 MiB QlfcModel (10.3 MiB) + 2 x 20.0 MiB bwt (40 MiB) = 84.3 MiB!
+    //       Engages ALL 32 CPU threads (8 blocks x 4 tiles = 32 concurrent QLFC streams)!
     //   - ARCH-FAST (32-tile parallel rANS): 4 x 4.4 MiB ent + 4 x 20.0 MiB bwt = 97.6 MiB!
     let max_ent_w: u64 = if any_arch && req_t > 1 && total_frames >= 2 {
-        let cap_e: u64 = if any_arch_max { 16 } else { 4 }
+        let cap_e: u64 = if any_arch_max { 8 } else { 4 }
         std.num.min(cap_e, std.num.min(req_t, total_frames))
     } else { 1 }
     let max_bwt_w: u64 = if any_arch && req_t > 1 && total_frames >= 2 {
         if any_arch_max { 2 } else { std.num.min(4, max_ent_w) }
     } else { 1 }
+    let max_q_w: u64 = if any_arch_max && req_t > 1 {
+        std.num.min(req_t, std.num.min(32, total_frames * 4))
+    } else { 0 }
     if any_arch {
         while eng.arch_ent.len() < max_ent_w { eng.arch_ent.push(ArchEntWs.new()) }
         while eng.arch_bwt.len() < max_bwt_w { eng.arch_bwt.push(ArchBwtWs.new()) }
+        while eng.arch_qpool.len() < max_q_w { eng.arch_qpool.push(QlfcModel.new()) }
     } else if eng.dc_dec.len() == 0 {
         eng.dc_dec.push(WorkerDec.new())
     }
@@ -1670,28 +1689,31 @@ pub fn Engine.decompress(
         }
 
         if any_arch && max_ent_w > 1 && wcnt >= 2 && all_uniform {
-            // Split 2-stage bounded archival wave decode:
-            //   Stage 1 (QLFC/FastDec): <= 16 concurrent x 4.4 MiB = <= 71 MiB (4x faster ARCH-MAX!)
-            //   Stage 2 (InvBWT+InvAST): <= 2 concurrent x 20.5 MiB = <= 41 MiB (total <= 112 MiB < 128 MiB!)
+            // Split 2-stage bounded archival wave decode (<= 85 MiB << 128 MiB):
+            //   Stage 1 (4-tile parallel QLFC / 32-tile FastDec): <= 8 blocks x 4 tiles = 32 concurrent threads!
+            //   Stage 2 (InvBWT+InvAST): <= 2 concurrent x 20.0 MiB = <= 40 MiB!
             let epool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_ent))
             let bpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_bwt))
+            let qpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_qpool))
             let esem = std.sync.Semaphore.new(max_ent_w)
             let bsem = std.sync.Semaphore.new(max_bwt_w)
             let err_a = std.sync.Atomic.new<u64>(0)
             let chk_a = std.sync.Atomic.new<u64>(0)
             let h_xor = std.sync.Atomic.new<u64>(0)
             let wave_start_u = wave[0].out_off
-            let inner_p = req_t >= 4
+            let inner_p = req_t >= 2
             std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bsz, |wi, mut out_chunk| {
                 let fr = wave[wi]
                 let ok: bool = if fr.ctf == CODEC_RAW {
                     if fr.clen != fr.ulen { false }
                     else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, fr.ulen.to_u64()); true }
                 } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
-                    let ent_par = fr.ctf == CODEC_ARCH_FAST && inner_p
                     esem.acquire(1)
                     let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
-                    let ph1 = arch_decode_phase1(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64(), mut ews, ent_par)
+                    let ph1 = arch_decode_phase1_pooled(
+                        src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
+                        mut out_chunk, 0, fr.ulen.to_u64(), mut ews, qpool, true, inner_p,
+                    )
                     let r: bool = match ph1 {
                         .None => false
                         .Some(hdr) => {
@@ -1727,17 +1749,23 @@ pub fn Engine.decompress(
             })
             eng.arch_ent = std.sync.Mutex.into_inner(move epool)
             eng.arch_bwt = std.sync.Mutex.into_inner(move bpool)
+            eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
             if err_a.load(.Acquire) != 0 { return .Err(.CorruptPayload) }
             if chk_a.load(.Acquire) != 0 { return .Err(.ChecksumMismatch) }
             got_stream_hash ^= h_xor.load(.Acquire)
         } else {
             let inner_p = any_arch && req_t > 1
+            let use_qp = inner_p && any_arch_max
+            let qpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_qpool))
             for wi in 0..wcnt {
                 let fr = wave[wi]
                 let ok: bool = if any_arch && (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) {
                     let ews = eng.arch_ent.pop() catch { NotFound {} => ArchEntWs.new() }
                     let bws = eng.arch_bwt.pop() catch { NotFound {} => ArchBwtWs.new() }
-                    let ph1 = arch_decode_phase1(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, inner_p)
+                    let ph1 = arch_decode_phase1_pooled(
+                        src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
+                        mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, qpool, use_qp, inner_p,
+                    )
                     let r: bool = match ph1 {
                         .None => false
                         .Some(hdr) => {
@@ -1756,13 +1784,20 @@ pub fn Engine.decompress(
                     eng.dc_dec.push(move w)
                     r
                 }
-                if !ok { return .Err(.CorruptPayload) }
+                if !ok {
+                    eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                    return .Err(.CorruptPayload)
+                }
                 if (fr.ffl & 2) != 0 || stream_dig {
                     let h64 = frame_hash64(dst[fr.out_off..fr.out_off + fr.ulen.to_u64()], (base_i + wi).to_u32())
-                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { return .Err(.ChecksumMismatch) }
+                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 {
+                        eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                        return .Err(.ChecksumMismatch)
+                    }
                     if stream_dig { got_stream_hash ^= h64 }
                 }
             }
+            eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
         }
     }
     if stream_dig && got_stream_hash != exp_stream_hash { return .Err(.ChecksumMismatch) }

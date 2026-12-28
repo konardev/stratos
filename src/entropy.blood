@@ -24,12 +24,11 @@ pub fn HufEncTable.new() -> HufEncTable {
 @derive(Copy)
 pub struct HufDecTable {
     pub dt: [u16; 2048]
-    pub len: [u8; 256]
     pub valid: bool
 }
 
 pub fn HufDecTable.new() -> HufDecTable {
-    HufDecTable { dt: [0u16; 2048], len: [0u8; 256], valid: false }
+    HufDecTable { dt: [0u16; 2048], valid: false }
 }
 
 @inline(always)
@@ -175,7 +174,6 @@ pub fn huf_build_dec(lens: [u8; 256], mut tab: HufDecTable) -> bool {
     let kraft: u32 = 0
     for s in 0..256u64 {
         let l = lens[s]
-        tab.len[s] = l
         if l.to_u32() > HUF_MAX_BITS { tab.valid = false; return false }
         if l > 0 {
             bl_count[l.to_u64() & 15] += 1
@@ -268,11 +266,11 @@ priv fn huf_read_header(src: [u8], at: u64, end: u64, mut lens: [u8; 256]) -> Op
     .Some(pos - at)
 }
 
-/// Call-free single-stream LSB-first Huffman encoder leaf (0 on overflow).
+/// Call-free single-stream LSB-first Huffman encoder leaf (zero-copy `[u16]`/`[u8]` slices, 0 on overflow).
 @inline(never)
 @overflow(wrap)
 priv fn huf_encode_1stream(
-    src: [u8], s_start: u64, n: u64, tab: HufEncTable,
+    src: [u8], s_start: u64, n: u64, code_in: [u16], len_in: [u8],
     mut dst: [u8], d_start: u64, d_end: u64,
 ) -> u64 {
     let acc: u64 = 0
@@ -282,6 +280,9 @@ priv fn huf_encode_1stream(
     let slen = src.len()
     let dlen = dst.len()
     let eff_dend = if d_end <= dlen { d_end } else { dlen }
+    if code_in.len() < 256 || len_in.len() < 256 { return 0 }
+    let code = code_in[0..256]
+    let tlen = len_in[0..256]
     if s_start <= slen && n <= slen - s_start && n >= 4 && eff_dend >= 8 {
         let i_lim = n - 4
         let p_lim = eff_dend - 8
@@ -290,10 +291,10 @@ priv fn huf_encode_1stream(
             let s1 = src[s_start + i + 1].to_u64()
             let s2 = src[s_start + i + 2].to_u64()
             let s3 = src[s_start + i + 3].to_u64()
-            acc |= tab.code[s0].to_u64() << bits; bits += tab.len[s0].to_u64()
-            acc |= tab.code[s1].to_u64() << bits; bits += tab.len[s1].to_u64()
-            acc |= tab.code[s2].to_u64() << bits; bits += tab.len[s2].to_u64()
-            acc |= tab.code[s3].to_u64() << bits; bits += tab.len[s3].to_u64()
+            acc |= code[s0].to_u64() << bits; bits += tlen[s0].to_u64()
+            acc |= code[s1].to_u64() << bits; bits += tlen[s1].to_u64()
+            acc |= code[s2].to_u64() << bits; bits += tlen[s2].to_u64()
+            acc |= code[s3].to_u64() << bits; bits += tlen[s3].to_u64()
             let nb = bits >> 3
             std.bytes.store_u64_le_slice(mut dst, pos, acc)
             pos += nb
@@ -304,8 +305,8 @@ priv fn huf_encode_1stream(
     }
     while i < n {
         let s = src[s_start + i].to_u64()
-        acc |= tab.code[s].to_u64() << bits
-        bits += tab.len[s].to_u64()
+        acc |= code[s].to_u64() << bits
+        bits += tlen[s].to_u64()
         while bits >= 8 {
             if pos >= eff_dend { return 0 }
             dst[pos] = acc.to_u8()
@@ -427,7 +428,7 @@ pub fn huf_encode(
             copy_bytes(mut dst, d_at + 1, src, 0, n)
             return n + 1
         }
-        let s = huf_encode_1stream(src, offs4[k], lk, use_tab, mut dst, pos, max_out)
+        let s = huf_encode_1stream(src, offs4[k], lk, use_tab.code, use_tab.len, mut dst, pos, max_out)
         if s == 0 {
             dst[d_at] = 0
             copy_bytes(mut dst, d_at + 1, src, 0, n)
@@ -449,8 +450,11 @@ pub fn huf_encode(
     pos - d_at
 }
 
-priv struct Huf4State {
-    i: u64
+priv struct Huf4Out {
+    o0: u64
+    o1: u64
+    o2: u64
+    o3: u64
     p0: u64
     p1: u64
     p2: u64
@@ -461,27 +465,30 @@ priv struct Huf4State {
     b3: u64
 }
 
-/// Call-free 4-stream x 4-symbol unrolled Huffman decode leaf (packed bit-offsets + 4-way full ILP -> 0 traps!).
+/// Zero-copy-arg lean-register 4-stream x 4-symbol Huffman decode leaf (`o0, q` cuts 4 live GPRs -> fewer spills, 0 traps!).
 @inline(never)
 @overflow(wrap)
 priv fn huf_decode_4x4_leaf(
-    src: [u8], dt: [u16; 2048], mut dst: [u8],
-    o0: u64, o1: u64, o2: u64, o3: u64, min_l: u64,
+    src: [u8], dt_in: [u16], mut dst: [u8],
+    o0_in: u64, q: u64, min_l: u64,
     p0_in: u64, e0: u64, p1_in: u64, e1: u64, p2_in: u64, e2: u64, p3_in: u64, e3: u64,
-) -> Huf4State {
+) -> Huf4Out {
     let bp0 = p0_in << 3; let bp1 = p1_in << 3; let bp2 = p2_in << 3; let bp3 = p3_in << 3
-    let i: u64 = 0
+    let o0 = o0_in
     let slen = src.len()
     let dlen = dst.len()
-    if e0 <= slen && e1 <= slen && e2 <= slen && e3 <= slen
+    let q2 = q + q
+    let q3 = q2 + q
+    if dt_in.len() >= 2048
+        && e0 <= slen && e1 <= slen && e2 <= slen && e3 <= slen
         && e0 >= 8 && e1 >= 8 && e2 >= 8 && e3 >= 8
-        && min_l >= 4 && o0 <= dlen && o1 <= dlen && o2 <= dlen && o3 <= dlen
-        && min_l <= dlen - o0 && min_l <= dlen - o1 && min_l <= dlen - o2 && min_l <= dlen - o3
+        && min_l >= 4 && o0 <= dlen && q <= dlen - o0 && q2 <= dlen - o0 && q3 <= dlen - o0
+        && min_l <= dlen - (o0 + q3)
     {
-        let i_lim = min_l - 4
+        let dt = dt_in[0..2048]
+        let o0_lim = o0 + min_l - 4
         let l0 = (e0 - 8) << 3; let l1 = (e1 - 8) << 3; let l2 = (e2 - 8) << 3; let l3 = (e3 - 8) << 3
-        while i <= i_lim && bp0 <= l0 && bp1 <= l1 && bp2 <= l2 && bp3 <= l3 {
-            // Full 4-way lockstep ILP: 4 independent L1D LUT dependency chains in flight per cycle!
+        while o0 <= o0_lim && bp0 <= l0 && bp1 <= l1 && bp2 <= l2 && bp3 <= l3 {
             let a0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
             let a1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
             let a2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
@@ -507,15 +514,16 @@ priv fn huf_decode_4x4_leaf(
             let d2 = dt[a2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 24
             let d3 = dt[a3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 24
 
-            std.bytes.store_u32_le_slice(mut dst, o0 + i, w0.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o1 + i, w1.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o2 + i, w2.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o3 + i, w3.to_u32())
-            i += 4
+            std.bytes.store_u32_le_slice(mut dst, o0, w0.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, o0 + q, w1.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, o0 + q2, w2.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, o0 + q3, w3.to_u32())
+            o0 += 4
         }
     }
-    Huf4State {
-        i,
+    let done = o0 - o0_in
+    Huf4Out {
+        o0, o1: o0_in + q + done, o2: o0_in + q2 + done, o3: o0_in + q3 + done,
         p0: bp0 >> 3, p1: bp1 >> 3, p2: bp2 >> 3, p3: bp3 >> 3,
         b0: bp0 & 7, b1: bp1 & 7, b2: bp2 & 7, b3: bp3 & 7,
     }
@@ -523,10 +531,12 @@ priv fn huf_decode_4x4_leaf(
 
 @overflow(wrap)
 priv fn huf_finish_stream(
-    src: [u8], p_in: u64, e: u64, b: u64, dt: [u16; 2048],
+    src: [u8], p_in: u64, e: u64, b: u64, dt_in: [u16],
     mut dst: [u8], out_base: u64, start: u64, len: u64,
 ) -> bool {
     if len == 0 { return p_in == e && b == 0 }
+    if dt_in.len() < 2048 { return false }
+    let dt = dt_in[0..2048]
     let p = p_in
     let acc: u64 = 0
     let avail: u64 = 0
@@ -615,11 +625,11 @@ pub fn huf_decode(
     let o2 = o1 + l1
     let o3 = o2 + l2
 
-    let st = huf_decode_4x4_leaf(src, tab.dt, mut dst, o0, o1, o2, o3, l3, p0, e0, p1, e1, p2, e2, p3, e3)
-    if !huf_finish_stream(src, st.p0, e0, st.b0, tab.dt, mut dst, o0, st.i, l0) { return .None }
-    if !huf_finish_stream(src, st.p1, e1, st.b1, tab.dt, mut dst, o1, st.i, l1) { return .None }
-    if !huf_finish_stream(src, st.p2, e2, st.b2, tab.dt, mut dst, o2, st.i, l2) { return .None }
-    if !huf_finish_stream(src, st.p3, e3, st.b3, tab.dt, mut dst, o3, st.i, l3) { return .None }
+    let st = huf_decode_4x4_leaf(src, tab.dt, mut dst, o0, l0, l3, p0, e0, p1, e1, p2, e2, p3, e3)
+    if !huf_finish_stream(src, st.p0, e0, st.b0, tab.dt, mut dst, o0, st.o0 - o0, l0) { return .None }
+    if !huf_finish_stream(src, st.p1, e1, st.b1, tab.dt, mut dst, o1, st.o1 - o1, l1) { return .None }
+    if !huf_finish_stream(src, st.p2, e2, st.b2, tab.dt, mut dst, o2, st.o2 - o2, l2) { return .None }
+    if !huf_finish_stream(src, st.p3, e3, st.b3, tab.dt, mut dst, o3, st.o3 - o3, l3) { return .None }
     .Some((pos + total_c) - s_at)
 }
 
@@ -1315,11 +1325,11 @@ priv struct Fse10FastOut {
     br3: BitReader
 }
 
-/// Call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (16B/iter, ZERO mul, ZERO bounds checks!).
+/// Call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (zero-copy `[u32]` slice, 16B/iter, 0 traps!).
 @inline(never)
 @overflow(wrap)
 priv fn fse10_decode_4x4_leaf(
-    src: [u8], dt: [u32; 1024], mut dst: [u8],
+    src: [u8], dt_in: [u32], mut dst: [u8],
     o0: u64, o1: u64, o2: u64, o3: u64, min_l: u64,
     s0_in: u64, s1_in: u64, s2_in: u64, s3_in: u64,
     br0_in: BitReader, br1_in: BitReader, br2_in: BitReader, br3_in: BitReader,
@@ -1329,12 +1339,14 @@ priv fn fse10_decode_4x4_leaf(
     let i: u64 = 0
     let slen = src.len()
     let dlen = dst.len()
-    if min_l >= 5 && o0 <= dlen && o1 <= dlen && o2 <= dlen && o3 <= dlen
+    if dt_in.len() >= 1024
+        && min_l >= 5 && o0 <= dlen && o1 <= dlen && o2 <= dlen && o3 <= dlen
         && min_l <= dlen - o0 && min_l <= dlen - o1 && min_l <= dlen - o2 && min_l <= dlen - o3
         && slen >= 8
         && br0.start <= slen - 8 && br1.start <= slen - 8 && br2.start <= slen - 8 && br3.start <= slen - 8
         && br0.ptr <= slen && br1.ptr <= slen && br2.ptr <= slen && br3.ptr <= slen
     {
+        let dt = dt_in[0..1024]
         let i_lim = min_l - 5
         let lim0 = br0.start + 8; let lim1 = br1.start + 8; let lim2 = br2.start + 8; let lim3 = br3.start + 8
         while i <= i_lim && br0.ptr >= lim0 && br1.ptr >= lim1 && br2.ptr >= lim2 && br3.ptr >= lim3
@@ -1374,10 +1386,12 @@ priv fn fse10_decode_4x4_leaf(
 
 @overflow(wrap)
 priv fn fse10_finish_stream(
-    src: [u8], mut br: BitReader, st_in: u64, dt: [u32; 1024],
+    src: [u8], mut br: BitReader, st_in: u64, dt_in: [u32],
     mut dst: [u8], out_base: u64, start: u64, len: u64,
 ) -> bool {
     if len == 0 { return true }
+    if dt_in.len() < 1024 { return false }
+    let dt = dt_in[0..1024]
     let st = st_in
     let k = start
     while k + 1 < len {

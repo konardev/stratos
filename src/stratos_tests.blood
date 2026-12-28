@@ -643,6 +643,93 @@ test "astra_b3_archival_bounded_memory" {
     }
 }
 
+test "v11_multitile_qlfc_bcj_lzp_stride_huf_med16v2_roundtrip" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. 4-strip MED16_V2 roundtrip (big-endian & little-endian with non-4-row tail)
+        for be_i in 0..2u64 {
+            let is_be = be_i == 0
+            let w: u64 = 128
+            let rows: u64 = 263 // intentionally not divisible by 4!
+            let img = Vec.filled(w * rows * 2, 0u8)
+            for y in 0..rows {
+                for x in 0..w {
+                    let v: u32 = ((y * 17 + x * 13 + ((y ^ x) & 15)) & 0xFFFF).to_u32()
+                    let o = (y * w + x) * 2
+                    if is_be { img[o] = (v >> 8).to_u8(); img[o + 1] = v.to_u8() }
+                    else { img[o] = v.to_u8(); img[o + 1] = (v >> 8).to_u8() }
+                }
+            }
+            let ews = DcEncWs.new(); let dws = DcDecWs.new()
+            let cb = Vec.filled(img.len() + 4096, 0u8)
+            let clen = cb.len()
+            let cm = cb.items.slice_mut(0, clen)
+            let csz = med16_v2_compress(img, w, is_be, mut cm, 0, clen, mut ews)
+            assert csz > 0 && csz < img.len()
+            let db = Vec.filled(img.len(), 0u8)
+            let dm = db.items.slice_mut(0, img.len())
+            assert med16_v2_decompress(cb, 0, csz, mut dm, 0, img.len(), mut dws)
+            assert eq_bytes(img, db)
+        }
+
+        // 2. Multi-tile (4T) QLFC + block-global BCJ + LZP (tf_id = 6) roundtrip (both parallel & 1T)
+        let n_bcj: u64 = 327_680 // > 256 KiB triggers 4-tile QLFC + multi-chunk BCJ + LZP!
+        let bcj = Vec.filled(n_bcj, 0x90u8)
+        let i: u64 = 0
+        while i + 16 < n_bcj {
+            bcj[i] = if (i & 16) == 0 { 0xE8 } else { 0xE9 }
+            let target: u64 = 0x0001_0000 + (((i >> 8) & 15) * 64)
+            let rel: u32 = ((target + 0x1_0000_0000 - (i + 5)) & 0xFFFF_FFFF).to_u32()
+            bcj[i + 1] = rel.to_u8(); bcj[i + 2] = (rel >> 8).to_u8()
+            bcj[i + 3] = (rel >> 16).to_u8(); bcj[i + 4] = (rel >> 24).to_u8()
+            // Insert repeated 128-byte blocks so Order-4 LZP triggers right after BCJ!
+            if (i & 1023) == 0 && i + 256 < n_bcj {
+                for k in 5..128u64 { bcj[i + k] = ((k * 7 + 3) & 255).to_u8() }
+                i += 128
+            } else {
+                i += 8
+            }
+        }
+        let pm = Params.default_for(.ArchivalMax)
+        let bnd1 = compress_bound(n_bcj, pm)
+        let cb1 = Vec.filled(bnd1, 0u8); let cm1 = cb1.items.slice_mut(0, bnd1)
+        let .Ok(csz1) = eng.compress(bcj, mut cm1, pm, Dict.empty()) else { assert false; return }
+        assert csz1 > 0 && csz1 < n_bcj
+        let db1 = Vec.filled(n_bcj, 0u8); let dm1 = db1.items.slice_mut(0, n_bcj)
+        let .Ok(dsz1) = eng.decompress(cb1[0..csz1], mut dm1, Dict.empty(), 0) else { assert false; return }
+        assert dsz1 == n_bcj && eq_bytes(bcj, db1)
+        let dm1_1t = db1.items.slice_mut(0, n_bcj)
+        let .Ok(dsz1_1t) = eng.decompress(cb1[0..csz1], mut dm1_1t, Dict.empty(), 1) else { assert false; return }
+        assert dsz1_1t == n_bcj && eq_bytes(bcj, db1)
+
+        // 3. ARCH_TF_STRIDE with pm=3 Huffman order-0 columns + BWT structured columns (28B records, >300 KiB!)
+        let rows_s: u64 = 12_000
+        let n_str = rows_s * 28 + 13
+        let stbl = Vec.filled(n_str, 0u8)
+        let rng: u64 = 0x1234_5678_9ABC_DEF1
+        for r in 0..rows_s {
+            let base = r * 28
+            // Structured sorted counter + enum columns (0..11) -> BWT pm=2 / const pm=0
+            stbl[base] = (r >> 8).to_u8(); stbl[base + 1] = r.to_u8()
+            stbl[base + 2] = 0x42; stbl[base + 3] = (r & 7).to_u8()
+            for c in 4..12u64 { stbl[base + c] = ((r >> 4) & 31).to_u8() }
+            // Skewed order-0 uncorrelated columns (12..27) -> Huffman pm=3!
+            for c in 12..28u64 {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
+                // Biased alphabet so Huffman strictly shrinks below raw!
+                stbl[base + c] = ((rng & 63) + ((rng >> 8) & 15)).to_u8()
+            }
+        }
+        let bnd2 = compress_bound(n_str, pm)
+        let cb2 = Vec.filled(bnd2, 0u8); let cm2 = cb2.items.slice_mut(0, bnd2)
+        let .Ok(csz2) = eng.compress(stbl, mut cm2, pm, Dict.empty()) else { assert false; return }
+        let db2 = Vec.filled(n_str, 0u8); let dm2 = db2.items.slice_mut(0, n_str)
+        let .Ok(dsz2) = eng.decompress(cb2[0..csz2], mut dm2, Dict.empty(), 0) else { assert false; return }
+        assert dsz2 == n_str && eq_bytes(stbl, db2)
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1
