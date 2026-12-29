@@ -1095,6 +1095,124 @@ test "v14_turbo_strd_pack_and_rs_fec_mds_regression" {
     }
 }
 
+test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Bijective RISC CALL BCJ (kind=1 ARM64 BL, kind=2 Alpha BSR) across SIMD & tail lengths + detector proofs
+        for kind in [1u8, 2] {
+            for len in [0u64, 3, 4, 7, 31, 32, 35, 64, 1_024] {
+                let buf = Vec.filled(len, 0u8)
+                for i in 0..len { buf[i] = ((i * 37 + 19 + kind.to_u64() * 53) & 255).to_u8() }
+                let orig = buf.clone()
+                risc_bcj_encode_inplace_at(mut buf.items.slice_mut(0, len), 0, len, 0x0001_2340, kind)
+                risc_bcj_decode_inplace_at(mut buf.items.slice_mut(0, len), 0, len, 0x0001_2340, kind)
+                assert eq_bytes(orig, buf)
+            }
+            // Synthesize a 64 KiB call-dense ARM64 / Alpha code stream -> detect_risc_bcj MUST identify exact kind!
+            let n_code: u64 = 65_536
+            let code = Vec.filled(n_code, 0u8)
+            let op_hi: u32 = if kind == 1 { 0x9400_0000 } else { 0xD000_0000 }
+            let disp_mask: u32 = if kind == 1 { 0x03FF_FFFF } else { 0x001F_FFFF }
+            let pc_bias: u32 = if kind == 1 { 0 } else { 1 }
+            let cm_code = code.items.slice_mut(0, n_code)
+            let wi: u64 = 0
+            while wi * 4 < n_code {
+                let w: u32 = if (wi & 3) == 0 {
+                    let target_w: u32 = 4096 + (((wi >> 2) & 7).to_u32() * 32)
+                    let rel = (target_w + (disp_mask + 1) - (wi.to_u32() + pc_bias)) & disp_mask
+                    op_hi | rel
+                } else {
+                    0x1F20_03D5 ^ ((wi & 15).to_u32() << 4)
+                }
+                std.bytes.store_u32_le_slice(mut cm_code, wi * 4, w)
+                wi += 1
+            }
+            assert detect_risc_bcj(code) == kind
+
+            // Roundtrip through BOTH STR5-FAST (dc_ast tf=9/10) and STR5-ARCH-MAX (ARCH_TF_BCJ flags bits 2..3)!
+            for prof in [Profile.Fast, Profile.ArchivalMax] {
+                let p = Params.default_for(prof)
+                let cb = Vec.filled(compress_bound(n_code, p), 0u8)
+                let .Ok(csz) = eng.compress(code, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+                assert csz < n_code
+                let db = Vec.filled(n_code, 0u8)
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n_code), Dict.empty(), 0) else { assert false; return }
+                assert dsz == n_code && eq_bytes(code, db)
+            }
+        }
+        assert detect_risc_bcj(gen_random(32_768, 999)) == 0
+        assert detect_risc_bcj(gen_text(32_768)) == 0
+
+        // 2. Information-theoretic JS/L1 cross-modality ARCH_TF_SPLIT: triggers on mixed cliff, 0 on homogeneous text!
+        let n_mix: u64 = 2_400_000
+        let mixed = Vec.filled(n_mix, 0u8)
+        let rnd_half = gen_random(1_200_000, 4242)
+        let txt_half = gen_text(1_200_000)
+        copy_bytes(mut mixed.items.slice_mut(0, n_mix), 0, rnd_half, 0, 1_200_000)
+        copy_bytes(mut mixed.items.slice_mut(0, n_mix), 1_200_000, txt_half, 0, 1_200_000)
+        let sp = detect_arch_split(mixed)
+        assert sp >= 1_000_000 && sp <= 1_400_000
+        assert detect_arch_split(gen_text(2_400_000)) == 0
+        for prof in [Profile.ArchivalFast, Profile.ArchivalMax] {
+            let p = Params.default_for(prof)
+            let cb = Vec.filled(compress_bound(n_mix, p), 0u8)
+            let .Ok(csz) = eng.compress(mixed, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz < 1_800_000 // random half raw (~1.2M) + text half compressed (~0.2M)!
+            let db = Vec.filled(n_mix, 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n_mix), Dict.empty(), 0) else { assert false; return }
+            assert dsz == n_mix && eq_bytes(mixed, db)
+        }
+        // Fail-closed: nested ARCH_TF_SPLIT (tf=7 inside tf=7) MUST be rejected!
+        let bad_split = [7u8, 0, 0, 0, 0, 16, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let aws_bad = ArchDecWs.new()
+        let bad_out = Vec.filled(32, 0u8)
+        assert !arch_decompress_block(bad_split, 0, bad_split.len(), mut bad_out.items.slice_mut(0, 32), 0, 32, mut aws_bad, false)
+
+        // 3. FSE_MODE_PACKED (mode=3) + KL-optimal fse_normalize roundtrip & corrupt rejection across tableLog 5..=9!
+        for tlog in [5u32, 6, 7, 8, 9] {
+            let cnt = [0u32; 64]
+            for s in 0..35u64 {
+                cnt[s] = if s % 5 == 0 { 0 } else if s < 8 { 500 + (s.to_u32() * 73) } else { 1 + (s.to_u32() * 3) }
+            }
+            let tot: u32 = 0
+            for s in 0..35u64 { tot += cnt[s] }
+            let norm = [0u16; 64]
+            let _ = fse_normalize(cnt, 35, tot, tlog, mut norm)
+            let ct = FseEncTable.new()
+            assert fse_build_enc(norm, 35, tlog, mut ct)
+            let buf = [0u8; 256]
+            let wsz = fse_write_table_packed(ct, mut buf, 0, 256)
+            assert wsz > 2 && wsz < 64
+            let dt = FseDecTable.new()
+            let .Some(rsz) = fse_read_table(FSE_MODE_PACKED, buf, 0, wsz, 35, mut dt) else { assert false; return }
+            assert rsz == wsz && dt.valid && dt.table_log.to_u32() == tlog
+            // Truncated packed table MUST fail closed!
+            assert fse_read_table(FSE_MODE_PACKED, buf, 0, wsz - 1, 35, mut dt).is_none()
+        }
+
+        // 4. HUF_MODE_COMPACT (mode=4) & HUF_MODE_REPEAT_COMPACT (mode=5) roundtrip + corrupt rejection!
+        let hsrc1 = gen_text(32_768)
+        let hsrc2 = gen_text(32_768)
+        let hbuf = Vec.filled(65_536, 0u8)
+        let hp = HufEncTable.new()
+        let hsz1 = huf_encode(hsrc1, mut hbuf.items.slice_mut(0, 65_536), 0, 65_536, mut hp, false)
+        assert hsz1 > 0 && hbuf[0] == 4 // compact header + u16 stream sizes!
+        let hdec = HufDecTable.new()
+        let hout = Vec.filled(32_768, 0u8)
+        let .Some(hc1) = huf_decode(hbuf, 0, hsz1, mut hout.items.slice_mut(0, 32_768), 0, 32_768, mut hdec) else { assert false; return }
+        assert hc1 == hsz1 && eq_bytes(hsrc1, hout)
+        // Truncated mode=4 compact Huffman payload MUST fail closed!
+        assert huf_decode(hbuf, 0, hsz1 - 1, mut hout.items.slice_mut(0, 32_768), 0, 32_768, mut hdec).is_none()
+        let hsz2 = huf_encode(hsrc2, mut hbuf.items.slice_mut(0, 65_536), 0, 65_536, mut hp, true)
+        assert hsz2 > 0 && hbuf[0] == 5 // compact repeat + u16 stream sizes!
+        let .Some(hc2) = huf_decode(hbuf, 0, hsz2, mut hout.items.slice_mut(0, 32_768), 0, 32_768, mut hdec) else { assert false; return }
+        assert hc2 == hsz2 && eq_bytes(hsrc2, hout)
+        // Truncated mode=5 compact repeat payload MUST fail closed!
+        assert huf_decode(hbuf, 0, hsz2 - 1, mut hout.items.slice_mut(0, 32_768), 0, 32_768, mut hdec).is_none()
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1

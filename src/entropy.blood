@@ -207,6 +207,102 @@ pub fn huf_build_dec(lens: [u8; 256], mut tab: HufDecTable) -> bool {
 }
 
 @overflow(wrap)
+priv fn huf_write_header_compact(lens: [u8; 256], mut dst: [u8], at: u64, end: u64) -> u64 {
+    let min_s: u64 = 256
+    let max_s: u64 = 0
+    for s in 0..256u64 {
+        if lens[s] > 0 {
+            if min_s == 256 { min_s = s }
+            max_s = s
+        }
+    }
+    if min_s >= max_s { return 0 }
+    let nibs = [0u8; 320]
+    let nn: u64 = 0
+    let s = min_s
+    while s <= max_s {
+        let l = lens[s]
+        if l > 0 {
+            nibs[nn] = l
+            nn += 1
+            s += 1
+        } else {
+            let z: u64 = 1
+            while s + z <= max_s && lens[s + z] == 0 && z < 20 { z += 1 }
+            if z == 1 {
+                nibs[nn] = 0; nn += 1
+            } else if z <= 4 {
+                nibs[nn] = (10 + z).to_u8(); nn += 1
+            } else {
+                nibs[nn] = 15; nibs[nn + 1] = (z - 5).to_u8(); nn += 2
+            }
+            s += z
+        }
+    }
+    let need = 2 + ((nn + 1) >> 1)
+    if end < at || need > end - at { return 0 }
+    dst[at] = min_s.to_u8()
+    dst[at + 1] = max_s.to_u8()
+    let pos = at + 2
+    let i: u64 = 0
+    while i < nn {
+        let a = nibs[i]
+        let b: u8 = if i + 1 < nn { nibs[i + 1] } else { 0 }
+        dst[pos] = a | (b << 4)
+        pos += 1
+        i += 2
+    }
+    pos - at
+}
+
+@overflow(wrap)
+priv fn huf_read_header_compact(src: [u8], at: u64, end: u64, mut lens: [u8; 256]) -> Option<u64> {
+    for s in 0..256u64 { lens[s] = 0 }
+    if end - at < 2 { return .None }
+    let min_s = src[at].to_u64()
+    let max_s = src[at + 1].to_u64()
+    if min_s >= max_s { return .None }
+    let pos = at + 2
+    let hi = false
+    let cur_b: u8 = 0
+    let s = min_s
+    while s <= max_s {
+        let nib: u8 = if !hi {
+            if pos >= end { return .None }
+            cur_b = src[pos]; pos += 1; hi = true
+            cur_b & 15
+        } else {
+            hi = false
+            cur_b >> 4
+        }
+        if nib == 0 {
+            s += 1
+        } else if nib.to_u32() <= HUF_MAX_BITS {
+            lens[s & 255] = nib
+            s += 1
+        } else if nib <= 14 {
+            let z = (nib - 10).to_u64()
+            if s + z > max_s + 1 { return .None }
+            s += z
+        } else {
+            let k: u8 = if !hi {
+                if pos >= end { return .None }
+                cur_b = src[pos]; pos += 1; hi = true
+                cur_b & 15
+            } else {
+                hi = false
+                cur_b >> 4
+            }
+            let z = 5 + k.to_u64()
+            if s + z > max_s + 1 { return .None }
+            s += z
+        }
+    }
+    if hi && (cur_b >> 4) != 0 { return .None }
+    .Some(pos - at)
+}
+
+@overflow(wrap)
 priv fn huf_write_header(lens: [u8; 256], mut dst: [u8], at: u64) -> u64 {
     let mask = [0u8; 32]
     let vals = [0u8; 256]
@@ -383,9 +479,13 @@ pub fn huf_encode_with_counts(
     for s in 0..256u64 {
         if counts[s] > 0 { new_bits += counts[s].to_u64() * new_lens[s].to_u64() }
     }
-    let hdr_est = 32 + ((active.to_u64() + 1) >> 1)
+    let compact_sz = n <= 262_140
+    let tmp_hdr = [0u8; 164]
+    let comp_hdr_sz: u64 = if compact_sz { huf_write_header_compact(new_lens, mut tmp_hdr, 0, 164) } else { 0 }
+    let hdr_est = if comp_hdr_sz > 0 { comp_hdr_sz } else { 32 + ((active.to_u64() + 1) >> 1) }
+    let sz_hdr_len: u64 = if compact_sz { 8 } else { 16 }
     let use_repeat = prev_bits != std.u64.MAX && ((prev_bits + 7) >> 3) <= ((new_bits + 7) >> 3) + hdr_est
-    let est_bytes = (((if use_repeat { prev_bits } else { new_bits }) + 31) >> 3) + 17 + (if use_repeat { 0 } else { hdr_est })
+    let est_bytes = (((if use_repeat { prev_bits } else { new_bits }) + 31) >> 3) + 1 + sz_hdr_len + (if use_repeat { 0 } else { hdr_est })
     if est_bytes >= n {
         dst[d_at] = 0
         copy_bytes(mut dst, d_at + 1, src, 0, n)
@@ -395,7 +495,7 @@ pub fn huf_encode_with_counts(
     let local_tab = HufEncTable.new()
     let pos = d_at
     if use_repeat {
-        dst[pos] = 3
+        dst[pos] = if compact_sz { 5 } else { 3 }
         pos += 1
     } else {
         if !huf_build_enc(new_lens, mut local_tab) {
@@ -403,14 +503,23 @@ pub fn huf_encode_with_counts(
             copy_bytes(mut dst, d_at + 1, src, 0, n)
             return n + 1
         }
-        dst[pos] = 2
-        pos += 1
-        pos += huf_write_header(new_lens, mut dst, pos)
+        if compact_sz && comp_hdr_sz > 0 {
+            dst[pos] = 4
+            pos += 1
+            copy_bytes(mut dst, pos, tmp_hdr, 0, comp_hdr_sz)
+            pos += comp_hdr_sz
+        } else {
+            compact_sz = false
+            sz_hdr_len = 16
+            dst[pos] = 2
+            pos += 1
+            pos += huf_write_header(new_lens, mut dst, pos)
+        }
     }
     let use_tab = if use_repeat { prev_tab } else { local_tab }
 
     let sz_off = pos
-    pos += 16
+    pos += sz_hdr_len
     let max_out = d_at + n + 1
     let q = (n + 3) >> 2
     let l0 = std.num.min(q, n)
@@ -434,7 +543,7 @@ pub fn huf_encode_with_counts(
             return n + 1
         }
         let s = huf_encode_1stream(src, offs4[k], lk, cl, mut dst, pos, max_out)
-        if s == 0 {
+        if s == 0 || (compact_sz && s >= 65_536) {
             dst[d_at] = 0
             copy_bytes(mut dst, d_at + 1, src, 0, n)
             return n + 1
@@ -447,10 +556,17 @@ pub fn huf_encode_with_counts(
         copy_bytes(mut dst, d_at + 1, src, 0, n)
         return n + 1
     }
-    std.bytes.store_u32_le_slice(mut dst, sz_off, csz[0])
-    std.bytes.store_u32_le_slice(mut dst, sz_off + 4, csz[1])
-    std.bytes.store_u32_le_slice(mut dst, sz_off + 8, csz[2])
-    std.bytes.store_u32_le_slice(mut dst, sz_off + 12, csz[3])
+    if compact_sz {
+        std.bytes.store_u16_le_slice(mut dst, sz_off, csz[0].to_u16())
+        std.bytes.store_u16_le_slice(mut dst, sz_off + 2, csz[1].to_u16())
+        std.bytes.store_u16_le_slice(mut dst, sz_off + 4, csz[2].to_u16())
+        std.bytes.store_u16_le_slice(mut dst, sz_off + 6, csz[3].to_u16())
+    } else {
+        std.bytes.store_u32_le_slice(mut dst, sz_off, csz[0])
+        std.bytes.store_u32_le_slice(mut dst, sz_off + 4, csz[1])
+        std.bytes.store_u32_le_slice(mut dst, sz_off + 8, csz[2])
+        std.bytes.store_u32_le_slice(mut dst, sz_off + 12, csz[3])
+    }
     if !use_repeat { prev_tab = local_tab }
     pos - d_at
 }
@@ -636,6 +752,7 @@ pub fn huf_decode(
         return .Some(2)
     }
     let pos = s_at + 1
+    let compact_sz = false
     if mode == 2 {
         let lens = [0u8; 256]
         let .Some(hc) = huf_read_header(src, pos, s_end, mut lens) else { return .None }
@@ -643,16 +760,35 @@ pub fn huf_decode(
         pos += hc
     } else if mode == 3 {
         if !tab.valid { return .None }
+    } else if mode == 4 {
+        compact_sz = true
+        let lens = [0u8; 256]
+        let .Some(hc) = huf_read_header_compact(src, pos, s_end, mut lens) else { return .None }
+        if !huf_build_dec(lens, mut tab) { return .None }
+        pos += hc
+    } else if mode == 5 {
+        compact_sz = true
+        if !tab.valid { return .None }
     } else {
         return .None
     }
 
-    if s_end - pos < 16 { return .None }
-    let c0 = std.bytes.load_u32_le(src, pos).to_u64()
-    let c1 = std.bytes.load_u32_le(src, pos + 4).to_u64()
-    let c2 = std.bytes.load_u32_le(src, pos + 8).to_u64()
-    let c3 = std.bytes.load_u32_le(src, pos + 12).to_u64()
-    pos += 16
+    let c0: u64 = 0; let c1: u64 = 0; let c2: u64 = 0; let c3: u64 = 0
+    if compact_sz {
+        if s_end - pos < 8 { return .None }
+        c0 = std.bytes.load_u16_le(src, pos).to_u64()
+        c1 = std.bytes.load_u16_le(src, pos + 2).to_u64()
+        c2 = std.bytes.load_u16_le(src, pos + 4).to_u64()
+        c3 = std.bytes.load_u16_le(src, pos + 6).to_u64()
+        pos += 8
+    } else {
+        if s_end - pos < 16 { return .None }
+        c0 = std.bytes.load_u32_le(src, pos).to_u64()
+        c1 = std.bytes.load_u32_le(src, pos + 4).to_u64()
+        c2 = std.bytes.load_u32_le(src, pos + 8).to_u64()
+        c3 = std.bytes.load_u32_le(src, pos + 12).to_u64()
+        pos += 16
+    }
     let total_c = c0 + c1 + c2 + c3
     if total_c > s_end - pos { return .None }
 
@@ -692,6 +828,7 @@ pub const FSE_MAX_SYM: u64 = 64
 pub const FSE_MODE_RLE: u8 = 0
 pub const FSE_MODE_REPEAT: u8 = 1
 pub const FSE_MODE_CUSTOM: u8 = 2
+pub const FSE_MODE_PACKED: u8 = 3
 
 @derive(Copy)
 pub struct FseEncSym {
@@ -753,7 +890,6 @@ pub fn fse_normalize(counts: [u32], max_sym: u64, total: u32, table_log: u32, mu
     let tsz = 1u32 << table_log
     let active: u32 = 0
     let only_s: u64 = 0
-    let max_i: u64 = 0
     for s in 0..max_sym {
         if counts[s] > 0 { active += 1; only_s = s }
     }
@@ -769,23 +905,46 @@ pub fn fse_normalize(counts: [u32], max_sym: u64, total: u32, table_log: u32, mu
             let v = if v < 1 { 1 } else { v }
             norm[s] = v.to_u16()
             sum += v
-            if norm[s] > norm[max_i] { max_i = s }
         }
     }
-    if sum < tsz {
-        norm[max_i] = (norm[max_i].to_u32() + (tsz - sum)).to_u16()
-    } else if sum > tsz {
-        let diff = sum - tsz
-        while diff > 0 {
-            let bi: u64 = max_sym
-            for s in 0..max_sym {
-                if norm[s] > 1 && (bi == max_sym || norm[s] > norm[bi]) { bi = s }
+    // Exact KL-optimal greedy unit redistribution:
+    //   Add +1 where c[s] * ln((n+1)/n) ~= c[s]/(n+0.5) is MAX;
+    //   Sub -1 where c[s] * ln(n/(n-1)) ~= c[s]/(n-0.5) is MIN (norm[s] > 1).
+    while sum < tsz {
+        let bi: u64 = max_sym
+        let bc: u64 = 0
+        let bn2: u64 = 1
+        for s in 0..max_sym {
+            let n = norm[s].to_u64()
+            if n > 0 {
+                let c = counts[s].to_u64()
+                let n2 = n * 2 + 1
+                if bi == max_sym || c * bn2 > bc * n2 {
+                    bi = s; bc = c; bn2 = n2
+                }
             }
-            if bi == max_sym { break }
-            let take = std.num.min(diff, norm[bi].to_u32() - 1)
-            norm[bi] = (norm[bi].to_u32() - take).to_u16()
-            diff -= take
         }
+        if bi == max_sym { break }
+        norm[bi] = (norm[bi].to_u32() + 1).to_u16()
+        sum += 1
+    }
+    while sum > tsz {
+        let bi: u64 = max_sym
+        let bc: u64 = 0
+        let bn2: u64 = 1
+        for s in 0..max_sym {
+            let n = norm[s].to_u64()
+            if n > 1 {
+                let c = counts[s].to_u64()
+                let n2 = n * 2 - 1
+                if bi == max_sym || c * bn2 < bc * n2 {
+                    bi = s; bc = c; bn2 = n2
+                }
+            }
+        }
+        if bi == max_sym { break }
+        norm[bi] = (norm[bi].to_u32() - 1).to_u16()
+        sum -= 1
     }
     active
 }
@@ -906,6 +1065,67 @@ pub fn fse_build_dec(norm: [u16], max_sym: u64, table_log: u32, mut dt: FseDecTa
     true
 }
 
+/// Remaining-budget bit-packed FSE table writer (`FSE_MODE_PACKED = 3`, ~3.5x smaller than `FSE_MODE_CUSTOM`!).
+@overflow(wrap)
+pub fn fse_write_table_packed(ct: FseEncTable, mut dst: [u8], at: u64, end: u64) -> u64 {
+    if ct.is_rle || end < at || end - at < 2 { return 0 }
+    let ms = ct.max_sym.to_u64()
+    let last_sym: u64 = 0
+    let active: u32 = 0
+    for s in 0..ms {
+        if ct.norm[s] > 0 { last_sym = s; active += 1 }
+    }
+    if active < 2 || last_sym == 0 { return 0 }
+    dst[at] = ct.table_log
+    dst[at + 1] = last_sym.to_u8()
+    let pos = at + 2
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let rem: u32 = 1u32 << ct.table_log.to_u32()
+
+    for s in 0..last_sym {
+        let f = ct.norm[s].to_u32()
+        if f == 0 {
+            bits += 1
+        } else {
+            if rem < 2 || f > rem - 1 { return 0 }
+            acc |= 1u64 << bits
+            bits += 1
+            let max_v = rem - 2
+            let v = f - 1
+            if max_v == 0 {
+                // 0 bits needed
+            } else if max_v < 8 {
+                let w = (32 - max_v.leading_zeros()).to_u64()
+                acc |= v.to_u64() << bits
+                bits += w
+            } else if v < 8 {
+                acc |= (v.to_u64() << 1) << bits
+                bits += 4
+            } else {
+                let w = (32 - max_v.leading_zeros()).to_u64()
+                acc |= (1u64 | (v.to_u64() << 1)) << bits
+                bits += 1 + w
+            }
+            rem -= f
+        }
+        while bits >= 8 {
+            if pos >= end { return 0 }
+            dst[pos] = acc.to_u8()
+            pos += 1
+            acc >>= 8
+            bits -= 8
+        }
+    }
+    if rem != ct.norm[last_sym].to_u32() { return 0 }
+    if bits > 0 {
+        if pos >= end { return 0 }
+        dst[pos] = acc.to_u8()
+        pos += 1
+    }
+    pos - at
+}
+
 @overflow(wrap)
 pub fn fse_write_table(ct: FseEncTable, mut dst: [u8], at: u64, end: u64) -> u64 {
     if ct.is_rle {
@@ -956,6 +1176,74 @@ pub fn fse_read_table(
         dt.dt[0] = sym.to_u32()
         dt.valid = true
         return .Some(1)
+    }
+    if mode == FSE_MODE_PACKED {
+        if end - at < 2 { return .None }
+        let tlog = src[at].to_u32()
+        let last_sym = src[at + 1].to_u64()
+        if tlog < FSE_MIN_LOG || tlog > FSE_MAX_LOG || last_sym < 1 || last_sym >= max_sym { return .None }
+        let norm = [0u16; 64]
+        let rem: u32 = 1u32 << tlog
+        let p = at + 2
+        let acc: u64 = 0
+        let avail: u64 = 0
+        for s in 0..last_sym {
+            while avail <= 56 && p < end {
+                acc |= src[p].to_u64() << avail
+                p += 1
+                avail += 8
+            }
+            if avail < 1 { return .None }
+            let nz = acc & 1
+            acc >>= 1
+            avail -= 1
+            if nz == 0 {
+                norm[s] = 0
+            } else {
+                if rem < 2 { return .None }
+                let max_v = rem - 2
+                let v: u32 = 0
+                if max_v == 0 {
+                    v = 0
+                } else if max_v < 8 {
+                    let w = (32 - max_v.leading_zeros()).to_u64()
+                    if avail < w { return .None }
+                    v = (acc & ((1u64 << w) - 1)).to_u32()
+                    acc >>= w
+                    avail -= w
+                } else {
+                    if avail < 1 { return .None }
+                    let big = acc & 1
+                    acc >>= 1
+                    avail -= 1
+                    if big == 0 {
+                        if avail < 3 { return .None }
+                        v = (acc & 7).to_u32()
+                        acc >>= 3
+                        avail -= 3
+                    } else {
+                        let w = (32 - max_v.leading_zeros()).to_u64()
+                        if avail < w { return .None }
+                        v = (acc & ((1u64 << w) - 1)).to_u32()
+                        acc >>= w
+                        avail -= w
+                        if v < 8 { return .None }
+                    }
+                }
+                if v > max_v { return .None }
+                let f = v + 1
+                norm[s] = f.to_u16()
+                rem -= f
+            }
+        }
+        if rem == 0 { return .None }
+        norm[last_sym] = rem.to_u16()
+        let unread_bytes = avail >> 3
+        p -= unread_bytes
+        let pad_bits = avail & 7
+        if pad_bits > 0 && (acc & ((1u64 << pad_bits) - 1)) != 0 { return .None }
+        if !fse_build_dec(norm, max_sym, tlog, mut dt) { return .None }
+        return .Some(p - at)
     }
     if mode != FSE_MODE_CUSTOM || end - at < 2 { return .None }
     let tlog = src[at].to_u32()

@@ -322,24 +322,28 @@ pub fn DcEncWs.allocated_bytes(ws: DcEncWs) -> u64 {
         + ws.lits.len() + ws.seqs.len() * 8 + ws.seq_bits.len() + ws.tf_buf.len() + 8_000
 }
 
-priv const OPT_WIN: u64 = 2_048
+priv const OPT_WIN: u64 = 1_024
 
 @overflow(wrap)
 priv fn DcEncWs.next_epoch(mut ws: DcEncWs, span: u32, lvl: LzLevel) -> u32 {
     let hi_big = lvl == .High && span > 700_000
+    // One-shot HIGH uses a 512K-root 4-byte Binary Search Tree (`BT4`):
+    //   - `h_short` (524_288 u32 = 2 MiB): 19-bit `hash4_19` roots (2x shallower trees!)
+    //   - `chain` (`bt`): sized tightly to block window (2M u32 = 8 MiB for 1 MiB, 4M u32 = 16 MiB for 2 MiB, 8M u32 = 32 MiB for 4 MiB)
+    // Streaming CStream HIGH (`!hi_big`) stays strictly < 4.00 MiB with `256K` chain!
     let want_hl: u64 = if hi_big { 0 } else if lvl == .Turbo { 8_192 } else if lvl == .High { 131_072 } else { 65_536 }
     if want_hl > 0 && ws.h_long.len() < want_hl {
         ws.h_long = Vec.filled(want_hl, 0u32)
         ws.epoch_base = 1
     }
-    let want_hs: u64 = if hi_big { 262_144 } else if lvl == .Balanced { 131_072 } else if lvl == .High { 65_536 } else { 0 }
+    let want_hs: u64 = if hi_big { 524_288 } else if lvl == .Balanced { 131_072 } else if lvl == .High { 65_536 } else { 0 }
     if want_hs > 0 && ws.h_short.len() < want_hs {
         ws.h_short = Vec.filled(want_hs, 0u32)
         ws.epoch_base = 1
     }
-    // One-shot HIGH uses a 4 MiB Binary Search Tree (`4M nodes x 2 children = 8M u32`) in `ws.chain`;
-    // Streaming CStream HIGH (`!hi_big`) stays strictly < 4.00 MiB with `256K` chain!
-    let want_ch: u64 = if hi_big { 8_388_608 } else if lvl == .High { 262_144 } else { 0 }
+    let want_ch: u64 = if hi_big {
+        if span > 2_300_000 { 8_388_608 } else if span > 1_250_000 { 4_194_304 } else { 2_097_152 }
+    } else if lvl == .High { 262_144 } else { 0 }
     if want_ch > 0 && ws.chain.len() < want_ch {
         ws.chain = Vec.filled(want_ch, 0u32)
         ws.epoch_base = 1
@@ -1018,13 +1022,14 @@ priv fn choose_fse_table(
                     n_q8 += c.to_u64() * nb.to_u64()
                 }
             }
-            if p_q8 <= n_q8 + ((active.to_u64() * 8 + 32) << 8) {
+            let tbl_bytes = 2 + ((active.to_u64() * 6 + 7) >> 3)
+            if p_q8 <= n_q8 + (tbl_bytes << 11) {
                 return (FSE_MODE_REPEAT, true)
             }
         }
     }
     let _ = fse_build_enc(norm_tmp, max_sym, tlog, mut local_t)
-    (FSE_MODE_CUSTOM, false)
+    (FSE_MODE_PACKED, false)
 }
 
 @overflow(wrap)
@@ -1096,17 +1101,17 @@ priv fn emit_dc_subblock(
     dst[pos] = m_ll | (m_ml << 2) | (m_of << 4)
     pos += 1
     if m_ll != FSE_MODE_REPEAT {
-        let w = fse_write_table(t_ll, mut dst, pos, max_out)
+        let w = if m_ll == FSE_MODE_PACKED { fse_write_table_packed(t_ll, mut dst, pos, max_out) } else { fse_write_table(t_ll, mut dst, pos, max_out) }
         if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
         pos += w
     }
     if m_ml != FSE_MODE_REPEAT {
-        let w = fse_write_table(t_ml, mut dst, pos, max_out)
+        let w = if m_ml == FSE_MODE_PACKED { fse_write_table_packed(t_ml, mut dst, pos, max_out) } else { fse_write_table(t_ml, mut dst, pos, max_out) }
         if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
         pos += w
     }
     if m_of != FSE_MODE_REPEAT {
-        let w = fse_write_table(t_of, mut dst, pos, max_out)
+        let w = if m_of == FSE_MODE_PACKED { fse_write_table_packed(t_of, mut dst, pos, max_out) } else { fse_write_table(t_of, mut dst, pos, max_out) }
         if w == 0 { dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, sub_src, 0, sub_len); return sub_len + 1 }
         pos += w
     }
@@ -1536,33 +1541,43 @@ priv fn hi_find_pareto(
     nm
 }
 
-/// Binary Search Tree (`btopt`-class) combined match-finder + insert for One-Shot 4 MiB `STR5-HIGH`!
-/// Traverses colliding prefixes (`","method":"`, indented code, wiki templates) in O(log K) depth
-/// while visiting strictly newest-to-oldest -> exact Pareto frontier + 3x-5x faster than linear chains!
+@inline(always)
+@overflow(wrap)
+priv fn hash4_19(v4: u32) -> u64 {
+    ((v4 * 2_654_435_761) >> 13).to_u64()
+}
+
+/// 512K-Root Binary Search Tree (`BT4`) combined match-finder + insert for One-Shot `STR5-HIGH`!
+/// Inline first-8B XOR + zero-trap masked BT indexing + exact newest-to-oldest Pareto order!
 @inline(never)
 @overflow(wrap)
 priv fn bt_find_and_insert(
     src_full: [u8], p: u64, limit: u64, sb_end: u64, base: u32,
     mut h_short: [u32], mut bt: [u32], mut h3: [u32],
-    mut m_len: [u32; 48], mut m_off: [u32; 48],
+    mut m_len: [u32; 64], mut m_off: [u32; 64],
     max_depth: u64, find_matches: bool,
 ) -> u64 {
     let full_n = src_full.len()
-    if p >= limit || sb_end > full_n || bt.len() < 8 || h_short.len() < 65_536 || h3.len() < 16_384 { return 0 }
+    let bt_len = bt.len()
+    if p >= limit || limit + 8 > full_n || sb_end > full_n || bt_len < 8 || (bt_len & (bt_len - 1)) != 0 || h_short.len() != 524_288 || h3.len() < 16_384 {
+        return 0
+    }
     let c4 = std.bytes.load_u32_le(src_full, p)
     let bp = base + p.to_u32()
     let nm: u64 = 0
     let best_l: u64 = 2
+    let max_emit = sb_end - p
 
     // 1. 2-way 8K short-distance 3-byte match probe (< 16 KiB) + update h3
     let i3 = (hash3_14(c4) & 8_191) << 1
     if find_matches {
         let best_d3: u64 = 16_384
+        let c3 = c4 & 0xFF_FFFF
         for w3 in 0..2u64 {
-            let s3 = h3[i3 + w3]
+            let s3 = h3[(i3 + w3) & 16_383]
             if s3 >= base {
                 let cand3 = (s3 - base).to_u64()
-                if cand3 < p && p - cand3 < best_d3 && (std.bytes.load_u32_le(src_full, cand3) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
+                if cand3 < p && p - cand3 < best_d3 && (std.bytes.load_u32_le(src_full, cand3) & 0xFF_FFFF) == c3 {
                     best_d3 = p - cand3
                 }
             }
@@ -1574,22 +1589,21 @@ priv fn bt_find_and_insert(
             nm = 1
         }
     }
-    h3[i3 + 1] = h3[i3]
-    h3[i3] = bp
+    h3[(i3 + 1) & 16_383] = h3[i3 & 16_383]
+    h3[i3 & 16_383] = bp
 
-    // 2. Binary Search Tree rooted at `h_short[hash4_18(c4)]`
-    //    Compare against `src_full[0..full_n]` so the BT ordering invariant holds across sub-block boundaries!
-    let win_mask = (bt.len() >> 1) - 1
-    let i4 = hash4_18(c4) & (h_short.len() - 1)
+    // 2. 512K-Root Binary Search Tree (`hash4_19`, exact newest-to-oldest Pareto order!)
+    let win_mask = (bt_len >> 1) - 1
+    let bt_mask = bt_len - 1
+    let i4 = hash4_19(c4) & 524_287
     let cur_raw = h_short[i4]
     h_short[i4] = bp
 
-    let ptr_smaller = (p & win_mask) << 1
-    let ptr_larger = ptr_smaller + 1
+    let ptr_smaller = ((p & win_mask) << 1) & bt_mask
+    let ptr_larger = (ptr_smaller + 1) & bt_mask
     let match_smaller: u64 = 0
     let match_larger: u64 = 0
     let min_p: u64 = if p > win_mask { p - win_mask } else { 0 }
-    let max_emit = sb_end - p
     let prev_raw = bp
     let depth = max_depth
 
@@ -1600,45 +1614,54 @@ priv fn bt_find_and_insert(
         depth -= 1
 
         let l = if match_smaller < match_larger { match_smaller } else { match_larger }
-        if p + l < full_n {
-            l += match_len(src_full, p + l, cand + l, full_n)
+        if p + l < full_n && cand + l < full_n {
+            if p + l + 8 <= full_n && cand + l + 8 <= full_n {
+                let x = std.bytes.load_u64_le(src_full, p + l) ^ std.bytes.load_u64_le(src_full, cand + l)
+                if x != 0 {
+                    l += (x.trailing_zeros() >> 3)
+                } else {
+                    l += 8 + match_len(src_full, p + l + 8, cand + l + 8, full_n)
+                }
+            } else {
+                l += match_len(src_full, p + l, cand + l, full_n)
+            }
         }
 
-        let cb = (cand & win_mask) << 1
+        let cb = ((cand & win_mask) << 1) & bt_mask
         let ml_emit = if l < max_emit { l } else { max_emit }
         if find_matches && ml_emit > best_l && ml_emit >= 4 {
             best_l = ml_emit
             let d = (p - cand).to_u32()
-            if nm < 48 {
-                m_len[nm] = ml_emit.to_u32()
-                m_off[nm] = d
+            if nm < 64 {
+                m_len[nm & 63] = ml_emit.to_u32()
+                m_off[nm & 63] = d
                 nm += 1
             }
         }
-        if l >= 256 || p + l >= full_n {
-            bt[ptr_smaller] = bt[cb]
-            bt[ptr_larger] = bt[cb + 1]
+        if l >= 192 || p + l >= full_n || cand + l >= full_n {
+            bt[ptr_smaller & bt_mask] = bt[cb]
+            bt[ptr_larger & bt_mask] = bt[(cb + 1) & bt_mask]
             return nm
         }
 
         if src_full[cand + l] < src_full[p + l] {
-            bt[ptr_smaller] = cur_raw
-            ptr_smaller = cb + 1
+            bt[ptr_smaller & bt_mask] = cur_raw
+            ptr_smaller = (cb + 1) & bt_mask
             cur_raw = bt[ptr_smaller]
             match_smaller = l
         } else {
-            bt[ptr_larger] = cur_raw
+            bt[ptr_larger & bt_mask] = cur_raw
             ptr_larger = cb
             cur_raw = bt[ptr_larger]
             match_larger = l
         }
     }
-    bt[ptr_smaller] = 0
-    bt[ptr_larger] = 0
+    bt[ptr_smaller & bt_mask] = 0
+    bt[ptr_larger & bt_mask] = 0
     nm
 }
 
-/// Exact-price segmented DP optimal LZ match finder for STR5-HIGH (BT4 for 4 MiB One-Shot, <4 MiB chain for CStream!).
+/// Exact-price segmented DP optimal LZ match finder for STR5-HIGH (BT4 for One-Shot, <4 MiB chain for CStream!).
 @inline(never)
 @overflow(wrap)
 priv fn dc_find_high_opt(
@@ -1646,9 +1669,10 @@ priv fn dc_find_high_opt(
     mut h_long: [u32], mut h_short: [u32], mut chain: [u32], mut h3: [u32], mut dp: [u32],
     mut lits: [u8], mut seqs: [u64], mut rep: [u32; 3],
     prev_huf: HufEncTable, prev_ll: FseEncTable, prev_ml: FseEncTable, prev_of: FseEncTable,
+    pass1_fast: bool,
 ) -> (u64, u64) {
     let use_bt = chain.len() >= 2_097_152
-    if sb_end > src_in.len() || dp.len() < OPT_WIN * 9 || h_short.len() < 65_536 || h3.len() < 16_384 || chain.len() == 0
+    if sb_end > src_in.len() || dp.len() != OPT_WIN * 9 || h_short.len() < 65_536 || h3.len() < 16_384 || chain.len() == 0
         || (!use_bt && h_long.len() < 131_072)
     {
         return (0, 0)
@@ -1656,37 +1680,42 @@ priv fn dc_find_high_opt(
     let src = src_in[0..sb_end]
     let sb_len = sb_end - sb_start
     let limit = if sb_end > sb_start + 12 { sb_end - 12 } else { sb_start }
-    let giant_lim: u64 = if use_bt { 256 } else { 160 }
-    let step_cap: u64 = if use_bt { 36 } else { 24 }
+    let giant_lim: u64 = if use_bt { 224 } else { 160 }
+    let d_head: u64 = if pass1_fast { 8 } else { 44 }
+    let d_inner: u64 = if pass1_fast { 6 } else { 24 }
+    let d_ins: u64 = if pass1_fast { 2 } else { 8 }
+    let step_cap: u64 = if pass1_fast { 8 } else { 12 }
 
-    // 1. Exact Q8 literal bit-costs: use true literal Huffman lengths directly when valid (fixes NDJSON raw-byte distortion!)
-    let hist = [0u32; 256]
-    for k in sb_start..sb_end { hist[src[k].to_u64()] += 1 }
+    // 1. Exact Q8 literal bit-costs: skip 131 KiB source histogram scan when `prev_huf` is already valid!
     let lit_cost = [2048u32; 256]
-    let log_n = if sb_len > 1 { (63 - sb_len.leading_zeros()).to_u32() } else { 1 }
-    let log_n_q8 = (log_n << 8) + (((sb_len >> (if log_n >= 8 { (log_n - 8).to_u64() } else { 0 })) & 255).to_u32())
-    for b in 0..256u64 {
-        let c = hist[b]
-        let emp_q8: u32 = if c > 0 {
-            let lc = 31 - c.leading_zeros()
-            let frac_c = if lc >= 8 { (c >> (lc - 8)) & 255 } else { (c << (8 - lc)) & 255 }
-            let log_c_q8 = (lc << 8) + frac_c
-            let d = if log_n_q8 > log_c_q8 { log_n_q8 - log_c_q8 } else { 256 }
-            if d < 256 { 256 } else if d > 3072 { 3072 } else { d }
-        } else {
-            3072
+    if prev_huf.valid {
+        for b in 0..256u64 {
+            let l = prev_huf.len[b].to_u32()
+            lit_cost[b] = if l > 0 { l * 256 } else { 2816 }
         }
-        lit_cost[b] = if prev_huf.valid && prev_huf.len[b] > 0 {
-            prev_huf.len[b].to_u32() * 256
-        } else {
-            emp_q8
+    } else {
+        let hist = [0u32; 256]
+        for k in sb_start..sb_end { hist[src[k].to_u64()] += 1 }
+        let log_n = if sb_len > 1 { (63 - sb_len.leading_zeros()).to_u32() } else { 1 }
+        let log_n_q8 = (log_n << 8) + (((sb_len >> (if log_n >= 8 { (log_n - 8).to_u64() } else { 0 })) & 255).to_u32())
+        for b in 0..256u64 {
+            let c = hist[b]
+            if c > 0 {
+                let lc = 31 - c.leading_zeros()
+                let frac_c = if lc >= 8 { (c >> (lc - 8)) & 255 } else { (c << (8 - lc)) & 255 }
+                let log_c_q8 = (lc << 8) + frac_c
+                let d = if log_n_q8 > log_c_q8 { log_n_q8 - log_c_q8 } else { 256 }
+                lit_cost[b] = if d < 256 { 256 } else if d > 3072 { 3072 } else { d }
+            } else {
+                lit_cost[b] = 3072
+            }
         }
     }
 
-    // 2. Exact Q8 sequence symbol costs (well-calibrated priors + exact adaptive FSE table lengths!)
-    let ll_sym_c = [1152u32; 35]
-    let ml_sym_c = [1152u32; 52]
-    let of_sym_c = [1152u32; 25]
+    // 2. Exact Q8 sequence symbol costs (power-of-2 padded for zero-trap masked DP indexing!)
+    let ll_sym_c = [1152u32; 64]
+    let ml_sym_c = [1152u32; 64]
+    let of_sym_c = [1152u32; 32]
     ll_sym_c[0] = 576
     for c in 1..16u64 { ll_sym_c[c] = 896 + (c.to_u32() * 24) }
     for c in 16..35u64 { ll_sym_c[c] = 1344 + LL_BITS[c].to_u32() * 256 }
@@ -1703,8 +1732,7 @@ priv fn dc_find_high_opt(
             let base_c = if f > 0 {
                 let lf = 31 - f.leading_zeros()
                 let frac = if lf >= 8 { (f >> (lf - 8)) & 255 } else { (f << (8 - lf)) & 255 }
-                let sym_b = if tl_q8 > ((lf << 8) + frac) { tl_q8 - ((lf << 8) + frac) } else { 128 }
-                sym_b
+                if tl_q8 > ((lf << 8) + frac) { tl_q8 - ((lf << 8) + frac) } else { 128 }
             } else {
                 tl_q8 + 256
             }
@@ -1750,8 +1778,10 @@ priv fn dc_find_high_opt(
     let ntok: u64 = 0
     let anchor = sb_start
     let pos = if sb_start == 0 { 1u64 } else { sb_start }
-    let m_len = [0u32; 48]
-    let m_off = [0u32; 48]
+    let m_len = [0u32; 64]
+    let m_off = [0u32; 64]
+    let m_len48 = [0u32; 48]
+    let m_off48 = [0u32; 48]
 
     while pos < limit {
         let c4 = std.bytes.load_u32_le(src, pos)
@@ -1771,9 +1801,11 @@ priv fn dc_find_high_opt(
             }
         }
         let nm0 = if use_bt {
-            bt_find_and_insert(src_in, pos, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 64, true)
+            bt_find_and_insert(src_in, pos, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_head, true)
         } else {
-            hi_find_pareto(src, pos, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len, mut m_off)
+            let k0 = hi_find_pareto(src, pos, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len48, mut m_off48)
+            for mi in 0..k0 { m_len[mi & 63] = m_len48[mi]; m_off[mi & 63] = m_off48[mi] }
+            k0
         }
         if !has_rep && nm0 == 0 {
             if !use_bt { hi_insert(src, pos, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
@@ -1792,22 +1824,19 @@ priv fn dc_find_high_opt(
             seqs[ntok] = record_rep_seq(ll, giant_l, giant_o, mut rep); ntok += 1
             let mend = pos + giant_l
             let k = if use_bt { pos + 1 } else { pos }
-            let k_head = if use_bt { pos + 16 } else { pos + 10 }
+            let k_head = if use_bt { pos + 6 } else { pos + 10 }
             while k <= k_head && k < mend && k < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, k, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 16, false) }
+                if use_bt { let _ = bt_find_and_insert(src_in, k, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_ins, false) }
                 else { hi_insert(src, k, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
                 k += 1
             }
-            let km = k_head + 2
-            let km_lim = if mend > 12 { std.num.min(mend - 12, pos + 256) } else { pos }
-            while km < km_lim && km < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, km, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 12, false) }
-                else { hi_insert(src, km, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
-                km += 4
+            let k2 = if use_bt {
+                if mend > 6 { mend - 6 } else { pos + 1 }
+            } else {
+                if mend > 10 { mend - 10 } else { pos + 1 }
             }
-            let k2 = if mend > 10 { mend - 10 } else { pos + 1 }
             while k2 < mend && k2 < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, k2, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 16, false) }
+                if use_bt { let _ = bt_find_and_insert(src_in, k2, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_ins, false) }
                 else { hi_insert(src, k2, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
                 k2 += 1
             }
@@ -1829,7 +1858,7 @@ priv fn dc_find_high_opt(
         loop {
             let p = seg_start + cur
             bt_inserted_cur = cur == 0
-            let cb = (cur & 2047) << 3
+            let cb = (cur & 1023) << 3
             let pr_cur = dp[cb]
             if pr_cur < inf_pr {
                 let lt_cur = dp[cb + 3]
@@ -1838,11 +1867,11 @@ priv fn dc_find_high_opt(
                 if cur + 1 <= seg_cap {
                     let nxt_p = cur + 1
                     if nxt_p > last_pos {
-                        for z in (last_pos + 1)..=nxt_p { dp[(z & 2047) << 3] = inf_pr }
+                        for z in (last_pos + 1)..=nxt_p { dp[(z & 1023) << 3] = inf_pr }
                         last_pos = nxt_p
                     }
                     let lit_pr = pr_cur + lit_cost[src[p].to_u64()]
-                    let nb = (nxt_p & 2047) << 3
+                    let nb = (nxt_p & 1023) << 3
                     if lit_pr < dp[nb] {
                         dp[nb] = lit_pr; dp[nb + 1] = 0; dp[nb + 2] = 0; dp[nb + 3] = lt_cur + 1
                         dp[nb + 4] = r0; dp[nb + 5] = r1; dp[nb + 6] = r2
@@ -1851,11 +1880,11 @@ priv fn dc_find_high_opt(
 
                 if p < limit && cur + 3 <= seg_cap {
                     let ll_c = if lt_cur < 32 {
-                        ll_sym_c[LL_LUT[lt_cur.to_u64()].to_u64()]
+                        ll_sym_c[LL_LUT[lt_cur.to_u64() & 31].to_u64() & 63]
                     } else if lt_cur == 131_072 {
                         ll_sym_c[34]
                     } else {
-                        ll_sym_c[(22 + (31 - lt_cur.leading_zeros()) - 5).to_u64()]
+                        ll_sym_c[(22 + (31 - lt_cur.leading_zeros()) - 5).to_u64() & 63]
                     }
                     let max_seg_l = seg_cap - cur
                     let cp4 = std.bytes.load_u32_le(src, p)
@@ -1877,19 +1906,19 @@ priv fn dc_find_high_opt(
                             let nr0 = d32
                             let nr1 = if lt_cur > 0 && r == 0 { r1 } else { r0 }
                             let nr2 = if lt_cur > 0 && (r == 0 || r == 1) { r2 } else if lt_cur == 0 && r == 0 { r2 } else { r1 }
-                            let base_pr = pr_cur + ll_c + of_sym_c[r]
+                            let base_pr = pr_cur + ll_c + of_sym_c[r & 31]
                             let cap_l = std.num.min(full_l, max_seg_l)
                             if cur + cap_l > last_pos {
                                 let z = last_pos + 1
                                 let ze = cur + cap_l
-                                while z <= ze { dp[(z & 2047) << 3] = inf_pr; z += 1 }
+                                while z <= ze { dp[(z & 1023) << 3] = inf_pr; z += 1 }
                                 last_pos = ze
                             }
                             let lim_step = std.num.min(cap_l, step_cap)
                             let l: u64 = 3
                             while l <= lim_step {
-                                let nb = ((cur + l) & 2047) << 3
-                                let cand_pr = base_pr + ml_sym_c[ML_LUT[l].to_u64()]
+                                let nb = ((cur + l) & 1023) << 3
+                                let cand_pr = base_pr + ml_sym_c[ML_LUT[l & 63].to_u64() & 63]
                                 if cand_pr < dp[nb] {
                                     dp[nb] = cand_pr; dp[nb + 1] = l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                     dp[nb + 4] = nr0; dp[nb + 5] = nr1; dp[nb + 6] = nr2
@@ -1897,11 +1926,11 @@ priv fn dc_find_high_opt(
                                 l += 1
                             }
                             if cap_l > lim_step {
-                                for cl in [40u64, 44, 48, 56, 64, 80, 96, 128] {
+                                for cl in [16u64, 24, 32, 48, 80] {
                                     if cl > lim_step && cl < cap_l {
                                         let mc_c: u64 = if cl < 67 { ML_LUT[cl].to_u64() } else { (40 + (31 - (cl.to_u32() - 35).leading_zeros()) - 5).to_u64() }
-                                        let nb = ((cur + cl) & 2047) << 3
-                                        let cand_pr = base_pr + ml_sym_c[mc_c]
+                                        let nb = ((cur + cl) & 1023) << 3
+                                        let cand_pr = base_pr + ml_sym_c[mc_c & 63]
                                         if cand_pr < dp[nb] {
                                             dp[nb] = cand_pr; dp[nb + 1] = cl.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                             dp[nb + 4] = nr0; dp[nb + 5] = nr1; dp[nb + 6] = nr2
@@ -1909,8 +1938,8 @@ priv fn dc_find_high_opt(
                                     }
                                 }
                                 let mc: u64 = if cap_l < 67 { ML_LUT[cap_l].to_u64() } else { (40 + (31 - (cap_l.to_u32() - 35).leading_zeros()) - 5).to_u64() }
-                                let nb = ((cur + cap_l) & 2047) << 3
-                                let cand_pr = base_pr + ml_sym_c[mc]
+                                let nb = ((cur + cap_l) & 1023) << 3
+                                let cand_pr = base_pr + ml_sym_c[mc & 63]
                                 if cand_pr < dp[nb] {
                                     dp[nb] = cand_pr; dp[nb + 1] = cap_l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                     dp[nb + 4] = nr0; dp[nb + 5] = nr1; dp[nb + 6] = nr2
@@ -1920,38 +1949,40 @@ priv fn dc_find_high_opt(
                     }
                     if hit_giant_l >= giant_lim { break }
 
-                    // 2b. Pareto BT4 (One-Shot 4 MiB) or 2-way h3 + hash4 + 4-way hash6 (CStream <4 MiB)
+                    // 2b. Pareto 512K-root BT4 (One-Shot) or 2-way h3 + hash4 + 4-way hash6 (CStream <4 MiB)
                     let nm = if cur == 0 { nm0 } else if use_bt {
                         bt_inserted_cur = true
-                        bt_find_and_insert(src_in, p, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 64, true)
+                        bt_find_and_insert(src_in, p, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_inner, true)
                     } else {
-                        hi_find_pareto(src, p, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len, mut m_off)
+                        let k1 = hi_find_pareto(src, p, limit, sb_end, base, h_long, h_short, chain, h3, mut m_len48, mut m_off48)
+                        for mi in 0..k1 { m_len[mi & 63] = m_len48[mi]; m_off[mi & 63] = m_off48[mi] }
+                        k1
                     }
                     if nm > 0 {
-                        let top_l = m_len[nm - 1].to_u64()
+                        let top_l = m_len[(nm - 1) & 63].to_u64()
                         if top_l >= giant_lim && cur > 0 {
                             hit_giant_l = top_l
-                            hit_giant_o = m_off[nm - 1].to_u64()
+                            hit_giant_o = m_off[(nm - 1) & 63].to_u64()
                             break
                         }
                         let prev_l: u64 = 2
                         for mi in 0..nm {
-                            let ml_m = std.num.min(m_len[mi].to_u64(), max_seg_l)
+                            let ml_m = std.num.min(m_len[mi & 63].to_u64(), max_seg_l)
                             if ml_m <= prev_l { continue }
-                            let d32 = m_off[mi]
+                            let d32 = m_off[mi & 63]
                             let oc = (3 + (31 - d32.leading_zeros())).to_u64()
-                            let base_pr = pr_cur + ll_c + of_sym_c[if oc < OF_MAXSYM { oc } else { OF_MAXSYM - 1 }]
+                            let base_pr = pr_cur + ll_c + of_sym_c[(if oc < OF_MAXSYM { oc } else { OF_MAXSYM - 1 }) & 31]
                             if cur + ml_m > last_pos {
                                 let z = last_pos + 1
                                 let ze = cur + ml_m
-                                while z <= ze { dp[(z & 2047) << 3] = inf_pr; z += 1 }
+                                while z <= ze { dp[(z & 1023) << 3] = inf_pr; z += 1 }
                                 last_pos = ze
                             }
                             let lim_step = std.num.min(ml_m, step_cap)
                             let l = prev_l + 1
                             while l <= lim_step {
-                                let nb = ((cur + l) & 2047) << 3
-                                let cand_pr = base_pr + ml_sym_c[ML_LUT[l].to_u64()]
+                                let nb = ((cur + l) & 1023) << 3
+                                let cand_pr = base_pr + ml_sym_c[ML_LUT[l & 63].to_u64() & 63]
                                 if cand_pr < dp[nb] {
                                     dp[nb] = cand_pr; dp[nb + 1] = l.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                     dp[nb + 4] = d32; dp[nb + 5] = r0; dp[nb + 6] = r1
@@ -1959,11 +1990,11 @@ priv fn dc_find_high_opt(
                                 l += 1
                             }
                             if ml_m > lim_step {
-                                for cl in [40u64, 44, 48, 56, 64, 80, 96, 128] {
+                                for cl in [16u64, 24, 32, 48, 80] {
                                     if cl > prev_l && cl > lim_step && cl < ml_m {
                                         let mc_c: u64 = if cl < 67 { ML_LUT[cl].to_u64() } else { (40 + (31 - (cl.to_u32() - 35).leading_zeros()) - 5).to_u64() }
-                                        let nb = ((cur + cl) & 2047) << 3
-                                        let cand_pr = base_pr + ml_sym_c[mc_c]
+                                        let nb = ((cur + cl) & 1023) << 3
+                                        let cand_pr = base_pr + ml_sym_c[mc_c & 63]
                                         if cand_pr < dp[nb] {
                                             dp[nb] = cand_pr; dp[nb + 1] = cl.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                             dp[nb + 4] = d32; dp[nb + 5] = r0; dp[nb + 6] = r1
@@ -1971,8 +2002,8 @@ priv fn dc_find_high_opt(
                                     }
                                 }
                                 let mc: u64 = if ml_m < 67 { ML_LUT[ml_m].to_u64() } else { (40 + (31 - (ml_m.to_u32() - 35).leading_zeros()) - 5).to_u64() }
-                                let nb = ((cur + ml_m) & 2047) << 3
-                                let cand_pr = base_pr + ml_sym_c[mc]
+                                let nb = ((cur + ml_m) & 1023) << 3
+                                let cand_pr = base_pr + ml_sym_c[mc & 63]
                                 if cand_pr < dp[nb] {
                                     dp[nb] = cand_pr; dp[nb + 1] = ml_m.to_u32(); dp[nb + 2] = d32; dp[nb + 3] = 0
                                     dp[nb + 4] = d32; dp[nb + 5] = r0; dp[nb + 6] = r1
@@ -1987,7 +2018,7 @@ priv fn dc_find_high_opt(
             if p < limit {
                 if use_bt {
                     if !bt_inserted_cur {
-                        let _ = bt_find_and_insert(src_in, p, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 16, false)
+                        let _ = bt_find_and_insert(src_in, p, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_ins, false)
                     }
                 } else {
                     hi_insert(src, p, limit, base, mut h_long, mut h_short, mut chain, mut h3)
@@ -2000,9 +2031,9 @@ priv fn dc_find_high_opt(
         let bt_cnt: u64 = 0
         let k = cur
         while k > 0 {
-            let ml_k = dp[((k & 2047) << 3) + 1].to_u64()
+            let ml_k = dp[((k & 1023) << 3) + 1].to_u64()
             if ml_k > 0 {
-                dp[o_bt + (bt_cnt & 2047)] = k.to_u32()
+                dp[o_bt + (bt_cnt & 1023)] = k.to_u32()
                 bt_cnt += 1
                 k = if k >= ml_k { k - ml_k } else { 0 }
             } else {
@@ -2012,8 +2043,8 @@ priv fn dc_find_high_opt(
         let bi = bt_cnt
         while bi > 0 {
             bi -= 1
-            let kend = dp[o_bt + (bi & 2047)].to_u64()
-            let kb = (kend & 2047) << 3
+            let kend = dp[o_bt + (bi & 1023)].to_u64()
+            let kb = (kend & 1023) << 3
             let ml_k = dp[kb + 1].to_u64()
             let off_k = dp[kb + 2].to_u64()
             let mpos = seg_start + (kend - ml_k)
@@ -2030,22 +2061,19 @@ priv fn dc_find_high_opt(
             if ntok < seqs.len() { seqs[ntok] = record_rep_seq(ll, hit_giant_l, hit_giant_o, mut rep); ntok += 1 }
             let mend = gpos + hit_giant_l
             let ki = if use_bt && bt_inserted_cur { gpos + 1 } else { gpos }
-            let k_head = if use_bt { gpos + 16 } else { gpos + 10 }
+            let k_head = if use_bt { gpos + 6 } else { gpos + 10 }
             while ki <= k_head && ki < mend && ki < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, ki, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 16, false) }
+                if use_bt { let _ = bt_find_and_insert(src_in, ki, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_ins, false) }
                 else { hi_insert(src, ki, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
                 ki += 1
             }
-            let km = k_head + 2
-            let km_lim = if mend > 12 { std.num.min(mend - 12, gpos + 256) } else { gpos }
-            while km < km_lim && km < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, km, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 12, false) }
-                else { hi_insert(src, km, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
-                km += 4
+            let ki2 = if use_bt {
+                if mend > 6 { mend - 6 } else { gpos + 1 }
+            } else {
+                if mend > 10 { mend - 10 } else { gpos + 1 }
             }
-            let ki2 = if mend > 10 { mend - 10 } else { gpos + 1 }
             while ki2 < mend && ki2 < limit {
-                if use_bt { let _ = bt_find_and_insert(src_in, ki2, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, 16, false) }
+                if use_bt { let _ = bt_find_and_insert(src_in, ki2, limit, sb_end, base, mut h_short, mut chain, mut h3, mut m_len, mut m_off, d_ins, false) }
                 else { hi_insert(src, ki2, limit, base, mut h_long, mut h_short, mut chain, mut h3) }
                 ki2 += 1
             }
@@ -2112,7 +2140,7 @@ pub fn dc_compress(
     } else {
         let use_bt0 = chain.len() >= 2_097_152
         if use_bt0 {
-            h_short[hash4_18(v0.to_u32()) & (h_short.len() - 1)] = base
+            h_short[hash4_19(v0.to_u32()) & 524_287] = base
             h3[(hash3_14(v0.to_u32()) & 8_191) << 1] = base
             chain[0] = 0
             chain[1] = 0
@@ -2194,8 +2222,9 @@ pub fn dc_compress(
                 mut h_long, mut h_short, mut chain, mut h3, mut opt_dp,
                 mut lits, mut seqs, mut rep,
                 ws.prev_huf, ws.prev_ll, ws.prev_ml, ws.prev_of,
+                sb == 0,
             )
-            // Exact 2nd-pass price refinement on `sb == 0`: eliminates hardcoded guess-price distortion on sub-block 0!
+            // Exact 2nd-pass price refinement on `sb == 0`: fast pass-1 gathers exact symbol stats, pass-2 parses at full depth!
             if sb == 0 && nt >= 128 && nl >= 64 {
                 let p0_huf = HufEncTable.new()
                 let lcnt = [0u32; 256]
@@ -2223,7 +2252,7 @@ pub fn dc_compress(
                 // O(1) zero-clear epoch bump (reserved at top of dc_compress!) and re-parse sb == 0 with exact prices!
                 base += sb_len.to_u32() + 16
                 if chain.len() >= 2_097_152 {
-                    h_short[hash4_18(v0.to_u32()) & (h_short.len() - 1)] = base
+                    h_short[hash4_19(v0.to_u32()) & 524_287] = base
                     h3[(hash3_14(v0.to_u32()) & 8_191) << 1] = base
                     chain[0] = 0
                     chain[1] = 0
@@ -2241,6 +2270,7 @@ pub fn dc_compress(
                     mut h_long, mut h_short, mut chain, mut h3, mut opt_dp,
                     mut lits, mut seqs, mut rep,
                     p0_huf, p0_ll, p0_ml, p0_of,
+                    false,
                 )
                 nlit = nl2; ntok = nt2
             } else {
@@ -2606,10 +2636,13 @@ priv struct SeqWideOut {
     br_ptr: u64
     br_acc: u64
     br_bc: u64
+    tail_ll: u64
+    tail_ml: u64
+    tail_off: u64
     ok: bool
 }
 
-/// Call-free wide-window (> 2 MiB, up to 4 MiB) FSE sequence leaf for 4 MiB `STR5-HIGH` (zero impact on `STR5-FAST`!).
+/// Zero-diamond, zero-call, zero-trap wide-window (> 2 MiB, up to 4 MiB) FSE sequence leaf for 4 MiB `STR5-HIGH`!
 @inline(never)
 @overflow(wrap)
 priv fn dc_decode_seq_wide_leaf(
@@ -2623,21 +2656,22 @@ priv fn dc_decode_seq_wide_leaf(
     let r0 = r0_in; let r1 = r1_in; let r2 = r2_in
     let bp = br_ptr_in; let acc = br_acc_in; let bc = br_bc_in
     let lp: u64 = 0; let op = op_in
-    let rem: u64 = if ntok > 1 { ntok - 1 } else { 0 }
+    let rem_in: u64 = if ntok > 1 { ntok - 1 } else { 0 }
+    let rem = rem_in
+    let tail_ll: u64 = 0; let tail_ml: u64 = 0; let tail_off: u64 = 0
     let slen = src.len(); let dlen = dst.len(); let llen = lits.len()
-    if dt_in.len() >= 1536 && slen >= 32 && dlen > DECODE_SLACK && llen >= 64 && nlit <= llen - 64
+    if dt_in.len() >= 1536 && slen >= 32 && dlen > DECODE_SLACK && llen >= DECODE_SLACK && nlit <= llen - DECODE_SLACK
         && bp <= slen - 8 && bc <= 64 && rem > 0
     {
         let dt = dt_in[0..1536]
         let op_lim = dlen - DECODE_SLACK
         let slen_m8 = slen - 8
-        let l_safe = llen - 64
         if bp >= 24 && bp <= slen_m8 {
-            let nb0 = (bc >> 3) & 7
-            bp -= nb0; bc &= 7
+            bp -= (bc >> 3) & 7
+            bc &= 7
             acc = std.bytes.load_u64_le(src, bp)
         }
-        while rem > 0 && bp >= 24 && bp <= slen_m8 && op < op_lim && lp <= nlit && lp <= l_safe {
+        while rem > 0 && bp >= 24 && bp <= slen_m8 && op < op_lim && lp <= nlit {
             let e_ll = dt[s_ll & 511]
             let e_ml = dt[512 + (s_ml & 511)]
             let e_of = dt[1024 + (s_of & 511)]
@@ -2651,8 +2685,7 @@ priv fn dc_decode_seq_wide_leaf(
             let s_acc = acc
             let sb1 = bc2 + b_ln; let sb2 = sb1 + n_ml; let sb3 = sb1 + n_mo
             if ((e_ll | e_ml | e_of).to_i64()) < 0 && bc3 > 32 {
-                let nb_r2 = (bc3 >> 3) & 7
-                bp -= nb_r2
+                bp -= (bc3 >> 3) & 7
                 let s_bc = bc3 & 7
                 s_acc = std.bytes.load_u64_le(src, bp)
                 sb1 = s_bc + n_ll; sb2 = sb1 + n_ml; sb3 = sb1 + n_mo
@@ -2660,86 +2693,80 @@ priv fn dc_decode_seq_wide_leaf(
             s_ll = ((e_ll >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb1) & 63)) & ((1u64 << n_ll) - 1))
             s_ml = ((e_ml >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb2) & 63)) & ((1u64 << n_ml) - 1))
             s_of = ((e_of >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb3) & 63)) & ((1u64 << n_of) - 1))
-            let nb_n = (sb3 >> 3) & 7
-            bp -= nb_n; bc = sb3 & 7
+            bp -= (sb3 >> 3) & 7
+            bc = sb3 & 7
             acc = std.bytes.load_u64_le(src, bp)
 
-            let is_new = off_raw >= 3
             let rc = off_raw + (if ll == 0 { 1 } else { 0 })
             let rep_a = if rc == 0 { r0 } else { r1 }
             let rep_b = if rc == 2 { r2 } else { r0 - 1 }
             let rep_off = if rc <= 1 { rep_a } else { rep_b }
-            let off = if is_new { off_raw - 3 } else { rep_off }
-            let nr1 = if !is_new && rc == 0 { r1 } else { r0 }
-            let nr2 = if !is_new && rc <= 1 { r2 } else { r1 }
+            let off = if off_raw >= 3 { off_raw - 3 } else { rep_off }
+            let nr1 = if rc == 0 { r1 } else { r0 }
+            let nr2 = if rc <= 1 { r2 } else { r1 }
             r0 = off; r1 = nr1; r2 = nr2
 
-            if ll > nlit - lp || ll > dlen - op {
-                let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-                return SeqWideOut { t: (ntok - 1) - rem, lp, op, st, r0, r1, r2, br_ptr: bp, br_acc: acc, br_bc: bc, ok: false }
+            if ll + ml >= op_lim - op {
+                tail_ll = ll; tail_ml = ml; tail_off = off; rem -= 1
+                break
             }
+
             std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
             if ll > 16 {
-                let k: u64 = 16
-                while k < ll && lp + k <= l_safe && op + k < op_lim {
-                    std.simd.u8x16.store(std.simd.u8x16.load(lits, lp + k), mut dst, op + k)
-                    k += 16
+                std.simd.u8x16.store(std.simd.u8x16.load(lits, lp + 16), mut dst, op + 16)
+                if ll > 32 {
+                    if ll > nlit - lp {
+                        return SeqWideOut { t: 0, lp: 0, op: 0, st: 0, r0: 0, r1: 0, r2: 0, br_ptr: 0, br_acc: 0, br_bc: 0, tail_ll: 0, tail_ml: 0, tail_off: 0, ok: false }
+                    }
+                    let off_b = (((ll - 33) >> 5) << 5) + 32
+                    while off_b >= 32 {
+                        if lp + off_b <= nlit && op + off_b < op_lim {
+                            std.simd.u8x32.store(std.simd.u8x32.load(lits, lp + off_b), mut dst, op + off_b)
+                        }
+                        off_b -= 32
+                    }
                 }
-                while k < ll { dst[op + k] = lits[lp + k]; k += 1 }
             }
             op += ll; lp += ll
-            if off == 0 || off > op || ml > dlen - op {
-                let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-                return SeqWideOut { t: (ntok - 1) - rem, lp, op, st, r0, r1, r2, br_ptr: bp, br_acc: acc, br_bc: bc, ok: false }
+            if off == 0 || off > op {
+                return SeqWideOut { t: 0, lp: 0, op: 0, st: 0, r0: 0, r1: 0, r2: 0, br_ptr: 0, br_acc: 0, br_bc: 0, tail_ll: 0, tail_ml: 0, tail_off: 0, ok: false }
             }
             let msrc = op - off
-            if op < op_lim {
-                if off >= 32 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc), mut dst, op)
-                    if ml > 32 {
-                        let k: u64 = 32
-                        while k < ml && op + k < op_lim {
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc + k), mut dst, op + k)
-                            k += 32
-                        }
-                        while k < ml { dst[op + k] = dst[msrc + k]; k += 1 }
-                    }
-                } else if off >= 16 {
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc), mut dst, op)
-                    if ml > 16 {
-                        let k: u64 = 16
-                        while k < ml && op + k < op_lim {
-                            std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc + k), mut dst, op + k)
-                            k += 16
-                        }
-                        while k < ml { dst[op + k] = dst[msrc + k]; k += 1 }
-                    }
-                } else {
-                    let row = (off & 15) << 4
-                    let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
-                    std.simd.u8x16.store(v0, mut dst, op)
-                    if ml > 16 {
-                        let step_m = std.simd.u8x16.load(OVERLAP_STEP, row)
-                        let cur = v0
-                        let k: u64 = 16
-                        while k < ml && op + k < op_lim {
-                            cur = std.simd.u8x16.swizzle(cur, step_m)
-                            std.simd.u8x16.store(cur, mut dst, op + k)
-                            k += 16
-                        }
-                        while k < ml { dst[op + k] = dst[msrc + k]; k += 1 }
+            if off >= ml {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc), mut dst, op)
+                if ml > 32 {
+                    let k: u64 = 32
+                    while k < ml && op + k < op_lim {
+                        std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc + k), mut dst, op + k)
+                        k += 32
                     }
                 }
-            } else {
+            } else if off >= 16 {
                 let k: u64 = 0
-                while k < ml { dst[op + k] = dst[msrc + k]; k += 1 }
+                while k < ml && op + k < op_lim {
+                    std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc + k), mut dst, op + k)
+                    k += 16
+                }
+            } else {
+                let row = (off & 15) << 4
+                let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
+                std.simd.u8x16.store(v0, mut dst, op)
+                if ml > 16 {
+                    let step_m = std.simd.u8x16.load(OVERLAP_STEP, row)
+                    let cur = v0
+                    let k: u64 = 16
+                    while k < ml && op + k < op_lim {
+                        cur = std.simd.u8x16.swizzle(cur, step_m)
+                        std.simd.u8x16.store(cur, mut dst, op + k)
+                        k += 16
+                    }
+                }
             }
             op += ml; rem -= 1
         }
     }
-    let done_t: u64 = if ntok > 1 { (ntok - 1) - rem } else { 0 }
     let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-    SeqWideOut { t: done_t, lp, op, st, r0, r1, r2, br_ptr: bp, br_acc: acc, br_bc: bc, ok: true }
+    SeqWideOut { t: rem_in - rem, lp, op, st, r0, r1, r2, br_ptr: bp, br_acc: acc, br_bc: bc, tail_ll, tail_ml, tail_off, ok: true }
 }
 
 @overflow(wrap)
@@ -2929,9 +2956,17 @@ priv fn dc_decompress_core(
             )
             if !wo.ok { return false }
             t = wo.t; lp = wo.lp; op = d_at + wo.op
+            if lp > nlit { return false }
             s_ll = wo.st & 511; s_ml = (wo.st >> 16) & 511; s_of = (wo.st >> 32) & 511
             r0 = wo.r0; r1 = wo.r1; r2 = wo.r2
             br.ptr = wo.br_ptr; br.acc = wo.br_acc; br.bits_consumed = wo.br_bc; br.done = br.ptr == 0
+            if wo.tail_ml > 0 {
+                if wo.tail_ll > nlit - lp || wo.tail_ll > sub_end - op { return false }
+                if wo.tail_ll > 0 { copy_bytes(mut dst, op, lits, lp, wo.tail_ll); op += wo.tail_ll; lp += wo.tail_ll }
+                if wo.tail_off == 0 || wo.tail_off > op - d_at || wo.tail_ml > sub_end - op { return false }
+                match_copy_safe(mut dst, op, wo.tail_off, wo.tail_ml)
+                op += wo.tail_ml
+            }
         }
 
         while t < ntok {

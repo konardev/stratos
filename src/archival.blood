@@ -12,6 +12,7 @@ pub const ARCH_TF_STRIDE: u8 = 3
 pub const ARCH_TF_MED16: u8 = 4
 pub const ARCH_TF_LZP: u8 = 5
 pub const ARCH_TF_BCJ_LZP: u8 = 6
+pub const ARCH_TF_SPLIT: u8 = 7
 
 pub const ARCH_FAST_TILES: u64 = 32
 pub const ARCH_FAST_SREG: u64 = 16
@@ -26,13 +27,13 @@ pub enum ArchMode { Fast, Max }
 // ============================================================================
 // 1. CONDITIONAL ORDER-4 LZP (ARCHIVAL_MAX: L2-hot 64K htab, >= 3.5% shrinkage, parallel Phase-3 decode!)
 // ============================================================================
-priv const LZP_HT_SIZE: u64 = 65_536
-priv const LZP_HT_MASK: u64 = 65_535
+priv const LZP_HT_SIZE: u64 = 262_144
+priv const LZP_HT_MASK: u64 = 262_143
 
 @inline(always)
 @overflow(wrap)
 priv fn lzp_hash4(src: [u8], at: u64) -> u64 {
-    ((std.bytes.load_u32_le(src, at) * 2_654_435_761) >> 16).to_u64() & LZP_HT_MASK
+    ((std.bytes.load_u32_le(src, at) * 2_654_435_761) >> 14).to_u64() & LZP_HT_MASK
 }
 
 @overflow(wrap)
@@ -106,9 +107,6 @@ priv fn arch_lzp_select(src: [u8], mut dst: [u8], mut ht: [u32]) -> (u64, u8, u8
     let (op64, esc64, nm64) = arch_lzp_encode_raw(src, mut dst, mut ht, 64)
     if op64 == 0 || op64 >= n || nm64 == 0 { return (0, esc64, 64) }
     let saved64 = n - op64
-    // High-density LZP guard: when LZP64 strips >= 10% of the block, test min_len=128;
-    // if LZP128 strips >= 25% with short (<512B avg) schema templates (e.g. XML), disable LZP so BWT
-    // sorts intact tags; otherwise if LZP128 still strips >= 5%, keep min_len=128 (ChemDB / Samba)!
     if saved64 * 100 >= n * 10 {
         let (op128, esc128, nm128) = arch_lzp_encode_raw(src, mut dst, mut ht, 128)
         if op128 > 0 && op128 < n && nm128 > 0 {
@@ -136,7 +134,7 @@ priv fn arch_lzp_select(src: [u8], mut dst: [u8], mut ht: [u32]) -> (u64, u8, u8
 @inline(always)
 @overflow(wrap)
 priv fn lzp_hash4_u32(v: u32) -> u64 {
-    ((v * 2_654_435_761) >> 16).to_u64() & LZP_HT_MASK
+    ((v * 2_654_435_761) >> 14).to_u64() & LZP_HT_MASK
 }
 
 @inline(never)
@@ -300,7 +298,7 @@ priv const FP_R_MANT3_LO: u64 = 80_896    // 1024  (su << 2 | (m_ctx - 4))
 priv const FP_RUN_MANT_SYM: u64 = 81_920  // 2048  (su << 3 | m_ctx)
 priv const FP_R_MANT_LO: u64 = 83_968     // 2048  (el:2 | (exp-4):2 | m_ctx:7)
 priv const FP_R_MANT2_P4: u64 = 86_016    // 4096  (sym, mtf[4]) for exp==2 mantissa!
-priv const FP_R_MANT_LO_SYM: u64 = 90_112 // 4096  (su << 4 | (exp-4):2 | m_ctx:2) per-symbol exp>=4!
+priv const FP_R_MANT_LO_SYM: u64 = 90_112 // 4096  (su << 4 | (exp-4):2 | b:2) per-symbol exp>=4!
 priv const FP_R_EXP2_P4: u64 = 94_208     // 4096  (sym, mtf[4]) for R_EXP e==2!
 // Total FP used: 98,304 == FP_USED!
 
@@ -955,6 +953,141 @@ pub fn qlfc_encode(
 
 @inline(never)
 @overflow(wrap)
+priv fn qlfc_enc_mant_partial(
+    mut rc: RangeEnc, mut bi_a: [u32], mut fp_a: [u16], mut dst: [u8],
+    r: u32, exp: u32, m: u64, mb: u64, sym_top_base: u64, su: u64, el: u64,
+) {
+    let eu = exp.to_u64()
+    let base = 1u64 << eu
+    let span = m - base
+    let off: u64 = 0
+    let m_ctx: u64 = 1
+    let b = exp
+    while b > 0 {
+        b -= 1
+        let half = 1u64 << b.to_u64()
+        let rel_mid = off + half
+        if rel_mid >= span {
+            m_ctx <<= 1
+            continue
+        }
+        let bit = (r >> b) & 1
+        let rel_hi = if off + (half << 1) < span { off + (half << 1) } else { span }
+        let n_r = rel_hi - rel_mid
+        if b >= exp - 2 {
+            let i_m = (mb + (m_ctx & 3)) & BI_MASK
+            let j_m = (sym_top_base + (m_ctx & 3)) & FP_MASK
+            let va = bi_a[i_m]; let vb = fp_a[j_m]
+            let pm = qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb))
+            let pf = if n_r == half {
+                pm
+            } else {
+                let pu = ((half << 12) / (half + n_r)).to_u32()
+                let pb = (pm * 5 + pu * 3) >> 3
+                if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
+            }
+            rc.enc_prob(pf, bit, mut dst)
+            bi_a[i_m] = bi_update(va, bit)
+            fp_a[j_m] = fp_update(vb, bit)
+        } else if exp == 3 {
+            let i_m = (mb + (m_ctx & 7)) & BI_MASK
+            let j_m = (FP_R_MANT3_LO + (su << 2) + ((m_ctx - 4) & 3)) & FP_MASK
+            let va = bi_a[i_m]; let vb = fp_a[j_m]
+            rc.enc_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), bit, mut dst)
+            bi_a[i_m] = bi_update(va, bit)
+            fp_a[j_m] = fp_update(vb, bit)
+        } else {
+            let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
+            let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
+            let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
+            let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
+            let pf = if n_r == half {
+                p_lo
+            } else {
+                let pu = ((half << 12) / (half + n_r)).to_u32()
+                let pb = (p_lo * 5 + pu * 3) >> 3
+                if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
+            }
+            rc.enc_prob(pf, bit, mut dst)
+            fp_a[j_lo] = fp_update_slow(v_lo, bit)
+            fp_a[j_ls] = fp_update_slow(v_ls, bit)
+        }
+        if bit != 0 { off += half }
+        m_ctx = (m_ctx << 1) | bit.to_u64()
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn qlfc_dec_mant_partial(
+    mut rc: RangeDec, mut bi_a: [u32], mut fp_a: [u16], sv: [u8],
+    exp: u32, m: u64, mb: u64, sym_top_base: u64, su: u64, el: u64,
+) -> u32 {
+    let eu = exp.to_u64()
+    let base = 1u64 << eu
+    let span = m - base
+    let off: u64 = 0
+    let m_ctx: u64 = 1
+    let b = exp
+    while b > 0 {
+        b -= 1
+        let half = 1u64 << b.to_u64()
+        let rel_mid = off + half
+        if rel_mid >= span {
+            m_ctx <<= 1
+            continue
+        }
+        let rel_hi = if off + (half << 1) < span { off + (half << 1) } else { span }
+        let n_r = rel_hi - rel_mid
+        let bit: u32 = if b >= exp - 2 {
+            let i_m = (mb + (m_ctx & 3)) & BI_MASK
+            let j_m = (sym_top_base + (m_ctx & 3)) & FP_MASK
+            let va = bi_a[i_m]; let vb = fp_a[j_m]
+            let pm = qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb))
+            let pf = if n_r == half {
+                pm
+            } else {
+                let pu = ((half << 12) / (half + n_r)).to_u32()
+                let pb = (pm * 5 + pu * 3) >> 3
+                if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
+            }
+            let bb = rc.dec_prob(pf, sv)
+            bi_a[i_m] = bi_update(va, bb)
+            fp_a[j_m] = fp_update(vb, bb)
+            bb
+        } else if exp == 3 {
+            let i_m = (mb + (m_ctx & 7)) & BI_MASK
+            let j_m = (FP_R_MANT3_LO + (su << 2) + ((m_ctx - 4) & 3)) & FP_MASK
+            let va = bi_a[i_m]; let vb = fp_a[j_m]
+            let bb = rc.dec_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), sv)
+            bi_a[i_m] = bi_update(va, bb)
+            fp_a[j_m] = fp_update(vb, bb)
+            bb
+        } else {
+            let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
+            let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
+            let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
+            let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
+            let pf = if n_r == half {
+                p_lo
+            } else {
+                let pu = ((half << 12) / (half + n_r)).to_u32()
+                let pb = (p_lo * 5 + pu * 3) >> 3
+                if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
+            }
+            let bb = rc.dec_prob(pf, sv)
+            fp_a[j_lo] = fp_update_slow(v_lo, bb)
+            fp_a[j_ls] = fp_update_slow(v_ls, bb)
+            bb
+        }
+        if bit != 0 { off += half }
+        m_ctx = (m_ctx << 1) | bit.to_u64()
+    }
+    (base | off).to_u32()
+}
+
+@inline(never)
+@overflow(wrap)
 priv fn qlfc_encode_leaf(
     lc: [u8], rev_ranks: [u8], m: u64, mut mtf: [u8; 256], mut dst: [u8],
     mut bi_a: [u32], mut fp_a: [u16], mut sse_a: [u16],
@@ -1142,63 +1275,7 @@ priv fn qlfc_encode_leaf(
                             }
                         }
                     } else {
-                        let base = 1u64 << eu
-                        let span = m - base
-                        let off: u64 = 0
-                        let m_ctx: u64 = 1
-                        let b = exp
-                        while b > 0 {
-                            b -= 1
-                            let half = 1u64 << b.to_u64()
-                            let rel_mid = off + half
-                            if rel_mid >= span {
-                                m_ctx <<= 1
-                                continue
-                            }
-                            let bit = (r >> b) & 1
-                            let rel_hi = if off + (half << 1) < span { off + (half << 1) } else { span }
-                            let n_r = rel_hi - rel_mid
-                            if b >= exp - 2 {
-                                let i_m = (mb + (m_ctx & 3)) & BI_MASK
-                                let j_m = (sym_top_base + (m_ctx & 3)) & FP_MASK
-                                let va = bi_a[i_m]; let vb = fp_a[j_m]
-                                let pm = qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb))
-                                let pf = if n_r == half {
-                                    pm
-                                } else {
-                                    let pu = ((half << 12) / (half + n_r)).to_u32()
-                                    let pb = (pm * 5 + pu * 3) >> 3
-                                    if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
-                                }
-                                rc.enc_prob(pf, bit, mut dst)
-                                bi_a[i_m] = bi_update(va, bit)
-                                fp_a[j_m] = fp_update(vb, bit)
-                            } else if exp == 3 {
-                                let i_m = (mb + (m_ctx & 7)) & BI_MASK
-                                let j_m = (FP_R_MANT3_LO + (su << 2) + ((m_ctx - 4) & 3)) & FP_MASK
-                                let va = bi_a[i_m]; let vb = fp_a[j_m]
-                                rc.enc_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), bit, mut dst)
-                                bi_a[i_m] = bi_update(va, bit)
-                                fp_a[j_m] = fp_update(vb, bit)
-                            } else {
-                                let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
-                                let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
-                                let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
-                                let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
-                                let pf = if n_r == half {
-                                    p_lo
-                                } else {
-                                    let pu = ((half << 12) / (half + n_r)).to_u32()
-                                    let pb = (p_lo * 5 + pu * 3) >> 3
-                                    if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
-                                }
-                                rc.enc_prob(pf, bit, mut dst)
-                                fp_a[j_lo] = fp_update_slow(v_lo, bit)
-                                fp_a[j_ls] = fp_update_slow(v_ls, bit)
-                            }
-                            if bit != 0 { off += half }
-                            m_ctx = (m_ctx << 1) | bit.to_u64()
-                        }
+                        qlfc_enc_mant_partial(mut rc, mut bi_a, mut fp_a, mut dst, r, exp, m, mb, sym_top_base, su, el)
                     }
                 }
             }
@@ -1452,66 +1529,7 @@ priv fn qlfc_decode_leaf(
                         }
                         rv0
                     } else {
-                        let base = 1u64 << eu
-                        let span = m - base
-                        let off: u64 = 0
-                        let m_ctx: u64 = 1
-                        let b = exp
-                        while b > 0 {
-                            b -= 1
-                            let half = 1u64 << b.to_u64()
-                            let rel_mid = off + half
-                            if rel_mid >= span {
-                                m_ctx <<= 1
-                                continue
-                            }
-                            let rel_hi = if off + (half << 1) < span { off + (half << 1) } else { span }
-                            let n_r = rel_hi - rel_mid
-                            let bit: u32 = if b >= exp - 2 {
-                                let i_m = (mb + (m_ctx & 3)) & BI_MASK
-                                let j_m = (sym_top_base + (m_ctx & 3)) & FP_MASK
-                                let va = bi_a[i_m]; let vb = fp_a[j_m]
-                                let pm = qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb))
-                                let pf = if n_r == half {
-                                    pm
-                                } else {
-                                    let pu = ((half << 12) / (half + n_r)).to_u32()
-                                    let pb = (pm * 5 + pu * 3) >> 3
-                                    if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
-                                }
-                                let bb = rc.dec_prob(pf, sv)
-                                bi_a[i_m] = bi_update(va, bb)
-                                fp_a[j_m] = fp_update(vb, bb)
-                                bb
-                            } else if exp == 3 {
-                                let i_m = (mb + (m_ctx & 7)) & BI_MASK
-                                let j_m = (FP_R_MANT3_LO + (su << 2) + ((m_ctx - 4) & 3)) & FP_MASK
-                                let va = bi_a[i_m]; let vb = fp_a[j_m]
-                                let bb = rc.dec_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), sv)
-                                bi_a[i_m] = bi_update(va, bb)
-                                fp_a[j_m] = fp_update(vb, bb)
-                                bb
-                            } else {
-                                let j_lo = (FP_R_MANT_LO + (el << 9) + ((eu - 4) << 7) + (m_ctx & 127)) & FP_MASK
-                                let j_ls = (FP_R_MANT_LO_SYM + (su << 4) + (((eu - 4) & 3) << 2) + (m_ctx & 3)) & FP_MASK
-                                let v_lo = fp_a[j_lo]; let v_ls = fp_a[j_ls]
-                                let p_lo = qlfc_fast_mix2(fp_prob12(v_lo), fp_prob12(v_ls))
-                                let pf = if n_r == half {
-                                    p_lo
-                                } else {
-                                    let pu = ((half << 12) / (half + n_r)).to_u32()
-                                    let pb = (p_lo * 5 + pu * 3) >> 3
-                                    if pb < 1 { 1 } else if pb > 4095 { 4095 } else { pb }
-                                }
-                                let bb = rc.dec_prob(pf, sv)
-                                fp_a[j_lo] = fp_update_slow(v_lo, bb)
-                                fp_a[j_ls] = fp_update_slow(v_ls, bb)
-                                bb
-                            }
-                            if bit != 0 { off += half }
-                            m_ctx = (m_ctx << 1) | bit.to_u64()
-                        }
-                        (base | off).to_u32()
+                        qlfc_dec_mant_partial(mut rc, mut bi_a, mut fp_a, sv, exp, m, mb, sym_top_base, su, el)
                     }
                 }
                 if rc.err || rv.to_u64() >= m { return false }
@@ -2280,10 +2298,142 @@ pub fn ArchDecWs.allocated_bytes(ws: ArchDecWs) -> u64 {
     ws.ent.allocated_bytes() + ws.bwt.allocated_bytes()
 }
 
+/// Information-theoretic Jensen-Shannon / L1 regime-boundary detector for heterogeneous 4–8 MiB blocks
+/// (e.g., tar archives mixing compressed JARs/ZIPs with executables, or concatenated multi-format streams).
+/// Returns 64 KiB-refined split offset `cut` (`1 MiB <= cut <= n - 1 MiB`) or `0` if homogeneous.
+@inline(never)
 @overflow(wrap)
+priv fn detect_arch_split(src: [u8]) -> u64 {
+    let n = src.len()
+    if n < 2_097_152 || n > ARCH_MAX_BLK.to_u64() { return 0 }
+    let step: u64 = 524_288
+    let k = (n + step - 1) / step
+    if k < 4 || k > 16 { return 0 }
+    let ch_v = Vec.filled(k * 256, 0u32)
+    let ch = ch_v.items.slice_mut(0, k * 256)
+    let clen = [0u32; 16]
+    let tot = [0u32; 256]
+    let tot_n: u64 = 0
+    for i in 0..k {
+        let s0 = i * step
+        let s1 = std.num.min(n, s0 + step)
+        let base = i * 256
+        let p = s0
+        let cnt_i: u32 = 0
+        while p < s1 {
+            let b = src[p].to_u64()
+            ch[base + b] += 1
+            tot[b] += 1
+            cnt_i += 1
+            p += 5
+        }
+        clen[i] = cnt_i
+        tot_n += cnt_i.to_u64()
+    }
+    if tot_n < 1024 { return 0 }
+    let h_tot = fast_h0_q8_counts(tot, tot_n.to_u32()).to_u64()
+
+    let left = [0u32; 256]
+    let right = [0u32; 256]
+    let left_n: u64 = 0
+    let best_js: u64 = 0
+    let best_l1: u64 = 0
+    let best_dh: u64 = 0
+    let best_max_h: u64 = 0
+    let best_cut: u64 = 0
+
+    for i in 1..k {
+        let base = (i - 1) * 256
+        for c in 0..256u64 { left[c] += ch_v[base + c] }
+        left_n += clen[i - 1].to_u64()
+        let cut = i * step
+        if cut < 1_048_576 || n - cut < 1_048_576 { continue }
+        let right_n = tot_n - left_n
+        if left_n == 0 || right_n == 0 { continue }
+        for c in 0..256u64 { right[c] = tot[c] - left[c] }
+        let hl = fast_h0_q8_counts(left, left_n.to_u32()).to_u64()
+        let hr = fast_h0_q8_counts(right, right_n.to_u32()).to_u64()
+        let wh = (left_n * hl + right_n * hr) / tot_n
+        let js = if h_tot > wh { h_tot - wh } else { 0 }
+        if js > best_js {
+            let l1_num: u64 = 0
+            for c in 0..256u64 {
+                let a = left[c].to_u64() * right_n
+                let b = right[c].to_u64() * left_n
+                l1_num += if a >= b { a - b } else { b - a }
+            }
+            let denom = (left_n * right_n) >> 8
+            let l1 = if denom > 0 { l1_num / denom } else { 0 }
+            best_js = js
+            best_l1 = l1
+            best_dh = if hl >= hr { hl - hr } else { hr - hl }
+            best_max_h = if hl >= hr { hl } else { hr }
+            best_cut = cut
+        }
+    }
+    // Trigger ONLY on true cross-modality cliffs (never split two homogeneous ASCII/code halves like ood2/samba!):
+    //   1. Disjoint alphabets (L1 >= 1.07 & JS >= 0.25 bpb)
+    //   2. Binary/compressed half (max H0 >= 6.50 bpb for JS >= 0.25 / L1 >= 0.85; >= 7.19 bpb for entropy cliff)
+    if !((best_js >= 64 && best_l1 >= 275)
+        || (best_max_h >= 1_664 && (best_js >= 64 || (best_js >= 50 && best_l1 >= 218)))
+        || (best_max_h >= 1_840 && best_js >= 38 && best_dh >= 280))
+    {
+        return 0
+    }
+
+    // Fine 64 KiB boundary refinement around `best_cut` (+/- 448 KiB, < 0.05 ms!)
+    let fine_step: u64 = 65_536
+    let lo = if best_cut > 1_048_576 + 458_752 { best_cut - 458_752 } else { 1_048_576 }
+    let hi_lim = n - 1_048_576
+    let hi = std.num.min(hi_lim, best_cut + 458_752)
+    if lo >= hi { return best_cut }
+
+    for c in 0..256u64 { left[c] = 0 }
+    left_n = 0
+    let p: u64 = 0
+    while p < lo {
+        left[src[p].to_u64()] += 1
+        left_n += 1
+        p += 5
+    }
+    let refined_cut = best_cut
+    let refined_js = best_js
+    let cur = lo
+    while cur <= hi {
+        let right_n = tot_n - left_n
+        if left_n > 0 && right_n > 0 {
+            for c in 0..256u64 { right[c] = tot[c] - left[c] }
+            let hl = fast_h0_q8_counts(left, left_n.to_u32()).to_u64()
+            let hr = fast_h0_q8_counts(right, right_n.to_u32()).to_u64()
+            let wh = (left_n * hl + right_n * hr) / tot_n
+            let js = if h_tot > wh { h_tot - wh } else { 0 }
+            if js > refined_js {
+                refined_js = js
+                refined_cut = cur
+            }
+        }
+        let nxt = std.num.min(n, cur + fine_step)
+        while p < nxt {
+            left[src[p].to_u64()] += 1
+            left_n += 1
+            p += 5
+        }
+        cur += fine_step
+    }
+    refined_cut
+}
+
 pub fn arch_compress_block(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32,
+) -> u64 needs { std.tasks.Tasks } {
+    arch_compress_block_inner(src, mut dst, d_at, d_end, mut ws, mode, inner_par, force_stride, true)
+}
+
+@overflow(wrap)
+priv fn arch_compress_block_inner(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32, allow_split: bool,
 ) -> u64 needs { std.tasks.Tasks } {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
@@ -2293,14 +2443,34 @@ pub fn arch_compress_block(
     }
     if n > ARCH_MAX_BLK.to_u64() || cap < n + 1 { return 0 }
 
-    if force_stride == 0 && is_block_incompressible_arch(src) {
+    if force_stride == 0 && (if allow_split { is_block_incompressible_arch(src) } else { is_block_incompressible(src) }) {
         dst[d_at] = ARCH_TF_RAW
         copy_bytes(mut dst, d_at + 1, src, 0, n)
         return n + 1
     }
 
+    if allow_split && force_stride == 0 && n >= 2_097_152 {
+        let cut = detect_arch_split(src)
+        if cut >= 1_048_576 && n - cut >= 1_048_576 {
+            let max_out = d_at + n + 1
+            if d_at + 11 < max_out && d_at + 11 < d_end {
+                let csz_l = arch_compress_block_inner(src[0..cut], mut dst, d_at + 9, d_end, mut ws, mode, inner_par, 0, false)
+                if csz_l > 0 && d_at + 9 + csz_l + 1 < d_end {
+                    let csz_r = arch_compress_block_inner(src[cut..n], mut dst, d_at + 9 + csz_l, d_end, mut ws, mode, inner_par, 0, false)
+                    if csz_r > 0 && 9 + csz_l + csz_r < n + 1 {
+                        dst[d_at] = ARCH_TF_SPLIT
+                        std.bytes.store_u32_le_slice(mut dst, d_at + 1, cut.to_u32())
+                        std.bytes.store_u32_le_slice(mut dst, d_at + 5, csz_l.to_u32())
+                        return 9 + csz_l + csz_r
+                    }
+                }
+            }
+        }
+    }
+
     ws.ensure(n)
     let tf_id = ARCH_TF_NONE
+    let bcj_kind: u8 = 0
     let tf_meta = [0u8; 80]
     let tf_meta_len: u64 = 0
     let use_tf_buf = false
@@ -2432,7 +2602,7 @@ pub fn arch_compress_block(
             tf_meta_len = 3
             use_tf_buf = true
         } else {
-            // Adaptive 256 KiB (or 512 KiB for >4MiB blocks) sub-chunk x86 BCJ
+            // Adaptive 256 KiB (or 512 KiB for >4MiB blocks) sub-chunk x86 or 32-bit RISC (ARM64 BL / Alpha BSR) BCJ
             let bcj_sub: u64 = if n > 4_194_304 { 524_288 } else { 262_144 }
             let nsub = std.num.min(16, (n + bcj_sub - 1) / bcj_sub)
             let bcj_mask: u16 = 0
@@ -2441,6 +2611,19 @@ pub fn arch_compress_block(
                 let sl = std.num.min(bcj_sub, n - so)
                 if detect_x86_bcj(src[so..so + sl]) { bcj_mask |= (1u32 << s.to_u32()).to_u16() }
             }
+            if bcj_mask == 0 {
+                let agreed_rk: u8 = 0
+                for s in 0..nsub {
+                    let so = s * bcj_sub
+                    let sl = std.num.min(bcj_sub, n - so)
+                    let rk = detect_risc_bcj(src[so..so + sl])
+                    if rk != 0 {
+                        if agreed_rk == 0 { agreed_rk = rk }
+                        if rk == agreed_rk { bcj_mask |= (1u32 << s.to_u32()).to_u16() }
+                    }
+                }
+                bcj_kind = agreed_rk
+            }
             if bcj_mask != 0 {
                 let tf = ws.tf_buf.items.slice_mut(0, n)
                 for s in 0..nsub {
@@ -2448,7 +2631,11 @@ pub fn arch_compress_block(
                     let sl = std.num.min(bcj_sub, n - so)
                     copy_bytes(mut tf, so, src, so, sl)
                     if (bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
-                        bcj_encode_inplace_at(mut tf, so, sl, so.to_u32())
+                        if bcj_kind == 0 {
+                            bcj_encode_inplace_at(mut tf, so, sl, so.to_u32())
+                        } else {
+                            risc_bcj_encode_inplace_at(mut tf, so, sl, so.to_u32(), bcj_kind)
+                        }
                     }
                 }
                 tf_id = ARCH_TF_BCJ
@@ -2492,8 +2679,9 @@ pub fn arch_compress_block(
 
     let p = d_at
     let use_multi_qlfc = mode == .Max && bwt_n >= 65_536
+    let bk_bits: u8 = if tf_id == ARCH_TF_BCJ || tf_id == ARCH_TF_BCJ_LZP { (bcj_kind & 3) << 2 } else { 0 }
     dst[p] = tf_id
-    dst[p + 1] = if mode == .Max { if use_multi_qlfc { 3 } else { 1 } } else { 0 }
+    dst[p + 1] = (if mode == .Max { if use_multi_qlfc { 3u8 } else { 1u8 } } else { 0u8 }) | bk_bits
     std.bytes.store_u32_le_slice(mut dst, p + 2, bwt_n.to_u32())
     p += 6
     if tf_meta_len > 0 { copy_bytes(mut dst, p, tf_meta, 0, tf_meta_len); p += tf_meta_len }
@@ -2596,6 +2784,7 @@ pub struct ArchParsedHdr {
     pub med_be: bool
     pub med_mask: u8
     pub bcj_mask: u16
+    pub bcj_kind: u8
     pub lzp_esc: u8
     pub lzp_min: u64
 }
@@ -2623,7 +2812,7 @@ priv fn arch_decode_phase1_pooled(
         done: false, tf_id: src[s_at], bwt_n: 0, anc_r: 0, n_anc: 0, anchors: [0u32; 2048],
         stride_s: 0, stride_rows: 0, stride_tail: 0, stride_meta_at: 0, tail_src_at: 0,
         s_modes: [0u8; 64], s_pm: [0u8; 64],
-        med_w: 0, med_be: true, med_mask: 0, bcj_mask: 0, lzp_esc: 0, lzp_min: 128,
+        med_w: 0, med_be: true, med_mask: 0, bcj_mask: 0, bcj_kind: 0, lzp_esc: 0, lzp_min: 128,
     }
     if orig_n == 0 {
         if h.tf_id == ARCH_TF_RAW && s_end - s_at == 1 { h.done = true; return .Some(h) }
@@ -2637,9 +2826,13 @@ priv fn arch_decode_phase1_pooled(
     }
     if s_end - s_at < 6 { return .None }
     let flags = src[s_at + 1]
-    if (flags >> 2) != 0 { return .None }
+    if (flags >> 4) != 0 { return .None }
     let is_max = (flags & 1) != 0
     let is_multi_qlfc = (flags & 2) != 0
+    let bk = (flags >> 2) & 3
+    if bk > 2 { return .None }
+    if bk != 0 && h.tf_id != ARCH_TF_BCJ && h.tf_id != ARCH_TF_BCJ_LZP { return .None }
+    h.bcj_kind = bk
     if is_multi_qlfc && !is_max { return .None }
     h.bwt_n = std.bytes.load_u32_le(src, s_at + 2).to_u64()
     if h.bwt_n > orig_n { return .None }
@@ -2783,7 +2976,11 @@ pub fn arch_decode_phase2(
             if (h.bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
                 let so = s * bcj_sub
                 let sl = std.num.min(bcj_sub, orig_n - so)
-                bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
+                if h.bcj_kind == 0 {
+                    bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
+                } else {
+                    risc_bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32(), h.bcj_kind)
+                }
             }
         }
         return true
@@ -2862,17 +3059,93 @@ pub fn arch_decode_phase3_lzp(
             if (h.bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
                 let so = s * bcj_sub
                 let sl = std.num.min(bcj_sub, orig_n - so)
-                bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
+                if h.bcj_kind == 0 {
+                    bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
+                } else {
+                    risc_bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32(), h.bcj_kind)
+                }
             }
         }
     }
     true
 }
 
+@overflow(wrap)
+priv fn arch_decode_block_pooled(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
+    qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
+        return false
+    }
+    if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
+        if s_end - s_at < 11 { return false }
+        let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
+        let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
+        let body_len = s_end - (s_at + 9)
+        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
+        let l_at = s_at + 9
+        let r_at = l_at + csz_l
+        // Strictly reject nested splits (max depth = 1!)
+        if src[l_at] == ARCH_TF_SPLIT || src[r_at] == ARCH_TF_SPLIT { return false }
+        if !arch_decode_single_pooled(src, l_at, r_at, mut dst, d_at, cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par) {
+            return false
+        }
+        return arch_decode_single_pooled(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
+    }
+    arch_decode_single_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
+}
+
+@overflow(wrap)
+priv fn arch_decode_single_pooled(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
+    qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(hdr) = arch_decode_phase1_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, qpool, use_qpool, inner_par) else {
+        return false
+    }
+    if hdr.done { return true }
+    if cap_bwt { bsem.acquire(1) }
+    let bws = bpool.with(|mut p| { p.pop() catch { NotFound {} => ArchBwtWs.new() } })
+    let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
+    let r2 = arch_decode_phase2(src, hdr, mut bwt_lm, mut dst, d_at, orig_n, mut bws, inner_par)
+    bpool.with(|mut p| { p.push(move bws) })
+    if cap_bwt { bsem.release(1) }
+    if r2 { arch_decode_phase3_lzp(hdr, mut dst, d_at, orig_n, mut ews) } else { false }
+}
+
 pub fn arch_decompress_block(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ws: ArchDecWs, inner_par: bool,
 ) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
+        return false
+    }
+    if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
+        if s_end - s_at < 11 { return false }
+        let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
+        let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
+        let body_len = s_end - (s_at + 9)
+        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
+        let l_at = s_at + 9
+        let r_at = l_at + csz_l
+        if src[l_at] == ARCH_TF_SPLIT || src[r_at] == ARCH_TF_SPLIT { return false }
+        let .Some(hl) = arch_decode_phase1(src, l_at, r_at, mut dst, d_at, cut, mut ws.ent, inner_par) else { return false }
+        if !hl.done {
+            let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, hl.bwt_n)
+            if !arch_decode_phase2(src, hl, mut bwt_lm, mut dst, d_at, cut, mut ws.bwt, inner_par) { return false }
+            if !arch_decode_phase3_lzp(hl, mut dst, d_at, cut, mut ws.ent) { return false }
+        }
+        let .Some(hr) = arch_decode_phase1(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ws.ent, inner_par) else { return false }
+        if !hr.done {
+            let bwt_rm = ws.ent.bwt_l.items.slice_mut(0, hr.bwt_n)
+            if !arch_decode_phase2(src, hr, mut bwt_rm, mut dst, d_at + cut, orig_n - cut, mut ws.bwt, inner_par) { return false }
+            if !arch_decode_phase3_lzp(hr, mut dst, d_at + cut, orig_n - cut, mut ws.ent) { return false }
+        }
+        return true
+    }
     let .Some(h) = arch_decode_phase1(src, s_at, s_end, mut dst, d_at, orig_n, mut ws.ent, inner_par) else { return false }
     let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, h.bwt_n)
     if !arch_decode_phase2(src, h, mut bwt_lm, mut dst, d_at, orig_n, mut ws.bwt, inner_par) { return false }

@@ -1681,7 +1681,7 @@ pub fn Engine.compress(
     }
     let nt = if nt < 1 { 1 } else { nt }
 
-    let max_dc_w: u64 = if bsz >= 4_194_304 { 32 } else if bsz <= 262_144 { 256 } else { 128 }
+    let max_dc_w: u64 = if bsz >= 4_194_304 { 64 } else if bsz <= 262_144 { 256 } else { 128 }
     let wave_max = if is_arch {
         std.num.min(nb, std.num.max(nt * 2, 32))
     } else if nb <= max_dc_w {
@@ -2377,26 +2377,10 @@ pub fn Engine.decompress(
                     } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
                         if cap_ent { esem.acquire(1) }
                         let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
-                        let ph1 = arch_decode_phase1_pooled(
+                        let r = arch_decode_block_pooled(
                             src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                            mut out_chunk, 0, ulen, mut ews, qpool, true, inner_p,
+                            mut out_chunk, 0, ulen, mut ews, bpool, bsem, cap_bwt, qpool, true, inner_p,
                         )
-                        let r: bool = match ph1 {
-                            .None => false
-                            .Some(hdr) => {
-                                if hdr.done {
-                                    true
-                                } else {
-                                    if cap_bwt { bsem.acquire(1) }
-                                    let bws = bpool.with(|mut p| { p.pop() catch { NotFound {} => ArchBwtWs.new() } })
-                                    let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
-                                    let r2 = arch_decode_phase2(src, hdr, mut bwt_lm, mut out_chunk, 0, ulen, mut bws, inner_p)
-                                    bpool.with(|mut p| { p.push(move bws) })
-                                    if cap_bwt { bsem.release(1) }
-                                    if r2 { arch_decode_phase3_lzp(hdr, mut out_chunk, 0, ulen, mut ews) } else { false }
-                                }
-                            }
-                        }
                         epool.with(|mut p| { p.push(move ews) })
                         if cap_ent { esem.release(1) }
                         r
@@ -2432,26 +2416,10 @@ pub fn Engine.decompress(
                             if fr.clen != fr.ulen { false }
                             else { copy_bytes(mut lane_out, loff, src, fr.pay_at, ulen); true }
                         } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
-                            let ph1 = arch_decode_phase1_pooled(
+                            arch_decode_block_pooled(
                                 src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                                mut lane_out, loff, ulen, mut ews, qpool, true, inner_p,
+                                mut lane_out, loff, ulen, mut ews, bpool, bsem, cap_bwt, qpool, true, inner_p,
                             )
-                            match ph1 {
-                                .None => false
-                                .Some(hdr) => {
-                                    if hdr.done {
-                                        true
-                                    } else {
-                                        if cap_bwt { bsem.acquire(1) }
-                                        let bws = bpool.with(|mut p| { p.pop() catch { NotFound {} => ArchBwtWs.new() } })
-                                        let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
-                                        let r2 = arch_decode_phase2(src, hdr, mut bwt_lm, mut lane_out, loff, ulen, mut bws, inner_p)
-                                        bpool.with(|mut p| { p.push(move bws) })
-                                        if cap_bwt { bsem.release(1) }
-                                        if r2 { arch_decode_phase3_lzp(hdr, mut lane_out, loff, ulen, mut ews) } else { false }
-                                    }
-                                }
-                            }
                         } else { false }
                         if !ok { err_a.store(1, .Relaxed) }
                         else if (fr.ffl & 2) != 0 || stream_dig {
@@ -2480,26 +2448,17 @@ pub fn Engine.decompress(
             let inner_p = any_arch && req_t > 1
             let use_qp = inner_p && any_arch_max
             let qpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_qpool))
+            let bpool_s = std.sync.Mutex.new(move std.mem.take(mut eng.arch_bwt))
+            let bsem_s = std.sync.Semaphore.new(1)
             for wi in 0..wcnt {
                 let fr = wave[wi]
                 let ok: bool = if any_arch && (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) {
                     let ews = eng.arch_ent.pop() catch { NotFound {} => ArchEntWs.new() }
-                    let bws = eng.arch_bwt.pop() catch { NotFound {} => ArchBwtWs.new() }
-                    let ph1 = arch_decode_phase1_pooled(
+                    let r = arch_decode_block_pooled(
                         src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                        mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, qpool, use_qp, inner_p,
+                        mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, bpool_s, bsem_s, false, qpool, use_qp, inner_p,
                     )
-                    let r: bool = match ph1 {
-                        .None => false
-                        .Some(hdr) => {
-                            let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
-                            if arch_decode_phase2(src, hdr, mut bwt_lm, mut dst, fr.out_off, fr.ulen.to_u64(), mut bws, inner_p) {
-                                arch_decode_phase3_lzp(hdr, mut dst, fr.out_off, fr.ulen.to_u64(), mut ews)
-                            } else { false }
-                        }
-                    }
                     eng.arch_ent.push(move ews)
-                    eng.arch_bwt.push(move bws)
                     r
                 } else {
                     let w = eng.dc_dec.pop() catch { NotFound {} => WorkerDec.new() }
@@ -2509,18 +2468,21 @@ pub fn Engine.decompress(
                 }
                 if !ok {
                     eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                    eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
                     return .Err(.CorruptPayload)
                 }
                 if (fr.ffl & 2) != 0 || stream_dig {
                     let h64 = frame_hash64(dst[fr.out_off..fr.out_off + fr.ulen.to_u64()], (base_i + wi).to_u32())
                     if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 {
                         eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                        eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
                         return .Err(.ChecksumMismatch)
                     }
                     if stream_dig { got_stream_hash ^= h64 }
                 }
             }
             eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+            eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
         }
     }
     if stream_dig && got_stream_hash != exp_stream_hash { return .Err(.ChecksumMismatch) }
