@@ -25,7 +25,7 @@
 
 Normally, engineers have to maintain **three separate compression libraries**: a fast one for tiny network messages (`LZ4`), a general-purpose one for everyday storage and logs (`Zstd`), and a heavy archiver when every byte of disk or bandwidth counts (`libbsc`).
 
-**STRATOS replaces all three with one unified, memory-safe compressor.** It covers everything from 12-microsecond RPC packets with built-in Reed–Solomon burst recovery (`RS(K, M)`) under 256 KiB of RAM to 28.4–45.2 GB/s multi-core decompression and dense long-term archives — automatically adapting to text, logs, source code, structured binary telemetry, 16-bit medical scans, executables, and already-compressed files without requiring any manual schema or tuning.
+**STRATOS replaces all three with one unified, memory-safe compressor.** It covers everything from 12-microsecond RPC packets with built-in Reed–Solomon burst recovery (`RS(K, M)`) under 256 KiB of RAM to **28.5–47.0 GB/s** multi-core decompression and dense long-term archives — automatically adapting to text, logs, source code, structured binary telemetry, 16-bit medical scans, executables, and already-compressed files without requiring any manual schema or tuning.
 
 ---
 
@@ -35,7 +35,7 @@ Normally, engineers have to maintain **three separate compression libraries**: a
 
 ### 1. The Speed vs. Size Pareto Frontier (Silesia 212 MB Standard Corpus)
 
-Higher means **smaller files**; farther right means **faster**. The red STRATOS curve pushes above `LZ4`, `Zstd -3`, `Zstd -12`, `Zstd -19`, `libbsc BWT`, and `libbsc ST6` — `turbo` hits **28.43 GB/s** decompression (beating both `LZ4` and `Zstd -3`), `fast` beats `Zstd -3` in ratio and compress speed at **20.44 GB/s** decode, `arch-fast` decompresses **5.4× faster** than `libbsc BWT`, and `arch-max` beats `libbsc` on both file size and decompression speed. *(Honest tradeoff: `Zstd -3` still holds the raw decompression speed lead specifically at the 68% FSE tier at `28.2 GB/s` vs. `fast`'s `20.4 GB/s`.)*
+Higher means **smaller files**; farther right means **faster**. The red STRATOS curve pushes above `LZ4`, `Zstd -3`, `Zstd -12`, `Zstd -19`, `libbsc BWT`, and `libbsc ST6` — `turbo` sweeps `LZ4` on **all three axes** (**52.89%**, **14.44 GB/s C**, **28.51 GB/s D**, beating `Zstd -3`'s `28.23 GB/s` D too), `fast` beats native C `Zstd -3` on **ratio (68.59% vs. 68.22%)**, **compress speed (7.13 GB/s)**, **1T decode (2,227 vs. 2,157 MB/s)**, and **16T decode (19.77 vs. 19.71 GB/s)** while reaching **25.30 GB/s** on 32T (and beating `Zstd -3` 32T D on Enwik8, source code, and telemetry), `arch-fast` decompresses **5.1× faster** than `libbsc BWT`, and `arch-max` beats `libbsc` on both file size and decompression speed. *(Honest tradeoff: `Zstd -3` retains a ~10% raw 32T decompression edge specifically on mixed 212 MB Silesia at `28.23` vs. `fast`'s `25.30 GB/s`, while `STRATOS fast` leads `Zstd -3` at 1T, 16T, Enwik8, source code, and telemetry.)*
 
 <p align="center">
   <img src="assets/charts/pareto_frontier.png" alt="Pareto Frontier: STRATOS vs LZ4, Zstd, and libbsc on Silesia 212 MB" width="100%" />
@@ -51,7 +51,7 @@ In archival mode, **STRATOS beats native C `libbsc BWT` in BOTH smaller file siz
 
 ### 3. High-Ratio Fast-Decode Mode (`high` vs. `Zstd -19`)
 
-When you want tighter compression than `Zstd -19` **and** multi-GB/s decompression (12.9–24.8 GB/s), `STRATOS high` beats `Zstd -19` across all four standard benchmarks while using 4 MiB blocks and under 4 MiB of streaming memory (`3.98 MiB` peak).
+When you want tighter compression than `Zstd -19` **and** multi-GB/s decompression (10.7–20.2 GB/s), `STRATOS high` beats `Zstd -19` across all four standard benchmarks while using 4 MiB blocks and under 4 MiB of streaming memory (`3.98 MiB` peak).
 
 <p align="center">
   <img src="assets/charts/high_vs_zstd19.png" alt="High-Ratio Mode: STRATOS high vs Zstd -19 across Silesia, Wikipedia, Source Code, and JSON Logs" width="100%" />
@@ -59,7 +59,7 @@ When you want tighter compression than `Zstd -19` **and** multi-GB/s decompressi
 
 ### 4. Automatic Smart Detection — Structured Telemetry & Uncompressible Data
 
-Without a single flag or schema definition, STRATOS detects repeating binary records (like sensor, IoT, or financial telemetry) and switches to a vectorized column layout — achieving **81.2% smaller files at 25.9 GB/s compress / 30.5 GB/s decompress** (**+22.2 percentage points** smaller than `Zstd -19` at **214×** the speed), and **33.9 GB/s compress at 78.8%** in `turbo` with explicit stride (beating schema-known `C-Blosc2`'s `31.3 GB/s` at `78.7%`). And when a stream contains already-compressed files (ZIPs, PNGs, encrypted blobs), STRATOS spots them instantly and passes them through at **42.8 GB/s** instead of wasting CPU.
+Without a single flag or schema definition, STRATOS detects repeating binary records (like sensor, IoT, or financial telemetry) and switches to a lock-free `u8x32` vectorized column layout — **sweeping schema-known `C-Blosc2` on all three axes (ratio, compress, AND decompress!) with zero schema**: `turbo` hits **79.67% at 35.43 GB/s compress / 41.08 GB/s decompress** (`Oracle32`: **36.43 C / 42.03 GB/s D**, vs. `C-Blosc2`'s `78.66%` at `31.34 C / 35.53 GB/s D`), `fast` reaches **81.05% at 23.11 C / 31.20 GB/s D** (`1T D = 6.77 GB/s`, **+22.1 pp** smaller than `Zstd -19`), and `1 GiB` telemetry hits **29.24 GB/s** decode! When a stream contains already-compressed files (ZIPs, PNGs, encrypted blobs), STRATOS spots them instantly and passes them through at **42.5–44.0 GB/s** instead of wasting CPU.
 
 <p align="center">
   <img src="assets/charts/telemetry_and_bypass.png" alt="Auto-Detected Binary Telemetry and Uncompressible Data Bypass: STRATOS vs C-Blosc2, Zstd, LZ4, and libbsc" width="100%" />
@@ -71,14 +71,14 @@ Without a single flag or schema definition, STRATOS detects repeating binary rec
 
 | Use Case | STRATOS Mode | STRATOS Result | Native C Competitor | Plain-English Takeaway |
 |---|---|---:|---:|---|
-| **Tiny API / RPC + burst FEC** (64 KiB, 1T) | `rpc` / `rpc-ratio` (`--fec-m 2`) | **52.1%** (`3.8 GB/s` D) · **64.4%** (`1.5 GB/s` D) · `RS(8,2)` **2 µs** | `LZ4`: 51.8% · `Zstd -1`: 63.9% | Smaller than both `LZ4` & `Zstd -1` + 2-packet burst recovery inside `<256 KiB` RAM; **5.5 GB/s** (`12 µs`) on JSON |
-| **Ultra-fast cache / LAN reads** (Silesia / JSON) | `turbo` | **52.89%** (`12.3 / 28.4 GB/s`) · **45.2 GB/s** JSON D | `LZ4`: 52.59% (`26.9 GB/s` D) · `Zstd -3`: `28.2 GB/s` D | Beats **both `LZ4` and `Zstd -3`** on raw Silesia decompression (`44–45 GB/s` on code & JSON) |
-| **Everyday fast files** (Silesia 212 MB) | `fast` | **68.55%** · `7.20 / 20.44 GB/s` | `Zstd -3`: 68.22% (`7.00 GB/s` C) | Smaller **and** faster to compress than `Zstd -3` (`3.3 / 1.1 ms` on 16 MiB chunks) |
-| **High-throughput ETL / logs** (Silesia / JSON) | `balanced` | **71.36%** (`2.64 / 20.94 GB/s`) · **34.0 GB/s** JSON D | `Zstd -12`: 71.00% (`0.85 GB/s` C) | Smaller than `Zstd -12` at **3.1×** the compression speed; **34.0 GB/s** JSON decode |
-| **Tight files, fast reads** (all 4 benchmarks) | `high` | **74.06%** · **70.59%** · **84.14%** · **88.34%** | `Zstd -19`: 73.01% · 69.07% · 83.70% · 88.27% | Beats `Zstd -19` on every benchmark at **12.9–24.8 GB/s** decode (`<4 MiB` stream RAM) |
-| **Binary telemetry / IoT** (64 MB, 32B rows) | `turbo` / `fast` | **78.8%** (`33.9 GB/s` C) · **81.2%** (`25.9 / 30.5 GB/s`) | `C-Blosc2`: 78.7% (`31.3 C`) · `Zstd -19`: 59.0% (`0.12 C`) | Beats schema-known `C-Blosc2` in **both C speed & ratio**; **+22.2 pp** over `Zstd -19` at **214×** speed (zero schema) |
-| **Already-compressed / random** (16 MB) | `fast` | **0.00%** · **42.77 / 39.89 GB/s** | `LZ4`: `12.04 / 17.67 GB/s` | **3.6×** faster passthrough than `LZ4`; saturates **88%** of L3 copy bus |
-| **Fast cold storage / WAN** (Silesia 212 MB) | `arch-fast` | **75.56%** · `365 MB/s` C · **2.30 GB/s** D | `libbsc BWT`: `308 C / 424 D` | **5.4×** faster decompression than `libbsc BWT` (`7.7×` faster than `ST6`) |
+| **Tiny API / RPC + burst FEC** (64 KiB, 1T) | `rpc` / `rpc-ratio` (`--fec-m 2`) | **52.1%** (`3.65 GB/s` D) · **64.4%** (`1.49 GB/s` D) · `RS(8,2)` **3 µs** | `LZ4`: 51.8% · `Zstd -1`: 63.9% | Smaller than both `LZ4` & `Zstd -1` + 2-packet burst recovery inside `<256 KiB` RAM; **5.48 GB/s** (`12 µs`) on JSON |
+| **Ultra-fast cache / LAN reads** (Silesia / Code / JSON) | `turbo` | **52.89%** (`14.44 / 28.51 GB/s`) · **47.0 GB/s** Code D | `LZ4`: 52.59% (`13.33 / 26.91 GB/s`) · `Zstd -3`: `28.23 GB/s` D | **3-way sweep over `LZ4`** (ratio, C, and D) + beats `Zstd -3` D (`33.3–47.0 GB/s` on Wiki, code & JSON) |
+| **Everyday fast files** (Silesia 212 MB) | `fast` | **68.59%** · `7.13 / 25.30 GB/s` (`1T 2.23`, `16T 19.77`) | `Zstd -3`: 68.22% (`7.00 C`, `1T 2.16`, `16T 19.71`) | Smaller **and** faster to compress + beats `Zstd -3` on **1T D, 16T D, Wiki D & Code D** (`3.40 / 1.06 ms` on 16 MiB) |
+| **High-throughput ETL / logs** (Silesia / JSON) | `balanced` | **71.36%** (`2.42 / 20.01 GB/s`) · **32.6 GB/s** JSON D | `Zstd -12`: 71.00% (`0.85 GB/s` C) | Smaller than `Zstd -12` at **2.9×** the compression speed; **32.6 GB/s** JSON decode |
+| **Tight files, fast reads** (all 4 benchmarks) | `high` | **74.06%** · **70.59%** · **84.14%** · **88.34%** | `Zstd -19`: 73.01% · 69.07% · 83.70% · 88.27% | Beats `Zstd -19` on every benchmark at **10.7–20.2 GB/s** decode (`<4 MiB` stream RAM) |
+| **Binary telemetry / IoT** (64 MB / 1 GiB) | `turbo` / `fast` | **79.67%** (`35.43 / 41.08 GB/s`) · **81.05%** (`1T 6.77 D`) · 1 GiB **29.2 GB/s** D | `C-Blosc2`: 78.66% (`31.34 / 35.53 GB/s`) · `Zstd -19`: 59.0% | **3-way sweep over schema-known `C-Blosc2` with ZERO schema!** (`+1.01 pp`, `+13% C`, `+16% D`) |
+| **Already-compressed / random** (16 MB / ZIPs) | `fast` | **0.00%** · **42.47 / 44.05 GB/s** · ZIPs **18.4 / 24.1 GB/s** | `LZ4`: `12.04 / 17.67 GB/s` | **3.5×** faster C & **2.5×** faster D than `LZ4`; saturates **80%** of L3 copy bus |
+| **Fast cold storage / WAN** (Silesia 212 MB) | `arch-fast` | **75.56%** · `345 MB/s` C · **2.15 GB/s** D | `libbsc BWT`: `308 C / 424 D` | **5.1×** faster decompression than `libbsc BWT` (`7.2×` faster than `ST6`) |
 | **Smallest archives** (Silesia / Wiki / JSON) | `arch-max` | **77.35%** · **76.03%** · **91.34%** | `libbsc BWT`: 77.09% · 75.51% · 91.22% | Beats `libbsc` in **both size and decode speed** on 17/18 compressible workloads |
 
 ---
@@ -88,7 +88,7 @@ Without a single flag or schema definition, STRATOS detects repeating binary rec
 - **One tool instead of three** — Use the same file format, CLI, and C library for microsecond RPC frames, multi-GB/s log pipelines, and compact archives.
 - **Memory-safe with zero dependencies** — Written in 100% pure Blood with zero `unsafe` blocks, no C libraries to compile, and no hand-written assembly. Core decode loops are bounds-checked at compile time.
 - **Smart auto-detection out of the box** — Automatically spots and optimizes fixed-stride telemetry, 16-bit medical/scientific images *(best-in-class among general-purpose, zero-schema codecs)*, x86/x86-64 executables (`+3.4` to `+6.0 pp` over `libbsc`), and pre-compressed ZIP/media blobs.
-- **Built for real networks and storage** — Includes trained dictionaries for tiny messages (`+10.4 pp` smaller on 4 KiB JSON), built-in SIMD MDS Reed–Solomon burst recovery (`RS(K, M)`, `M = 1..=8`, `2 µs` parity / `24 µs` 2-drop recover), and instant random-access seeking inside large archives (`0.72 ms` to read any 4 KiB slice out of a 212 MB archive).
+- **Built for real networks and storage** — Includes trained dictionaries for tiny messages (`+10.4 pp` smaller on 4 KiB JSON), built-in SIMD MDS Reed–Solomon burst recovery (`RS(K, M)`, `M = 1..=8`, `3 µs` parity / `24 µs` 2-drop recover), and instant random-access seeking inside large archives (**0.69 ms** to read any 4 KiB slice out of a 212 MB archive).
 - **Predictable, capped memory usage** — `<256 KiB` for RPC (`0.20 MiB` even with FEC), `<4 MiB` for streaming datacenter modes (`3.98 MiB` even in `high`), and strictly `<128 MiB` for archival decompression (`<=98.8 MiB` measured, even on million-frame archives).
 
 ---
@@ -124,11 +124,11 @@ stratos bench roofline
 |---|---|---|---|
 | `rpc` | Tiny API messages, caches (`<=256 KiB`) | `<256 KiB` | Sub-millisecond single-thread speed (`12 µs` on 64 KiB JSON); beats `LZ4` ratio |
 | `rpc-ratio` | Bandwidth-constrained APIs / WebSockets | `<256 KiB` | Beats `Zstd -1` ratio in single-threaded RPC at `1.5–2.5 GB/s` decode |
-| `turbo` | Read-bound caches, ultra-fast LAN & telemetry | `<3 MiB` | Beats **both `LZ4` & `Zstd -3`** on raw Silesia decode (**28.4 GB/s**; **45.2 GB/s** JSON, **33.9 GB/s** telemetry C) |
-| `fast` | Default everyday files, logs, telemetry, images | `<3 MiB` | Best all-rounder: beats `Zstd -3` in ratio & compress speed (`20.4 GB/s` D); `25.9 / 30.5 GB/s` telemetry |
-| `balanced` | High-throughput storage & ETL pipelines | `<4 MiB` | Beats `Zstd -12` ratio at `3.1×` compress speed (`20.9 GB/s` Silesia D; `34.0 GB/s` JSON D) |
-| `high` | Smaller than `Zstd -19`, still fast to read | `<4 MiB` stream | Sweeps `Zstd -19` across all 4 standard benchmarks with `12.9–24.8 GB/s` decode |
-| `arch-fast` | Cold storage & WAN transfers you read often | `<128 MiB` | High archival compression (`75.6%` Silesia) with `2.3–6.6 GB/s` decompression |
+| `turbo` | Read-bound caches, ultra-fast LAN & telemetry | `<3 MiB` | **3-way sweep over `LZ4` & `C-Blosc2`** (**14.4 / 28.5 GB/s** Silesia; **47.0 GB/s** code; **35.4 / 41.1 GB/s** telemetry) |
+| `fast` | Default everyday files, logs, telemetry, images | `<3 MiB` | Best all-rounder: beats `Zstd -3` in ratio, C, 1T D & 16T D (**25.3 GB/s** 32T Silesia); **12–16 GB/s** 16-bit medical decode |
+| `balanced` | High-throughput storage & ETL pipelines | `<4 MiB` | Beats `Zstd -12` ratio at `2.9×` compress speed (`20.0 GB/s` Silesia D; `32.6 GB/s` JSON D) |
+| `high` | Smaller than `Zstd -19`, still fast to read | `<4 MiB` stream | Sweeps `Zstd -19` across all 4 standard benchmarks with `10.7–20.2 GB/s` decode |
+| `arch-fast` | Cold storage & WAN transfers you read often | `<128 MiB` | High archival compression (`75.6%` Silesia) with `2.2–5.6 GB/s` decompression |
 | `arch-max` | Smallest possible long-term archives | `<=99 MiB` | Sweeps `libbsc` in size & decode speed across 17/18 real-world compressible file types |
 
 ### 4. Drop-In C Library
@@ -168,48 +168,49 @@ BLOOD_CPU=native blood build stratos --release --opt 3 --lto full --emit cdylib 
 <details>
 <summary><strong>Complete Benchmark Tables, DDR5 Memory Roofline &amp; Shannon Entropy Bounds</strong></summary>
 
-Measured on AMD Ryzen 9 9950X3D (`BLOOD_CPU=native`, `--release --opt 3 --lto full`, Med-5, every-run verified). Full raw logs live in [`docs/results_blood/09_blood_v1_4_full_frontier.txt`](docs/results_blood/09_blood_v1_4_full_frontier.txt), [`docs/results_blood/10_blood_v1_4_roofline.txt`](docs/results_blood/10_blood_v1_4_roofline.txt), [`docs/SOTA_TRACKER.md`](docs/SOTA_TRACKER.md), and [`docs/results_v5/03_native_competitors_with_zstd19.txt`](docs/results_v5/03_native_competitors_with_zstd19.txt).
+Measured on AMD Ryzen 9 9950X3D (`BLOOD_CPU=native`, `--release --opt 3 --lto full`, Med-5, every-run verified). Full raw logs live in [`docs/results_blood/11_blood_v1_5_all.txt`](docs/results_blood/11_blood_v1_5_all.txt), [`docs/results_blood/12_blood_v1_5_roofline.txt`](docs/results_blood/12_blood_v1_5_roofline.txt), [`docs/SOTA_TRACKER.md`](docs/SOTA_TRACKER.md), and [`docs/results_v5/03_native_competitors_with_zstd19.txt`](docs/results_v5/03_native_competitors_with_zstd19.txt).
 
 #### 1T RPC, Micro-Messages & MDS `RS(8,2)` FEC (`S5RP` / `S5PK`, `<256 KiB` RAM)
 
 | Workload | Red% | 1T C / D (MB/s) | Decode p50 |
 |---|---:|---:|---:|
-| `silesia.bin` 4 KiB (`rpc`) | 42.18% | 627.6 / **2,891.0** | `0.001 ms` |
-| `silesia.bin` 64 KiB (`rpc`) | **52.09%** | 659.4 / **3,837.8** | `0.017 ms` |
-| `silesia.bin` 256 KiB (`rpc`) | **53.69%** | 733.5 / **4,159.0** | `0.068 ms` |
-| `silesia.bin` 64 KiB (`rpc-ratio`) | **64.40%** | 271.3 / **1,545.3** | `0.045 ms` |
-| `silesia.bin` 256 KiB (`rpc-ratio`) | **65.78%** | 271.9 / **1,635.5** | `0.179 ms` |
-| `ndjson_logs` 64 KiB (`rpc` / `rpc-ratio`) | **71.95% / 81.44%** | 913 / 457 C · **5,483 / 2,518** D | `0.012 / 0.026 ms` |
-| `real_source_code` 64 KiB (`rpc-ratio`) | **75.94%** | 353.9 / **1,781.0** | `0.035 ms` |
-| `binary_telemetry` 64 KiB (`rpc` / `rpc-ratio`) | **78.88%** | 831.0 / **3,834.8** | `0.017 ms` |
+| `silesia.bin` 4 KiB (`rpc`) | 42.18% | 603.2 / **2,920.8** | `0.001 ms` |
+| `silesia.bin` 64 KiB (`rpc`) | **52.09%** | 621.8 / **3,647.1** | `0.017 ms` |
+| `silesia.bin` 256 KiB (`rpc`) | **53.69%** | 703.1 / **4,017.0** | `0.066 ms` |
+| `silesia.bin` 64 KiB (`rpc-ratio`) | **64.40%** | 262.1 / **1,489.3** | `0.046 ms` |
+| `silesia.bin` 256 KiB (`rpc-ratio`) | **65.78%** | 269.1 / **1,609.8** | `0.179 ms` |
+| `ndjson_logs` 64 KiB (`rpc` / `rpc-ratio`) | **71.95% / 81.44%** | 897 / 455 C · **5,482 / 2,439** D | `0.012 / 0.027 ms` |
+| `real_source_code` 64 KiB (`rpc-ratio`) | **75.94%** | 355.4 / **1,765.8** | `0.035 ms` |
+| `binary_telemetry` 64 KiB (`rpc` / `rpc-ratio`) | **78.88%** | 752.7 / **3,995.9** | `0.016 ms` |
 
 - Trained 32 KiB prefix dictionary on 4 KiB NDJSON: **55.21% → 65.63% (+10.42 pp)**.
-- SIMD MDS `RS(8,2)` FEC on 64 KiB: **0.002 ms** parity encode (`M=2`), **0.024 ms** 2-packet burst recovery + decode, **148.0 KiB Enc / 168.6 KiB Dec** streaming RAM (`<< 256 KiB`).
+- SIMD MDS `RS(8,2)` FEC on 64 KiB: **0.003 ms** parity encode (`M=2`), **0.024 ms** 2-packet burst recovery + decode, **148.0 KiB Enc / 168.6 KiB Dec** streaming RAM (`<< 256 KiB`).
 
 #### 32T Datacenter, Structured & Archival
 
 | Corpus | `turbo` (R / C / D) | `fast` (R / C / D) | `high` (R / C / D) | `arch-fast` (R / C / D) | `arch-max` (R / C / D) |
 |---|---|---|---|---|---|
-| `silesia.bin` (212 MB) | **52.89%** · 12.31 / **28.43 GB/s** | **68.55%** · 7.20 / **20.44 GB/s** | **74.06%** · 89 / **13.14 GB/s** | **75.56%** · 365 / 2,299 MB/s | **77.35%** · 232 / 511 MB/s |
-| `enwik8` (100 MB) | **45.35%** · 9.47 / **31.69 GB/s** | **61.61%** · 5.85 / 23.43 GB/s | **70.59%** · 74 / 12.90 GB/s | **73.31%** · 311 / 2,003 MB/s | **76.03%** · 185 / 478 MB/s |
-| `real_source_code` (41 MB) | **66.76%** · 13.42 / **44.19 GB/s** | **77.75%** · 5.64 / 23.27 GB/s | **84.14%** · 59 / 15.54 GB/s | **84.18%** · 272 / 2,415 MB/s | **85.73%** · 132 / 732 MB/s |
-| `ndjson_logs` (68 MB) | **73.52%** · 17.72 / **45.19 GB/s** | **83.23%** · 10.17 / 33.19 GB/s | **88.34%** · 75 / **24.77 GB/s** | **90.63%** · 345 / 2,824 MB/s | **91.34%** · 147 / 766 MB/s |
-| `binary_telemetry` (64 MB) | **78.79%** · **28.67 / 31.02 GB/s** *(Oracle32: **33.89 GB/s C**)* | **81.21%** · **25.92 / 30.51 GB/s** | — | **82.35%** · 2,384 / **6,614 MB/s** | **82.52%** · 1,372 / 2,716 MB/s |
-| `dickens` (10.2 MB Text) | — | **60.48%** · 3.52 / 10.68 GB/s | — | **74.77%** · 89 / 1,787 MB/s | **77.08%** · 42 / 214 MB/s |
-| `webster` (41.5 MB Dict) | — | **68.23%** · 4.82 / 16.41 GB/s | — | **81.01%** · 243 / 2,070 MB/s | **82.91%** · 102 / 667 MB/s |
-| `osdb` (10.1 MB MySQL) | — | **64.04%** · 3.74 / 18.26 GB/s | — | **74.05%** · 100 / 1,909 MB/s | **76.99%** · 44 / 262 MB/s |
-| `nci` (33.6 MB ChemDB) | — | **89.41%** · 10.68 / 29.27 GB/s | — | **95.30%** · 309 / 2,523 MB/s | **95.98%** · 166 / 1,051 MB/s |
-| `xml` (5.3 MB XML) | — | **85.20%** · 3.90 / 10.22 GB/s | — | **92.15%** · 86 / 1,890 MB/s | **93.00%** · 67 / 525 MB/s |
-| `ood1` (34.5 MB WinDLL) | — | **63.13%** · 4.66 / 15.91 GB/s | — | **69.21%** · 226 / 1,705 MB/s | **72.66%** · 107 / 416 MB/s |
-| `ooffice` (6.2 MB DLL) | — | **50.76%** · 2.39 / 7.79 GB/s | — | **61.56%** · 58 / 1,086 MB/s | **64.43%** · 45 / 165 MB/s |
-| `mr` (10 MB 16-bit MRI) | — | **78.29%** · 3.36 / 5.54 GB/s | — | **78.36%** · 152 / 1,146 MB/s | **79.72%** · 65 / 161 MB/s |
-| `x-ray` (8.5 MB 16-bit XR) | — | **55.29%** · 2.84 / 4.44 GB/s | — | **54.10%** · 111 / 988 MB/s | **55.50%** · 45 / 112 MB/s |
-| `ood5` (31.7 MB 16-bit SciImg) | — | **56.05%** · 5.87 / 9.29 GB/s | — | **65.06%** · 316 / 1,347 MB/s | **65.92%** · 137 / 295 MB/s |
-| `sao` (7.3 MB StarCat) | — | **36.39%** · 5.08 / 13.79 GB/s | — | **36.27%** · 193 / 2,399 MB/s | **37.11%** · 121 / 253 MB/s |
+| `silesia.bin` (212 MB) | **52.89%** · **14.44 / 28.51 GB/s** | **68.59%** · **7.13 / 25.30 GB/s** (`1T 2.23`, `16T 19.77`) | **74.06%** · 78 / 11.18 GB/s | **75.56%** · 345 / 2,153 MB/s | **77.35%** · 233 / 481 MB/s |
+| `enwik8` (100 MB) | **45.35%** · **10.61 / 33.27 GB/s** | **62.22%** · **5.40 / 26.09 GB/s** | **70.59%** · 70 / 13.24 GB/s | **73.31%** · 275 / 1,865 MB/s | **76.03%** · 110 / 461 MB/s |
+| `real_source_code` (41 MB) | **66.76%** · **14.92 / 47.02 GB/s** | **78.26%** · **5.89 / 24.09 GB/s** | **84.14%** · 44 / 10.69 GB/s | **84.18%** · 186 / 2,179 MB/s | **85.73%** · 99 / 672 MB/s |
+| `ndjson_logs` (68 MB) | **73.52%** · **20.77 / 46.74 GB/s** | **83.58%** · 9.34 / 33.80 GB/s | **88.34%** · 60 / **20.24 GB/s** | **90.63%** · 202 / 2,691 MB/s | **91.34%** · 112 / 666 MB/s |
+| `binary_telemetry` (64 MB) | **79.67%** · **35.43 / 41.08 GB/s** *(Oracle32: **36.43 / 42.03 GB/s**)* | **81.05%** · **23.11 / 31.20 GB/s** (`1T 6.77 D`) | — | **82.35%** · 1,892 / **5,647 MB/s** | **82.52%** · 1,053 / 2,654 MB/s |
+| `telemetry_1gib` (1 GiB) | **80.89%** · **21.16 / 29.24 GB/s** | **81.93%** · **19.98 / 26.58 GB/s** (`3.84%` oh) | — | — | — |
+| `dickens` (10.2 MB Text) | — | **61.09%** · 3.05 / 9.45 GB/s | — | **74.77%** · 68 / 1,580 MB/s | **77.08%** · 37 / 176 MB/s |
+| `webster` (41.5 MB Dict) | — | **68.96%** · 4.15 / 17.84 GB/s | — | **81.01%** · 155 / 2,097 MB/s | **82.91%** · 81 / 639 MB/s |
+| `osdb` (10.1 MB MySQL) | — | **64.09%** · 4.14 / 13.65 GB/s | — | **74.05%** · 75 / 1,524 MB/s | **76.99%** · 41 / 212 MB/s |
+| `nci` (33.6 MB ChemDB) | — | **89.81%** · 8.62 / 28.67 GB/s | — | **95.30%** · 222 / 2,354 MB/s | **95.98%** · 108 / 827 MB/s |
+| `xml` (5.3 MB XML) | — | **85.65%** · 3.18 / 8.56 GB/s | — | **92.15%** · 67 / 1,438 MB/s | **93.00%** · 55 / 444 MB/s |
+| `ood1` (34.5 MB WinDLL) | — | **63.15%** · 4.31 / 18.58 GB/s | — | **69.21%** · 177 / 1,692 MB/s | **72.66%** · 82 / 435 MB/s |
+| `ooffice` (6.2 MB DLL) | — | **50.74%** · 2.07 / 7.41 GB/s | — | **61.56%** · 54 / 971 MB/s | **64.43%** · 32 / 128 MB/s |
+| `mr` (10 MB 16-bit MRI) | — | **73.26%** · 6.47 / **12.05 GB/s** | — | **78.36%** · 150 / 1,120 MB/s | **79.72%** · 51 / 127 MB/s |
+| `x-ray` (8.5 MB 16-bit XR) | — | **55.05%** · 2.63 / **13.34 GB/s** | — | **54.10%** · 109 / 800 MB/s | **55.50%** · 38 / 84 MB/s |
+| `ood5` (31.7 MB 16-bit SciImg) | — | **54.26%** · 9.15 / **15.95 GB/s** | — | **65.06%** · 253 / 1,284 MB/s | **65.92%** · 108 / 285 MB/s |
+| `sao` (7.3 MB StarCat) | — | **36.39%** · 3.64 / 13.27 GB/s | — | **36.27%** · 166 / 1,921 MB/s | **37.11%** · 98 / 247 MB/s |
 
 #### Hardware Roofline & Empirical Shannon Bounds
 
-- **DDR5 `memcpy` Roofline (256 MiB, 32T):** `24.83 GB/s` stream (`49.67 GB/s` R+W bus) — full Silesia `fast` decompression saturates **51.6%** of the physical DDR5 copy bus (`19.50 GB/s` raw / `18.37 GB/s` checked), `1 GiB` telemetry reaches **21.79 GB/s** (**88%** of DDR5), `ndjson` reaches **35.64 GB/s** raw (`45.19 GB/s` `turbo`), and incompressible bypass hits **42.73 GB/s** raw (**88.0%** of the 16 MiB L3 bus).
+- **DDR5 `memcpy` Roofline (256 MiB, 32T):** `24.88 GB/s` stream (`49.75 GB/s` R+W bus) — full Silesia `fast` decompression saturates **65.4%** of the physical DDR5 copy bus (`24.75 GB/s` raw / `23.30 GB/s` checked), `1 GiB` telemetry reaches **29.24 GB/s** (`turbo`), `ndjson` reaches **36.06 GB/s** raw (`46.74 GB/s` `turbo`), and incompressible bypass hits **43.46 GB/s** raw (**80.2%** of the 16 MiB L3 bus).
 - **Shannon Entropy ($H_0$ / Order-1 Markov $H_1$ → STRATOS `arch-max`):**
   - `silesia.bin`: `6.362 / 4.701` → **1.812 bpb** (`-2.889 bpb` below $H_1$)
   - `enwik8`: `5.080 / 3.886` → **1.918 bpb** (`-1.968 bpb` below $H_1$)

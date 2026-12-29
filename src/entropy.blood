@@ -193,7 +193,8 @@ pub fn huf_build_dec(lens: [u8; 256], mut tab: HufDecTable) -> bool {
         let c = next_code[l.to_u64() & 15]
         next_code[l.to_u64() & 15] = c + 1
         let rev = huf_bitrev(c.to_u16(), l).to_u64()
-        let entry = ((l << 8) | s.to_u32()).to_u16()
+        // Pack `(sym << 8) | nb`: bits `[5:0] == nb` -> `a >>= d & 63` compiles to bare `shrxq` (0 mov + 0 and)!
+        let entry = ((s.to_u32() << 8) | l).to_u16()
         let step = 1u64 << l.to_u64()
         let idx = rev
         while idx < HUF_LUT_SIZE {
@@ -489,7 +490,10 @@ priv struct Huf4Out {
     b3: u64
 }
 
-/// 4-stream x 4-symbol Huffman decode leaf (saturates 4-way L1D ILP on Zen 5, 0 traps!).
+/// Zero-trap, zero-spill 4-stream x 5-symbol `LZCNT`-sentinel Huffman decode leaf (20 B/iter, 4 KiB L1D LUT!).
+///   - Bit-63 sentinel (`load_u64 | (1 << 63)`) tracks cumulative consumed bits for FREE (`5*11 + 7 = 62 < 63`)!
+///   - Eliminates ALL 20 `bp += nb` adds AND ALL 4 `w0..w3` accumulators -> 0 stack spills of stream state!
+///   - `dt = (sym << 4) | nb`: single `and $15` on critical path (`a >>= d & 15`), `d >> 4` off critical path!
 @inline(never)
 @overflow(wrap)
 priv fn huf_decode_4x4_leaf(
@@ -497,7 +501,8 @@ priv fn huf_decode_4x4_leaf(
     o0_in: u64, q: u64, min_l: u64,
     p0_in: u64, e0: u64, p1_in: u64, e1: u64, p2_in: u64, e2: u64, p3_in: u64, e3: u64,
 ) -> Huf4Out {
-    let bp0 = p0_in << 3; let bp1 = p1_in << 3; let bp2 = p2_in << 3; let bp3 = p3_in << 3
+    let p0 = p0_in; let p1 = p1_in; let p2 = p2_in; let p3 = p3_in
+    let b0: u64 = 0; let b1: u64 = 0; let b2: u64 = 0; let b3: u64 = 0
     let o0 = o0_in
     let slen = src.len()
     let dlen = dst.len()
@@ -505,113 +510,70 @@ priv fn huf_decode_4x4_leaf(
     let q3 = q2 + q
     if dt_in.len() >= 2048
         && e0 <= slen && e1 <= slen && e2 <= slen && e3 <= slen
-        && e0 >= 8 && e1 >= 8 && e2 >= 8 && e3 >= 8
-        && min_l >= 4 && o0 <= dlen && q <= dlen - o0 && q2 <= dlen - o0 && q3 <= dlen - o0
-        && min_l <= dlen - (o0 + q3)
+        && e0 >= 16 && e1 >= 16 && e2 >= 16 && e3 >= 16
+        && min_l >= 5 && o0 <= dlen && q <= dlen - o0 && q2 <= dlen - o0 && q3 <= dlen - o0
+        && min_l <= dlen - (o0 + q3) && q <= q2 && q2 <= q3
     {
         let dt = dt_in[0..2048]
-        // 2x unrolled 8-byte u64 store fast loop (32 decoded bytes/iter -> 2x fewer stores & loop checks!)
-        if min_l >= 8 && e0 >= 16 && e1 >= 16 && e2 >= 16 && e3 >= 16 {
-            let o0_lim8 = o0 + min_l - 8
-            let l0_8 = (e0 - 15) << 3; let l1_8 = (e1 - 15) << 3; let l2_8 = (e2 - 15) << 3; let l3_8 = (e3 - 15) << 3
-            while o0 <= o0_lim8 && bp0 <= l0_8 && bp1 <= l1_8 && bp2 <= l2_8 && bp3 <= l3_8 {
-                let a0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
-                let a1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
-                let a2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
-                let a3 = std.bytes.load_u64_le(src, bp3 >> 3) >> (bp3 & 7)
+        let o0_lim = o0 + min_l - 5
+        let d_lim = dlen - 5 - q3
+        let lim = if o0_lim < d_lim { o0_lim } else { d_lim }
+        let l0 = e0 - 16; let l1 = e1 - 16; let l2 = e2 - 16; let l3 = e3 - 16
+        if o0 <= lim && p0 <= l0 && p1 <= l1 && p2 <= l2 && p3 <= l3 {
+            let a0 = std.bytes.load_u64_le(src, p0) | 0x8000_0000_0000_0000
+            let a1 = std.bytes.load_u64_le(src, p1) | 0x8000_0000_0000_0000
+            let a2 = std.bytes.load_u64_le(src, p2) | 0x8000_0000_0000_0000
+            let a3 = std.bytes.load_u64_le(src, p3) | 0x8000_0000_0000_0000
+            while o0 <= lim && p0 <= l0 && p1 <= l1 && p2 <= l2 && p3 <= l3 {
+                let d0 = dt[a0 & 2047].to_u64(); a0 >>= d0 & 63; dst[o0] = (d0 >> 8).to_u8()
+                let d1 = dt[a1 & 2047].to_u64(); a1 >>= d1 & 63; dst[o0 + q] = (d1 >> 8).to_u8()
+                let d2 = dt[a2 & 2047].to_u64(); a2 >>= d2 & 63; dst[o0 + q2] = (d2 >> 8).to_u8()
+                let d3 = dt[a3 & 2047].to_u64(); a3 >>= d3 & 63; dst[o0 + q3] = (d3 >> 8).to_u8()
 
-                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; let w0 = d0 & 255
-                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; let w1 = d1 & 255
-                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; let w2 = d2 & 255
-                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; let w3 = d3 & 255
+                let d0 = dt[a0 & 2047].to_u64(); a0 >>= d0 & 63; dst[o0 + 1] = (d0 >> 8).to_u8()
+                let d1 = dt[a1 & 2047].to_u64(); a1 >>= d1 & 63; dst[o0 + q + 1] = (d1 >> 8).to_u8()
+                let d2 = dt[a2 & 2047].to_u64(); a2 >>= d2 & 63; dst[o0 + q2 + 1] = (d2 >> 8).to_u8()
+                let d3 = dt[a3 & 2047].to_u64(); a3 >>= d3 & 63; dst[o0 + q3 + 1] = (d3 >> 8).to_u8()
 
-                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 8
-                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 8
-                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 8
-                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 8
+                let d0 = dt[a0 & 2047].to_u64(); a0 >>= d0 & 63; dst[o0 + 2] = (d0 >> 8).to_u8()
+                let d1 = dt[a1 & 2047].to_u64(); a1 >>= d1 & 63; dst[o0 + q + 2] = (d1 >> 8).to_u8()
+                let d2 = dt[a2 & 2047].to_u64(); a2 >>= d2 & 63; dst[o0 + q2 + 2] = (d2 >> 8).to_u8()
+                let d3 = dt[a3 & 2047].to_u64(); a3 >>= d3 & 63; dst[o0 + q3 + 2] = (d3 >> 8).to_u8()
 
-                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 16
-                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 16
-                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 16
-                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 16
+                let d0 = dt[a0 & 2047].to_u64(); a0 >>= d0 & 63; dst[o0 + 3] = (d0 >> 8).to_u8()
+                let d1 = dt[a1 & 2047].to_u64(); a1 >>= d1 & 63; dst[o0 + q + 3] = (d1 >> 8).to_u8()
+                let d2 = dt[a2 & 2047].to_u64(); a2 >>= d2 & 63; dst[o0 + q2 + 3] = (d2 >> 8).to_u8()
+                let d3 = dt[a3 & 2047].to_u64(); a3 >>= d3 & 63; dst[o0 + q3 + 3] = (d3 >> 8).to_u8()
 
-                let d0 = dt[a0 & 2047].to_u64(); bp0 += d0 >> 8; w0 |= (d0 & 255) << 24
-                let d1 = dt[a1 & 2047].to_u64(); bp1 += d1 >> 8; w1 |= (d1 & 255) << 24
-                let d2 = dt[a2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 24
-                let d3 = dt[a3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 24
+                let d0 = dt[a0 & 2047].to_u64(); a0 >>= d0 & 63; dst[o0 + 4] = (d0 >> 8).to_u8()
+                let d1 = dt[a1 & 2047].to_u64(); a1 >>= d1 & 63; dst[o0 + q + 4] = (d1 >> 8).to_u8()
+                let d2 = dt[a2 & 2047].to_u64(); a2 >>= d2 & 63; dst[o0 + q2 + 4] = (d2 >> 8).to_u8()
+                let d3 = dt[a3 & 2047].to_u64(); a3 >>= d3 & 63; dst[o0 + q3 + 4] = (d3 >> 8).to_u8()
 
-                let b0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
-                let b1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
-                let b2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
-                let b3 = std.bytes.load_u64_le(src, bp3 >> 3) >> (bp3 & 7)
-
-                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 32
-                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 32
-                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 32
-                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 32
-
-                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 40
-                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 40
-                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 40
-                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 40
-
-                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 48
-                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 48
-                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 48
-                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 48
-
-                let d0 = dt[b0 & 2047].to_u64(); bp0 += d0 >> 8; w0 |= (d0 & 255) << 56
-                let d1 = dt[b1 & 2047].to_u64(); bp1 += d1 >> 8; w1 |= (d1 & 255) << 56
-                let d2 = dt[b2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 56
-                let d3 = dt[b3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 56
-
-                std.bytes.store_u64_le_slice(mut dst, o0, w0)
-                std.bytes.store_u64_le_slice(mut dst, o0 + q, w1)
-                std.bytes.store_u64_le_slice(mut dst, o0 + q2, w2)
-                std.bytes.store_u64_le_slice(mut dst, o0 + q3, w3)
-                o0 += 8
+                let c0 = a0.leading_zeros()
+                let c1 = a1.leading_zeros()
+                let c2 = a2.leading_zeros()
+                let c3 = a3.leading_zeros()
+                p0 += (c0 >> 3) & 7
+                p1 += (c1 >> 3) & 7
+                p2 += (c2 >> 3) & 7
+                p3 += (c3 >> 3) & 7
+                a0 = (std.bytes.load_u64_le(src, p0) | 0x8000_0000_0000_0000) >> (c0 & 7)
+                a1 = (std.bytes.load_u64_le(src, p1) | 0x8000_0000_0000_0000) >> (c1 & 7)
+                a2 = (std.bytes.load_u64_le(src, p2) | 0x8000_0000_0000_0000) >> (c2 & 7)
+                a3 = (std.bytes.load_u64_le(src, p3) | 0x8000_0000_0000_0000) >> (c3 & 7)
+                o0 += 5
             }
-        }
-        let o0_lim = o0_in + min_l - 4
-        let l0 = (e0 - 8) << 3; let l1 = (e1 - 8) << 3; let l2 = (e2 - 8) << 3; let l3 = (e3 - 8) << 3
-        while o0 <= o0_lim && bp0 <= l0 && bp1 <= l1 && bp2 <= l2 && bp3 <= l3 {
-            let a0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
-            let a1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
-            let a2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
-            let a3 = std.bytes.load_u64_le(src, bp3 >> 3) >> (bp3 & 7)
-
-            let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; let w0 = d0 & 255
-            let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; let w1 = d1 & 255
-            let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; let w2 = d2 & 255
-            let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; let w3 = d3 & 255
-
-            let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 8
-            let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 8
-            let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 8
-            let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 8
-
-            let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 16
-            let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 16
-            let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 16
-            let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 16
-
-            let d0 = dt[a0 & 2047].to_u64(); bp0 += d0 >> 8; w0 |= (d0 & 255) << 24
-            let d1 = dt[a1 & 2047].to_u64(); bp1 += d1 >> 8; w1 |= (d1 & 255) << 24
-            let d2 = dt[a2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 24
-            let d3 = dt[a3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 24
-
-            std.bytes.store_u32_le_slice(mut dst, o0, w0.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o0 + q, w1.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o0 + q2, w2.to_u32())
-            std.bytes.store_u32_le_slice(mut dst, o0 + q3, w3.to_u32())
-            o0 += 4
+            b0 = a0.leading_zeros() & 7
+            b1 = a1.leading_zeros() & 7
+            b2 = a2.leading_zeros() & 7
+            b3 = a3.leading_zeros() & 7
         }
     }
     let done = o0 - o0_in
     Huf4Out {
         o0, o1: o0_in + q + done, o2: o0_in + q2 + done, o3: o0_in + q3 + done,
-        p0: bp0 >> 3, p1: bp1 >> 3, p2: bp2 >> 3, p3: bp3 >> 3,
-        b0: bp0 & 7, b1: bp1 & 7, b2: bp2 & 7, b3: bp3 & 7,
+        p0, p1, p2, p3, b0, b1, b2, b3,
     }
 }
 
@@ -641,9 +603,9 @@ priv fn huf_finish_stream(
             }
         }
         let entry = dt[acc & 2047].to_u64()
-        let nb = entry >> 8
+        let nb = entry & 15
         if nb > avail { return false }
-        dst[out_base + k] = entry.to_u8()
+        dst[out_base + k] = (entry >> 8).to_u8()
         acc >>= nb
         avail -= nb
     }
@@ -1443,7 +1405,7 @@ priv struct Fse10FastOut {
     br3: BitReader
 }
 
-/// Call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (saturates 4-way L1D ILP on Zen 5!).
+/// Zero-trap, call-free 4-stream x 4-symbol unrolled FSE10 decode leaf (unpacked registers, `nb & 15`, 0 traps!).
 @inline(never)
 @overflow(wrap)
 priv fn fse10_decode_4x4_leaf(
@@ -1453,44 +1415,66 @@ priv fn fse10_decode_4x4_leaf(
     br0_in: BitReader, br1_in: BitReader, br2_in: BitReader, br3_in: BitReader,
 ) -> Fse10FastOut {
     let s0 = s0_in; let s1 = s1_in; let s2 = s2_in; let s3 = s3_in
-    let br0 = br0_in; let br1 = br1_in; let br2 = br2_in; let br3 = br3_in
+    let p0 = br0_in.ptr; let p1 = br1_in.ptr; let p2 = br2_in.ptr; let p3 = br3_in.ptr
+    let a0 = br0_in.acc; let a1 = br1_in.acc; let a2 = br2_in.acc; let a3 = br3_in.acc
+    let c0 = br0_in.bits_consumed; let c1 = br1_in.bits_consumed; let c2 = br2_in.bits_consumed; let c3 = br3_in.bits_consumed
     let i: u64 = 0
     let slen = src.len()
     let dlen = dst.len()
     if dt_in.len() >= 1024
         && min_l >= 5 && o0 <= dlen && o1 <= dlen && o2 <= dlen && o3 <= dlen
         && min_l <= dlen - o0 && min_l <= dlen - o1 && min_l <= dlen - o2 && min_l <= dlen - o3
-        && slen >= 8
-        && br0.start <= slen - 8 && br1.start <= slen - 8 && br2.start <= slen - 8 && br3.start <= slen - 8
-        && br0.ptr <= slen && br1.ptr <= slen && br2.ptr <= slen && br3.ptr <= slen
+        && slen >= 16
+        && br0_in.start <= slen - 16 && br1_in.start <= slen - 16 && br2_in.start <= slen - 16 && br3_in.start <= slen - 16
     {
         let dt = dt_in[0..1024]
         let i_lim = min_l - 5
-        let lim0 = br0.start + 8; let lim1 = br1.start + 8; let lim2 = br2.start + 8; let lim3 = br3.start + 8
-        while i <= i_lim && br0.ptr >= lim0 && br1.ptr >= lim1 && br2.ptr >= lim2 && br3.ptr >= lim3
-            && br0.ptr <= slen && br1.ptr <= slen && br2.ptr <= slen && br3.ptr <= slen
+        let slen_m8 = slen - 8
+        let lim0 = br0_in.start + 16; let lim1 = br1_in.start + 16; let lim2 = br2_in.start + 16; let lim3 = br3_in.start + 16
+        while i <= i_lim
+            && p0 >= lim0 && p0 <= slen_m8 && p1 >= lim1 && p1 <= slen_m8
+            && p2 >= lim2 && p2 <= slen_m8 && p3 >= lim3 && p3 <= slen_m8
         {
-            br0.reload_fast(src); br1.reload_fast(src); br2.reload_fast(src); br3.reload_fast(src)
-            let w0: u32 = 0; let w1: u32 = 0; let w2: u32 = 0; let w3: u32 = 0
-            let e0 = dt[s0 & 1023]; w0 |= e0 & 255; s0 = (e0 >> 16).to_u64() + br0.read_bits(((e0 >> 8) & 255).to_u64()).to_u64()
-            let e1 = dt[s1 & 1023]; w1 |= e1 & 255; s1 = (e1 >> 16).to_u64() + br1.read_bits(((e1 >> 8) & 255).to_u64()).to_u64()
-            let e2 = dt[s2 & 1023]; w2 |= e2 & 255; s2 = (e2 >> 16).to_u64() + br2.read_bits(((e2 >> 8) & 255).to_u64()).to_u64()
-            let e3 = dt[s3 & 1023]; w3 |= e3 & 255; s3 = (e3 >> 16).to_u64() + br3.read_bits(((e3 >> 8) & 255).to_u64()).to_u64()
+            p0 -= (c0 >> 3) & 7; c0 &= 7; a0 = std.bytes.load_u64_le(src, p0)
+            p1 -= (c1 >> 3) & 7; c1 &= 7; a1 = std.bytes.load_u64_le(src, p1)
+            p2 -= (c2 >> 3) & 7; c2 &= 7; a2 = std.bytes.load_u64_le(src, p2)
+            p3 -= (c3 >> 3) & 7; c3 &= 7; a3 = std.bytes.load_u64_le(src, p3)
 
-            let e0 = dt[s0 & 1023]; w0 |= (e0 & 255) << 8; s0 = (e0 >> 16).to_u64() + br0.read_bits(((e0 >> 8) & 255).to_u64()).to_u64()
-            let e1 = dt[s1 & 1023]; w1 |= (e1 & 255) << 8; s1 = (e1 >> 16).to_u64() + br1.read_bits(((e1 >> 8) & 255).to_u64()).to_u64()
-            let e2 = dt[s2 & 1023]; w2 |= (e2 & 255) << 8; s2 = (e2 >> 16).to_u64() + br2.read_bits(((e2 >> 8) & 255).to_u64()).to_u64()
-            let e3 = dt[s3 & 1023]; w3 |= (e3 & 255) << 8; s3 = (e3 >> 16).to_u64() + br3.read_bits(((e3 >> 8) & 255).to_u64()).to_u64()
+            let e0 = dt[s0 & 1023]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            let w0 = e0 & 255; s0 = (e0 >> 16).to_u64() + ((a0 >> ((0u64 - c0) & 63)) & ((1u64 << n0) - 1))
+            let e1 = dt[s1 & 1023]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            let w1 = e1 & 255; s1 = (e1 >> 16).to_u64() + ((a1 >> ((0u64 - c1) & 63)) & ((1u64 << n1) - 1))
+            let e2 = dt[s2 & 1023]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            let w2 = e2 & 255; s2 = (e2 >> 16).to_u64() + ((a2 >> ((0u64 - c2) & 63)) & ((1u64 << n2) - 1))
+            let e3 = dt[s3 & 1023]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            let w3 = e3 & 255; s3 = (e3 >> 16).to_u64() + ((a3 >> ((0u64 - c3) & 63)) & ((1u64 << n3) - 1))
 
-            let e0 = dt[s0 & 1023]; w0 |= (e0 & 255) << 16; s0 = (e0 >> 16).to_u64() + br0.read_bits(((e0 >> 8) & 255).to_u64()).to_u64()
-            let e1 = dt[s1 & 1023]; w1 |= (e1 & 255) << 16; s1 = (e1 >> 16).to_u64() + br1.read_bits(((e1 >> 8) & 255).to_u64()).to_u64()
-            let e2 = dt[s2 & 1023]; w2 |= (e2 & 255) << 16; s2 = (e2 >> 16).to_u64() + br2.read_bits(((e2 >> 8) & 255).to_u64()).to_u64()
-            let e3 = dt[s3 & 1023]; w3 |= (e3 & 255) << 16; s3 = (e3 >> 16).to_u64() + br3.read_bits(((e3 >> 8) & 255).to_u64()).to_u64()
+            let e0 = dt[s0 & 1023]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 8; s0 = (e0 >> 16).to_u64() + ((a0 >> ((0u64 - c0) & 63)) & ((1u64 << n0) - 1))
+            let e1 = dt[s1 & 1023]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 8; s1 = (e1 >> 16).to_u64() + ((a1 >> ((0u64 - c1) & 63)) & ((1u64 << n1) - 1))
+            let e2 = dt[s2 & 1023]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 8; s2 = (e2 >> 16).to_u64() + ((a2 >> ((0u64 - c2) & 63)) & ((1u64 << n2) - 1))
+            let e3 = dt[s3 & 1023]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 8; s3 = (e3 >> 16).to_u64() + ((a3 >> ((0u64 - c3) & 63)) & ((1u64 << n3) - 1))
 
-            let e0 = dt[s0 & 1023]; w0 |= (e0 & 255) << 24; s0 = (e0 >> 16).to_u64() + br0.read_bits(((e0 >> 8) & 255).to_u64()).to_u64()
-            let e1 = dt[s1 & 1023]; w1 |= (e1 & 255) << 24; s1 = (e1 >> 16).to_u64() + br1.read_bits(((e1 >> 8) & 255).to_u64()).to_u64()
-            let e2 = dt[s2 & 1023]; w2 |= (e2 & 255) << 24; s2 = (e2 >> 16).to_u64() + br2.read_bits(((e2 >> 8) & 255).to_u64()).to_u64()
-            let e3 = dt[s3 & 1023]; w3 |= (e3 & 255) << 24; s3 = (e3 >> 16).to_u64() + br3.read_bits(((e3 >> 8) & 255).to_u64()).to_u64()
+            let e0 = dt[s0 & 1023]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 16; s0 = (e0 >> 16).to_u64() + ((a0 >> ((0u64 - c0) & 63)) & ((1u64 << n0) - 1))
+            let e1 = dt[s1 & 1023]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 16; s1 = (e1 >> 16).to_u64() + ((a1 >> ((0u64 - c1) & 63)) & ((1u64 << n1) - 1))
+            let e2 = dt[s2 & 1023]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 16; s2 = (e2 >> 16).to_u64() + ((a2 >> ((0u64 - c2) & 63)) & ((1u64 << n2) - 1))
+            let e3 = dt[s3 & 1023]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 16; s3 = (e3 >> 16).to_u64() + ((a3 >> ((0u64 - c3) & 63)) & ((1u64 << n3) - 1))
+
+            let e0 = dt[s0 & 1023]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 24; s0 = (e0 >> 16).to_u64() + ((a0 >> ((0u64 - c0) & 63)) & ((1u64 << n0) - 1))
+            let e1 = dt[s1 & 1023]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 24; s1 = (e1 >> 16).to_u64() + ((a1 >> ((0u64 - c1) & 63)) & ((1u64 << n1) - 1))
+            let e2 = dt[s2 & 1023]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 24; s2 = (e2 >> 16).to_u64() + ((a2 >> ((0u64 - c2) & 63)) & ((1u64 << n2) - 1))
+            let e3 = dt[s3 & 1023]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 24; s3 = (e3 >> 16).to_u64() + ((a3 >> ((0u64 - c3) & 63)) & ((1u64 << n3) - 1))
 
             std.bytes.store_u32_le_slice(mut dst, o0 + i, w0)
             std.bytes.store_u32_le_slice(mut dst, o1 + i, w1)
@@ -1499,6 +1483,10 @@ priv fn fse10_decode_4x4_leaf(
             i += 4
         }
     }
+    let br0 = BitReader { start: br0_in.start, ptr: p0, acc: a0, bits_consumed: c0, done: p0 == br0_in.start }
+    let br1 = BitReader { start: br1_in.start, ptr: p1, acc: a1, bits_consumed: c1, done: p1 == br1_in.start }
+    let br2 = BitReader { start: br2_in.start, ptr: p2, acc: a2, bits_consumed: c2, done: p2 == br2_in.start }
+    let br3 = BitReader { start: br3_in.start, ptr: p3, acc: a3, bits_consumed: c3, done: p3 == br3_in.start }
     Fse10FastOut { i, s0, s1, s2, s3, br0, br1, br2, br3 }
 }
 

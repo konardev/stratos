@@ -709,6 +709,33 @@ priv fn turbo_lz_compress_leaf(
     sp
 }
 
+/// Lock-free 32 KiB stack-allocated STR5-TURBO compressor (zero `Mutex` / `DcEncWs` overhead!).
+@overflow(wrap)
+pub fn turbo_lz_compress_stack(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+    if n < 32 {
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+    let htab = [0u16; 16384]
+    let sp_lim = d_at + n + 1
+    let cs = turbo_lz_compress_leaf(src, mut dst[d_at..sp_lim], mut htab)
+    if cs > 0 { return cs }
+    dst[d_at] = 0
+    copy_bytes(mut dst, d_at + 1, src, 0, n)
+    n + 1
+}
+
 @overflow(wrap)
 pub fn turbo_lz_compress(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs,
@@ -1211,15 +1238,15 @@ priv fn dc_find_fast_leaf(
                     let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
                     let l = if x != 0 { 4 + (x.trailing_zeros() >> 3) } else { 12 + match_len(src, pos + 12, cand + 12, slen) }
                     let d = pos - cand
-                    if l >= 5 || d < 32_768 { ml = l; off = d }
+                    if l >= 5 || d < 16_384 { ml = l; off = d }
                 }
             }
             if ml == 0 {
                 let r0 = (if pos > anchor { rep[0] } else { rep[1] }).to_u64()
                 if r0 <= pos && r0 > 0 {
                     let rp = pos - r0
-                    if (std.bytes.load_u32_le(src, rp) & 0xFF_FFFF) == (c4 & 0xFF_FFFF) {
-                        ml = 3 + match_len(src, pos + 3, rp + 3, slen)
+                    if std.bytes.load_u32_le(src, rp) == c4 {
+                        ml = 4 + match_len(src, pos + 4, rp + 4, slen)
                         off = r0
                     } else {
                         let r0n = rep[0].to_u64()
@@ -1230,6 +1257,27 @@ priv fn dc_find_fast_leaf(
                                 ml = 4 + match_len(src, pos + 4, rpn + 4, slen)
                                 off = r0n
                             }
+                        }
+                    }
+                }
+            }
+            if ml >= 4 && ml <= 7 && pos + 1 < limit {
+                let c8_n = std.bytes.load_u64_le(src, pos + 1)
+                let c4_n = c8_n.to_u32()
+                let (h6_n, tag_n) = hash6_16_tag(c8_n)
+                let idx_n = h6_n & 65_535
+                let slot_n = h_long[idx_n]
+                let spos_n = slot_n & POS_MASK_24
+                if (slot_n & 0xFF00_0000) == tag_n && spos_n >= base {
+                    let cand_n = (spos_n - base).to_u64()
+                    if cand_n < pos + 1 && std.bytes.load_u32_le(src, cand_n) == c4_n {
+                        let x_n = std.bytes.load_u64_le(src, pos + 5) ^ std.bytes.load_u64_le(src, cand_n + 4)
+                        let l_n = if x_n != 0 { 4 + (x_n.trailing_zeros() >> 3) } else { 12 + match_len(src, pos + 13, cand_n + 12, slen) }
+                        if l_n >= ml + 2 {
+                            h_long[idx_n] = tag_n | (base + (pos + 1).to_u32())
+                            pos += 1
+                            ml = l_n
+                            off = pos - cand_n
                         }
                     }
                 }
@@ -2388,52 +2436,59 @@ priv struct SeqFastOut {
     br_ptr: u64
     br_acc: u64
     br_bc: u64
+    tail_ll: u64
+    tail_ml: u64
+    tail_off: u64
     ok: bool
 }
 
-/// 100% CALL-FREE, ZERO-TRAP, ZERO-SPILL FSE sequence execution leaf:
-///   - ZERO external calls inside the loop -> `dst.ptr`/`dst.len` stay hoisted in registers, ALL 7 traps vanish,
-///     and all loop-carried GPRs (`op`, `lp`, `bp`, `acc`, `bc`, `s_ll`, `s_ml`, `s_of`, `reps`, `rem`) stay spill-free!
-///   - `nlit <= llen - 64` (wrapping-safe!) proves `lp + 16 <= llen` -> 0 bounds checks!
-///   - Tight `long_flag` (`7+14+15+27=63`) makes mid-iteration reload 99.95% not-taken!
-///   - Branchless 3-cmov rep-offset update + 2-level 3-cycle parallel prefix tree!
+/// 100% CALL-FREE, ZERO-TRAP, ZERO-DIAMOND PHASE-SEPARATED FUSED FSE sequence execution leaf!
+///   - Zero mid-sequence reload diamond: exits cleanly on rare (<0.07%) bit-63 giant-bit sequences; caller handles 1 & re-enters!
+///   - Defers `ll > nlit - lp` check into the rare `ll > 32` branch (Zstd slack invariant: `nlit <= llen - 64`, caller checks `lp <= nlit`)!
+///   - Hands off the single rare EOF-slack sequence (`ll + ml >= op_lim - op`) via `(tail_ll, tail_ml, tail_off)` -> ZERO calls!
 @inline(never)
 @overflow(wrap)
 priv fn dc_decode_seq_fast_leaf(
     src: [u8], lits: [u8], nlit: u64, mut dst: [u8], dt_in: [u64],
-    op_in: u64, ntok: u64, st_in: u64, reps_in: u64,
+    lp_in: u64, op_in: u64, rem_in: u64, st_in: u64, reps_in: u64,
     br_ptr_in: u64, br_acc_in: u64, br_bc_in: u64,
 ) -> SeqFastOut {
     let s_ll = st_in & 511
     let s_ml = (st_in >> 16) & 511
     let s_of = (st_in >> 32) & 511
-    let reps = reps_in
+    let r0 = reps_in & 0x1F_FFFF
+    let r1 = (reps_in >> 21) & 0x1F_FFFF
+    let r2 = (reps_in >> 42) & 0x1F_FFFF
     let bp = br_ptr_in
     let acc = br_acc_in
     let bc = br_bc_in
-    let lp: u64 = 0
+    let lp = lp_in
     let op = op_in
-    let rem: u64 = if ntok > 1 { ntok - 1 } else { 0 }
+    let rem = rem_in
+    let tail_ll: u64 = 0
+    let tail_ml: u64 = 0
+    let tail_off: u64 = 0
     let slen = src.len()
     let dlen = dst.len()
     let llen = lits.len()
     if dt_in.len() >= 1536 && slen >= 32 && dlen > DECODE_SLACK && llen >= 64 && nlit <= llen - 64
-        && bp <= slen - 8 && bc <= 64 && rem > 0
+        && lp <= nlit && bp <= slen - 8 && bc <= 64 && rem > 0
     {
         let dt = dt_in[0..1536]
         let op_lim = dlen - DECODE_SLACK
         let slen_m8 = slen - 8
-        let l_safe = llen - 64
         if bp >= 24 && bp <= slen_m8 {
             let nb0 = (bc >> 3) & 7
             bp -= nb0
             bc &= 7
             acc = std.bytes.load_u64_le(src, bp)
         }
-        while rem > 0 && bp >= 24 && bp <= slen_m8 && op < op_lim && lp <= nlit && lp <= l_safe {
-            let e_ll = dt[s_ll & 511]
-            let e_ml = dt[512 + (s_ml & 511)]
+        while rem > 0 && bp >= 24 && bp <= slen_m8 && op < op_lim && lp <= nlit {
+            // Phase 1: Zero-diamond FSE decode + immediate state & bitstream advance!
             let e_of = dt[1024 + (s_of & 511)]
+            let e_ml = dt[512 + (s_ml & 511)]
+            let e_ll = dt[s_ll & 511]
+            if ((e_ll | e_ml | e_of).to_i64()) < 0 { break }
 
             let b_of = (e_of >> 32) & 31
             let b_ml = (e_ml >> 32) & 31
@@ -2442,138 +2497,102 @@ priv fn dc_decode_seq_fast_leaf(
             let n_ml = (e_ml >> 40) & 15
             let n_of = (e_of >> 40) & 15
 
-            // 2-level parallel prefix tree (3 cycles vs 6 serial adds on critical `bc -> bp -> acc` loop!)
             let b_om = b_of + b_ml
             let b_ln = b_ll + n_ll
             let n_mo = n_ml + n_of
             let bc1 = bc + b_of
             let bc2 = bc + b_om
             let bc3 = bc2 + b_ll
+            let sb1 = bc2 + b_ln
+            let sb2 = sb1 + n_ml
+            let sb3 = sb1 + n_mo
 
             let off_raw = (e_of & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc1) & 63)) & ((1u64 << b_of) - 1))
             let ml = (e_ml & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc2) & 63)) & ((1u64 << b_ml) - 1))
             let ll = (e_ll & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc3) & 63)) & ((1u64 << b_ll) - 1))
 
-            let s_acc = acc
-            let sb1 = bc2 + b_ln
-            let sb2 = sb1 + n_ml
-            let sb3 = sb1 + n_mo
-            if ((e_ll | e_ml | e_of).to_i64()) < 0 && bc3 > 32 {
-                let nb_r2 = (bc3 >> 3) & 7
-                bp -= nb_r2
-                let s_bc = bc3 & 7
-                s_acc = std.bytes.load_u64_le(src, bp)
-                sb1 = s_bc + n_ll
-                sb2 = sb1 + n_ml
-                sb3 = sb1 + n_mo
-            }
-            s_ll = ((e_ll >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb1) & 63)) & ((1u64 << n_ll) - 1))
-            s_ml = ((e_ml >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb2) & 63)) & ((1u64 << n_ml) - 1))
-            s_of = ((e_of >> 48) & 0x7FFF) + ((s_acc >> ((0u64 - sb3) & 63)) & ((1u64 << n_of) - 1))
-
-            let nb_n = (sb3 >> 3) & 7
-            bp -= nb_n
+            s_ll = ((e_ll >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb1) & 63)) & ((1u64 << n_ll) - 1))
+            s_ml = ((e_ml >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb2) & 63)) & ((1u64 << n_ml) - 1))
+            s_of = ((e_of >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb3) & 63)) & ((1u64 << n_of) - 1))
+            bp -= (sb3 >> 3) & 7
             bc = sb3 & 7
             acc = std.bytes.load_u64_le(src, bp)
 
-            // 100% branchless 3-cmov rep-offset update (ZERO branches!)
-            let r0 = reps & 0x1F_FFFF
-            let r1 = (reps >> 21) & 0x1F_FFFF
-            let r2 = (reps >> 42) & 0x1F_FFFF
-            let is_new = off_raw >= 3
+            // Phase 2: Rep-offset resolve (all 3 table entries are dead!)
             let rc = off_raw + (if ll == 0 { 1 } else { 0 })
             let rep_a = if rc == 0 { r0 } else { r1 }
             let rep_b = if rc == 2 { r2 } else { r0 - 1 }
             let rep_off = if rc <= 1 { rep_a } else { rep_b }
-            let off = if is_new { off_raw - 3 } else { rep_off }
-            let nr1 = if !is_new && rc == 0 { r1 } else { r0 }
-            let nr2 = if !is_new && rc <= 1 { r2 } else { r1 }
-            reps = off | (nr1 << 21) | (nr2 << 42)
+            let off = if off_raw >= 3 { off_raw - 3 } else { rep_off }
+            let nr1 = if rc == 0 { r1 } else { r0 }
+            let nr2 = if rc <= 1 { r2 } else { r1 }
+            r0 = off; r1 = nr1; r2 = nr2
 
-            if ll > nlit - lp || ll > dlen - op {
-                let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-                return SeqFastOut { t: (ntok - 1) - rem, lp, op, st, reps, br_ptr: bp, br_acc: acc, br_bc: bc, ok: false }
+            if ll + ml >= op_lim - op {
+                tail_ll = ll; tail_ml = ml; tail_off = off; rem -= 1
+                break
             }
-            // Fast 16B literal wildcopy (`lp <= llen - 64`, `op < dlen - 96` -> 0 bounds checks, 0 calls, 0 branch mispredict!)
+
+            // Phase 3: Zstd-style `u8x16` literals (slack guarantees `lp + 32 <= llen`!) + `u8x32` matches
             std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
             if ll > 16 {
-                let k: u64 = 16
-                while k < ll && lp + k <= l_safe && op + k < op_lim {
-                    std.simd.u8x16.store(std.simd.u8x16.load(lits, lp + k), mut dst, op + k)
-                    k += 16
-                }
-                while k < ll {
-                    dst[op + k] = lits[lp + k]
-                    k += 1
+                std.simd.u8x16.store(std.simd.u8x16.load(lits, lp + 16), mut dst, op + 16)
+                if ll > 32 {
+                    if ll > nlit - lp {
+                        return SeqFastOut { t: 0, lp: 0, op: 0, st: 0, reps: 0, br_ptr: 0, br_acc: 0, br_bc: 0, tail_ll: 0, tail_ml: 0, tail_off: 0, ok: false }
+                    }
+                    let off_b = (((ll - 33) >> 5) << 5) + 32
+                    while off_b >= 32 {
+                        if lp + off_b <= nlit && op + off_b < op_lim {
+                            std.simd.u8x32.store(std.simd.u8x32.load(lits, lp + off_b), mut dst, op + off_b)
+                        }
+                        off_b -= 32
+                    }
                 }
             }
             op += ll
             lp += ll
-            if off == 0 || off > op || ml > dlen - op {
-                let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-                return SeqFastOut { t: (ntok - 1) - rem, lp, op, st, reps, br_ptr: bp, br_acc: acc, br_bc: bc, ok: false }
+            if off == 0 || off > op {
+                return SeqFastOut { t: 0, lp: 0, op: 0, st: 0, reps: 0, br_ptr: 0, br_acc: 0, br_bc: 0, tail_ll: 0, tail_ml: 0, tail_off: 0, ok: false }
             }
             let msrc = op - off
-            if op < op_lim {
-                if off >= 32 {
-                    std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc), mut dst, op)
-                    if ml > 32 {
-                        let k: u64 = 32
-                        while k < ml && op + k < op_lim {
-                            std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc + k), mut dst, op + k)
-                            k += 32
-                        }
-                        while k < ml {
-                            dst[op + k] = dst[msrc + k]
-                            k += 1
-                        }
-                    }
-                } else if off >= 16 {
-                    std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc), mut dst, op)
-                    if ml > 16 {
-                        let k: u64 = 16
-                        while k < ml && op + k < op_lim {
-                            std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc + k), mut dst, op + k)
-                            k += 16
-                        }
-                        while k < ml {
-                            dst[op + k] = dst[msrc + k]
-                            k += 1
-                        }
-                    }
-                } else {
-                    let row = (off & 15) << 4
-                    let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
-                    std.simd.u8x16.store(v0, mut dst, op)
-                    if ml > 16 {
-                        let step_m = std.simd.u8x16.load(OVERLAP_STEP, row)
-                        let cur = v0
-                        let k: u64 = 16
-                        while k < ml && op + k < op_lim {
-                            cur = std.simd.u8x16.swizzle(cur, step_m)
-                            std.simd.u8x16.store(cur, mut dst, op + k)
-                            k += 16
-                        }
-                        while k < ml {
-                            dst[op + k] = dst[msrc + k]
-                            k += 1
-                        }
+            if off >= ml {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc), mut dst, op)
+                if ml > 32 {
+                    let k: u64 = 32
+                    while k < ml && op + k < op_lim {
+                        std.simd.u8x32.store(std.simd.u8x32.load(dst, msrc + k), mut dst, op + k)
+                        k += 32
                     }
                 }
-            } else {
+            } else if off >= 16 {
                 let k: u64 = 0
-                while k < ml {
-                    dst[op + k] = dst[msrc + k]
-                    k += 1
+                while k < ml && op + k < op_lim {
+                    std.simd.u8x16.store(std.simd.u8x16.load(dst, msrc + k), mut dst, op + k)
+                    k += 16
+                }
+            } else {
+                let row = (off & 15) << 4
+                let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(dst, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
+                std.simd.u8x16.store(v0, mut dst, op)
+                if ml > 16 {
+                    let step_m = std.simd.u8x16.load(OVERLAP_STEP, row)
+                    let cur = v0
+                    let k: u64 = 16
+                    while k < ml && op + k < op_lim {
+                        cur = std.simd.u8x16.swizzle(cur, step_m)
+                        std.simd.u8x16.store(cur, mut dst, op + k)
+                        k += 16
+                    }
                 }
             }
             op += ml
             rem -= 1
         }
     }
-    let done_t: u64 = if ntok > 1 { (ntok - 1) - rem } else { 0 }
     let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
-    SeqFastOut { t: done_t, lp, op, st, reps, br_ptr: bp, br_acc: acc, br_bc: bc, ok: true }
+    let reps = (r0 & 0x1F_FFFF) | ((r1 & 0x1F_FFFF) << 21) | ((r2 & 0x1F_FFFF) << 42)
+    SeqFastOut { t: rem_in - rem, lp, op, st, reps, br_ptr: bp, br_acc: acc, br_bc: bc, tail_ll, tail_ml, tail_off, ok: true }
 }
 
 priv struct SeqWideOut {
@@ -2800,7 +2819,7 @@ priv fn dc_decompress_core(
             for u in 0..sz {
                 let e = fse_ll.dt[u]
                 let sym = (e & 255).to_u64()
-                seq_dt[u] = pack_seq_entry(LL_BASE[sym], LL_BITS[sym], ((e >> 8) & 255).to_u8(), (e >> 16).to_u16(), 14)
+                seq_dt[u] = pack_seq_entry(LL_BASE[sym], LL_BITS[sym], ((e >> 8) & 255).to_u8(), (e >> 16).to_u16(), 15)
             }
         }
         let .Some(tc1) = fse_read_table(m_ml, src, p, sp_end, ML_MAXSYM, mut fse_ml) else { return false }
@@ -2824,9 +2843,9 @@ priv fn dc_decompress_core(
                 let ns = (e >> 16).to_u16()
                 if sym >= 3 {
                     let ob = (sym - 3).to_u8()
-                    seq_dt[1024 + u] = pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb, ns, 27)
+                    seq_dt[1024 + u] = pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb, ns, 26)
                 } else {
-                    seq_dt[1024 + u] = pack_seq_entry(sym, 0, nb, ns, 27)
+                    seq_dt[1024 + u] = pack_seq_entry(sym, 0, nb, ns, 26)
                 }
             }
         }
@@ -2845,17 +2864,62 @@ priv fn dc_decompress_core(
 
         let t: u64 = 0; let lp: u64 = 0; let op = d_at + sb_start
         if orig_n <= 2_097_152 {
-            let fo = dc_decode_seq_fast_leaf(
-                bs_slice, lits, nlit, mut dst[d_at..sub_end], seq_dt,
-                sb_start, ntok, s_ll | (s_ml << 16) | (s_of << 32),
-                (r0 & 0x1F_FFFF) | ((r1 & 0x1F_FFFF) << 21) | ((r2 & 0x1F_FFFF) << 42),
-                br.ptr, br.acc, br.bits_consumed,
-            )
-            if !fo.ok { return false }
-            t = fo.t; lp = fo.lp; op = d_at + fo.op
-            s_ll = fo.st & 511; s_ml = (fo.st >> 16) & 511; s_of = (fo.st >> 32) & 511
-            r0 = fo.reps & 0x1F_FFFF; r1 = (fo.reps >> 21) & 0x1F_FFFF; r2 = (fo.reps >> 42) & 0x1F_FFFF
-            br.ptr = fo.br_ptr; br.acc = fo.br_acc; br.bits_consumed = fo.br_bc; br.done = br.ptr == 0
+            let op_lim_abs = if sub_end > DECODE_SLACK { sub_end - DECODE_SLACK } else { d_at }
+            while t + 1 < ntok && br.ptr >= 24 && op < op_lim_abs && lp <= nlit {
+                let fo = dc_decode_seq_fast_leaf(
+                    bs_slice, lits, nlit, mut dst[d_at..sub_end], seq_dt,
+                    lp, op - d_at, (ntok - 1) - t, s_ll | (s_ml << 16) | (s_of << 32),
+                    (r0 & 0x1F_FFFF) | ((r1 & 0x1F_FFFF) << 21) | ((r2 & 0x1F_FFFF) << 42),
+                    br.ptr, br.acc, br.bits_consumed,
+                )
+                if !fo.ok { return false }
+                t += fo.t; lp = fo.lp; op = d_at + fo.op
+                if lp > nlit { return false }
+                s_ll = fo.st & 511; s_ml = (fo.st >> 16) & 511; s_of = (fo.st >> 32) & 511
+                r0 = fo.reps & 0x1F_FFFF; r1 = (fo.reps >> 21) & 0x1F_FFFF; r2 = (fo.reps >> 42) & 0x1F_FFFF
+                br.ptr = fo.br_ptr; br.acc = fo.br_acc; br.bits_consumed = fo.br_bc; br.done = br.ptr == 0
+                if fo.tail_ml > 0 {
+                    if fo.tail_ll > nlit - lp || fo.tail_ll > sub_end - op { return false }
+                    if fo.tail_ll > 0 { copy_bytes(mut dst, op, lits, lp, fo.tail_ll); op += fo.tail_ll; lp += fo.tail_ll }
+                    if fo.tail_off == 0 || fo.tail_off > op - d_at || fo.tail_ml > sub_end - op { return false }
+                    match_copy_safe(mut dst, op, fo.tail_off, fo.tail_ml)
+                    op += fo.tail_ml
+                    break
+                }
+                if t + 1 >= ntok || br.ptr < 24 || op >= op_lim_abs { break }
+                // Handle single rare (<0.07%) bit-63 giant-bit sequence and re-enter fast leaf!
+                let e_ll = seq_dt[s_ll & 511]
+                let e_ml = seq_dt[512 + (s_ml & 511)]
+                let e_of = seq_dt[1024 + (s_of & 511)]
+                if !br.reload_safe(bs_slice) { return false }
+                let off_raw = (e_of & 0xFFFF_FFFF) + br.read_bits_safe((e_of >> 32) & 255).to_u64()
+                let ml = (e_ml & 0xFFFF_FFFF) + br.read_bits_safe((e_ml >> 32) & 255).to_u64()
+                let ll = (e_ll & 0xFFFF_FFFF) + br.read_bits_safe((e_ll >> 32) & 255).to_u64()
+                if br.bits_consumed > 64 { return false }
+                let off: u64 = if off_raw >= 3 {
+                    let o = off_raw - 3; r2 = r1; r1 = r0; r0 = o; o
+                } else {
+                    let rc = off_raw + (if ll == 0 { 1 } else { 0 })
+                    if rc == 0 { r0 }
+                    else if rc == 1 { let o = r1; r1 = r0; r0 = o; o }
+                    else if rc == 2 { let o = r2; r2 = r1; r1 = r0; r0 = o; o }
+                    else {
+                        if r0 <= 1 { return false }
+                        let o = r0 - 1; r2 = r1; r1 = r0; r0 = o; o
+                    }
+                }
+                if !br.reload_safe(bs_slice) { return false }
+                s_ll = ((e_ll >> 48) & 0x7FFF) + br.read_bits_safe((e_ll >> 40) & 255).to_u64()
+                s_ml = ((e_ml >> 48) & 0x7FFF) + br.read_bits_safe((e_ml >> 40) & 255).to_u64()
+                s_of = ((e_of >> 48) & 0x7FFF) + br.read_bits_safe((e_of >> 40) & 255).to_u64()
+                if br.bits_consumed > 64 { return false }
+                if ll > nlit - lp || ll > sub_end - op { return false }
+                if ll > 0 { copy_bytes(mut dst, op, lits, lp, ll); op += ll; lp += ll }
+                if off == 0 || off > op - d_at || ml > sub_end - op { return false }
+                match_copy_safe(mut dst, op, off, ml)
+                op += ml
+                t += 1
+            }
         } else {
             let wo = dc_decode_seq_wide_leaf(
                 bs_slice, lits, nlit, mut dst[d_at..sub_end], seq_dt,

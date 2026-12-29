@@ -598,14 +598,53 @@ priv const UNPACK1_MASK: [u32; 16] = [
     0xFFFF_0000, 0xFFFF_00FF, 0xFFFF_FF00, 0xFFFF_FFFF,
 ]
 
+priv fn build_unpack1_lut() -> [u64; 256] {
+    let t = [0u64; 256]
+    for m in 0..256u64 {
+        let v: u64 = 0
+        for b in 0..8u64 {
+            if ((m >> b) & 1) != 0 { v |= 1u64 << (b << 3) }
+        }
+        t[m] = v
+    }
+    t
+}
+
+priv fn build_unpack2_lut() -> [u32; 256] {
+    let t = [0u32; 256]
+    for m in 0..256u64 {
+        let v = (m & 3) | (((m >> 2) & 3) << 8) | (((m >> 4) & 3) << 16) | (((m >> 6) & 3) << 24)
+        t[m] = v.to_u32()
+    }
+    t
+}
+
+priv const UNPACK1_LUT: [u64; 256] = build_unpack1_lut()
+priv const UNPACK2_LUT: [u32; 256] = build_unpack2_lut()
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack4_8_swar(w: u64, blo8: u64, bhi8: u64) -> u64 {
+    let x = (w & 0xFFFF) | ((w & 0xFFFF_0000) << 16)
+    let y = (x & 0x0000_00FF_0000_00FF) | ((x & 0x0000_FF00_0000_FF00) << 8)
+    let nibs = (y & 0x0F0F_0F0F_0F0F_0F0F) | ((y & 0xF0F0_F0F0_F0F0_F0F0) << 4)
+    (nibs + blo8) ^ bhi8
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn strd_pack_col(pl: [u8], rows: u64, pkind: u8, base: u8, mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
     let plen: u64 = if pkind == 0 { (rows + 7) >> 3 } else if pkind == 1 { (rows + 3) >> 2 } else { (rows + 1) >> 1 }
-    if d_at > d_end || 2 + plen > d_end - d_at || d_end > dst.len() || rows > pl.len() { return 0 }
-    dst[d_at] = pkind
+    if rows == 0 || d_at > d_end || d_end > dst.len() || rows > pl.len() { return 0 }
+    let span_max: u8 = if pkind == 0 { 1 } else if pkind == 1 { 3 } else { 15 }
+    let has_r0 = (pl[0] - base) > span_max
+    let hsz: u64 = if has_r0 { 3 } else { 2 }
+    if hsz + plen > d_end - d_at { return 0 }
+    dst[d_at] = pkind | (if has_r0 { 0x80u8 } else { 0u8 })
     dst[d_at + 1] = base
-    let op = d_at + 2
+    if has_r0 { dst[d_at + 2] = pl[0] }
+    let op0 = d_at + hsz
+    let op = op0
     let vbase = std.simd.u8x64.splat(base)
 
     if pkind == 0 {
@@ -623,7 +662,7 @@ priv fn strd_pack_col(pl: [u8], rows: u64, pkind: u8, base: u8, mut dst: [u8], d
             }
             dst[op] = b; op += 1; r += take
         }
-        return 2 + plen
+        return hsz + plen
     }
     if pkind == 1 {
         let p0 = std.simd.u8x64.from_array(PACK2_I0)
@@ -656,7 +695,15 @@ priv fn strd_pack_col(pl: [u8], rows: u64, pkind: u8, base: u8, mut dst: [u8], d
             }
             dst[op] = b; op += 1; r += take
         }
-        return 2 + plen
+        if has_r0 {
+            let b0: u8 = 0
+            let take = std.num.min(4, rows)
+            for k in 1..take {
+                b0 |= (((pl[k] - base) & 3).to_u32() << (k * 2).to_u32()).to_u8()
+            }
+            dst[op0] = b0
+        }
+        return hsz + plen
     }
     // pkind == 2: 4-bit nibble pack (in-lane VPSHUFB: 64 bytes -> 32 packed bytes!)
     let ev_i = std.simd.u8x64.from_array(PACK4_EV64)
@@ -681,7 +728,10 @@ priv fn strd_pack_col(pl: [u8], rows: u64, pkind: u8, base: u8, mut dst: [u8], d
     if r < rows {
         dst[op] = (pl[r] - base) & 15
     }
-    2 + plen
+    if has_r0 {
+        dst[op0] = if rows >= 2 { ((pl[1] - base) & 15) << 4 } else { 0 }
+    }
+    hsz + plen
 }
 
 @inline(never)
@@ -690,12 +740,17 @@ priv fn strd_unpack_col(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, rows: u64,
 ) -> Option<u64> {
     if s_at > s_end || s_end - s_at < 2 || s_end > src.len() || d_at > dst.len() || rows > dst.len() - d_at { return .None }
-    let pkind = src[s_at]
+    let hdr = src[s_at]
+    let has_r0 = (hdr & 0x80) != 0
+    let pkind = hdr & 0x7F
     if pkind > 2 { return .None }
+    let hsz: u64 = if has_r0 { 3 } else { 2 }
+    if s_end - s_at < hsz { return .None }
     let base = src[s_at + 1]
+    let r0_val: u8 = if has_r0 { src[s_at + 2] } else { 0 }
     let plen: u64 = if pkind == 0 { (rows + 7) >> 3 } else if pkind == 1 { (rows + 3) >> 2 } else { (rows + 1) >> 1 }
-    if 2 + plen > s_end - s_at { return .None }
-    let sp = s_at + 2
+    if hsz + plen > s_end - s_at { return .None }
+    let sp = s_at + hsz
     let spend = sp + plen
 
     if pkind == 0 {
@@ -715,7 +770,8 @@ priv fn strd_unpack_col(
                 dst[d_at + r + k] = if ((m.to_u32() >> k.to_u32()) & 1) != 0 { base + 1 } else { base }
             }
         }
-        return .Some(2 + plen)
+        if has_r0 && rows > 0 { dst[d_at] = r0_val }
+        return .Some(hsz + plen)
     }
     if pkind == 1 {
         // Zero-LUT u8x64 VPSHUFB 2-bit unpack: 16 packed bytes -> 64 unpacked bytes/iter!
@@ -756,7 +812,8 @@ priv fn strd_unpack_col(
             }
             r += take
         }
-        return .Some(2 + plen)
+        if has_r0 && rows > 0 { dst[d_at] = r0_val }
+        return .Some(hsz + plen)
     }
     // pkind == 2: Zero-LUT u8x64 VPSHUFB 4-bit nibble unpack: 32 packed bytes -> 64 unpacked bytes/iter!
     let pair_b = std.simd.u8x64.from_array(STRD_PAIR_B)
@@ -789,7 +846,8 @@ priv fn strd_unpack_col(
     if r < rows {
         dst[d_at + r] = base + (src[sp] & 15)
     }
-    .Some(2 + plen)
+    if has_r0 && rows > 0 { dst[d_at] = r0_val }
+    .Some(hsz + plen)
 }
 
 priv struct StrdSwizTables {
@@ -914,10 +972,93 @@ priv const STRD_I1_HI0: [u8; 64] = build_strd_swiz_tables().i1_hi0
 
 /// Column index mapping of the 32 u64 lanes across `(d0, d1, d2, d3)`.
 priv const STRD_S32_COLS: [u64; 32] = [
-    0, 1, 16, 17, 8, 9, 24, 25,
-    2, 3, 18, 19, 10, 11, 26, 27,
-    4, 5, 20, 21, 12, 13, 28, 29,
-    6, 7, 22, 23, 14, 15, 30, 31,
+     0,  1, 16, 17,  2,  3, 18, 19,
+     4,  5, 20, 21,  6,  7, 22, 23,
+     8,  9, 24, 25, 10, 11, 26, 27,
+    12, 13, 28, 29, 14, 15, 30, 31,
+]
+
+/// Pure in-lane 16B `VPSHUFB` masks for zero-spill `u8x32` 8x32 <-> 32x8 transpose (ZERO cross-lane ops!).
+priv const E1_LO0: [u8; 32] = [
+     0, 0x80,  1, 0x80,  2, 0x80,  3, 0x80,  4, 0x80,  5, 0x80,  6, 0x80,  7, 0x80,
+     0, 0x80,  1, 0x80,  2, 0x80,  3, 0x80,  4, 0x80,  5, 0x80,  6, 0x80,  7, 0x80,
+]
+priv const E1_LO1: [u8; 32] = [
+    0x80,  0, 0x80,  1, 0x80,  2, 0x80,  3, 0x80,  4, 0x80,  5, 0x80,  6, 0x80,  7,
+    0x80,  0, 0x80,  1, 0x80,  2, 0x80,  3, 0x80,  4, 0x80,  5, 0x80,  6, 0x80,  7,
+]
+priv const E1_HI0: [u8; 32] = [
+     8, 0x80,  9, 0x80, 10, 0x80, 11, 0x80, 12, 0x80, 13, 0x80, 14, 0x80, 15, 0x80,
+     8, 0x80,  9, 0x80, 10, 0x80, 11, 0x80, 12, 0x80, 13, 0x80, 14, 0x80, 15, 0x80,
+]
+priv const E1_HI1: [u8; 32] = [
+    0x80,  8, 0x80,  9, 0x80, 10, 0x80, 11, 0x80, 12, 0x80, 13, 0x80, 14, 0x80, 15,
+    0x80,  8, 0x80,  9, 0x80, 10, 0x80, 11, 0x80, 12, 0x80, 13, 0x80, 14, 0x80, 15,
+]
+priv const E2_LO0: [u8; 32] = [
+     0,  1, 0x80, 0x80,  2,  3, 0x80, 0x80,  4,  5, 0x80, 0x80,  6,  7, 0x80, 0x80,
+     0,  1, 0x80, 0x80,  2,  3, 0x80, 0x80,  4,  5, 0x80, 0x80,  6,  7, 0x80, 0x80,
+]
+priv const E2_LO1: [u8; 32] = [
+    0x80, 0x80,  0,  1, 0x80, 0x80,  2,  3, 0x80, 0x80,  4,  5, 0x80, 0x80,  6,  7,
+    0x80, 0x80,  0,  1, 0x80, 0x80,  2,  3, 0x80, 0x80,  4,  5, 0x80, 0x80,  6,  7,
+]
+priv const E2_HI0: [u8; 32] = [
+     8,  9, 0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15, 0x80, 0x80,
+     8,  9, 0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15, 0x80, 0x80,
+]
+priv const E2_HI1: [u8; 32] = [
+    0x80, 0x80,  8,  9, 0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15,
+    0x80, 0x80,  8,  9, 0x80, 0x80, 10, 11, 0x80, 0x80, 12, 13, 0x80, 0x80, 14, 15,
+]
+// Shared by Encode Stage 3 and Decode Stage 2!
+priv const U2_LO0: [u8; 32] = [
+     0,  1,  2,  3, 0x80, 0x80, 0x80, 0x80,  4,  5,  6,  7, 0x80, 0x80, 0x80, 0x80,
+     0,  1,  2,  3, 0x80, 0x80, 0x80, 0x80,  4,  5,  6,  7, 0x80, 0x80, 0x80, 0x80,
+]
+priv const U2_LO1: [u8; 32] = [
+    0x80, 0x80, 0x80, 0x80,  0,  1,  2,  3, 0x80, 0x80, 0x80, 0x80,  4,  5,  6,  7,
+    0x80, 0x80, 0x80, 0x80,  0,  1,  2,  3, 0x80, 0x80, 0x80, 0x80,  4,  5,  6,  7,
+]
+priv const U2_HI0: [u8; 32] = [
+     8,  9, 10, 11, 0x80, 0x80, 0x80, 0x80, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80,
+     8,  9, 10, 11, 0x80, 0x80, 0x80, 0x80, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80,
+]
+priv const U2_HI1: [u8; 32] = [
+    0x80, 0x80, 0x80, 0x80,  8,  9, 10, 11, 0x80, 0x80, 0x80, 0x80, 12, 13, 14, 15,
+    0x80, 0x80, 0x80, 0x80,  8,  9, 10, 11, 0x80, 0x80, 0x80, 0x80, 12, 13, 14, 15,
+]
+priv const U1_LO0: [u8; 32] = [
+     0,  8, 0x80, 0x80,  1,  9, 0x80, 0x80,  2, 10, 0x80, 0x80,  3, 11, 0x80, 0x80,
+     0,  8, 0x80, 0x80,  1,  9, 0x80, 0x80,  2, 10, 0x80, 0x80,  3, 11, 0x80, 0x80,
+]
+priv const U1_LO1: [u8; 32] = [
+    0x80, 0x80,  0,  8, 0x80, 0x80,  1,  9, 0x80, 0x80,  2, 10, 0x80, 0x80,  3, 11,
+    0x80, 0x80,  0,  8, 0x80, 0x80,  1,  9, 0x80, 0x80,  2, 10, 0x80, 0x80,  3, 11,
+]
+priv const U1_HI0: [u8; 32] = [
+     4, 12, 0x80, 0x80,  5, 13, 0x80, 0x80,  6, 14, 0x80, 0x80,  7, 15, 0x80, 0x80,
+     4, 12, 0x80, 0x80,  5, 13, 0x80, 0x80,  6, 14, 0x80, 0x80,  7, 15, 0x80, 0x80,
+]
+priv const U1_HI1: [u8; 32] = [
+    0x80, 0x80,  4, 12, 0x80, 0x80,  5, 13, 0x80, 0x80,  6, 14, 0x80, 0x80,  7, 15,
+    0x80, 0x80,  4, 12, 0x80, 0x80,  5, 13, 0x80, 0x80,  6, 14, 0x80, 0x80,  7, 15,
+]
+priv const U3_LO0: [u8; 32] = [
+     0,  1,  2,  3,  4,  5,  6,  7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+     0,  1,  2,  3,  4,  5,  6,  7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+]
+priv const U3_LO1: [u8; 32] = [
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  0,  1,  2,  3,  4,  5,  6,  7,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  0,  1,  2,  3,  4,  5,  6,  7,
+]
+priv const U3_HI0: [u8; 32] = [
+     8,  9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+     8,  9, 10, 11, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+]
+priv const U3_HI1: [u8; 32] = [
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  8,  9, 10, 11, 12, 13, 14, 15,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,  8,  9, 10, 11, 12, 13, 14, 15,
 ]
 
 /// Portable in-lane `VPSHUFB` 8x8 byte transpose: input `blk[r*8 + c]` -> output `out[c*8 + r]`.
@@ -989,10 +1130,10 @@ priv fn transpose_8x8_from_planes(
     }
 }
 
-/// In-register 48-ZMM fused delta + 8x32 byte transpose for `s_stride == 32`!
-///   - ZERO stack shuffles (`rbuf`/`blk`/`t1`/`t2`/`out` eliminated!)
-///   - Tracks exact per-column `const_mask` FOR FREE in ZMM registers -> skips `is_plane_const_simd`!
-///   - Specialized `!has_d2` fast path skips d2 subtraction on ~95% of telemetry blocks!
+/// Zero-spill, zero-cross-lane native `u8x32` fused delta + 8x32 transpose for `s_stride == 32`!
+///   - Fits natively in 16 AVX2 YMM registers (`x86-64-v3`) with ZERO YMM spills and ZERO `alignr`!
+///   - Tracks exact per-column unsigned & signed min/max + `const_mask` FOR FREE in YMM registers!
+///   - Skips all writes for predicted-const columns (`skip_const_mask`)!
 @inline(never)
 @overflow(wrap)
 priv fn strd_fused_encode_s32(
@@ -1004,30 +1145,17 @@ priv fn strd_fused_encode_s32(
     let plen = planes.len()
     if rows == 0 || rows * 32 > n || plane_stride < rows || 32 * plane_stride > plen { return 0 }
 
-    let b12 = [false; 64]; let b2 = [false; 64]
+    let b12 = [false; 32]; let b2 = [false; 32]
     let has_d2 = false
     for c in 0..32u64 {
         let m12 = modes[c] >= 1; let m2 = modes[c] == 2
         if m2 { has_d2 = true }
-        b12[c] = m12; b12[32 + c] = m12
-        b2[c] = m2; b2[32 + c] = m2
+        b12[c] = m12
+        b2[c] = m2
     }
-    let km12 = std.simd.boolx64.from_array(b12)
-    let km2 = std.simd.boolx64.from_array(b2)
-    let m_hi32 = std.simd.boolx64.from_array(STRD_M_HI32)
+    let km12 = std.simd.boolx32.from_array(b12)
+    let km2 = std.simd.boolx32.from_array(b2)
 
-    let sw_b_lo = std.simd.u8x64.from_array(STRD_SW_B_LO)
-    let sw_b_hi = std.simd.u8x64.from_array(STRD_SW_B_HI)
-    let sw_w_lo0 = std.simd.u8x64.from_array(STRD_SW_W_LO0)
-    let sw_w_lo1 = std.simd.u8x64.from_array(STRD_SW_W_LO1)
-    let sw_w_hi0 = std.simd.u8x64.from_array(STRD_SW_W_HI0)
-    let sw_w_hi1 = std.simd.u8x64.from_array(STRD_SW_W_HI1)
-    let sw_d_lo0 = std.simd.u8x64.from_array(STRD_SW_D_LO0)
-    let sw_d_lo1 = std.simd.u8x64.from_array(STRD_SW_D_LO1)
-    let sw_d_hi0 = std.simd.u8x64.from_array(STRD_SW_D_HI0)
-    let sw_d_hi1 = std.simd.u8x64.from_array(STRD_SW_D_HI1)
-
-    // Compact active (non-skipped) store list -> cuts L2 write traffic by ~44% on telemetry!
     let act_j = [0u64; 32]
     let act_base = [0u64; 32]
     let n_act: u64 = 0
@@ -1040,16 +1168,16 @@ priv fn strd_fused_encode_s32(
         }
     }
 
-    let prev_p = std.simd.u8x64.splat(0)
-    let prev_d1 = std.simd.u8x64.splat(0)
+    let prev_p = std.simd.u8x32.splat(0)
+    let prev_d1 = std.simd.u8x32.splat(0)
     let out256 = [0u8; 256]
 
-    // Track exact unsigned & signed min/max across all 32 columns in ZMM registers FOR FREE!
-    let sign80 = std.simd.u8x64.splat(0x80)
-    let u_min = std.simd.u8x64.splat(255)
-    let u_max = std.simd.u8x64.splat(0)
-    let s_min = std.simd.u8x64.splat(255)
-    let s_max = std.simd.u8x64.splat(0)
+    let sign80 = std.simd.u8x32.splat(0x80)
+    let u_min = std.simd.u8x32.splat(255)
+    let u_max = std.simd.u8x32.splat(0)
+    let s_min = std.simd.u8x32.splat(255)
+    let s_max = std.simd.u8x32.splat(0)
+    let r0_saved = [0u8; 32]
 
     let r0: u64 = 0
     let rows8 = rows - (rows & 7)
@@ -1059,79 +1187,97 @@ priv fn strd_fused_encode_s32(
     if plen < 8 { return 0 }
     let plen_m8 = plen - 8
     while rp + 256 <= rp_end && rp_end <= src_s.len() {
-        let p0 = std.simd.u8x64.load(src_s, rp)
-        let p1 = std.simd.u8x64.load(src_s, rp + 64)
-        let p2 = std.simd.u8x64.load(src_s, rp + 128)
-        let p3 = std.simd.u8x64.load(src_s, rp + 192)
-
-        let d1_0 = p0 - std.simd.u8x64.alignr(prev_p, p0, 32)
-        let d1_1 = p1 - std.simd.u8x64.alignr(p0, p1, 32)
-        let d1_2 = p2 - std.simd.u8x64.alignr(p1, p2, 32)
-        let d1_3 = p3 - std.simd.u8x64.alignr(p2, p3, 32)
-        let q0: simd<u8, 64> = if has_d2 {
-            let d2_0 = d1_0 - std.simd.u8x64.alignr(prev_d1, d1_0, 32)
-            std.simd.u8x64.select(km2, d2_0, std.simd.u8x64.select(km12, d1_0, p0))
+        // Rows 0..1 (exclude Row 0 initial-value outlier from min/max so D1 counters unlock 1/2/4-bit PACK!)
+        let p0 = std.simd.u8x32.load(src_s, rp)
+        let p1 = std.simd.u8x32.load(src_s, rp + 32)
+        let d1_0 = p0 - prev_p; let d1_1 = p1 - p0
+        let q0 = if has_d2 { std.simd.u8x32.select(km2, d1_0 - prev_d1, std.simd.u8x32.select(km12, d1_0, p0)) }
+                 else { std.simd.u8x32.select(km12, d1_0, p0) }
+        let q1 = if has_d2 { std.simd.u8x32.select(km2, d1_1 - d1_0, std.simd.u8x32.select(km12, d1_1, p1)) }
+                 else { std.simd.u8x32.select(km12, d1_1, p1) }
+        if rp == 0 {
+            std.simd.u8x32.store(q0, mut r0_saved, 0)
+            u_min = q1; u_max = q1
+            let sq1 = q1 ^ sign80
+            s_min = sq1; s_max = sq1
         } else {
-            std.simd.u8x64.select(km12, d1_0, p0)
+            u_min = std.simd.u8x32.min(u_min, std.simd.u8x32.min(q0, q1))
+            u_max = std.simd.u8x32.max(u_max, std.simd.u8x32.max(q0, q1))
+            let sq0 = q0 ^ sign80; let sq1 = q1 ^ sign80
+            s_min = std.simd.u8x32.min(s_min, std.simd.u8x32.min(sq0, sq1))
+            s_max = std.simd.u8x32.max(s_max, std.simd.u8x32.max(sq0, sq1))
         }
-        let q1: simd<u8, 64> = if has_d2 {
-            let d2_1 = d1_1 - std.simd.u8x64.alignr(d1_0, d1_1, 32)
-            std.simd.u8x64.select(km2, d2_1, std.simd.u8x64.select(km12, d1_1, p1))
-        } else {
-            std.simd.u8x64.select(km12, d1_1, p1)
-        }
-        let q2: simd<u8, 64> = if has_d2 {
-            let d2_2 = d1_2 - std.simd.u8x64.alignr(d1_1, d1_2, 32)
-            std.simd.u8x64.select(km2, d2_2, std.simd.u8x64.select(km12, d1_2, p2))
-        } else {
-            std.simd.u8x64.select(km12, d1_2, p2)
-        }
-        let q3: simd<u8, 64> = if has_d2 {
-            let d2_3 = d1_3 - std.simd.u8x64.alignr(d1_2, d1_3, 32)
-            std.simd.u8x64.select(km2, d2_3, std.simd.u8x64.select(km12, d1_3, p3))
-        } else {
-            std.simd.u8x64.select(km12, d1_3, p3)
-        }
-        prev_p = p3
-        prev_d1 = d1_3
+        let a01 = std.simd.u8x32.swizzle(q0, std.simd.u8x32.from_array(E1_LO0)) | std.simd.u8x32.swizzle(q1, std.simd.u8x32.from_array(E1_LO1))
+        let b01 = std.simd.u8x32.swizzle(q0, std.simd.u8x32.from_array(E1_HI0)) | std.simd.u8x32.swizzle(q1, std.simd.u8x32.from_array(E1_HI1))
 
-        // Free in-register exact min/max (both unsigned & signed-centered!)
-        let mn01 = std.simd.u8x64.min(q0, q1); let mn23 = std.simd.u8x64.min(q2, q3)
-        let mx01 = std.simd.u8x64.max(q0, q1); let mx23 = std.simd.u8x64.max(q2, q3)
-        u_min = std.simd.u8x64.min(u_min, std.simd.u8x64.min(mn01, mn23))
-        u_max = std.simd.u8x64.max(u_max, std.simd.u8x64.max(mx01, mx23))
-        let sq0 = q0 ^ sign80; let sq1 = q1 ^ sign80; let sq2 = q2 ^ sign80; let sq3 = q3 ^ sign80
-        s_min = std.simd.u8x64.min(s_min, std.simd.u8x64.min(std.simd.u8x64.min(sq0, sq1), std.simd.u8x64.min(sq2, sq3)))
-        s_max = std.simd.u8x64.max(s_max, std.simd.u8x64.max(std.simd.u8x64.max(sq0, sq1), std.simd.u8x64.max(sq2, sq3)))
+        // Rows 2..3
+        let p2 = std.simd.u8x32.load(src_s, rp + 64)
+        let p3 = std.simd.u8x32.load(src_s, rp + 96)
+        let d1_2 = p2 - p1; let d1_3 = p3 - p2
+        let q2 = if has_d2 { std.simd.u8x32.select(km2, d1_2 - d1_1, std.simd.u8x32.select(km12, d1_2, p2)) }
+                 else { std.simd.u8x32.select(km12, d1_2, p2) }
+        let q3 = if has_d2 { std.simd.u8x32.select(km2, d1_3 - d1_2, std.simd.u8x32.select(km12, d1_3, p3)) }
+                 else { std.simd.u8x32.select(km12, d1_3, p3) }
+        u_min = std.simd.u8x32.min(u_min, std.simd.u8x32.min(q2, q3))
+        u_max = std.simd.u8x32.max(u_max, std.simd.u8x32.max(q2, q3))
+        let sq2 = q2 ^ sign80; let sq3 = q3 ^ sign80
+        s_min = std.simd.u8x32.min(s_min, std.simd.u8x32.min(sq2, sq3))
+        s_max = std.simd.u8x32.max(s_max, std.simd.u8x32.max(sq2, sq3))
+        let a23 = std.simd.u8x32.swizzle(q2, std.simd.u8x32.from_array(E1_LO0)) | std.simd.u8x32.swizzle(q3, std.simd.u8x32.from_array(E1_LO1))
+        let b23 = std.simd.u8x32.swizzle(q2, std.simd.u8x32.from_array(E1_HI0)) | std.simd.u8x32.swizzle(q3, std.simd.u8x32.from_array(E1_HI1))
 
-        // Step 1: pair adjacent rows (r0,r1), (r2,r3), (r4,r5), (r6,r7)
-        let a0 = std.simd.u8x64.swizzle(q0, sw_b_lo); let ap0 = a0 | std.simd.u8x64.alignr(a0, a0, 31)
-        let b0 = std.simd.u8x64.swizzle(q0, sw_b_hi); let bp0 = b0 | std.simd.u8x64.alignr(b0, b0, 31)
-        let p01 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(bp0, bp0, 32), ap0)
+        let w03_la = std.simd.u8x32.swizzle(a01, std.simd.u8x32.from_array(E2_LO0)) | std.simd.u8x32.swizzle(a23, std.simd.u8x32.from_array(E2_LO1))
+        let w03_ha = std.simd.u8x32.swizzle(a01, std.simd.u8x32.from_array(E2_HI0)) | std.simd.u8x32.swizzle(a23, std.simd.u8x32.from_array(E2_HI1))
+        let w03_lb = std.simd.u8x32.swizzle(b01, std.simd.u8x32.from_array(E2_LO0)) | std.simd.u8x32.swizzle(b23, std.simd.u8x32.from_array(E2_LO1))
+        let w03_hb = std.simd.u8x32.swizzle(b01, std.simd.u8x32.from_array(E2_HI0)) | std.simd.u8x32.swizzle(b23, std.simd.u8x32.from_array(E2_HI1))
 
-        let a1 = std.simd.u8x64.swizzle(q1, sw_b_lo); let ap1 = a1 | std.simd.u8x64.alignr(a1, a1, 31)
-        let b1 = std.simd.u8x64.swizzle(q1, sw_b_hi); let bp1 = b1 | std.simd.u8x64.alignr(b1, b1, 31)
-        let p23 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(bp1, bp1, 32), ap1)
+        // Rows 4..5
+        let p4 = std.simd.u8x32.load(src_s, rp + 128)
+        let p5 = std.simd.u8x32.load(src_s, rp + 160)
+        let d1_4 = p4 - p3; let d1_5 = p5 - p4
+        let q4 = if has_d2 { std.simd.u8x32.select(km2, d1_4 - d1_3, std.simd.u8x32.select(km12, d1_4, p4)) }
+                 else { std.simd.u8x32.select(km12, d1_4, p4) }
+        let q5 = if has_d2 { std.simd.u8x32.select(km2, d1_5 - d1_4, std.simd.u8x32.select(km12, d1_5, p5)) }
+                 else { std.simd.u8x32.select(km12, d1_5, p5) }
+        u_min = std.simd.u8x32.min(u_min, std.simd.u8x32.min(q4, q5))
+        u_max = std.simd.u8x32.max(u_max, std.simd.u8x32.max(q4, q5))
+        let sq4 = q4 ^ sign80; let sq5 = q5 ^ sign80
+        s_min = std.simd.u8x32.min(s_min, std.simd.u8x32.min(sq4, sq5))
+        s_max = std.simd.u8x32.max(s_max, std.simd.u8x32.max(sq4, sq5))
+        let a45 = std.simd.u8x32.swizzle(q4, std.simd.u8x32.from_array(E1_LO0)) | std.simd.u8x32.swizzle(q5, std.simd.u8x32.from_array(E1_LO1))
+        let b45 = std.simd.u8x32.swizzle(q4, std.simd.u8x32.from_array(E1_HI0)) | std.simd.u8x32.swizzle(q5, std.simd.u8x32.from_array(E1_HI1))
 
-        let a2 = std.simd.u8x64.swizzle(q2, sw_b_lo); let ap2 = a2 | std.simd.u8x64.alignr(a2, a2, 31)
-        let b2 = std.simd.u8x64.swizzle(q2, sw_b_hi); let bp2 = b2 | std.simd.u8x64.alignr(b2, b2, 31)
-        let p45 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(bp2, bp2, 32), ap2)
+        // Rows 6..7
+        let p6 = std.simd.u8x32.load(src_s, rp + 192)
+        let p7 = std.simd.u8x32.load(src_s, rp + 224)
+        let d1_6 = p6 - p5; let d1_7 = p7 - p6
+        let q6 = if has_d2 { std.simd.u8x32.select(km2, d1_6 - d1_5, std.simd.u8x32.select(km12, d1_6, p6)) }
+                 else { std.simd.u8x32.select(km12, d1_6, p6) }
+        let q7 = if has_d2 { std.simd.u8x32.select(km2, d1_7 - d1_6, std.simd.u8x32.select(km12, d1_7, p7)) }
+                 else { std.simd.u8x32.select(km12, d1_7, p7) }
+        prev_p = p7
+        prev_d1 = d1_7
+        u_min = std.simd.u8x32.min(u_min, std.simd.u8x32.min(q6, q7))
+        u_max = std.simd.u8x32.max(u_max, std.simd.u8x32.max(q6, q7))
+        let sq6 = q6 ^ sign80; let sq7 = q7 ^ sign80
+        s_min = std.simd.u8x32.min(s_min, std.simd.u8x32.min(sq6, sq7))
+        s_max = std.simd.u8x32.max(s_max, std.simd.u8x32.max(sq6, sq7))
+        let a67 = std.simd.u8x32.swizzle(q6, std.simd.u8x32.from_array(E1_LO0)) | std.simd.u8x32.swizzle(q7, std.simd.u8x32.from_array(E1_LO1))
+        let b67 = std.simd.u8x32.swizzle(q6, std.simd.u8x32.from_array(E1_HI0)) | std.simd.u8x32.swizzle(q7, std.simd.u8x32.from_array(E1_HI1))
 
-        let a3 = std.simd.u8x64.swizzle(q3, sw_b_lo); let ap3 = a3 | std.simd.u8x64.alignr(a3, a3, 31)
-        let b3 = std.simd.u8x64.swizzle(q3, sw_b_hi); let bp3 = b3 | std.simd.u8x64.alignr(b3, b3, 31)
-        let p67 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(bp3, bp3, 32), ap3)
+        let w47_la = std.simd.u8x32.swizzle(a45, std.simd.u8x32.from_array(E2_LO0)) | std.simd.u8x32.swizzle(a67, std.simd.u8x32.from_array(E2_LO1))
+        let w47_ha = std.simd.u8x32.swizzle(a45, std.simd.u8x32.from_array(E2_HI0)) | std.simd.u8x32.swizzle(a67, std.simd.u8x32.from_array(E2_HI1))
+        let w47_lb = std.simd.u8x32.swizzle(b45, std.simd.u8x32.from_array(E2_LO0)) | std.simd.u8x32.swizzle(b67, std.simd.u8x32.from_array(E2_LO1))
+        let w47_hb = std.simd.u8x32.swizzle(b45, std.simd.u8x32.from_array(E2_HI0)) | std.simd.u8x32.swizzle(b67, std.simd.u8x32.from_array(E2_HI1))
 
-        // Step 2: u16 pairs -> u32 quads (r0..3, r4..7)
-        let q03_lo = std.simd.u8x64.swizzle(p01, sw_w_lo0) | std.simd.u8x64.swizzle(p23, sw_w_lo1)
-        let q03_hi = std.simd.u8x64.swizzle(p01, sw_w_hi0) | std.simd.u8x64.swizzle(p23, sw_w_hi1)
-        let q47_lo = std.simd.u8x64.swizzle(p45, sw_w_lo0) | std.simd.u8x64.swizzle(p67, sw_w_lo1)
-        let q47_hi = std.simd.u8x64.swizzle(p45, sw_w_hi0) | std.simd.u8x64.swizzle(p67, sw_w_hi1)
-
-        // Step 3: u32 quads -> contiguous u64 columns (ONLY write active non-const columns!)
-        std.simd.u8x64.store(std.simd.u8x64.swizzle(q03_lo, sw_d_lo0) | std.simd.u8x64.swizzle(q47_lo, sw_d_lo1), mut out256, 0)
-        std.simd.u8x64.store(std.simd.u8x64.swizzle(q03_lo, sw_d_hi0) | std.simd.u8x64.swizzle(q47_lo, sw_d_hi1), mut out256, 64)
-        std.simd.u8x64.store(std.simd.u8x64.swizzle(q03_hi, sw_d_lo0) | std.simd.u8x64.swizzle(q47_hi, sw_d_lo1), mut out256, 128)
-        std.simd.u8x64.store(std.simd.u8x64.swizzle(q03_hi, sw_d_hi0) | std.simd.u8x64.swizzle(q47_hi, sw_d_hi1), mut out256, 192)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_la, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(w47_la, std.simd.u8x32.from_array(U2_LO1)), mut out256, 0)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_la, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(w47_la, std.simd.u8x32.from_array(U2_HI1)), mut out256, 32)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_ha, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(w47_ha, std.simd.u8x32.from_array(U2_LO1)), mut out256, 64)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_ha, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(w47_ha, std.simd.u8x32.from_array(U2_HI1)), mut out256, 96)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_lb, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(w47_lb, std.simd.u8x32.from_array(U2_LO1)), mut out256, 128)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_lb, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(w47_lb, std.simd.u8x32.from_array(U2_HI1)), mut out256, 160)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_hb, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(w47_hb, std.simd.u8x32.from_array(U2_LO1)), mut out256, 192)
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(w03_hb, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(w47_hb, std.simd.u8x32.from_array(U2_HI1)), mut out256, 224)
 
         for k in 0..n_act {
             let dp = act_base[k] + r0
@@ -1143,23 +1289,14 @@ priv fn strd_fused_encode_s32(
         rp += 256
     }
 
-    let umn = [0u8; 64]; let umx = [0u8; 64]; let smn = [0u8; 64]; let smx = [0u8; 64]
-    std.simd.u8x64.store(u_min, mut umn, 0); std.simd.u8x64.store(u_max, mut umx, 0)
-    std.simd.u8x64.store(s_min, mut smn, 0); std.simd.u8x64.store(s_max, mut smx, 0)
     let c_umn = [255u8; 32]; let c_umx = [0u8; 32]; let c_smn = [255u8; 32]; let c_smx = [0u8; 32]
-    for c in 0..32u64 {
-        c_umn[c] = if umn[c] < umn[32 + c] { umn[c] } else { umn[32 + c] }
-        c_umx[c] = if umx[c] > umx[32 + c] { umx[c] } else { umx[32 + c] }
-        c_smn[c] = if smn[c] < smn[32 + c] { smn[c] } else { smn[32 + c] }
-        c_smx[c] = if smx[c] > smx[32 + c] { smx[c] } else { smx[32 + c] }
-    }
+    std.simd.u8x32.store(u_min, mut c_umn, 0); std.simd.u8x32.store(u_max, mut c_umx, 0)
+    std.simd.u8x32.store(s_min, mut c_smn, 0); std.simd.u8x32.store(s_max, mut c_smx, 0)
 
     if r0 < rows {
-        let pr = [0u8; 64]; let pd1 = [0u8; 64]
-        std.simd.u8x64.store(prev_p, mut pr, 0)
-        std.simd.u8x64.store(prev_d1, mut pd1, 0)
         let p_raw_s = [0u8; 32]; let p_d1_s = [0u8; 32]
-        for c in 0..32u64 { p_raw_s[c] = pr[32 + c]; p_d1_s[c] = pd1[32 + c] }
+        std.simd.u8x32.store(prev_p, mut p_raw_s, 0)
+        std.simd.u8x32.store(prev_d1, mut p_d1_s, 0)
         while r0 < rows {
             let rp_s = r0 << 5
             if rp_s + 32 <= src_s.len() {
@@ -1186,7 +1323,7 @@ priv fn strd_fused_encode_s32(
     for c in 0..32u64 {
         let u_sp = c_umx[c] - c_umn[c]
         let s_sp = c_smx[c] - c_smn[c]
-        if u_sp == 0 {
+        if u_sp == 0 && (rows8 == 0 || r0_saved[c] == c_umn[c]) {
             const_mask |= 1u64 << c
             planes[c * plane_stride] = c_umn[c]
             pack_span[c] = 0; pack_base[c] = c_umn[c]
@@ -1213,15 +1350,17 @@ priv fn strd_fused_encode_s32(
     const_mask
 }
 
-/// Zero-copy L2-hot 48-ZMM 32x8 untranspose + fused SIMD prefix-sum for `s_stride == 32`!
-///   - 32-row (1 KiB) batched gather eliminates narrow-to-wide 64B ZMM store-forwarding stalls!
-///   - Zero-fill SPARSE direct-patch skips `memset` & plane readback on sparse telemetry columns!
-///   - Reads RAW columns directly from `raw_src` (0 copy into `planes`!) and compact/LZ planes directly from `planes`!
+/// Zero-spill, zero-cross-lane native `u8x32` untranspose + 4-row parallel prefix-sum for `s_stride == 32`!
+///   - Fits natively in 16 AVX2 YMM registers (`x86-64-v3`) with ZERO YMM spills & ZERO `alignr`!
+///   - 32-row (1 KiB) batched gather eliminates narrow-to-wide store-forwarding stalls!
+///   - Zero-fill SPARSE direct-patch AND on-the-fly 1/2/4-bit PACK unpack skip `tf_buf` write/read completely!
+///   - Reads RAW & PACK columns directly from `raw_src` and compact/LZ planes directly from `planes`!
 @inline(never)
 @overflow(wrap)
 priv fn strd_fused_decode_s32_direct(
     planes: [u8], raw_src: [u8], rows: u64, modes: [u8; 64],
     const_mask: u64, const_val: [u8; 64], raw_mask: u64, col_off: [u64; 64],
+    pack_mask: u64, pack_kind: [u8; 32], pack_base: [u8; 32], pack_r0_mask: u64, pack_r0_val: [u8; 32],
     sparse_mask: u64, sp_start: [u64; 32], sp_end: [u64; 32], sp_rows: [u32], sp_vals: [u8],
     mut dst: [u8],
 ) {
@@ -1230,33 +1369,22 @@ priv fn strd_fused_decode_s32_direct(
     let d_sz = dst.len()
     if rows == 0 || rows * 32 > d_sz { return }
 
-    let b12 = [false; 64]; let b2 = [false; 64]
+    let b12 = [false; 32]; let b2 = [false; 32]
     let has_d2 = false
     for c in 0..32u64 {
         let m12 = modes[c] >= 1; let m2 = modes[c] == 2
         if m2 { has_d2 = true }
-        b12[c] = m12; b12[32 + c] = m12
-        b2[c] = m2; b2[32 + c] = m2
+        b12[c] = m12
+        b2[c] = m2
     }
-    let km12 = std.simd.boolx64.from_array(b12)
-    let km2 = std.simd.boolx64.from_array(b2)
-    let m_hi32 = std.simd.boolx64.from_array(STRD_M_HI32)
-    let zero64 = std.simd.u8x64.splat(0)
-
-    let i3_lo0 = std.simd.u8x64.from_array(STRD_I3_LO0)
-    let i3_lo1 = std.simd.u8x64.from_array(STRD_I3_LO1)
-    let i3_hi0 = std.simd.u8x64.from_array(STRD_I3_HI0)
-    let i3_hi1 = std.simd.u8x64.from_array(STRD_I3_HI1)
-    let i2_lo0 = std.simd.u8x64.from_array(STRD_I2_LO0)
-    let i2_lo1 = std.simd.u8x64.from_array(STRD_I2_LO1)
-    let i2_hi0 = std.simd.u8x64.from_array(STRD_I2_HI0)
-    let i2_hi1 = std.simd.u8x64.from_array(STRD_I2_HI1)
-    let i1_lo0 = std.simd.u8x64.from_array(STRD_I1_LO0)
-    let i1_hi0 = std.simd.u8x64.from_array(STRD_I1_HI0)
+    let km12 = std.simd.boolx32.from_array(b12)
+    let km2 = std.simd.boolx32.from_array(b2)
 
     let in_blk = [0u8; 1024]
     let pl_j = [0u64; 32]; let pl_base = [0u64; 32]; let n_pl: u64 = 0
     let rw_j = [0u64; 32]; let rw_base = [0u64; 32]; let n_rw: u64 = 0
+    let pk_j = [0u64; 32]; let pk_base = [0u64; 32]; let pk_k = [0u8; 32]
+    let pk_blo = [0u64; 32]; let pk_bhi = [0u64; 32]; let pk_has_r0 = [false; 32]; let pk_r0 = [0u8; 32]; let n_pk: u64 = 0
     let sp_j = [0u64; 32]; let sp_cur = [0u64; 32]; let sp_e = [0u64; 32]
     let sp_dv8 = [0u64; 32]; let sp_c = [0u64; 32]; let n_sp: u64 = 0
     let sp_rl = sp_rows.len(); let sp_vl = sp_vals.len()
@@ -1277,6 +1405,20 @@ priv fn strd_fused_decode_s32_direct(
                 sp_c[n_sp & 31] = col
                 n_sp += 1
             }
+        } else if (pack_mask & (1u64 << col)) != 0 {
+            let k = pack_kind[col]
+            let pbytes: u64 = if k == 0 { (rows + 7) >> 3 } else if k == 1 { (rows + 3) >> 2 } else { (rows + 1) >> 1 }
+            if col_off[col] > slen || pbytes > slen - col_off[col] { return }
+            let idx = n_pk & 31
+            pk_j[idx] = j << 3
+            pk_base[idx] = col_off[col]
+            pk_k[idx] = k
+            let bv = pack_base[col].to_u64()
+            pk_blo[idx] = (bv & 0x7F) * 0x0101_0101_0101_0101
+            pk_bhi[idx] = (bv & 0x80) * 0x0101_0101_0101_0101
+            pk_has_r0[idx] = (pack_r0_mask & (1u64 << col)) != 0
+            pk_r0[idx] = pack_r0_val[col]
+            n_pk += 1
         } else if (raw_mask & (1u64 << col)) != 0 {
             if col_off[col] > slen || rows > slen - col_off[col] { return }
             rw_j[n_rw & 31] = j << 3
@@ -1289,246 +1431,210 @@ priv fn strd_fused_decode_s32_direct(
             n_pl += 1
         }
     }
-    if n_pl > 32 || n_rw > 32 || n_sp > 32 { return }
+    if n_pl > 32 || n_rw > 32 || n_pk > 32 || n_sp > 32 { return }
 
-    let acc_d1 = zero64
-    let acc_v = zero64
+    let acc_d1 = std.simd.u8x32.splat(0)
+    let acc_v = std.simd.u8x32.splat(0)
     let r0: u64 = 0
     let rows32 = rows - (rows & 31)
     let dp: u64 = 0
     let dp_end32 = rows32 << 5
     let plen_m32 = if plen >= 32 { plen - 32 } else { 0 }
     let slen_m32 = if slen >= 32 { slen - 32 } else { 0 }
+    let slen_m16 = if slen >= 16 { slen - 16 } else { 0 }
+    let slen_m8 = if slen >= 8 { slen - 8 } else { 0 }
+    let slen_m4 = if slen >= 4 { slen - 4 } else { 0 }
 
-    if !has_d2 {
-        while dp + 1_024 <= dp_end32 && dp_end32 <= d_sz {
-            for k in 0..n_pl {
-                let sp = pl_base[k] + r0
-                let jo = pl_j[k] & 248
-                if plen >= 32 && sp <= plen_m32 {
-                    std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(planes, sp))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(planes, sp + 8))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(planes, sp + 16))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(planes, sp + 24))
-                }
+    while dp + 1_024 <= dp_end32 && dp_end32 <= d_sz {
+        for k in 0..n_pl {
+            let kk = k & 31
+            let sp = pl_base[kk] + r0
+            let jo = pl_j[kk] & 248
+            if plen >= 32 && sp <= plen_m32 {
+                std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(planes, sp))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(planes, sp + 8))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(planes, sp + 16))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(planes, sp + 24))
             }
-            for k in 0..n_rw {
-                let sp = rw_base[k] + r0
-                let jo = rw_j[k] & 248
-                if slen >= 32 && sp <= slen_m32 {
-                    std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(raw_src, sp))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(raw_src, sp + 8))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(raw_src, sp + 16))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(raw_src, sp + 24))
-                }
+        }
+        for k in 0..n_rw {
+            let kk = k & 31
+            let sp = rw_base[kk] + r0
+            let jo = rw_j[kk] & 248
+            if slen >= 32 && sp <= slen_m32 {
+                std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(raw_src, sp))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(raw_src, sp + 8))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(raw_src, sp + 16))
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(raw_src, sp + 24))
             }
-            let dirty: u32 = 0
-            if n_sp > 0 {
-                let r_lim = r0 + 32
-                for si in 0..n_sp {
-                    let cur = sp_cur[si]; let end = sp_e[si]
-                    if cur < end && sp_rows[cur].to_u64() < r_lim {
-                        dirty |= 1u32 << si.to_u32()
-                        let jo = sp_j[si] & 248
-                        while cur < end {
-                            let rr = sp_rows[cur].to_u64()
-                            if rr >= r_lim { break }
-                            let dr = rr - r0
-                            in_blk[(((dr >> 3) << 8) + jo + (dr & 7)) & 1023] = sp_vals[cur]
-                            cur += 1
-                        }
-                        sp_cur[si] = cur
+        }
+        if n_pk > 0 {
+            for k in 0..n_pk {
+                let kk = k & 31
+                let jo = pk_j[kk] & 248
+                let blo8 = pk_blo[kk]; let bhi8 = pk_bhi[kk]
+                let kd = pk_k[kk]
+                if kd == 2 {
+                    let sp = pk_base[kk] + (r0 >> 1)
+                    if slen >= 16 && sp <= slen_m16 {
+                        std.bytes.store_u64_le_slice(mut in_blk, jo,       unpack4_8_swar(std.bytes.load_u32_le(raw_src, sp).to_u64(), blo8, bhi8))
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 256, unpack4_8_swar(std.bytes.load_u32_le(raw_src, sp + 4).to_u64(), blo8, bhi8))
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 512, unpack4_8_swar(std.bytes.load_u32_le(raw_src, sp + 8).to_u64(), blo8, bhi8))
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 768, unpack4_8_swar(std.bytes.load_u32_le(raw_src, sp + 12).to_u64(), blo8, bhi8))
+                    }
+                } else if kd == 1 {
+                    let sp = pk_base[kk] + (r0 >> 2)
+                    if slen >= 8 && sp <= slen_m8 {
+                        let b0 = raw_src[sp].to_u64(); let b1 = raw_src[sp + 1].to_u64()
+                        let b2 = raw_src[sp + 2].to_u64(); let b3 = raw_src[sp + 3].to_u64()
+                        let b4 = raw_src[sp + 4].to_u64(); let b5 = raw_src[sp + 5].to_u64()
+                        let b6 = raw_src[sp + 6].to_u64(); let b7 = raw_src[sp + 7].to_u64()
+                        std.bytes.store_u64_le_slice(mut in_blk, jo,       ((UNPACK2_LUT[b0].to_u64() | (UNPACK2_LUT[b1].to_u64() << 32)) + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 256, ((UNPACK2_LUT[b2].to_u64() | (UNPACK2_LUT[b3].to_u64() << 32)) + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 512, ((UNPACK2_LUT[b4].to_u64() | (UNPACK2_LUT[b5].to_u64() << 32)) + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 768, ((UNPACK2_LUT[b6].to_u64() | (UNPACK2_LUT[b7].to_u64() << 32)) + blo8) ^ bhi8)
+                    }
+                } else {
+                    let sp = pk_base[kk] + (r0 >> 3)
+                    if slen >= 4 && sp <= slen_m4 {
+                        std.bytes.store_u64_le_slice(mut in_blk, jo,       (UNPACK1_LUT[raw_src[sp].to_u64()] + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 256, (UNPACK1_LUT[raw_src[sp + 1].to_u64()] + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 512, (UNPACK1_LUT[raw_src[sp + 2].to_u64()] + blo8) ^ bhi8)
+                        std.bytes.store_u64_le_slice(mut in_blk, jo + 768, (UNPACK1_LUT[raw_src[sp + 3].to_u64()] + blo8) ^ bhi8)
                     }
                 }
-            }
-            for t in 0..4u64 {
-                let tb = t << 8
-                let d0 = std.simd.u8x64.load(in_blk, tb)
-                let d1 = std.simd.u8x64.load(in_blk, tb + 64)
-                let d2 = std.simd.u8x64.load(in_blk, tb + 128)
-                let d3 = std.simd.u8x64.load(in_blk, tb + 192)
-
-                let q03_lo = std.simd.u8x64.swizzle(d0, i3_lo0) | std.simd.u8x64.swizzle(d1, i3_lo1)
-                let q47_lo = std.simd.u8x64.swizzle(d0, i3_hi0) | std.simd.u8x64.swizzle(d1, i3_hi1)
-                let q03_hi = std.simd.u8x64.swizzle(d2, i3_lo0) | std.simd.u8x64.swizzle(d3, i3_lo1)
-                let q47_hi = std.simd.u8x64.swizzle(d2, i3_hi0) | std.simd.u8x64.swizzle(d3, i3_hi1)
-
-                let p01 = std.simd.u8x64.swizzle(q03_lo, i2_lo0) | std.simd.u8x64.swizzle(q03_hi, i2_lo1)
-                let p23 = std.simd.u8x64.swizzle(q03_lo, i2_hi0) | std.simd.u8x64.swizzle(q03_hi, i2_hi1)
-                let p45 = std.simd.u8x64.swizzle(q47_lo, i2_lo0) | std.simd.u8x64.swizzle(q47_hi, i2_lo1)
-                let p67 = std.simd.u8x64.swizzle(q47_lo, i2_hi0) | std.simd.u8x64.swizzle(q47_hi, i2_hi1)
-
-                let r0s = std.simd.u8x64.swizzle(p01, i1_lo0); let r0f = r0s | std.simd.u8x64.alignr(r0s, r0s, 24)
-                let r1s = std.simd.u8x64.swizzle(p01, i1_hi0); let r1f = r1s | std.simd.u8x64.alignr(r1s, r1s, 24)
-                let o0 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r1f, r1f, 32), r0f)
-
-                let r2s = std.simd.u8x64.swizzle(p23, i1_lo0); let r2f = r2s | std.simd.u8x64.alignr(r2s, r2s, 24)
-                let r3s = std.simd.u8x64.swizzle(p23, i1_hi0); let r3f = r3s | std.simd.u8x64.alignr(r3s, r3s, 24)
-                let o1 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r3f, r3f, 32), r2f)
-
-                let r4s = std.simd.u8x64.swizzle(p45, i1_lo0); let r4f = r4s | std.simd.u8x64.alignr(r4s, r4s, 24)
-                let r5s = std.simd.u8x64.swizzle(p45, i1_hi0); let r5f = r5s | std.simd.u8x64.alignr(r5s, r5s, 24)
-                let o2 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r5f, r5f, 32), r4f)
-
-                let r6s = std.simd.u8x64.swizzle(p67, i1_lo0); let r6f = r6s | std.simd.u8x64.alignr(r6s, r6s, 24)
-                let r7s = std.simd.u8x64.swizzle(p67, i1_hi0); let r7f = r7s | std.simd.u8x64.alignr(r7s, r7s, 24)
-                let o3 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r7f, r7f, 32), r6f)
-
-                let odp = dp + tb
-                let s0 = std.simd.u8x64.select(km12, o0 + std.simd.u8x64.alignr(zero64, o0, 32) + acc_d1, o0)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s0, std.simd.u8x64.alignr(s0, s0, 32))
-                std.simd.u8x64.store(s0, mut dst, odp)
-
-                let s1 = std.simd.u8x64.select(km12, o1 + std.simd.u8x64.alignr(zero64, o1, 32) + acc_d1, o1)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s1, std.simd.u8x64.alignr(s1, s1, 32))
-                std.simd.u8x64.store(s1, mut dst, odp + 64)
-
-                let s2 = std.simd.u8x64.select(km12, o2 + std.simd.u8x64.alignr(zero64, o2, 32) + acc_d1, o2)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s2, std.simd.u8x64.alignr(s2, s2, 32))
-                std.simd.u8x64.store(s2, mut dst, odp + 128)
-
-                let s3 = std.simd.u8x64.select(km12, o3 + std.simd.u8x64.alignr(zero64, o3, 32) + acc_d1, o3)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s3, std.simd.u8x64.alignr(s3, s3, 32))
-                std.simd.u8x64.store(s3, mut dst, odp + 192)
-            }
-            if dirty != 0 {
-                while dirty != 0 {
-                    let si = dirty.trailing_zeros().to_u64()
-                    dirty &= dirty - 1
-                    let jo = sp_j[si & 31] & 248
-                    let cv = sp_dv8[si & 31]
-                    std.bytes.store_u64_le_slice(mut in_blk, jo, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, cv)
+                if r0 == 0 && pk_has_r0[kk] {
+                    in_blk[jo] = pk_r0[kk]
                 }
             }
-            r0 += 32
-            dp += 1_024
         }
-    } else {
-        while dp + 1_024 <= dp_end32 && dp_end32 <= d_sz {
-            for k in 0..n_pl {
-                let sp = pl_base[k] + r0
-                let jo = pl_j[k] & 248
-                if plen >= 32 && sp <= plen_m32 {
-                    std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(planes, sp))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(planes, sp + 8))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(planes, sp + 16))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(planes, sp + 24))
-                }
-            }
-            for k in 0..n_rw {
-                let sp = rw_base[k] + r0
-                let jo = rw_j[k] & 248
-                if slen >= 32 && sp <= slen_m32 {
-                    std.bytes.store_u64_le_slice(mut in_blk, jo,       std.bytes.load_u64_le(raw_src, sp))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, std.bytes.load_u64_le(raw_src, sp + 8))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, std.bytes.load_u64_le(raw_src, sp + 16))
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, std.bytes.load_u64_le(raw_src, sp + 24))
-                }
-            }
-            let dirty: u32 = 0
-            if n_sp > 0 {
-                let r_lim = r0 + 32
-                for si in 0..n_sp {
-                    let cur = sp_cur[si]; let end = sp_e[si]
-                    if cur < end && sp_rows[cur].to_u64() < r_lim {
-                        dirty |= 1u32 << si.to_u32()
-                        let jo = sp_j[si] & 248
-                        while cur < end {
-                            let rr = sp_rows[cur].to_u64()
-                            if rr >= r_lim { break }
-                            let dr = rr - r0
-                            in_blk[(((dr >> 3) << 8) + jo + (dr & 7)) & 1023] = sp_vals[cur]
-                            cur += 1
-                        }
-                        sp_cur[si] = cur
+        let dirty: u32 = 0
+        if n_sp > 0 {
+            let r_lim = r0 + 32
+            for si in 0..n_sp {
+                let ss = si & 31
+                let cur = sp_cur[ss]; let end = sp_e[ss]
+                if cur < end && cur < sp_rl && sp_rows[cur].to_u64() < r_lim {
+                    dirty |= 1u32 << ss.to_u32()
+                    let jo = sp_j[ss] & 248
+                    while cur < end && cur < sp_rl && cur < sp_vl {
+                        let rr = sp_rows[cur].to_u64()
+                        if rr >= r_lim { break }
+                        let dr = rr - r0
+                        in_blk[(((dr >> 3) << 8) + jo + (dr & 7)) & 1023] = sp_vals[cur]
+                        cur += 1
                     }
+                    sp_cur[ss] = cur
                 }
             }
-            for t in 0..4u64 {
-                let tb = t << 8
-                let d0 = std.simd.u8x64.load(in_blk, tb)
-                let d1 = std.simd.u8x64.load(in_blk, tb + 64)
-                let d2 = std.simd.u8x64.load(in_blk, tb + 128)
-                let d3 = std.simd.u8x64.load(in_blk, tb + 192)
-
-                let q03_lo = std.simd.u8x64.swizzle(d0, i3_lo0) | std.simd.u8x64.swizzle(d1, i3_lo1)
-                let q47_lo = std.simd.u8x64.swizzle(d0, i3_hi0) | std.simd.u8x64.swizzle(d1, i3_hi1)
-                let q03_hi = std.simd.u8x64.swizzle(d2, i3_lo0) | std.simd.u8x64.swizzle(d3, i3_lo1)
-                let q47_hi = std.simd.u8x64.swizzle(d2, i3_hi0) | std.simd.u8x64.swizzle(d3, i3_hi1)
-
-                let p01 = std.simd.u8x64.swizzle(q03_lo, i2_lo0) | std.simd.u8x64.swizzle(q03_hi, i2_lo1)
-                let p23 = std.simd.u8x64.swizzle(q03_lo, i2_hi0) | std.simd.u8x64.swizzle(q03_hi, i2_hi1)
-                let p45 = std.simd.u8x64.swizzle(q47_lo, i2_lo0) | std.simd.u8x64.swizzle(q47_hi, i2_lo1)
-                let p67 = std.simd.u8x64.swizzle(q47_lo, i2_hi0) | std.simd.u8x64.swizzle(q47_hi, i2_hi1)
-
-                let r0s = std.simd.u8x64.swizzle(p01, i1_lo0); let r0f = r0s | std.simd.u8x64.alignr(r0s, r0s, 24)
-                let r1s = std.simd.u8x64.swizzle(p01, i1_hi0); let r1f = r1s | std.simd.u8x64.alignr(r1s, r1s, 24)
-                let o0 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r1f, r1f, 32), r0f)
-
-                let r2s = std.simd.u8x64.swizzle(p23, i1_lo0); let r2f = r2s | std.simd.u8x64.alignr(r2s, r2s, 24)
-                let r3s = std.simd.u8x64.swizzle(p23, i1_hi0); let r3f = r3s | std.simd.u8x64.alignr(r3s, r3s, 24)
-                let o1 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r3f, r3f, 32), r2f)
-
-                let r4s = std.simd.u8x64.swizzle(p45, i1_lo0); let r4f = r4s | std.simd.u8x64.alignr(r4s, r4s, 24)
-                let r5s = std.simd.u8x64.swizzle(p45, i1_hi0); let r5f = r5s | std.simd.u8x64.alignr(r5s, r5s, 24)
-                let o2 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r5f, r5f, 32), r4f)
-
-                let r6s = std.simd.u8x64.swizzle(p67, i1_lo0); let r6f = r6s | std.simd.u8x64.alignr(r6s, r6s, 24)
-                let r7s = std.simd.u8x64.swizzle(p67, i1_hi0); let r7f = r7s | std.simd.u8x64.alignr(r7s, r7s, 24)
-                let o3 = std.simd.u8x64.select(m_hi32, std.simd.u8x64.alignr(r7f, r7f, 32), r6f)
-
-                let odp = dp + tb
-                let p0_d1 = o0 + std.simd.u8x64.alignr(zero64, o0, 32) + acc_d1
-                let s0_d1 = std.simd.u8x64.select(km12, p0_d1, o0)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s0_d1, std.simd.u8x64.alignr(s0_d1, s0_d1, 32))
-                let p0_d2 = p0_d1 + std.simd.u8x64.alignr(zero64, p0_d1, 32) + acc_v
-                acc_v = std.simd.u8x64.select(m_hi32, p0_d2, std.simd.u8x64.alignr(p0_d2, p0_d2, 32))
-                std.simd.u8x64.store(std.simd.u8x64.select(km2, p0_d2, s0_d1), mut dst, odp)
-
-                let p1_d1 = o1 + std.simd.u8x64.alignr(zero64, o1, 32) + acc_d1
-                let s1_d1 = std.simd.u8x64.select(km12, p1_d1, o1)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s1_d1, std.simd.u8x64.alignr(s1_d1, s1_d1, 32))
-                let p1_d2 = p1_d1 + std.simd.u8x64.alignr(zero64, p1_d1, 32) + acc_v
-                acc_v = std.simd.u8x64.select(m_hi32, p1_d2, std.simd.u8x64.alignr(p1_d2, p1_d2, 32))
-                std.simd.u8x64.store(std.simd.u8x64.select(km2, p1_d2, s1_d1), mut dst, odp + 64)
-
-                let p2_d1 = o2 + std.simd.u8x64.alignr(zero64, o2, 32) + acc_d1
-                let s2_d1 = std.simd.u8x64.select(km12, p2_d1, o2)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s2_d1, std.simd.u8x64.alignr(s2_d1, s2_d1, 32))
-                let p2_d2 = p2_d1 + std.simd.u8x64.alignr(zero64, p2_d1, 32) + acc_v
-                acc_v = std.simd.u8x64.select(m_hi32, p2_d2, std.simd.u8x64.alignr(p2_d2, p2_d2, 32))
-                std.simd.u8x64.store(std.simd.u8x64.select(km2, p2_d2, s2_d1), mut dst, odp + 128)
-
-                let p3_d1 = o3 + std.simd.u8x64.alignr(zero64, o3, 32) + acc_d1
-                let s3_d1 = std.simd.u8x64.select(km12, p3_d1, o3)
-                acc_d1 = std.simd.u8x64.select(m_hi32, s3_d1, std.simd.u8x64.alignr(s3_d1, s3_d1, 32))
-                let p3_d2 = p3_d1 + std.simd.u8x64.alignr(zero64, p3_d1, 32) + acc_v
-                acc_v = std.simd.u8x64.select(m_hi32, p3_d2, std.simd.u8x64.alignr(p3_d2, p3_d2, 32))
-                std.simd.u8x64.store(std.simd.u8x64.select(km2, p3_d2, s3_d1), mut dst, odp + 192)
-            }
-            if dirty != 0 {
-                while dirty != 0 {
-                    let si = dirty.trailing_zeros().to_u64()
-                    dirty &= dirty - 1
-                    let jo = sp_j[si & 31] & 248
-                    let cv = sp_dv8[si & 31]
-                    std.bytes.store_u64_le_slice(mut in_blk, jo, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 256, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 512, cv)
-                    std.bytes.store_u64_le_slice(mut in_blk, jo + 768, cv)
-                }
-            }
-            r0 += 32
-            dp += 1_024
         }
+        for t in 0..4u64 {
+            let tb = t << 8
+            let odp = dp + tb
+
+            // Half A: rows 0..3 (<= 10 live YMMs -> ZERO YMM spills on x86-64-v3!)
+            let s0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb),       std.simd.u8x32.from_array(U1_LO0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 32),  std.simd.u8x32.from_array(U1_LO1))
+            let s1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 64),  std.simd.u8x32.from_array(U1_LO0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 96),  std.simd.u8x32.from_array(U1_LO1))
+            let s2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 128), std.simd.u8x32.from_array(U1_LO0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 160), std.simd.u8x32.from_array(U1_LO1))
+            let s3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 192), std.simd.u8x32.from_array(U1_LO0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 224), std.simd.u8x32.from_array(U1_LO1))
+
+            let p01a = std.simd.u8x32.swizzle(s0, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(s1, std.simd.u8x32.from_array(U2_LO1))
+            let p23a = std.simd.u8x32.swizzle(s0, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(s1, std.simd.u8x32.from_array(U2_HI1))
+            let p01b = std.simd.u8x32.swizzle(s2, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(s3, std.simd.u8x32.from_array(U2_LO1))
+            let p23b = std.simd.u8x32.swizzle(s2, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(s3, std.simd.u8x32.from_array(U2_HI1))
+
+            let y0 = std.simd.u8x32.swizzle(p01a, std.simd.u8x32.from_array(U3_LO0)) | std.simd.u8x32.swizzle(p01b, std.simd.u8x32.from_array(U3_LO1))
+            let y1 = std.simd.u8x32.swizzle(p01a, std.simd.u8x32.from_array(U3_HI0)) | std.simd.u8x32.swizzle(p01b, std.simd.u8x32.from_array(U3_HI1))
+            let y2 = std.simd.u8x32.swizzle(p23a, std.simd.u8x32.from_array(U3_LO0)) | std.simd.u8x32.swizzle(p23b, std.simd.u8x32.from_array(U3_LO1))
+            let y3 = std.simd.u8x32.swizzle(p23a, std.simd.u8x32.from_array(U3_HI0)) | std.simd.u8x32.swizzle(p23b, std.simd.u8x32.from_array(U3_HI1))
+
+            let d0 = y0 + acc_d1
+            let d1 = (y0 + y1) + acc_d1
+            let d2 = y2 + d1
+            let d3 = (y2 + y3) + d1
+            acc_d1 = d3
+            if !has_d2 {
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d0, y0), mut dst, odp)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d1, y1), mut dst, odp + 32)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d2, y2), mut dst, odp + 64)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d3, y3), mut dst, odp + 96)
+            } else {
+                let v0 = d0 + acc_v
+                let v1 = (d0 + d1) + acc_v
+                let v2 = d2 + v1
+                let v3 = (d2 + d3) + v1
+                acc_v = v3
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v0, std.simd.u8x32.select(km12, d0, y0)), mut dst, odp)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v1, std.simd.u8x32.select(km12, d1, y1)), mut dst, odp + 32)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v2, std.simd.u8x32.select(km12, d2, y2)), mut dst, odp + 64)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v3, std.simd.u8x32.select(km12, d3, y3)), mut dst, odp + 96)
+            }
+
+            // Half B: rows 4..7 (<= 10 live YMMs -> ZERO YMM spills on x86-64-v3!)
+            let h0 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb),       std.simd.u8x32.from_array(U1_HI0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 32),  std.simd.u8x32.from_array(U1_HI1))
+            let h1 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 64),  std.simd.u8x32.from_array(U1_HI0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 96),  std.simd.u8x32.from_array(U1_HI1))
+            let h2 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 128), std.simd.u8x32.from_array(U1_HI0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 160), std.simd.u8x32.from_array(U1_HI1))
+            let h3 = std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 192), std.simd.u8x32.from_array(U1_HI0))
+                   | std.simd.u8x32.swizzle(std.simd.u8x32.load(in_blk, tb + 224), std.simd.u8x32.from_array(U1_HI1))
+
+            let p45a = std.simd.u8x32.swizzle(h0, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(h1, std.simd.u8x32.from_array(U2_LO1))
+            let p67a = std.simd.u8x32.swizzle(h0, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(h1, std.simd.u8x32.from_array(U2_HI1))
+            let p45b = std.simd.u8x32.swizzle(h2, std.simd.u8x32.from_array(U2_LO0)) | std.simd.u8x32.swizzle(h3, std.simd.u8x32.from_array(U2_LO1))
+            let p67b = std.simd.u8x32.swizzle(h2, std.simd.u8x32.from_array(U2_HI0)) | std.simd.u8x32.swizzle(h3, std.simd.u8x32.from_array(U2_HI1))
+
+            let y4 = std.simd.u8x32.swizzle(p45a, std.simd.u8x32.from_array(U3_LO0)) | std.simd.u8x32.swizzle(p45b, std.simd.u8x32.from_array(U3_LO1))
+            let y5 = std.simd.u8x32.swizzle(p45a, std.simd.u8x32.from_array(U3_HI0)) | std.simd.u8x32.swizzle(p45b, std.simd.u8x32.from_array(U3_HI1))
+            let y6 = std.simd.u8x32.swizzle(p67a, std.simd.u8x32.from_array(U3_LO0)) | std.simd.u8x32.swizzle(p67b, std.simd.u8x32.from_array(U3_LO1))
+            let y7 = std.simd.u8x32.swizzle(p67a, std.simd.u8x32.from_array(U3_HI0)) | std.simd.u8x32.swizzle(p67b, std.simd.u8x32.from_array(U3_HI1))
+
+            let d4 = y4 + acc_d1
+            let d5 = (y4 + y5) + acc_d1
+            let d6 = y6 + d5
+            let d7 = (y6 + y7) + d5
+            acc_d1 = d7
+            if !has_d2 {
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d4, y4), mut dst, odp + 128)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d5, y5), mut dst, odp + 160)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d6, y6), mut dst, odp + 192)
+                std.simd.u8x32.store(std.simd.u8x32.select(km12, d7, y7), mut dst, odp + 224)
+            } else {
+                let v4 = d4 + acc_v
+                let v5 = (d4 + d5) + acc_v
+                let v6 = d6 + v5
+                let v7 = (d6 + d7) + v5
+                acc_v = v7
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v4, std.simd.u8x32.select(km12, d4, y4)), mut dst, odp + 128)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v5, std.simd.u8x32.select(km12, d5, y5)), mut dst, odp + 160)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v6, std.simd.u8x32.select(km12, d6, y6)), mut dst, odp + 192)
+                std.simd.u8x32.store(std.simd.u8x32.select(km2, v7, std.simd.u8x32.select(km12, d7, y7)), mut dst, odp + 224)
+            }
+        }
+        if dirty != 0 {
+            while dirty != 0 {
+                let si = dirty.trailing_zeros().to_u64()
+                dirty &= dirty - 1
+                let jo = sp_j[si & 31] & 248
+                let cv = sp_dv8[si & 31]
+                std.bytes.store_u64_le_slice(mut in_blk, jo, cv)
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 256, cv)
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 512, cv)
+                std.bytes.store_u64_le_slice(mut in_blk, jo + 768, cv)
+            }
+        }
+        r0 += 32
+        dp += 1_024
     }
     if r0 < rows {
-        let a1 = [0u8; 64]; let av = [0u8; 64]
-        std.simd.u8x64.store(acc_d1, mut a1, 0)
-        std.simd.u8x64.store(acc_v, mut av, 0)
+        let a1 = [0u8; 32]; let av = [0u8; 32]
+        std.simd.u8x32.store(acc_d1, mut a1, 0)
+        std.simd.u8x32.store(acc_v, mut av, 0)
         let col_sp_cur = [0u64; 32]
         for si in 0..n_sp { col_sp_cur[sp_c[si] & 31] = sp_cur[si] }
         while r0 < rows {
@@ -1546,6 +1652,25 @@ priv fn strd_fused_decode_s32_direct(
                             }
                         } else {
                             const_val[c]
+                        }
+                    } else if (pack_mask & (1u64 << c)) != 0 {
+                        if r0 == 0 && (pack_r0_mask & (1u64 << c)) != 0 {
+                            pack_r0_val[c]
+                        } else {
+                            let kd = pack_kind[c]
+                            if kd == 2 {
+                                let sp = col_off[c] + (r0 >> 1)
+                                let bv = if sp < slen { raw_src[sp] } else { 0 }
+                                pack_base[c] + (if (r0 & 1) == 0 { bv & 15 } else { bv >> 4 })
+                            } else if kd == 1 {
+                                let sp = col_off[c] + (r0 >> 2)
+                                let bv = if sp < slen { raw_src[sp] } else { 0 }
+                                pack_base[c] + ((bv.to_u32() >> ((r0 & 3) * 2).to_u32()) & 3).to_u8()
+                            } else {
+                                let sp = col_off[c] + (r0 >> 3)
+                                let bv = if sp < slen { raw_src[sp] } else { 0 }
+                                pack_base[c] + ((bv.to_u32() >> (r0 & 7).to_u32()) & 1).to_u8()
+                            }
                         }
                     } else if (raw_mask & (1u64 << c)) != 0 {
                         let sp = col_off[c] + r0
@@ -1576,10 +1701,11 @@ priv fn strd_fused_decode_s32(
     if rows == 0 || plane_stride < rows || 32 * plane_stride > planes.len() || d_at > dst.len() || rows * 32 > dst.len() - d_at { return }
     let col_off = [0u64; 64]
     let z32 = [0u64; 32]
+    let z32_u8 = [0u8; 32]
     let empty_r: [u32] = []
     let empty_v: [u8] = []
     for c in 0..32u64 { col_off[c] = c * plane_stride }
-    strd_fused_decode_s32_direct(planes, planes, rows, modes, const_mask, const_val, 0, col_off, 0, z32, z32, empty_r, empty_v, mut dst[d_at..d_at + rows * 32])
+    strd_fused_decode_s32_direct(planes, planes, rows, modes, const_mask, const_val, 0, col_off, 0, z32_u8, z32_u8, 0, z32_u8, 0, z32, z32, empty_r, empty_v, mut dst[d_at..d_at + rows * 32])
 }
 
 /// Fast SIMD `u8x64` constant-plane check (40+ GB/s -> skips `histogram256` on constant telemetry columns!).
@@ -1793,6 +1919,119 @@ pub fn strd_fused_decode_planes(
 
     if s_stride == 32 && rows >= 8 {
         strd_fused_decode_s32(planes, plane_stride, rows, modes, const_mask, const_val, mut dst, d_at)
+        return
+    }
+
+    // Native zero-spill `u8x32` fast path for all strides <= 32 (sao=28, ood3=24, telemetry=4/8/16/24/28)!
+    if s_stride <= 32 {
+        let b12 = [false; 32]
+        let b2 = [false; 32]
+        let has_d2 = false
+        for c in 0..s_stride {
+            b12[c] = modes[c] >= 1
+            b2[c] = modes[c] == 2
+            if b2[c] { has_d2 = true }
+        }
+        let km12 = std.simd.boolx32.from_array(b12)
+        let km2 = std.simd.boolx32.from_array(b2)
+        let pair_b = std.simd.u8x64.from_array(STRD_PAIR_B)
+        let pair_w = std.simd.u8x64.from_array(STRD_PAIR_W)
+        let acc_d1 = std.simd.u8x32.splat(0)
+        let acc_v = std.simd.u8x32.splat(0)
+        let tile = [0u8; 2048]
+        let p_in = [0u8; 2048]
+        let tmp = [0u8; 32]
+        for c in 0..s_stride {
+            if (const_mask & (1u64 << c)) != 0 {
+                let cv = const_val[c]
+                let cv32 = std.simd.u8x32.splat(cv)
+                std.simd.u8x32.store(cv32, mut p_in, c << 6)
+                std.simd.u8x32.store(cv32, mut p_in, (c << 6) + 32)
+                for t in 0..64u64 { tile[(t << 5) + c] = cv }
+            }
+        }
+        let r0: u64 = 0
+        while r0 < rows {
+            let cnt = std.num.min(64, rows - r0)
+            if cnt == 64 && s_stride >= 8 {
+                for c in 0..s_stride {
+                    if (const_mask & (1u64 << c)) == 0 {
+                        let sp = c * plane_stride + r0
+                        if sp + 64 <= planes.len() {
+                            std.simd.u8x32.store(std.simd.u8x32.load(planes, sp), mut p_in, (c & 31) << 6)
+                            std.simd.u8x32.store(std.simd.u8x32.load(planes, sp + 32), mut p_in, ((c & 31) << 6) + 32)
+                        }
+                    }
+                }
+                let blk = [0u8; 64]; let out = [0u8; 64]
+                let c: u64 = 0
+                while c + 8 <= s_stride {
+                    let rt: u64 = 0
+                    while rt < 64 {
+                        let base_p = (c << 6) + rt
+                        let base_t = (rt << 5) + c
+                        for cc in 0..8u64 {
+                            std.bytes.store_u64_le_slice(mut blk, cc << 3, std.bytes.load_u64_le(p_in, (base_p + (cc << 6)) & 2040))
+                        }
+                        transpose_8x8_inlane(blk, pair_b, pair_w, mut out)
+                        for rr in 0..8u64 {
+                            std.bytes.store_u64_le_slice(mut tile, (base_t + (rr << 5)) & 2040, std.bytes.load_u64_le(out, rr << 3))
+                        }
+                        rt += 8
+                    }
+                    c += 8
+                }
+                while c < s_stride {
+                    if (const_mask & (1u64 << c)) == 0 {
+                        let base_p = (c & 31) << 6
+                        for t in 0..64u64 { tile[((t << 5) + c) & 2047] = p_in[(base_p + t) & 2047] }
+                    }
+                    c += 1
+                }
+            } else {
+                for c in 0..s_stride {
+                    if (const_mask & (1u64 << c)) != 0 { continue }
+                    let sp = c * plane_stride + r0
+                    if sp + cnt <= planes.len() {
+                        for t in 0..cnt { tile[((t << 5) + c) & 2047] = planes[sp + t] }
+                    }
+                }
+            }
+            if !has_d2 {
+                for t in 0..cnt {
+                    let r = r0 + t
+                    let v_cur = std.simd.u8x32.load(tile, (t & 63) << 5)
+                    let v_d1 = v_cur + acc_d1
+                    let out_v = std.simd.u8x32.select(km12, v_d1, v_cur)
+                    acc_d1 = out_v
+                    let dp = d_at + r * s_stride
+                    if dp + 32 <= dlen {
+                        std.simd.u8x32.store(out_v, mut dst, dp)
+                    } else {
+                        std.simd.u8x32.store(out_v, mut tmp, 0)
+                        copy_bytes(mut dst, dp, tmp, 0, s_stride)
+                    }
+                }
+            } else {
+                for t in 0..cnt {
+                    let r = r0 + t
+                    let v_cur = std.simd.u8x32.load(tile, (t & 63) << 5)
+                    let v_d1 = v_cur + acc_d1
+                    let v_d2 = v_d1 + acc_v
+                    let out_v = std.simd.u8x32.select(km2, v_d2, std.simd.u8x32.select(km12, v_d1, v_cur))
+                    acc_d1 = std.simd.u8x32.select(km12, v_d1, v_cur)
+                    acc_v = std.simd.u8x32.select(km2, v_d2, acc_v)
+                    let dp = d_at + r * s_stride
+                    if dp + 32 <= dlen {
+                        std.simd.u8x32.store(out_v, mut dst, dp)
+                    } else {
+                        std.simd.u8x32.store(out_v, mut tmp, 0)
+                        copy_bytes(mut dst, dp, tmp, 0, s_stride)
+                    }
+                }
+            }
+            r0 += 64
+        }
         return
     }
 
@@ -2054,7 +2293,7 @@ pub fn strd2_compress(
                 r += 2
             }
             if tot >= 32 && hits * 4 >= tot { if is_turbo { STRD_ENC_TLZ } else { STRD_ENC_LZ } }
-            else if !is_turbo && mc.to_u64() * 2 > samp_n { STRD_ENC_FSE10 }
+            else if !is_turbo && ((lvl != .Fast && mc.to_u64() * 2 > samp_n) || mc.to_u64() * 4 >= samp_n * 3) { STRD_ENC_FSE10 }
             else { STRD_ENC_HUFF }
         }
         let _ = raw_th
@@ -2121,6 +2360,151 @@ pub fn strd2_compress(
     pos - d_at
 }
 
+/// Lock-free stack-workspace core for `STRD_V2` (`s_stride == 32`, 0 LZ/FSE10 cols, small HUFF plane footprint).
+/// Returns `1` on OK, `-1` on corrupt payload, `0` if caller must fallback to heap `DcDecWs`.
+@inline(never)
+@overflow(wrap)
+priv fn strd2_lf_core(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    modes: [u8; 64], enc_m: [u8; 64], mut planes: [u8],
+) -> i32 {
+    let rows = orig_n >> 5
+    let tail = orig_n - (rows << 5)
+    let plane_stride = rows + 64
+    let pos = s_at + 33
+    let const_val = [0u8; 64]
+    let const_mask: u64 = 0
+    let col_off = [0u64; 64]
+    let raw_mask: u64 = 0
+    let pack_mask: u64 = 0
+    let pack_kind = [0u8; 32]
+    let pack_base = [0u8; 32]
+    let pack_r0_mask: u64 = 0
+    let pack_r0_val = [0u8; 32]
+    let sparse_mask: u64 = 0
+    let sp_start = [0u64; 32]
+    let sp_end = [0u64; 32]
+    let sp_rows = [0u32; 2048]
+    let sp_vals = [0u8; 2048]
+    let sp_cnt: u64 = 0
+    let hdec = HufDecTable.new()
+    let slot_i: u64 = 0
+
+    for c in 0..32u64 {
+        let em = enc_m[c]
+        if em == STRD_ENC_CONST {
+            if pos >= s_end { return -1 }
+            const_val[c] = src[pos]; pos += 1
+            const_mask |= 1u64 << c
+        } else if em == STRD_ENC_RAW {
+            if rows > s_end - pos { return -1 }
+            col_off[c] = pos; raw_mask |= 1u64 << c; pos += rows
+        } else if em == STRD_ENC_PACK {
+            if s_end - pos < 2 { return -1 }
+            let hdr = src[pos]
+            let has_r0 = (hdr & 0x80) != 0
+            let pk = hdr & 0x7F
+            if pk > 2 { return -1 }
+            let hsz: u64 = if has_r0 { 3 } else { 2 }
+            if s_end - pos < hsz { return -1 }
+            let pb = src[pos + 1]
+            let r0v: u8 = if has_r0 { src[pos + 2] } else { 0 }
+            let plen: u64 = if pk == 0 { (rows + 7) >> 3 } else if pk == 1 { (rows + 3) >> 2 } else { (rows + 1) >> 1 }
+            if hsz + plen > s_end - pos { return -1 }
+            col_off[c] = pos + hsz
+            pack_mask |= 1u64 << c
+            pack_kind[c] = pk
+            pack_base[c] = pb
+            if has_r0 {
+                pack_r0_mask |= 1u64 << c
+                pack_r0_val[c] = r0v
+            }
+            pos += hsz + plen
+        } else if em == STRD_ENC_SPARSE {
+            if s_end - pos < 4 { return -1 }
+            let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+            if csz < 5 || csz > s_end - pos { return -1 }
+            let p = pos; let pend = pos + csz; pos = pend
+            let dv = src[p]; p += 1
+            let nexc = std.bytes.load_u32_le(src, p).to_u64(); p += 4
+            if nexc > rows { return -1 }
+            if nexc > 2_048 - sp_cnt { return 0 }
+            const_val[c] = dv
+            const_mask |= 1u64 << c
+            sparse_mask |= 1u64 << c
+            sp_start[c] = sp_cnt
+            let cur_r: u64 = 0
+            for _ in 0..nexc {
+                let .Some(gap) = get_varint(src, mut p, pend) else { return -1 }
+                let g = gap.to_u64()
+                if g > rows - cur_r || p >= pend { return -1 }
+                cur_r += g
+                if cur_r >= rows { return -1 }
+                sp_rows[sp_cnt] = cur_r.to_u32()
+                sp_vals[sp_cnt] = src[p]
+                sp_cnt += 1
+                p += 1; cur_r += 1
+            }
+            if p != pend { return -1 }
+            sp_end[c] = sp_cnt
+        } else if em == STRD_ENC_HUFF {
+            if s_end - pos < 4 { return -1 }
+            let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+            if csz > s_end - pos { return -1 }
+            let off = slot_i * plane_stride; slot_i += 1
+            col_off[c] = off
+            let .Some(cons) = huf_decode(src, pos, pos + csz, mut planes, off, rows, mut hdec) else { return -1 }
+            if cons != csz { return -1 }
+            pos += csz
+        } else {
+            return 0
+        }
+    }
+    if pos + tail != s_end || d_at > dst.len() || (rows << 5) > dst.len() - d_at { return -1 }
+    strd_fused_decode_s32_direct(
+        planes, src, rows, modes, const_mask, const_val, raw_mask, col_off,
+        pack_mask, pack_kind, pack_base, pack_r0_mask, pack_r0_val,
+        sparse_mask, sp_start, sp_end, sp_rows[0..sp_cnt], sp_vals[0..sp_cnt],
+        mut dst[d_at..d_at + (rows << 5)],
+    )
+    if tail > 0 { copy_bytes(mut dst, d_at + (rows << 5), src, pos, tail) }
+    1
+}
+
+/// Lock-free `STRD_V2` fast decoder (0 Mutex, 0 `WorkerDec`, 0 `1 MiB tf_buf` allocation/thrashing!).
+/// Returns `1` on OK, `-1` on corrupt payload, `0` if fallback to `WorkerDec` is needed.
+@overflow(wrap)
+pub fn strd2_try_decompress_lockfree(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> i32 {
+    if s_end - s_at < 33 || src[s_at] != 32 { return 0 }
+    let rows = orig_n >> 5
+    if rows < 8 { return 0 }
+    let modes = [0u8; 64]
+    let enc_m = [0u8; 64]
+    let huff_cols: u64 = 0
+    for c in 0..32u64 {
+        let d = src[s_at + 1 + c]
+        if (d >> 5) != 0 { return -1 }
+        let m = d & 3
+        let em = (d >> 2) & 7
+        if m > 2 || em > STRD_ENC_TLZ { return -1 }
+        if em == STRD_ENC_FSE10 || em == STRD_ENC_LZ || em == STRD_ENC_TLZ { return 0 }
+        if em == STRD_ENC_HUFF { huff_cols += 1 }
+        modes[c] = m; enc_m[c] = em
+    }
+    let need = huff_cols * (rows + 64)
+    if need <= 36_864 {
+        let planes = [0u8; 36_864]
+        return strd2_lf_core(src, s_at, s_end, mut dst, d_at, orig_n, modes, enc_m, mut planes)
+    }
+    if need <= 102_400 {
+        let planes = [0u8; 102_400]
+        return strd2_lf_core(src, s_at, s_end, mut dst, d_at, orig_n, modes, enc_m, mut planes)
+    }
+    0
+}
+
 @overflow(wrap)
 pub fn strd2_decompress(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
@@ -2162,7 +2546,7 @@ pub fn strd2_decompress(
         let compact_slots: u64 = 0
         for c in 0..32u64 {
             let em = enc_m[c]
-            if em == STRD_ENC_SPARSE || em == STRD_ENC_PACK || em == STRD_ENC_FSE10 || em == STRD_ENC_HUFF { compact_slots += 1 }
+            if em == STRD_ENC_SPARSE || em == STRD_ENC_FSE10 || em == STRD_ENC_HUFF { compact_slots += 1 }
         }
         let lz_base = compact_slots * plane_stride
         let need_tf = lz_base + lz_planes * rows + 128
@@ -2171,6 +2555,11 @@ pub fn strd2_decompress(
         ws.sp_vals.clear()
         let col_off = [0u64; 64]
         let raw_mask: u64 = 0
+        let pack_mask: u64 = 0
+        let pack_kind = [0u8; 32]
+        let pack_base = [0u8; 32]
+        let pack_r0_mask: u64 = 0
+        let pack_r0_val = [0u8; 32]
         let sparse_mask: u64 = 0
         let sp_start = [0u64; 32]
         let sp_end = [0u64; 32]
@@ -2185,11 +2574,27 @@ pub fn strd2_decompress(
                 if rows > s_end - pos { return false }
                 col_off[c] = pos; raw_mask |= 1u64 << c; pos += rows
             } else if em == STRD_ENC_PACK {
-                let off = slot_i * plane_stride; slot_i += 1
-                col_off[c] = off
-                let planes_m = ws.tf_buf.items.slice_mut(0, need_tf)
-                let .Some(cons) = strd_unpack_col(src, pos, s_end, mut planes_m, off, rows) else { return false }
-                pos += cons
+                // On-the-fly PACK unpack directly inside `strd_fused_decode_s32_direct` (0 tf_buf write/read!)
+                if s_end - pos < 2 { return false }
+                let hdr = src[pos]
+                let has_r0 = (hdr & 0x80) != 0
+                let pk = hdr & 0x7F
+                if pk > 2 { return false }
+                let hsz: u64 = if has_r0 { 3 } else { 2 }
+                if s_end - pos < hsz { return false }
+                let pb = src[pos + 1]
+                let r0v: u8 = if has_r0 { src[pos + 2] } else { 0 }
+                let plen: u64 = if pk == 0 { (rows + 7) >> 3 } else if pk == 1 { (rows + 3) >> 2 } else { (rows + 1) >> 1 }
+                if hsz + plen > s_end - pos { return false }
+                col_off[c] = pos + hsz
+                pack_mask |= 1u64 << c
+                pack_kind[c] = pk
+                pack_base[c] = pb
+                if has_r0 {
+                    pack_r0_mask |= 1u64 << c
+                    pack_r0_val[c] = r0v
+                }
+                pos += hsz + plen
             } else if em == STRD_ENC_SPARSE {
                 if s_end - pos < 4 { return false }
                 let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
@@ -2279,7 +2684,7 @@ pub fn strd2_decompress(
             }
         }
         if pos + tail != s_end || d_at > dst.len() || rows * 32 > dst.len() - d_at { return false }
-        strd_fused_decode_s32_direct(ws.tf_buf, src, rows, modes, const_mask, const_val, raw_mask, col_off, sparse_mask, sp_start, sp_end, ws.sp_rows, ws.sp_vals, mut dst[d_at..d_at + rows * 32])
+        strd_fused_decode_s32_direct(ws.tf_buf, src, rows, modes, const_mask, const_val, raw_mask, col_off, pack_mask, pack_kind, pack_base, pack_r0_mask, pack_r0_val, sparse_mask, sp_start, sp_end, ws.sp_rows, ws.sp_vals, mut dst[d_at..d_at + rows * 32])
         if tail > 0 { copy_bytes(mut dst, d_at + rows * 32, src, pos, tail) }
         return true
     }
@@ -2680,10 +3085,17 @@ pub fn med16_zz_decode(src: [u8], s_at: u64, n: u64, w: u64, be: bool, mut dst: 
 }
 
 /// MED16_V2: Zero-extra-RAM 8-bucket gradient-context ZigZag 16-bit raster codec (tf=7).
-/// Supports 4-strip lockstep ILP decoding (`fl & 2 != 0`) for 2.5-3.5x faster 16-bit image reconstruction!
-@overflow(wrap)
+/// MED16_V2: Zero-extra-RAM 8-bucket gradient-context ZigZag 16-bit raster codec (tf=7).
+/// Supports 4-strip lockstep ILP decoding (`fl & 2 != 0`) and ultra-fast 0-bucket `MED16_FAST` (`fl & 4 != 0`) for `STR5-FAST`!
 pub fn med16_v2_compress(
     src: [u8], w: u64, be: bool, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs,
+) -> u64 {
+    med16_v2_compress_ext(src, w, be, mut dst, d_at, d_end, mut ws, false)
+}
+
+@overflow(wrap)
+priv fn med16_v2_compress_ext(
+    src: [u8], w: u64, be: bool, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, fast_mode: bool,
 ) -> u64 {
     let n = src.len()
     if w == 0 || w > 4_096 || n < w * 2 { return 0 }
@@ -2692,6 +3104,123 @@ pub fn med16_v2_compress(
     let used_b = total_px * 2
     let tail = n - used_b
     let striped4 = rows >= 16 && w <= 2_048
+    let striped8 = rows >= 32 && w <= 1_024
+
+    // Fast 0-bucket 8-strip (`fl & 8`, AVX2 `i32x8`) or 4-strip (`fl & 4`, `i32x4`) mode for STR5-FAST!
+    if fast_mode && striped4 {
+        if rows == 0 || d_end - d_at < 4 + tail + 16 { return 0 }
+        ws.ensure_tf(used_b)
+        let tf = ws.tf_buf.items.slice_mut(0, used_b)
+        let prev = [0u16; 2048]
+        let nstrips: u64 = if striped8 { 8 } else { 4 }
+        let rs = if striped8 { rows >> 3 } else { rows >> 2 }
+        let idx: u64 = 0
+        for s in 0..nstrips {
+            let r_start = s * rs
+            let r_end = if s + 1 == nstrips { rows } else { (s + 1) * rs }
+            for c in 0..w { prev[c] = 0 }
+            for r in r_start..r_end {
+                let row_src = r * w * 2
+                let l: i32 = 0; let ul: i32 = 0
+                for c in 0..w {
+                    let cur: i32 = if be {
+                        (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
+                    } else {
+                        std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+                    }
+                    let u = prev[c].to_i32()
+                    let pred = med_predict(l, u, ul)
+                    let ud = (cur - pred).to_u16()
+                    let zz = (ud << 1) ^ (0u16 - (ud >> 15))
+                    tf[idx] = (zz >> 8).to_u8()
+                    tf[total_px + idx] = zz.to_u8()
+                    idx += 1
+                    prev[c] = cur.to_u16(); ul = u; l = cur
+                }
+            }
+        }
+        std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
+        dst[d_at + 2] = (if be { 1u8 } else { 0u8 }) | 2u8 | 4u8 | (if striped8 { 8u8 } else { 0u8 })
+        dst[d_at + 3] = 1
+        let pos = d_at + 4
+        let dummy_h = HufEncTable.new()
+        let hist = [0u32; 256]
+        let offs: [u64; 2] = [0, total_px]
+        for p_idx in 0..2u64 {
+            let pl = ws.tf_buf[offs[p_idx]..offs[p_idx] + total_px]
+            histogram256(pl, mut hist)
+            let mc: u32 = 0; let dv: u8 = 0
+            for s in 0..256u64 { if hist[s] > mc { mc = hist[s]; dv = s.to_u8() } }
+            if mc.to_u64() == total_px {
+                if pos + 2 > d_end { return 0 }
+                dst[pos] = 0; dst[pos + 1] = dv; pos += 2
+                continue
+            }
+            let hq = fast_h0_q8_counts(hist, total_px.to_u32())
+            let wrote = false
+            if total_px >= 256 && mc.to_u64() * 100 >= total_px * 95 && pos + 20 < d_end {
+                let vdv = std.simd.u8x64.splat(dv)
+                let p0 = pos + 5
+                let p = p0
+                let plim = std.num.min(d_end, p0 + total_px)
+                dst[p] = dv; p += 1
+                let nexc_at = p; p += 4
+                let nexc: u32 = 0; let prev_r: u64 = 0
+                let max_exc = (total_px * 6 + 99) / 100
+                let ok = true
+                let r: u64 = 0
+                while r + 64 <= total_px && ok {
+                    let mk = (std.simd.u8x64.load(pl, r) != vdv).bitmask()
+                    while mk != 0 {
+                        let bit = mk.trailing_zeros()
+                        let ri = r + bit
+                        if nexc.to_u64() > max_exc || plim <= p || plim - p <= 8 { ok = false; break }
+                        p = put_varint(mut dst, p, (ri - prev_r).to_u32())
+                        dst[p] = pl[ri]; p += 1
+                        prev_r = ri + 1
+                        nexc += 1
+                        mk &= mk - 1
+                    }
+                    r += 64
+                }
+                while r < total_px && ok {
+                    let b = pl[r]
+                    if b != dv {
+                        if nexc.to_u64() > max_exc || plim <= p || plim - p <= 8 { ok = false; break }
+                        p = put_varint(mut dst, p, (r - prev_r).to_u32())
+                        dst[p] = b; p += 1
+                        prev_r = r + 1
+                        nexc += 1
+                    }
+                    r += 1
+                }
+                if ok && (p - p0) + 4 < total_px {
+                    dst[pos] = 4
+                    std.bytes.store_u32_le_slice(mut dst, nexc_at, nexc)
+                    std.bytes.store_u32_le_slice(mut dst, pos + 1, (p - p0).to_u32())
+                    pos = p; wrote = true
+                }
+            }
+            if !wrote && total_px >= 128 && hq < 1_990 && pos + 5 + total_px + 1 <= d_end {
+                let hsz = huf_encode_with_counts(pl, hist, mut dst, pos + 5, d_end, mut dummy_h, false)
+                if hsz > 0 && hsz + 4 < total_px {
+                    dst[pos] = 3
+                    std.bytes.store_u32_le_slice(mut dst, pos + 1, hsz.to_u32())
+                    pos += 5 + hsz; wrote = true
+                }
+            }
+            if !wrote {
+                if pos + 1 + total_px > d_end { return 0 }
+                dst[pos] = 1; copy_bytes(mut dst, pos + 1, pl, 0, total_px); pos += 1 + total_px
+            }
+        }
+        if tail > 0 {
+            if pos + tail > d_end { return 0 }
+            copy_bytes(mut dst, pos, src, used_b, tail); pos += tail
+        }
+        return pos - d_at
+    }
+
     let hdr_bytes: u64 = if striped4 { 132 } else { 36 }
     if rows == 0 || d_end - d_at < hdr_bytes + tail + 16 { return 0 }
 
@@ -2818,6 +3347,281 @@ pub fn med16_v2_compress(
         copy_bytes(mut dst, pos, src, used_b, tail); pos += tail
     }
     pos - d_at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_u16_row(p: [u16; 2048], w: u64, be: bool, mut dst: [u8], rd: u64) {
+    let row_b = w << 1
+    if w > 2_048 || rd > dst.len() || row_b > dst.len() - rd { return }
+    let c: u64 = 0
+    if be {
+        while c < w {
+            let v = p[c & 2047].swap_bytes()
+            std.bytes.store_u16_le_slice(mut dst, rd + (c << 1), v)
+            c += 1
+        }
+    } else {
+        while c < w {
+            std.bytes.store_u16_le_slice(mut dst, rd + (c << 1), p[c & 2047])
+            c += 1
+        }
+    }
+}
+
+/// Store 4 interleaved `i32` strips (`p[c*4 + 0..4]`) to 4 separate `u16` output rows (0 bounds checks!).
+@inline(always)
+@overflow(wrap)
+priv fn store_i32x4_rows(
+    p: [i32; 8192], w: u64, be: bool, mut dst: [u8], rd0: u64, rd1: u64, rd2: u64, rd3: u64,
+) {
+    let row_b = w << 1
+    let dlen = dst.len()
+    if w > 2_048 || row_b > dlen || rd0 > dlen - row_b || rd1 > dlen - row_b || rd2 > dlen - row_b || rd3 > dlen - row_b {
+        return
+    }
+    let c: u64 = 0
+    if be {
+        while c < w {
+            let base = c << 2
+            let o = c << 1
+            std.bytes.store_u16_le_slice(mut dst, rd0 + o, p[base].to_u16().swap_bytes())
+            std.bytes.store_u16_le_slice(mut dst, rd1 + o, p[base + 1].to_u16().swap_bytes())
+            std.bytes.store_u16_le_slice(mut dst, rd2 + o, p[base + 2].to_u16().swap_bytes())
+            std.bytes.store_u16_le_slice(mut dst, rd3 + o, p[base + 3].to_u16().swap_bytes())
+            c += 1
+        }
+    } else {
+        while c < w {
+            let base = c << 2
+            let o = c << 1
+            std.bytes.store_u16_le_slice(mut dst, rd0 + o, p[base].to_u16())
+            std.bytes.store_u16_le_slice(mut dst, rd1 + o, p[base + 1].to_u16())
+            std.bytes.store_u16_le_slice(mut dst, rd2 + o, p[base + 2].to_u16())
+            std.bytes.store_u16_le_slice(mut dst, rd3 + o, p[base + 3].to_u16())
+            c += 1
+        }
+    }
+}
+
+/// Zero-trap AVX2 `i32x8` 8-strip MED16_FAST reconstruction leaf (all 8 strips in ONE YMM register!).
+@inline(never)
+@overflow(wrap)
+priv fn med16_fast_reconstruct_8strip_leaf(
+    tf_in: [u8], used_b: u64, rows: u64, w: u64, be: bool, mut dst_out: [u8],
+) -> bool {
+    let total_px = rows * w
+    if w == 0 || w > 1_024 || rows < 32 || total_px * 2 != used_b || used_b > tf_in.len() || used_b != dst_out.len() {
+        return false
+    }
+    let hi = tf_in[0..total_px]
+    let lo = tf_in[total_px..used_b]
+    let rs = rows >> 3
+    let s_px = rs * w
+    let row_b = w << 1
+    let strip_b = s_px << 1
+    if s_px * 8 > total_px || strip_b * 8 > used_b { return false }
+    let p = [0i32; 8192]
+    let z8 = [0i32; 8]
+    let one8 = std.simd.i32x8.splat(1)
+    let zero8 = std.simd.i32x8.splat(0)
+    let mask16 = std.simd.i32x8.splat(65_535)
+    let dlen = dst_out.len()
+
+    for r in 0..rs {
+        let i0 = r * w
+        let i1 = i0 + s_px; let i2 = i1 + s_px; let i3 = i2 + s_px
+        let i4 = i3 + s_px; let i5 = i4 + s_px; let i6 = i5 + s_px; let i7 = i6 + s_px
+        let rd0 = r * row_b
+        let rd1 = rd0 + strip_b; let rd2 = rd1 + strip_b; let rd3 = rd2 + strip_b
+        let rd4 = rd3 + strip_b; let rd5 = rd4 + strip_b; let rd6 = rd5 + strip_b; let rd7 = rd6 + strip_b
+        if i7 > total_px || w > total_px - i7 || row_b > dlen || rd7 > dlen - row_b
+            || i0 > i1 || i1 > i2 || i2 > i3 || i3 > i4 || i4 > i5 || i5 > i6 || i6 > i7
+            || rd0 > rd1 || rd1 > rd2 || rd2 > rd3 || rd3 > rd4 || rd4 > rd5 || rd5 > rd6 || rd6 > rd7
+        {
+            return false
+        }
+        let h0 = hi[i0..i0 + w]; let l0 = lo[i0..i0 + w]
+        let h1 = hi[i1..i1 + w]; let l1 = lo[i1..i1 + w]
+        let h2 = hi[i2..i2 + w]; let l2 = lo[i2..i2 + w]
+        let h3 = hi[i3..i3 + w]; let l3 = lo[i3..i3 + w]
+        let h4 = hi[i4..i4 + w]; let l4 = lo[i4..i4 + w]
+        let h5 = hi[i5..i5 + w]; let l5 = lo[i5..i5 + w]
+        let h6 = hi[i6..i6 + w]; let l6 = lo[i6..i6 + w]
+        let h7 = hi[i7..i7 + w]; let l7 = lo[i7..i7 + w]
+        let l = zero8
+        let ul = zero8
+        for c in 0..w {
+            z8[0] = (h0[c].to_i32() << 8) | l0[c].to_i32()
+            z8[1] = (h1[c].to_i32() << 8) | l1[c].to_i32()
+            z8[2] = (h2[c].to_i32() << 8) | l2[c].to_i32()
+            z8[3] = (h3[c].to_i32() << 8) | l3[c].to_i32()
+            z8[4] = (h4[c].to_i32() << 8) | l4[c].to_i32()
+            z8[5] = (h5[c].to_i32() << 8) | l5[c].to_i32()
+            z8[6] = (h6[c].to_i32() << 8) | l6[c].to_i32()
+            z8[7] = (h7[c].to_i32() << 8) | l7[c].to_i32()
+            let off8 = c << 3
+            let u = std.simd.i32x8.load_slice(p, off8)
+            let mn = std.simd.i32x8.min(l, u)
+            let mx = std.simd.i32x8.max(l, u)
+            let pr = std.simd.i32x8.max(mn, std.simd.i32x8.min(mx, (l + u) - ul))
+            let zv = std.simd.i32x8.load_slice(z8, 0)
+            let d = (zv >> one8) ^ (zero8 - (zv & one8))
+            let v = (pr + d) & mask16
+            std.simd.i32x8.store_slice(v, mut p, off8)
+            ul = u; l = v
+        }
+        if be {
+            for c in 0..w {
+                let b = c << 3
+                let o = c << 1
+                std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd2 + o, p[b + 2].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd3 + o, p[b + 3].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd4 + o, p[b + 4].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd5 + o, p[b + 5].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd6 + o, p[b + 6].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd7 + o, p[b + 7].to_u16().swap_bytes())
+            }
+        } else {
+            for c in 0..w {
+                let b = c << 3
+                let o = c << 1
+                std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd2 + o, p[b + 2].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd3 + o, p[b + 3].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd4 + o, p[b + 4].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd5 + o, p[b + 5].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd6 + o, p[b + 6].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd7 + o, p[b + 7].to_u16())
+            }
+        }
+    }
+    if rs * 8 < rows {
+        let p7 = [0u16; 2048]
+        for c in 0..w { p7[c] = p[(c << 3) + 7].to_u16() }
+        for r in (rs * 8)..rows {
+            let i7 = r * w
+            let rd = r * row_b
+            let l7: i32 = 0; let ul7: i32 = 0
+            for c in 0..w {
+                let u7 = p7[c].to_i32()
+                let pr7 = med_predict(l7, u7, ul7)
+                let z7 = (hi[i7 + c].to_u16() << 8) | lo[i7 + c].to_u16()
+                let v7 = (pr7 + ((z7 >> 1) ^ (0u16 - (z7 & 1))).to_i32()).to_u16()
+                p7[c] = v7; ul7 = u7; l7 = v7.to_i32()
+            }
+            store_u16_row(p7, w, be, mut dst_out, rd)
+        }
+    }
+    true
+}
+
+/// Zero-bucket, zero-trap, zero-branch `i32x4` SIMD 4-strip MED16_FAST reconstruction leaf!
+///   - Computes `clamp(l + u - ul, min(l, u), max(l, u))` + zigzag decode for all 4 strips in 14 XMM ops!
+///   - Interleaved `p: [i32; 8192]` (32 KiB L1D-hot) -> single `vmovdqu` load/store per column!
+@inline(never)
+@overflow(wrap)
+priv fn med16_fast_reconstruct_4strip_leaf(
+    tf_in: [u8], used_b: u64, rows: u64, w: u64, be: bool, mut dst_out: [u8],
+) -> bool {
+    let total_px = rows * w
+    if w == 0 || w > 2_048 || rows < 16 || total_px * 2 != used_b || used_b > tf_in.len() || used_b != dst_out.len() {
+        return false
+    }
+    let hi = tf_in[0..total_px]
+    let lo = tf_in[total_px..used_b]
+    let rs = rows >> 2
+    let s_px = rs * w
+    let s_px2 = s_px * 2
+    let s_px3 = s_px * 3
+    let row_b = w * 2
+    let strip_b = s_px * 2
+    let sb2 = strip_b * 2
+    let sb3 = strip_b * 3
+    if s_px3 + s_px > total_px || sb3 + strip_b > used_b { return false }
+    let p = [0i32; 8192]
+    let zbuf = [0i32; 32]
+    let one4 = std.simd.i32x4.splat(1)
+    let zero4 = std.simd.i32x4.splat(0)
+    let mask16 = std.simd.i32x4.splat(65_535)
+
+    for r in 0..rs {
+        let i0 = r * w; let i1 = i0 + s_px; let i2 = i0 + s_px2; let i3 = i0 + s_px3
+        let rd0 = r * row_b; let rd1 = rd0 + strip_b; let rd2 = rd0 + sb2; let rd3 = rd0 + sb3
+        if i0 + w > total_px || i1 + w > total_px || i2 + w > total_px || i3 + w > total_px || rd3 + row_b > used_b {
+            return false
+        }
+        let hi0 = hi[i0..i0 + w]; let lo0 = lo[i0..i0 + w]
+        let hi1 = hi[i1..i1 + w]; let lo1 = lo[i1..i1 + w]
+        let hi2 = hi[i2..i2 + w]; let lo2 = lo[i2..i2 + w]
+        let hi3 = hi[i3..i3 + w]; let lo3 = lo[i3..i3 + w]
+        let l = zero4
+        let ul = zero4
+        let c0: u64 = 0
+        while c0 + 8 <= w {
+            for k in 0..8u64 {
+                let c = c0 + k
+                let kb = k << 2
+                zbuf[kb]     = (hi0[c].to_i32() << 8) | lo0[c].to_i32()
+                zbuf[kb + 1] = (hi1[c].to_i32() << 8) | lo1[c].to_i32()
+                zbuf[kb + 2] = (hi2[c].to_i32() << 8) | lo2[c].to_i32()
+                zbuf[kb + 3] = (hi3[c].to_i32() << 8) | lo3[c].to_i32()
+            }
+            for k in 0..8u64 {
+                let off4 = ((c0 + k) & 2047) << 2
+                let u = std.simd.i32x4.load_slice(p, off4)
+                let mn = std.simd.i32x4.min(l, u)
+                let mx = std.simd.i32x4.max(l, u)
+                let pr = std.simd.i32x4.max(mn, std.simd.i32x4.min(mx, (l + u) - ul))
+                let zv = std.simd.i32x4.load_slice(zbuf, k << 2)
+                let d = (zv >> one4) ^ (zero4 - (zv & one4))
+                let v = (pr + d) & mask16
+                std.simd.i32x4.store_slice(v, mut p, off4)
+                ul = u; l = v
+            }
+            c0 += 8
+        }
+        while c0 < w {
+            zbuf[0] = (hi0[c0].to_i32() << 8) | lo0[c0].to_i32()
+            zbuf[1] = (hi1[c0].to_i32() << 8) | lo1[c0].to_i32()
+            zbuf[2] = (hi2[c0].to_i32() << 8) | lo2[c0].to_i32()
+            zbuf[3] = (hi3[c0].to_i32() << 8) | lo3[c0].to_i32()
+            let off4 = (c0 & 2047) << 2
+            let u = std.simd.i32x4.load_slice(p, off4)
+            let mn = std.simd.i32x4.min(l, u)
+            let mx = std.simd.i32x4.max(l, u)
+            let pr = std.simd.i32x4.max(mn, std.simd.i32x4.min(mx, (l + u) - ul))
+            let zv = std.simd.i32x4.load_slice(zbuf, 0)
+            let d = (zv >> one4) ^ (zero4 - (zv & one4))
+            let v = (pr + d) & mask16
+            std.simd.i32x4.store_slice(v, mut p, off4)
+            ul = u; l = v
+            c0 += 1
+        }
+        store_i32x4_rows(p, w, be, mut dst_out, rd0, rd1, rd2, rd3)
+    }
+    if rs * 4 < rows {
+        let p3 = [0u16; 2048]
+        for c in 0..w { p3[c & 2047] = p[((c & 2047) << 2) + 3].to_u16() }
+        for r in (rs * 4)..rows {
+            let i3 = r * w
+            let rd = r * row_b
+            let l3: i32 = 0; let ul3: i32 = 0
+            for c in 0..w {
+                let cu = c & 2047
+                let u3 = p3[cu].to_i32()
+                let pr3 = med_predict(l3, u3, ul3)
+                let z3 = (hi[i3 + c].to_u16() << 8) | lo[i3 + c].to_u16()
+                let v3 = (pr3 + ((z3 >> 1) ^ (0u16 - (z3 & 1))).to_i32()).to_u16()
+                p3[cu] = v3; ul3 = u3; l3 = v3.to_i32()
+            }
+            store_u16_row(p3, w, be, mut dst_out, rd)
+        }
+    }
+    true
 }
 
 /// 4-way lockstep ILP MED16_V2 pixel reconstruction leaf (eliminated `lo_cur[32]` + outer `be` split + 0-trap inner loop!).
@@ -3090,21 +3894,91 @@ priv fn med16_v2_reconstruct_leaf(
 pub fn med16_v2_decompress(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
 ) -> bool {
-    if s_end - s_at < 36 || orig_n > DC_MAX_BLK.to_u64() { return false }
+    if s_end - s_at < 4 || orig_n > DC_MAX_BLK.to_u64() { return false }
     let w = std.bytes.load_u16_le(src, s_at).to_u64()
     let fl = src[s_at + 2]
     let nb = src[s_at + 3]
-    if w == 0 || w > 4_096 || (fl >> 2) != 0 || nb != 8 { return false }
+    if w == 0 || w > 4_096 || (fl >> 4) != 0 { return false }
     let be = (fl & 1) != 0
     let striped4 = (fl & 2) != 0
-    let hdr_bytes: u64 = if striped4 { 132 } else { 36 }
-    if s_end - s_at < hdr_bytes { return false }
+    let fast0 = (fl & 4) != 0
+    let striped8 = (fl & 8) != 0
     let rows = (orig_n >> 1) / w
     let total_px = rows * w
     let used_b = total_px * 2
     let tail = orig_n - used_b
     if rows == 0 { return false }
+    if striped8 && (!fast0 || rows < 32 || w > 1_024) { return false }
     if striped4 && (rows < 16 || w > 2_048) { return false }
+
+    if fast0 {
+        if nb != 1 || !striped4 { return false }
+        ws.ensure_tf(used_b)
+        let pos = s_at + 4
+        let tf = ws.tf_buf.items.slice_mut(0, used_b)
+        let offs: [u64; 2] = [0, total_px]
+        for p_idx in 0..2u64 {
+            let po = offs[p_idx]
+            if pos >= s_end { return false }
+            let pm = src[pos]; pos += 1
+            if pm == 0 {
+                if pos >= s_end { return false }
+                fill_bytes(mut tf, po, total_px, src[pos]); pos += 1
+            } else if pm == 1 {
+                if total_px > s_end - pos { return false }
+                copy_bytes(mut tf, po, src, pos, total_px); pos += total_px
+            } else if pm == 2 {
+                if s_end - pos < 4 { return false }
+                let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+                if csz > s_end - pos { return false }
+                let .Some(cons) = fse10_decode(src, pos, pos + csz, mut tf, po, total_px, mut ws.fse10) else { return false }
+                if cons != csz { return false }
+                pos += csz
+            } else if pm == 3 {
+                if s_end - pos < 4 { return false }
+                let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+                if csz > s_end - pos { return false }
+                let .Some(cons) = huf_decode(src, pos, pos + csz, mut tf, po, total_px, mut ws.hdec) else { return false }
+                if cons != csz { return false }
+                pos += csz
+            } else if pm == 4 {
+                if s_end - pos < 4 { return false }
+                let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+                if csz < 5 || csz > s_end - pos { return false }
+                let p = pos; let pend = pos + csz; pos = pend
+                let dv = src[p]; p += 1
+                let nexc = std.bytes.load_u32_le(src, p).to_u64(); p += 4
+                if nexc > total_px { return false }
+                fill_bytes(mut tf, po, total_px, dv)
+                let cur_r: u64 = 0
+                for _ in 0..nexc {
+                    let .Some(gap) = get_varint(src, mut p, pend) else { return false }
+                    let g = gap.to_u64()
+                    if g > total_px - cur_r || p >= pend { return false }
+                    cur_r += g
+                    if cur_r >= total_px { return false }
+                    tf[po + cur_r] = src[p]; p += 1; cur_r += 1
+                }
+                if p != pend { return false }
+            } else {
+                return false
+            }
+        }
+        if pos + tail != s_end { return false }
+        let dlen = dst.len()
+        if d_at > dlen || used_b > dlen - d_at { return false }
+        if striped8 {
+            if !med16_fast_reconstruct_8strip_leaf(ws.tf_buf, used_b, rows, w, be, mut dst[d_at..d_at + used_b]) { return false }
+        } else {
+            if !med16_fast_reconstruct_4strip_leaf(ws.tf_buf, used_b, rows, w, be, mut dst[d_at..d_at + used_b]) { return false }
+        }
+        if tail > 0 { copy_bytes(mut dst, d_at + used_b, src, pos, tail) }
+        return true
+    }
+
+    if nb != 8 { return false }
+    let hdr_bytes: u64 = if striped4 { 132 } else { 36 }
+    if s_end - s_at < hdr_bytes { return false }
 
     let bcnt = [0u64; 8]
     let sbcnt = [0u64; 32]
@@ -3549,7 +4423,11 @@ pub fn dc_ast_compress_block(
         if mw > 0 {
             ws.hint_med_w = mw; ws.hint_med_be = mbe
             dst[d_at] = 7
-            let s = med16_v2_compress(src, mw.to_u64(), mbe, mut dst, d_at + 1, d_end, mut ws)
+            let s = if lvl == .Fast {
+                med16_v2_compress_ext(src, mw.to_u64(), mbe, mut dst, d_at + 1, d_end, mut ws, true)
+            } else {
+                med16_v2_compress(src, mw.to_u64(), mbe, mut dst, d_at + 1, d_end, mut ws)
+            }
             if s > 0 && 1 + s < n + 1 { return 1 + s }
         }
     }
