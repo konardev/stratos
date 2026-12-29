@@ -79,13 +79,28 @@ pub fn Dict.from_bytes(raw: [u8]) -> Option<Dict> {
 }
 
 @derive(Copy)
-priv struct ChunkEnt {
-    count: u32
+priv struct DictSeg {
+    score: u64
     si: u32
     off: u32
+    len: u32
 }
 
-/// Train raw-prefix dictionary from samples (hottest 32B chunks placed at END for shortest offsets!).
+@inline(always)
+@overflow(wrap)
+priv fn fastcover_dmer6(p: [u8], off: u64) -> u64 {
+    let v = (p[off].to_u64())
+        | (p[off + 1].to_u64() << 8)
+        | (p[off + 2].to_u64() << 16)
+        | (p[off + 3].to_u64() << 24)
+        | (p[off + 4].to_u64() << 32)
+        | (p[off + 5].to_u64() << 40)
+    ((v * 0x9E37_79B9_7F4A_7C15u64) >> 48) & 65_535
+}
+
+/// FASTCOVER-class d-mer (`d=6`, `k=64`) frequency x cross-sample coverage dictionary trainer.
+/// Eliminates overlapping/duplicate substrings via d-mer suppression, trims dead edges,
+/// and orders highest-density segments at the dictionary TAIL (shortest LZ offsets!).
 @overflow(wrap)
 pub fn Dict.train(samples: Vec<Vec<u8>>, max_bytes_in: u64) -> Option<Dict> {
     let ns = samples.len()
@@ -95,45 +110,165 @@ pub fn Dict.train(samples: Vec<Vec<u8>>, max_bytes_in: u64) -> Option<Dict> {
     } else {
         max_bytes_in
     }
-    let chunk: u64 = 32
-    let freq: Map<u64, ChunkEnt> = Map.new()
+    let tot_bytes: u64 = 0
+    for si in 0..ns { tot_bytes += samples[si].len() }
+    if tot_bytes == 0 { return .None }
+
+    let d: u64 = 6
+    let k: u64 = if max_bytes <= 4_096 { 32 } else { 64 }
+    let scan_step: u64 = if tot_bytes <= 524_288 { 1 } else if tot_bytes <= 2_097_152 { 2 } else { 4 }
+
+    // Pass 1: 6-byte d-mer total frequency + distinct-sample document frequency
+    let dfreq_v = Vec.filled(65_536, 0u32)
+    let docf_v = Vec.filled(65_536, 0u16)
+    let last_v = Vec.filled(65_536, 0u32)
+    let dfreq = dfreq_v.items.slice_mut(0, 65_536)
+    let docf = docf_v.items.slice_mut(0, 65_536)
+    let last_s = last_v.items.slice_mut(0, 65_536)
+
     for si in 0..ns {
         let p = samples[si].view_of()
         let len = p.len()
-        if len < chunk { continue }
-        let step: u64 = if len > 4_096 { 16 } else { 8 }
+        if len < d { continue }
+        let s_tag = (si + 1).to_u32()
         let off: u64 = 0
-        while off + chunk <= len {
-            let h = hash64(p[off..off + chunk], 0x517C_C1B7_2722_0A95)
-            if freq.lookup(h) is .Some(ent) {
-                freq.insert(h, ChunkEnt { count: ent.count + 1, si: ent.si, off: ent.off })
-            } else if freq.len() < 65_536 {
-                freq.insert(h, ChunkEnt { count: 1, si: si.to_u32(), off: off.to_u32() })
+        while off + d <= len {
+            let h = fastcover_dmer6(p, off)
+            if dfreq[h] < 65_535 { dfreq[h] += 1 }
+            if last_s[h] != s_tag {
+                last_s[h] = s_tag
+                if docf[h] < 65_535 { docf[h] += 1 }
             }
-            off += step
+            off += scan_step
         }
     }
-    let ranked: Vec<ChunkEnt> = []
-    let keys = freq.keys_view()
-    for ki in 0..keys.len() {
-        if freq.lookup(keys[ki]) is .Some(ent) {
-            if ent.count >= 2 { ranked.push(ent) }
+
+    // Score each 6-mer: cross-sample generality (require >=2 samples when ns >= 2!)
+    let score_v = Vec.filled(65_536, 0u32)
+    let score = score_v.items.slice_mut(0, 65_536)
+    let min_doc: u16 = if ns >= 2 { 2 } else { 1 }
+    for h in 0..65_536u64 {
+        let f = dfreq[h]
+        let dc = docf[h]
+        if f >= 2 && dc >= min_doc {
+            let mult = if dc > 16 { 16u32 } else { dc.to_u32() }
+            let sc = f * (1 + mult)
+            score[h] = if sc > 1_000_000 { 1_000_000 } else { sc }
         }
     }
-    ranked.sort_by(|a, b| {
-        if a.count > b.count { Ordering.Less }
-        else if a.count < b.count { Ordering.Greater }
+
+    // Pass 2: Multi-round epoch-partitioned greedy non-redundant segment selection
+    let seen_v = Vec.filled(65_536, 0u32)
+    let seen = seen_v.items.slice_mut(0, 65_536)
+    let stamp: u32 = 1
+    let picked: Vec<DictSeg> = []
+    let used_bytes: u64 = 0
+    let target_segs = std.num.max(1, max_bytes / k)
+
+    // Flatten sample offsets into virtual byte coordinates for uniform epoch slicing
+    let s_starts: Vec<u64> = Vec.with_capacity(ns + 1)
+    let acc_off: u64 = 0
+    for si in 0..ns {
+        s_starts.push(acc_off)
+        acc_off += samples[si].len()
+    }
+    s_starts.push(acc_off)
+
+    for round in 0..4u64 {
+        if used_bytes + 16 >= max_bytes { break }
+        let rk: u64 = if round >= 2 && k > 48 { 48 } else { k }
+        let rem_segs = std.num.max(1, (max_bytes - used_bytes) / rk)
+        let nepochs = std.num.min(rem_segs * (if round == 0 { 1 } else { 2 }), std.num.max(1, tot_bytes / (rk * 2)))
+        let ep_len = std.num.max(rk, tot_bytes / nepochs)
+        let cur_si: u64 = 0
+
+        for ep in 0..nepochs {
+            if used_bytes + 16 >= max_bytes { break }
+            let e0 = ep * ep_len
+            let e1 = std.num.min(tot_bytes, e0 + ep_len)
+            while cur_si + 1 < ns && s_starts[cur_si + 1] <= e0 { cur_si += 1 }
+            let si = cur_si
+            let p = samples[si].view_of()
+            let slen = p.len()
+            if slen < d + 4 { continue }
+            let lo = if e0 > s_starts[si] { e0 - s_starts[si] } else { 0 }
+            let hi = std.num.min(slen, e1 - s_starts[si])
+            let seg_k = std.num.min(rk, std.num.min(slen, max_bytes - used_bytes))
+            if hi < lo + seg_k {
+                if slen >= seg_k && lo + seg_k <= slen { hi = lo + seg_k } else { continue }
+            }
+
+            let best_sc: u64 = 0
+            let best_off: u64 = lo
+            let w_step: u64 = if hi - lo > 512 { 8 } else { 4 }
+            let pos = lo
+            while pos + seg_k <= hi {
+                stamp += 1
+                if stamp == 0 {
+                    for z in 0..65_536u64 { seen[z] = 0 }
+                    stamp = 1
+                }
+                let wsc: u64 = 0
+                let j = pos
+                let j_end = pos + seg_k - d
+                while j <= j_end {
+                    let h = fastcover_dmer6(p, j)
+                    let sv = score[h]
+                    if sv > 0 && seen[h] != stamp {
+                        seen[h] = stamp
+                        wsc += sv.to_u64()
+                    }
+                    j += 2
+                }
+                if wsc > best_sc {
+                    best_sc = wsc
+                    best_off = pos
+                }
+                pos += w_step
+            }
+            if best_sc == 0 { continue }
+
+            // Trim zero-score leading & trailing bytes so dictionary packs maximum pure repeated structure!
+            let s_lo = best_off
+            let s_hi = best_off + seg_k
+            while s_hi - s_lo > 16 && s_lo + d <= s_hi && score[fastcover_dmer6(p, s_lo)] == 0 {
+                s_lo += 1
+            }
+            while s_hi - s_lo > 16 && s_hi >= d + 1 && score[fastcover_dmer6(p, s_hi - d)] == 0 {
+                s_hi -= 1
+            }
+            let flen = s_hi - s_lo
+            if flen > max_bytes - used_bytes { continue }
+
+            // Suppress all 6-mers inside chosen segment to eliminate redundant duplicates!
+            let j = s_lo
+            while j + d <= s_hi {
+                score[fastcover_dmer6(p, j)] = 0
+                j += 1
+            }
+            let density = (best_sc * 64) / flen
+            picked.push(DictSeg { score: density, si: si.to_u32(), off: s_lo.to_u32(), len: flen.to_u32() })
+            used_bytes += flen
+        }
+    }
+    let _ = target_segs
+
+    // Sort ASCENDING by score density so HOTTEST segments land at the VERY TAIL (closest to src[0]!)
+    picked.sort_by(|a, b| {
+        if a.score < b.score { Ordering.Less }
+        else if a.score > b.score { Ordering.Greater }
         else { Ordering.Equal }
     })
-    let max_chunks = max_bytes / chunk
-    let take_n = std.num.min(ranked.len(), max_chunks)
-    let buf = std.bytes.Bytes.with_capacity(take_n * chunk)
-    let i = take_n
-    while i > 0 {
-        i -= 1
-        let ent = ranked[i]
-        let sp = samples[ent.si.to_u64()].view_of()
-        buf.push_bytes(sp[ent.off.to_u64()..ent.off.to_u64() + chunk])
+
+    let buf = std.bytes.Bytes.with_capacity(used_bytes)
+    for i in 0..picked.len() {
+        let seg = picked[i]
+        let sp = samples[seg.si.to_u64()].view_of()
+        let o = seg.off.to_u64()
+        let l = seg.len.to_u64()
+        if o + l <= sp.len() && buf.len() + l <= max_bytes {
+            buf.push_bytes(sp[o..o + l])
+        }
     }
     if buf.len() == 0 {
         for si in 0..ns {
@@ -287,21 +422,24 @@ pub fn s5rp_compress(
 
     let dp = dict.data.view_of()
     let cap_end = dst.len() - trl_sz
+    rctx.dict_id_hint = if has_dict { dict.id } else { 0 }
     if n <= RPC_MAX_BLOCK.to_u64() || !has_dict {
         let cs = rpc_compress_auto(src, mut dst, pos, cap_end, mut rctx, use_t1, dp, f_stride)
+        rctx.dict_id_hint = 0
         if cs == 0 { return .Err(.DstTooSmall) }
         pos += cs
     } else {
         let off: u64 = 0
         while off < n {
             let clen = std.num.min(RPC_MAX_BLOCK.to_u64(), n - off)
-            if pos + 4 >= cap_end { return .Err(.DstTooSmall) }
+            if pos + 4 >= cap_end { rctx.dict_id_hint = 0; return .Err(.DstTooSmall) }
             let cs = rpc_compress_auto(src[off..off + clen], mut dst, pos + 4, cap_end, mut rctx, use_t1, dp, f_stride)
-            if cs == 0 { return .Err(.DstTooSmall) }
+            if cs == 0 { rctx.dict_id_hint = 0; return .Err(.DstTooSmall) }
             std.bytes.store_u32_le_slice(mut dst, pos, cs.to_u32())
             pos += 4 + cs
             off += clen
         }
+        rctx.dict_id_hint = 0
     }
     if has_h32 {
         std.bytes.store_u32_le_slice(mut dst, pos, frame_hash32(src, 0))
@@ -860,7 +998,9 @@ priv fn compress_one_frame_payload(
 
     if is_rpc_profile(prof) && n <= RPC_MAX_BLOCK.to_u64() {
         let rctx = match std.mem.take(mut w.rpc) { .Some(r) => r, .None => RpcCtx.new() }
+        rctx.dict_id_hint = dict.id
         let cs = rpc_compress_auto(src, mut dst, d_at, d_end, mut rctx, prof == .RpcRatio, dp, f_stride)
+        rctx.dict_id_hint = 0
         w.rpc = .Some(move rctx)
         if cs > 0 && cs < n { return (cs, CODEC_RPC) }
         if d_end - d_at < n { return (0, CODEC_RAW) }

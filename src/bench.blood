@@ -274,25 +274,58 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             }
             if Dict.train(samples, 32_768) is .Some(dict) {
                 let rctx = RpcCtx.new()
-                let p = Params.default_for(.Rpc); p.tx_mode = .RpcCompact
+                let p0 = Params.default_for(.Rpc); p0.tx_mode = .RpcCompact
+                let p1 = Params.default_for(.RpcRatio); p1.tx_mode = .RpcCompact
                 let cbuf = Vec.filled(4_200, 0u8); let dbuf = Vec.filled(4_096, 0u8)
-                let tot_nod: u64 = 0; let tot_dic: u64 = 0; let ok_d = true
+                let tot_nod0: u64 = 0; let tot_dic0: u64 = 0; let ok_d0 = true
+                let tot_nod1: u64 = 0; let tot_dic1: u64 = 0; let ok_d1 = true
+                let c_ns0: u64 = 0; let d_ns0: u64 = 0
+                let c_ns1: u64 = 0; let d_ns1: u64 = 0
+                // Warm pre-digested dict_htab once before timing 64 unseen messages
+                let cmw = cbuf.items.slice_mut(0, cbuf.len())
+                let _ = s5rp_compress(d[0..4_096], mut cmw, p0, dict, mut rctx)
                 for m in 32..96u64 {
                     let off = m * 4_096
                     let msg = d[off..off + 4_096]
                     let cm1 = cbuf.items.slice_mut(0, cbuf.len())
-                    let c1 = match s5rp_compress(msg, mut cm1, p, Dict.empty(), mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
-                    tot_nod += c1
+                    let c1 = match s5rp_compress(msg, mut cm1, p0, Dict.empty(), mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    tot_nod0 += c1
                     let cm2 = cbuf.items.slice_mut(0, cbuf.len())
-                    let c2 = match s5rp_compress(msg, mut cm2, p, dict, mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
-                    tot_dic += c2
+                    let tc0 = std.perf.now_ns()
+                    let c2 = match s5rp_compress(msg, mut cm2, p0, dict, mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    c_ns0 += std.perf.now_ns() - tc0
+                    tot_dic0 += c2
                     let dm = dbuf.items.slice_mut(0, 4_096)
+                    let td0 = std.perf.now_ns()
                     let d2 = match s5rp_decompress(cbuf[0..c2], mut dm, dict, mut rctx) { .Ok(z) => z, .Err(_) => 0 }
-                    if d2 != 4_096 || !bytes_equal(msg, dbuf[0..4_096]) { ok_d = false }
+                    d_ns0 += std.perf.now_ns() - td0
+                    if d2 != 4_096 || !bytes_equal(msg, dbuf[0..4_096]) { ok_d0 = false }
+
+                    let cm3 = cbuf.items.slice_mut(0, cbuf.len())
+                    let c3 = match s5rp_compress(msg, mut cm3, p1, Dict.empty(), mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    tot_nod1 += c3
+                    let cm4 = cbuf.items.slice_mut(0, cbuf.len())
+                    let tc1 = std.perf.now_ns()
+                    let c4 = match s5rp_compress(msg, mut cm4, p1, dict, mut rctx) { .Ok(z) => z, .Err(_) => 4_096 }
+                    c_ns1 += std.perf.now_ns() - tc1
+                    tot_dic1 += c4
+                    let dm4 = dbuf.items.slice_mut(0, 4_096)
+                    let td1 = std.perf.now_ns()
+                    let d4 = match s5rp_decompress(cbuf[0..c4], mut dm4, dict, mut rctx) { .Ok(z) => z, .Err(_) => 0 }
+                    d_ns1 += std.perf.now_ns() - td1
+                    if d4 != 4_096 || !bytes_equal(msg, dbuf[0..4_096]) { ok_d1 = false }
                 }
-                let r_no = (1.0 - tot_nod.to_f64() / (64.0 * 4096.0)) * 100.0
-                let r_di = (1.0 - tot_dic.to_f64() / (64.0 * 4096.0)) * 100.0
-                emit_line("[DICT-S5RP 4KiB NDJSON] dict_id=${dict.id} | NoDict=${fmt_fixed2(r_no)}% -> TrainedDict=${fmt_fixed2(r_di)}% (+${fmt_fixed2(r_di - r_no)} pp!) | EXACT=${if ok_d { "YES" } else { "NO" }}")
+                let tot_raw = 64.0 * 4096.0
+                let r_no0 = (1.0 - tot_nod0.to_f64() / tot_raw) * 100.0
+                let r_di0 = (1.0 - tot_dic0.to_f64() / tot_raw) * 100.0
+                let r_no1 = (1.0 - tot_nod1.to_f64() / tot_raw) * 100.0
+                let r_di1 = (1.0 - tot_dic1.to_f64() / tot_raw) * 100.0
+                let mb_c0 = if c_ns0 > 0 { (tot_raw * 1000.0) / c_ns0.to_f64() } else { 0.0 }
+                let mb_d0 = if d_ns0 > 0 { (tot_raw * 1000.0) / d_ns0.to_f64() } else { 0.0 }
+                let mb_c1 = if c_ns1 > 0 { (tot_raw * 1000.0) / c_ns1.to_f64() } else { 0.0 }
+                let mb_d1 = if d_ns1 > 0 { (tot_raw * 1000.0) / d_ns1.to_f64() } else { 0.0 }
+                emit_line("[DICT-S5RP T0 4KiB NDJSON] dict_id=${dict.id} (${dict.data.len()}B) | NoDict=${fmt_fixed2(r_no0)}% -> Dict=${fmt_fixed2(r_di0)}% (+${fmt_fixed2(r_di0 - r_no0)} pp) | 1T C=${fmt_fixed1(mb_c0)} D=${fmt_fixed1(mb_d0)} MB/s | EXACT=${if ok_d0 { "YES" } else { "NO" }}")
+                emit_line("[DICT-S5RP T1 4KiB NDJSON] dict_id=${dict.id} (${dict.data.len()}B) | NoDict=${fmt_fixed2(r_no1)}% -> Dict=${fmt_fixed2(r_di1)}% (+${fmt_fixed2(r_di1 - r_no1)} pp) | 1T C=${fmt_fixed1(mb_c1)} D=${fmt_fixed1(mb_d1)} MB/s | EXACT=${if ok_d1 { "YES" } else { "NO" }}")
             }
         }
         if src_opt is .Some(d) { bench_rpc_suite("real_source_code.bin", d, 65_536) }

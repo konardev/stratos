@@ -1213,6 +1213,144 @@ test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
     }
 }
 
+test "v17_med16v3_fastcover_dict_t1_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. MED16_V3 direct roundtrip: LE & BE, uneven rows (131), odd tail (+7B), extreme -32768 jumps, 1T & par!
+        let w: u64 = 256
+        let rows: u64 = 131
+        let tail: u64 = 7
+        let n_img = rows * w * 2 + tail
+        for be in [false, true] {
+            let img = Vec.filled(n_img, 0u8)
+            let im = img.items.slice_mut(0, n_img)
+            for r in 0..rows {
+                for c in 0..w {
+                    let v: u16 = if r < 8 || c < 8 {
+                        0u16 // flat zero background (tests flat-region guard!)
+                    } else if r == 65 && c == 128 {
+                        32_768u16 // extreme +32768 / -32768 wrap jump!
+                    } else if r == 65 && c == 129 {
+                        0u16
+                    } else if r == 65 && c == 130 {
+                        65_535u16
+                    } else {
+                        ((r * 23 + c * 17 + ((r * c) >> 4)) & 4095).to_u16()
+                    }
+                    let off = (r * w + c) * 2
+                    std.bytes.store_u16_le_slice(mut im, off, if be { v.swap_bytes() } else { v })
+                }
+            }
+            for ti in 0..tail { im[rows * w * 2 + ti] = (0xA0 + ti).to_u8() }
+
+            let ccap = n_img + 4_096
+            let cbuf = Vec.filled(ccap, 0u8)
+            let dbuf = Vec.filled(n_img, 0u8)
+            for par in [false, true] {
+                let csz = med16_v3_compress(img, w, be, mut cbuf.items.slice_mut(0, ccap), 0, ccap, par)
+                assert csz > 10 && csz < n_img / 3
+                assert med16_v3_decompress(cbuf, 0, csz, mut dbuf.items.slice_mut(0, n_img), 0, n_img, par)
+                assert eq_bytes(img, dbuf)
+                // Fail-closed: truncated payload & reserved flag bit MUST be rejected!
+                assert !med16_v3_decompress(cbuf, 0, csz - 1, mut dbuf.items.slice_mut(0, n_img), 0, n_img, par)
+                let bad_fl = cbuf.slice(0, csz)
+                bad_fl[2] |= 2u8
+                assert !med16_v3_decompress(bad_fl, 0, csz, mut dbuf.items.slice_mut(0, n_img), 0, n_img, par)
+            }
+
+            // Also verify end-to-end Engine ARCH-FAST & ARCH-MAX auto-detect MED16_V3 on a 192 KiB image!
+            let big_rows: u64 = 384
+            let n_big = big_rows * w * 2
+            let big_img = Vec.filled(n_big, 0u8)
+            let bm = big_img.items.slice_mut(0, n_big)
+            for r in 0..big_rows {
+                for c in 0..w {
+                    let v = ((r * 19 + c * 11 + ((r ^ c) & 31)) & 4095).to_u16()
+                    std.bytes.store_u16_le_slice(mut bm, (r * w + c) * 2, if be { v.swap_bytes() } else { v })
+                }
+            }
+            for prof in [Profile.ArchivalFast, Profile.ArchivalMax] {
+                let p = Params.default_for(prof)
+                let cb_cap = compress_bound(n_big, p)
+                let cb = Vec.filled(cb_cap, 0u8)
+                let .Ok(csz) = eng.compress(big_img, mut cb.items.slice_mut(0, cb_cap), p, Dict.empty()) else { assert false; return }
+                assert csz < n_big / 3
+                let db = Vec.filled(n_big, 0u8)
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n_big), Dict.empty(), 0) else { assert false; return }
+                assert dsz == n_big && eq_bytes(big_img, db)
+            }
+        }
+
+        // 2. FASTCOVER Dict.train + pre-digested dict_htab + dict-enabled RPC-T1 (S5RP & S5PK + fail-closed!)
+        let samples: Vec<Vec<u8>> = []
+        for si in 0..24u64 {
+            let b = std.bytes.Bytes.with_capacity(512)
+            b.push_str("{\"timestamp\":\"2026-12-29T17:40:")
+            b.push_u64(si % 60)
+            b.push_str("Z\",\"service\":\"stratos-edge-gateway\",\"region\":\"us-east-1\",\"cluster\":\"prod-iad-04\",\"protocol\":\"grpc-h3\",\"status\":200,\"latency_us\":")
+            b.push_u64(120 + ((si * 37) % 400))
+            b.push_str(",\"req_id\":\"req-alpha-")
+            b.push_u64(si * 1009)
+            b.push_str("\",\"endpoint\":\"/v1/telemetry/ingest/batch\",\"client_agent\":\"stratos-sdk/1.7.0\"}\n")
+            samples.push(std.bytes.Bytes.into_vec(move b))
+        }
+        let .Some(dict1) = Dict.train(samples, 4_096) else { assert false; return }
+        assert dict1.data.len() > 0 && dict1.id != 0
+
+        // Build a second distinct dictionary to verify RpcCtx dict_htab cache invalidation!
+        let alt_bytes = gen_text(2_048)
+        let .Some(dict2) = Dict.from_bytes(alt_bytes) else { assert false; return }
+        assert dict2.id != dict1.id
+
+        let unseen_b = std.bytes.Bytes.with_capacity(512)
+        unseen_b.push_str("{\"timestamp\":\"2026-12-29T17:59:42Z\",\"service\":\"stratos-edge-gateway\",\"region\":\"us-east-1\",\"cluster\":\"prod-iad-04\",\"protocol\":\"grpc-h3\",\"status\":200,\"latency_us\":389,\"req_id\":\"req-alpha-99881\",\"endpoint\":\"/v1/telemetry/ingest/batch\",\"client_agent\":\"stratos-sdk/1.7.0\"}\n")
+        unseen_b.push_str("{\"timestamp\":\"2026-12-29T17:59:43Z\",\"service\":\"stratos-edge-gateway\",\"region\":\"us-east-1\",\"cluster\":\"prod-iad-04\",\"protocol\":\"grpc-h3\",\"status\":200,\"latency_us\":412,\"req_id\":\"req-alpha-99882\",\"endpoint\":\"/v1/telemetry/ingest/batch\",\"client_agent\":\"stratos-sdk/1.7.0\"}\n")
+        let msg = std.bytes.Bytes.into_vec(move unseen_b)
+        let mlen = msg.len()
+        let rctx = RpcCtx.new()
+        let cb_len = mlen + 256
+        let cbuf = Vec.filled(cb_len, 0u8)
+        let dbuf = Vec.filled(mlen, 0u8)
+
+        for prof in [Profile.Rpc, Profile.RpcRatio] {
+            let p = Params.default_for(prof); p.tx_mode = .RpcCompact
+            let .Ok(c_nod) = s5rp_compress(msg, mut cbuf.items.slice_mut(0, cb_len), p, Dict.empty(), mut rctx) else { assert false; return }
+            let .Ok(c_d1) = s5rp_compress(msg, mut cbuf.items.slice_mut(0, cb_len), p, dict1, mut rctx) else { assert false; return }
+            assert c_d1 < c_nod // FASTCOVER dict MUST beat NoDict on both T0 and T1!
+            let .Ok(d1) = s5rp_decompress(cbuf[0..c_d1], mut dbuf.items.slice_mut(0, mlen), dict1, mut rctx) else { assert false; return }
+            assert d1 == mlen && eq_bytes(msg, dbuf)
+            // Missing or wrong dict MUST fail closed!
+            assert match s5rp_decompress(cbuf[0..c_d1], mut dbuf.items.slice_mut(0, mlen), Dict.empty(), mut rctx) { .Err(.MissingDict) => true, _ => false }
+            assert match s5rp_decompress(cbuf[0..c_d1], mut dbuf.items.slice_mut(0, mlen), dict2, mut rctx) { .Err(.DictMismatch) => true, _ => false }
+            // Switch to dict2 on SAME RpcCtx -> cache invalidates cleanly and round-trips exact!
+            let .Ok(c_d2) = s5rp_compress(msg, mut cbuf.items.slice_mut(0, cb_len), p, dict2, mut rctx) else { assert false; return }
+            let .Ok(d2) = s5rp_decompress(cbuf[0..c_d2], mut dbuf.items.slice_mut(0, mlen), dict2, mut rctx) else { assert false; return }
+            assert d2 == mlen && eq_bytes(msg, dbuf)
+        }
+
+        // S5PK FecGroup + Profile.RpcRatio + dict1 (both intact & missing/wrong dict fail-closed!)
+        let ppk = Params.default_for(.RpcRatio); ppk.tx_mode = .FecGroup; ppk.block_size = 2_048; ppk.fec_group_k = 4; ppk.fec_group_m = 2
+        let pk_cap = compress_bound(mlen, ppk)
+        let pk_cb = Vec.filled(pk_cap, 0u8)
+        let .Ok(pk_sz) = eng.compress(msg, mut pk_cb.items.slice_mut(0, pk_cap), ppk, dict1) else { assert false; return }
+        let pk_db = Vec.filled(mlen, 0u8)
+        let .Ok(pk_dsz) = eng.decompress(pk_cb[0..pk_sz], mut pk_db.items.slice_mut(0, mlen), dict1, 1) else { assert false; return }
+        assert pk_dsz == mlen && eq_bytes(msg, pk_db)
+        assert match eng.decompress(pk_cb[0..pk_sz], mut pk_db.items.slice_mut(0, mlen), Dict.empty(), 1) { .Err(.MissingDict) => true, _ => false }
+        assert match eng.decompress(pk_cb[0..pk_sz], mut pk_db.items.slice_mut(0, mlen), dict2, 1) { .Err(.DictMismatch) => true, _ => false }
+
+        // 3. 5-of-6 midpoint ZIP incompressible bypass: skips ZIP with header+central-dir, never skips 50% text!
+        let zip_sim = gen_random(262_144, 5555)
+        for i in 0..300u64 { zip_sim[i] = 0x50; zip_sim[262_144 - 300 + i] = 0x4B }
+        assert is_block_incompressible(zip_sim)
+        let half_txt = gen_random(262_144, 6666)
+        let txt_p = gen_text(131_072)
+        copy_bytes(mut half_txt.items.slice_mut(0, 262_144), 131_072, txt_p, 0, 131_072)
+        assert !is_block_incompressible(half_txt)
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1
