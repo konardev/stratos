@@ -303,6 +303,8 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         emit_line("")
         emit_line("=== SUITE 2 & 3: REGIME 2 (DATACENTER) & REGIME 3 (STRUCTURED / OOD) ===")
         if sil_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-TURBO", "silesia.bin", d, .Turbo, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-TURBO (1T)", "silesia.bin", d, .Turbo, 1, 0, 0, 3)
             let _ = bench_row(mut eng, "STR5-FAST", "silesia.bin", d, .Fast, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-BALANCED", "silesia.bin", d, .Balanced, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-HIGH", "silesia.bin", d, .High, 0, 0, 0, iters)
@@ -316,21 +318,26 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             }
         }
         if enw_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-TURBO", "enwik8", d, .Turbo, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-FAST", "enwik8", d, .Fast, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-BALANCED", "enwik8", d, .Balanced, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-HIGH", "enwik8", d, .High, 0, 0, 0, iters)
         }
         if src_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-TURBO", "real_source_code.bin", d, .Turbo, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-FAST", "real_source_code.bin", d, .Fast, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-BALANCED", "real_source_code.bin", d, .Balanced, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-HIGH", "real_source_code.bin", d, .High, 0, 0, 0, iters)
         }
         if ndj_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-TURBO", "ndjson_logs.jsonl", d, .Turbo, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-FAST", "ndjson_logs.jsonl", d, .Fast, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-BALANCED", "ndjson_logs.jsonl", d, .Balanced, 0, 0, 0, iters)
             let _ = bench_row(mut eng, "STR5-HIGH", "ndjson_logs.jsonl", d, .High, 0, 0, 0, iters)
         }
         if tel_opt is .Some(d) {
+            let _ = bench_row(mut eng, "STR5-TURBO", "binary_telemetry.bin", d, .Turbo, 0, 0, 0, iters)
+            let _ = bench_row(mut eng, "STR5-TURBO-Oracle32", "binary_telemetry.bin", d, .Turbo, 0, 0, 32, iters)
             let ra = bench_row(mut eng, "STR5-FAST", "binary_telemetry.bin", d, .Fast, 0, 0, 0, iters)
             let ro = bench_row(mut eng, "STR5-FAST-Oracle32", "binary_telemetry.bin", d, .Fast, 0, 0, 32, iters)
             let ov = if ro.c_ms > 0.0 { (ra.c_ms / ro.c_ms - 1.0) * 100.0 } else { 0.0 }
@@ -351,12 +358,17 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         }
         if mode == "all" {
             if read_corpus("corpora/large_1gib/telemetry_1gib.bin") is .Some(d) {
+                let p_t = Params.default_for(.Turbo)
+                let rt = bench_str5_med(mut eng, d, p_t, 3)
+                let p_to = Params.default_for(.Turbo); p_to.flags |= FLAG_FORCE_STRIDE; p_to.force_stride = 32
+                let rto = bench_str5_med(mut eng, d, p_to, 3)
+                emit_line("[1 GiB Telemetry ${hw}T TURBO] Auto: Red=${fmt_fixed2(rt.red_pct)}% C=${fmt_fixed1(rt.c_mbps)} D=${fmt_fixed1(rt.d_mbps)} MB/s | Oracle32: C=${fmt_fixed1(rto.c_mbps)} D=${fmt_fixed1(rto.d_mbps)}")
                 let p_a = Params.default_for(.Fast)
                 let ra = bench_str5_med(mut eng, d, p_a, 3)
                 let p_o = Params.default_for(.Fast); p_o.flags |= FLAG_FORCE_STRIDE; p_o.force_stride = 32
                 let ro = bench_str5_med(mut eng, d, p_o, 3)
                 let ov = if ro.c_ms > 0.0 { (ra.c_ms / ro.c_ms - 1.0) * 100.0 } else { 0.0 }
-                emit_line("[1 GiB Telemetry ${hw}T] Auto: Red=${fmt_fixed2(ra.red_pct)}% C=${fmt_fixed1(ra.c_mbps)} D=${fmt_fixed1(ra.d_mbps)} MB/s | Oracle32: C=${fmt_fixed1(ro.c_mbps)} D=${fmt_fixed1(ro.d_mbps)} | Overhead=${fmt_fixed2(ov)}%")
+                emit_line("[1 GiB Telemetry ${hw}T FAST ] Auto: Red=${fmt_fixed2(ra.red_pct)}% C=${fmt_fixed1(ra.c_mbps)} D=${fmt_fixed1(ra.d_mbps)} MB/s | Oracle32: C=${fmt_fixed1(ro.c_mbps)} D=${fmt_fixed1(ro.d_mbps)} | Overhead=${fmt_fixed2(ov)}%")
             }
         }
     }
@@ -393,7 +405,7 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
 
     if mode == "all" || mode == "quick" {
         emit_line("")
-        emit_line("=== SUITE 5B: O(1) SEEK RANGE-READ, XOR(8,1) FEC & STREAMING MEMORY CAPS ===")
+        emit_line("=== SUITE 5B: O(1) SEEK RANGE-READ, MDS RS(8,2) SIMD FEC & STREAMING MEMORY CAPS ===")
         if sil_opt is .Some(d) {
             let ps = Params.default_for(.Fast); ps.flags |= FLAG_WRITE_SEEK_TBL
             let bnd = compress_bound(d.len(), ps)
@@ -442,6 +454,72 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
             let _ = ds.update(mut dm, mut dpos, cb[0..cpos], mut dipos)
             let dms = ds.mem_stats()
             emit_line("[Stream Mem ${pad_right(pnames[pi], 12)}] EncPeak=${fmt_fixed2(em.peak_arena_bytes.to_f64() / 1_048_576.0)} MiB | DecPeak=${fmt_fixed2(dms.peak_arena_bytes.to_f64() / 1_048_576.0)} MiB")
+        }
+        // MDS RS(8, 2) SIMD FEC parity + 2-packet burst-drop recovery benchmark + RPC+RS(8,2) memory check!
+        if sample.len() >= 131_072 {
+            let fsrc = sample[0..65_536]
+            let pf = Params.default_for(.Rpc); pf.tx_mode = .FecGroup; pf.block_size = 8_192; pf.fec_group_k = 8; pf.fec_group_m = 2
+            let fbuf = Vec.filled(compress_bound(fsrc.len(), pf), 0u8)
+            let fm = fbuf.items.slice_mut(0, fbuf.len())
+            if compress(fsrc, mut fm, pf, Dict.empty()) is .Ok(fsz) {
+                // Split S5PK packets and drop packets 2 & 3 (2-packet burst drop!)
+                let pkts_raw: Vec<Vec<u8>> = []
+                let pp: u64 = 0
+                while pp + S5PK_HDR_BYTES + 4 <= fsz {
+                    let pl = std.bytes.load_u32_le(fbuf, pp + 24).to_u64()
+                    let rlen = S5PK_HDR_BYTES + pl + 4
+                    let pv = Vec.filled(rlen, 0u8)
+                    let pvm = pv.items.slice_mut(0, rlen)
+                    copy_bytes(mut pvm, 0, fbuf, pp, rlen)
+                    pkts_raw.push(move pv)
+                    pp += rlen
+                }
+                if pkts_raw.len() == 10 {
+                    let dropped = std.bytes.Bytes.new()
+                    for pi in 0..10u64 {
+                        if pi != 2 && pi != 3 { dropped.push_bytes(pkts_raw[pi].view_of()) }
+                    }
+                    let d_pkts = pkts_raw.slice(0, 8)
+                    let par_out = Vec.filled(32_768, 0u8)
+                    let p_times: Vec<u64> = []
+                    for _ in 0..5u64 {
+                        let pom = par_out.items.slice_mut(0, par_out.len())
+                        let pt0 = std.perf.now_ns()
+                        let _ = fec_rs_parity(d_pkts, 2, mut pom, 0)
+                        p_times.push(std.perf.now_ns() - pt0)
+                    }
+                    sort_u64(mut p_times)
+                    let r_times: Vec<u64> = []
+                    let r_ok = true
+                    let out_f = Vec.filled(fsrc.len(), 0u8)
+                    for _ in 0..5u64 {
+                        let ofm = out_f.items.slice_mut(0, fsrc.len())
+                        let rt0 = std.perf.now_ns()
+                        let rr = decompress(dropped.view_of(), mut ofm, Dict.empty(), 1)
+                        r_times.push(std.perf.now_ns() - rt0)
+                        if rr is .Ok(got) {
+                            if got != fsrc.len() || !bytes_equal(fsrc, out_f) { r_ok = false }
+                        } else { r_ok = false }
+                    }
+                    sort_u64(mut r_times)
+                    // Streaming RPC + RS(8, 2) memory ceiling check (< 256 KiB!)
+                    let cs_r = CStream.new(); let _ = cs_r.init(pf, fsrc.len(), Dict.empty())
+                    let cb_r = Vec.filled(compress_bound(fsrc.len(), pf), 0u8); let cpr: u64 = 0; let ipr: u64 = 0
+                    let cm_r = cb_r.items.slice_mut(0, cb_r.len())
+                    let _ = cs_r.step(mut cm_r, mut cpr, fsrc, mut ipr, .End)
+                    let em_r = cs_r.mem_stats()
+                    let ds_r = DStream.new(0); ds_r.init(Dict.empty())
+                    let db_r = Vec.filled(fsrc.len(), 0u8); let dpr: u64 = 0; let dipr: u64 = 0
+                    let dm_r = db_r.items.slice_mut(0, fsrc.len())
+                    let _ = ds_r.update(mut dm_r, mut dpr, dropped.view_of(), mut dipr)
+                    let dm_rs = ds_r.mem_stats()
+                    let p_ms = p_times[2].to_f64() / 1_000_000.0
+                    let r_ms = r_times[2].to_f64() / 1_000_000.0
+                    let enc_kib = em_r.peak_arena_bytes.to_f64() / 1_024.0
+                    let dec_kib = dm_rs.peak_arena_bytes.to_f64() / 1_024.0
+                    emit_line("[MDS RS(8,2) SIMD FEC 64KiB] Parity=${fmt_fixed3(p_ms)} ms | 2-Drop Recover+Decode=${fmt_fixed3(r_ms)} ms | StreamEnc=${fmt_fixed1(enc_kib)} KiB Dec=${fmt_fixed1(dec_kib)} KiB (<256 KiB!) | EXACT=${if r_ok { "YES" } else { "NO" }}")
+                }
+            }
         }
     }
 

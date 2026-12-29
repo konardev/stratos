@@ -939,6 +939,155 @@ test "v13_bt4_high_8m_arch_zmm_s32_wide_seq_regression" {
     }
 }
 
+priv fn split_s5pk_pkts(buf: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let p: u64 = 0
+    while p + S5PK_HDR_BYTES + 4 <= buf.len() {
+        let pl = std.bytes.load_u32_le(buf, p + 24).to_u64()
+        let rlen = S5PK_HDR_BYTES + pl + 4
+        if p + rlen > buf.len() { break }
+        let v = Vec.filled(rlen, 0u8)
+        let vm = v.items.slice_mut(0, rlen)
+        copy_bytes(mut vm, 0, buf, p, rlen)
+        out.push(move v)
+        p += rlen
+    }
+    out
+}
+
+test "v14_turbo_strd_pack_and_rs_fec_mds_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Profile.Turbo across text, structured 32B telemetry (non-multiple-of-32 rows + tail!), and random
+        let t_txt = gen_text(300_000)
+        let t_tel = gen_telemetry(32 * 1003 + 13, 32)
+        // Craft tricky 32B columns: 1-bit wrapping base=255, signed {-1,0,+1}, 4-bit 0..14, sparse w/ tail exc!
+        for r in 0..1003u64 {
+            let b = r * 32
+            t_tel[b + 5] = if (r & 1) == 0 { 255u8 } else { 0u8 } // 1-bit wrapping base=255!
+            t_tel[b + 6] = ((r % 3) + 255).to_u8() // 2-bit wrapping!
+            t_tel[b + 7] = (250 + (r % 15)).to_u8() // 4-bit wrapping!
+            t_tel[b + 8] = if r == 0 || r == 500 || r == 1002 { 0xEEu8 } else { 0x11u8 } // sparse incl row 0 & tail!
+        }
+        let t_rnd = gen_random(80_000, 777)
+        let t_cases: Vec<Vec<u8>> = [t_txt, t_tel, t_rnd]
+        for ci in 0..t_cases.len() {
+            let s = t_cases[ci].view_of()
+            let pt = Params.default_for(.Turbo)
+            pt.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(s.len(), pt), 0u8)
+            let .Ok(csz) = eng.compress(s, mut cb.items.slice_mut(0, cb.len()), pt, Dict.empty()) else { assert false; return }
+            let db = Vec.filled(s.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, s.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == s.len() && eq_bytes(s, db)
+            // Verify STSK seek on Turbo archive too!
+            let .Ok(idx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sub = Vec.filled(1_024, 0u8)
+            let .Ok(got) = seek_read_range(cb[0..csz], idx, 4_096, 1_024, mut sub.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert got == 1_024 && eq_bytes(s[4_096..5_120], sub)
+        }
+
+        // 2. MDS RS(8, 2), RS(6, 3), RS(4, 4) one-shot burst, non-contiguous, ALL-data-dropped & singleton-tail recovery!
+        let msrc = gen_text(65_536)
+        let p82 = Params.default_for(.Rpc); p82.tx_mode = .FecGroup; p82.block_size = 8_192; p82.fec_group_k = 8; p82.fec_group_m = 2
+        let fbuf = Vec.filled(compress_bound(msrc.len(), p82), 0u8)
+        let .Ok(fsz) = compress(msrc, mut fbuf.items.slice_mut(0, fbuf.len()), p82, Dict.empty()) else { assert false; return }
+        let .Ok(fi) = inspect_frame(fbuf[0..fsz]) else { assert false; return }
+        assert fi.format == .S5pk && fi.tx_mode == .FecGroup
+        let pkts = split_s5pk_pkts(fbuf[0..fsz])
+        assert pkts.len() == 10 // 8 data + 2 RS parities
+
+        // Drop 2 consecutive interior packets (2, 3), first 2 (0, 1), and last 2 (6, 7 incl. S5PK_FLAG_LAST!)
+        let drop_pairs: [[u64; 2]; 3] = [[2, 3], [0, 1], [6, 7]]
+        for di in 0..3u64 {
+            let d0 = drop_pairs[di][0]; let d1 = drop_pairs[di][1]
+            let wire = std.bytes.Bytes.new()
+            for pi in 0..pkts.len() {
+                if pi != d0 && pi != d1 { wire.push_bytes(pkts[pi].view_of()) }
+            }
+            let out = Vec.filled(msrc.len(), 0u8)
+            let .Ok(dsz) = decompress(wire.view_of(), mut out.items.slice_mut(0, msrc.len()), Dict.empty(), 1) else { assert false; return }
+            assert dsz == msrc.len() && eq_bytes(msrc, out)
+        }
+        // Drop 3 packets (> M=2) -> MUST fail with FecUnrecoverable!
+        let wire3 = std.bytes.Bytes.new()
+        for pi in 0..pkts.len() { if pi != 1 && pi != 4 && pi != 7 { wire3.push_bytes(pkts[pi].view_of()) } }
+        let out_e = Vec.filled(msrc.len(), 0u8)
+        assert decompress(wire3.view_of(), mut out_e.items.slice_mut(0, msrc.len()), Dict.empty(), 1) is .Err(.FecUnrecoverable)
+
+        // Corrupt RS parity byte -> MUST fail with ChecksumMismatch!
+        let bad_wire = fbuf.slice(0, fsz)
+        bad_wire[fsz - 12] ^= 0x55
+        assert decompress(bad_wire, mut out_e.items.slice_mut(0, msrc.len()), Dict.empty(), 1) is .Err(.ChecksumMismatch)
+
+        // RS(4, 4): drop ALL 4 data packets -> recover ALL 4 from ONLY the 4 RS parity packets!
+        let s44 = gen_text(16_384)
+        let p44 = Params.default_for(.Rpc); p44.tx_mode = .FecGroup; p44.block_size = 4_096; p44.fec_group_k = 4; p44.fec_group_m = 4
+        let fb44 = Vec.filled(compress_bound(s44.len(), p44), 0u8)
+        let .Ok(fz44) = compress(s44, mut fb44.items.slice_mut(0, fb44.len()), p44, Dict.empty()) else { assert false; return }
+        let p44v = split_s5pk_pkts(fb44[0..fz44])
+        assert p44v.len() == 8
+        let only_par = std.bytes.Bytes.new()
+        for pi in 4..8u64 { only_par.push_bytes(p44v[pi].view_of()) }
+        let out44 = Vec.filled(s44.len(), 0u8)
+        let .Ok(d44) = decompress(only_par.view_of(), mut out44.items.slice_mut(0, s44.len()), Dict.empty(), 1) else { assert false; return }
+        assert d44 == s44.len() && eq_bytes(s44, out44)
+
+        // Trailing singleton group (5 packets with K=4, M=2): drop trailing singleton data packet -> recovered from RS parity!
+        let s5 = gen_text(20_480)
+        let p42 = Params.default_for(.Rpc); p42.tx_mode = .FecGroup; p42.block_size = 4_096; p42.fec_group_k = 4; p42.fec_group_m = 2
+        let fb5 = Vec.filled(compress_bound(s5.len(), p42), 0u8)
+        let .Ok(fz5) = compress(s5, mut fb5.items.slice_mut(0, fb5.len()), p42, Dict.empty()) else { assert false; return }
+        let p5v = split_s5pk_pkts(fb5[0..fz5])
+        assert p5v.len() == 9 // group 0: 4 data + 2 par; group 1: 1 data + 2 par!
+        let drop_tail = std.bytes.Bytes.new()
+        for pi in 0..9u64 { if pi != 6 { drop_tail.push_bytes(p5v[pi].view_of()) } }
+        let out5 = Vec.filled(s5.len(), 0u8)
+        let .Ok(d5) = decompress(drop_tail.view_of(), mut out5.items.slice_mut(0, s5.len()), Dict.empty(), 1) else { assert false; return }
+        assert d5 == s5.len() && eq_bytes(s5, out5)
+
+        // 3. Streaming CStream + DStream RS(8, 2): intact drain (0 trailing bytes!), 1-drop+par1-dropped, 2-drop burst, AND <256 KiB RAM on 128 KiB random!
+        let r128 = gen_random(131_072, 12345)
+        let cs = CStream.new()
+        assert cs.init(p82, r128.len(), Dict.empty()) == .Ok
+        let sb = Vec.filled(compress_bound(r128.len(), p82), 0u8)
+        let cop: u64 = 0; let cip: u64 = 0
+        assert cs.step(mut sb.items.slice_mut(0, sb.len()), mut cop, r128, mut cip, .End) == .StreamEnd
+        assert cs.mem_stats().peak_arena_bytes < 262_144 // STRICT < 256 KiB!
+
+        // Streaming intact decode: MUST consume 100% of bytes including BOTH trailing RS parities (zero duplicate delivery!)
+        let ds0 = DStream.new(0); ds0.init(Dict.empty())
+        let db0 = Vec.filled(r128.len(), 0u8); let dop0: u64 = 0; let dip0: u64 = 0
+        assert ds0.update(mut db0.items.slice_mut(0, r128.len()), mut dop0, sb[0..cop], mut dip0) == .StreamEnd
+        assert dop0 == r128.len() && dip0 == cop && eq_bytes(r128, db0)
+        assert ds0.mem_stats().peak_arena_bytes < 262_144 // STRICT < 256 KiB!
+
+        // Streaming 2-drop burst in BOTH groups (drop pkt 2,3 in group 0 AND pkt 6,7 incl. LAST in group 1!)
+        let spkts = split_s5pk_pkts(sb[0..cop])
+        assert spkts.len() == 20 // 2 groups x (8 data + 2 par)
+        let sdrop2 = std.bytes.Bytes.new()
+        for pi in 0..20u64 {
+            if pi != 2 && pi != 3 && pi != 16 && pi != 17 { sdrop2.push_bytes(spkts[pi].view_of()) }
+        }
+        let ds2 = DStream.new(0); ds2.init(Dict.empty())
+        let db2 = Vec.filled(r128.len(), 0u8); let dop2: u64 = 0; let dip2: u64 = 0
+        assert ds2.update(mut db2.items.slice_mut(0, r128.len()), mut dop2, sdrop2.view_of(), mut dip2) == .StreamEnd
+        assert dop2 == r128.len() && dip2 == sdrop2.len() && eq_bytes(r128, db2)
+        assert ds2.mem_stats().peak_arena_bytes < 262_144 // STRICT < 256 KiB!
+
+        // Streaming 1-drop + Parity 1 also dropped in final group (must recover cleanly without stalling!)
+        let sdrop1p = std.bytes.Bytes.new()
+        for pi in 0..20u64 {
+            if pi != 17 && pi != 19 { sdrop1p.push_bytes(spkts[pi].view_of()) }
+        }
+        let ds1 = DStream.new(0); ds1.init(Dict.empty())
+        let db1 = Vec.filled(r128.len(), 0u8); let dop1: u64 = 0; let dip1: u64 = 0
+        assert ds1.update(mut db1.items.slice_mut(0, r128.len()), mut dop1, sdrop1p.view_of(), mut dip1) == .StreamEnd
+        assert dop1 == r128.len() && eq_bytes(r128, db1)
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1

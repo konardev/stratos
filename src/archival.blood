@@ -14,7 +14,7 @@ pub const ARCH_TF_LZP: u8 = 5
 pub const ARCH_TF_BCJ_LZP: u8 = 6
 
 pub const ARCH_FAST_TILES: u64 = 32
-pub const ARCH_FAST_SREG: u64 = 8
+pub const ARCH_FAST_SREG: u64 = 16
 pub const ARCH_FAST_NCTX: u64 = 8
 pub const ARCH_FAST_ALPH: u64 = 32
 pub const ARCH_FAST_PBITS: u32 = 10
@@ -1764,7 +1764,7 @@ priv fn fastdec_encode_tile_rans(
         let idx = reg_base + v
         let freq = freq_v[idx].to_u32()
         let cum = cum_v[idx].to_u32()
-        if state >= (freq << 22) {
+        if freq < 1024 && state >= (freq << 22) {
             words.push(state.to_u16())
             state >>= 16
         }
@@ -1782,7 +1782,7 @@ pub fn fastdec_encode(
 ) -> u64 needs { std.tasks.Tasks } {
     if n == 0 { return 0 }
     let ntiles: u64 = if n < 65_536 { 1 } else { ARCH_FAST_TILES }
-    let nregs: u64 = if ntiles == 1 { 1 } else { ARCH_FAST_SREG }
+    let nregs: u64 = if ntiles == 1 { 1 } else if n < 1_048_576 { 4 } else { ARCH_FAST_SREG }
     let tiles_per_reg = ntiles / nregs
     let ncdfs = nregs * ARCH_FAST_NCTX
 
@@ -1836,23 +1836,43 @@ pub fn fastdec_encode(
     for cid in 0..ncdfs {
         let h_base = cid * 32
         let f = [0u32; 32]; let norm = [0u32; 32]
-        let sum: u32 = 0; let nsum: u32 = 0; let max_i: u64 = 0
-        for s in 0..32u64 { f[s] = hists[h_base + s] + 1; sum += f[s] }
-        for s in 0..32u64 {
-            let v = ((f[s].to_u64() * ARCH_FAST_SCALE.to_u64()) / sum.to_u64()).to_u32()
-            let v = if v < 1 { 1 } else { v }
-            norm[s] = v; nsum += v
-            if norm[s] > norm[max_i] { max_i = s }
-        }
-        if nsum < ARCH_FAST_SCALE {
-            norm[max_i] += ARCH_FAST_SCALE - nsum
+        let sum: u32 = 0; let nsum: u32 = 0
+        for s in 0..32u64 { f[s] = hists[h_base + s]; sum += f[s] }
+        if sum == 0 {
+            norm[0] = ARCH_FAST_SCALE
+            nsum = ARCH_FAST_SCALE
         } else {
-            let diff = nsum - ARCH_FAST_SCALE
-            while diff > 0 {
-                let bi: u64 = 0
-                for s in 1..32u64 { if norm[s] > norm[bi] { bi = s } }
-                let take = std.num.min(diff, norm[bi] - 1)
-                norm[bi] -= take; diff -= take
+            // Exact globally optimal KL-divergence frequency quantization (f == 0 allowed for absent symbols!)
+            for s in 0..32u64 {
+                if f[s] > 0 {
+                    let v = ((f[s].to_u64() * ARCH_FAST_SCALE.to_u64()) / sum.to_u64()).to_u32()
+                    let v = if v < 1 { 1 } else { v }
+                    norm[s] = v; nsum += v
+                }
+            }
+            while nsum < ARCH_FAST_SCALE {
+                let bi: u64 = 32; let best_g: u64 = 0
+                for s in 0..32u64 {
+                    let q = norm[s].to_u64()
+                    if q > 0 && q < 1024 {
+                        let g = f[s].to_u64() * KL_LOG2_STEP[q].to_u64()
+                        if bi == 32 || g > best_g { bi = s; best_g = g }
+                    }
+                }
+                if bi == 32 { break }
+                norm[bi] += 1; nsum += 1
+            }
+            while nsum > ARCH_FAST_SCALE {
+                let bi: u64 = 32; let best_l: u64 = std.u64.MAX
+                for s in 0..32u64 {
+                    let q = norm[s].to_u64()
+                    if q > 1 {
+                        let l = f[s].to_u64() * KL_LOG2_STEP[q - 1].to_u64()
+                        if bi == 32 || l < best_l { bi = s; best_l = l }
+                    }
+                }
+                if bi == 32 { break }
+                norm[bi] -= 1; nsum -= 1
             }
         }
         let c: u16 = 0
@@ -1860,7 +1880,7 @@ pub fn fastdec_encode(
             let idx = h_base + s
             cum_s[idx] = c
             freq_s[idx] = norm[s].to_u16()
-            rcp_s[idx] = ((1u64 << 33) + norm[s].to_u64() - 1) / norm[s].to_u64()
+            rcp_s[idx] = if norm[s] > 0 { ((1u64 << 33) + norm[s].to_u64() - 1) / norm[s].to_u64() } else { 0 }
             pf_raw[idx] = norm[s].to_u8()
             c = (c.to_u32() + norm[s]).to_u16()
         }
@@ -1946,9 +1966,9 @@ priv fn fastdec_decode_tile_leaf(
     while op + pending_run < tlen {
         let ctx = fastdec_ctx(ema, prev_z).to_u64()
         let entry = luts[((ctx << 10) | (state & 1023).to_u64()) & 8_191]
-        let sym = entry >> 20
-        let bias = (entry >> 10) & 1023
-        let freq = entry & 1023
+        let sym = entry >> 21
+        let bias = (entry >> 11) & 1023
+        let freq = entry & 2047
         state = freq * (state >> 10) + bias
         if state < 65_536 {
             if wpos < 0 { return false }
@@ -2040,7 +2060,7 @@ pub fn fastdec_decode(
 
     let ncdfs = nregs * ARCH_FAST_NCTX
     let npf = ncdfs * ARCH_FAST_ALPH
-    let pf_raw = [0u8; 3072]
+    let pf_raw = [0u8; 6144]
     let .Some(hcons) = huf_decode(src, s_at + 262, s_at + 262 + pf_csz, mut pf_raw, 0, npf + (npf >> 1), mut hdec) else {
         return false
     }
@@ -2073,9 +2093,10 @@ pub fn fastdec_decode(
             let idx = cid * 32 + s
             let hi = pf_raw[npf + (idx >> 1)]
             let f = pf_raw[idx].to_u32() | (((if (idx & 1) != 0 { hi >> 4 } else { hi & 15 }).to_u32()) << 8)
-            if f == 0 || c + f > ARCH_FAST_SCALE { return false }
+            if c + f > ARCH_FAST_SCALE { return false }
+            if f == 0 { continue }
             for k in 0..f.to_u64() {
-                luts[lbase + c.to_u64() + k] = (s.to_u32() << 20) | (k.to_u32() << 10) | f
+                luts[lbase + c.to_u64() + k] = (s.to_u32() << 21) | (k.to_u32() << 11) | f
             }
             c += f
         }

@@ -5,6 +5,7 @@ priv fn parse_profile(s: str) -> Option<Profile> {
     if s == "auto" { .Some(.Auto) }
     else if s == "rpc" { .Some(.Rpc) }
     else if s == "rpc-ratio" { .Some(.RpcRatio) }
+    else if s == "turbo" { .Some(.Turbo) }
     else if s == "fast" { .Some(.Fast) }
     else if s == "balanced" { .Some(.Balanced) }
     else if s == "high" { .Some(.High) }
@@ -26,8 +27,8 @@ priv fn parse_tx(s: str) -> Option<TxMode> {
 priv fn print_usage() needs { std.sys.Stdio } {
     emit_line("STRATOS (Pure-Blood Unified Lossless Codec)")
     emit_line("Usage:")
-    emit_line("  stratos compress <in> <out> [--profile fast|balanced|high|structured|rpc|rpc-ratio|arch-fast|arch-max]")
-    emit_line("                              [--tx storage|stream|rpc|packet|fec] [--seek] [--threads N] [--dict <file>]")
+    emit_line("  stratos compress <in> <out> [--profile turbo|fast|balanced|high|structured|rpc|rpc-ratio|arch-fast|arch-max]")
+    emit_line("                              [--tx storage|stream|rpc|packet|fec] [--fec-k K] [--fec-m M] [--seek] [--threads N] [--dict <file>]")
     emit_line("  stratos decompress <in> <out> [--threads N] [--dict <file>]")
     emit_line("  stratos inspect <in>")
     emit_line("  stratos seek <in> <offset> <len> <out> [--dict <file>]")
@@ -79,6 +80,8 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         let tx = TxMode.Storage
         let want_seek = false
         let nt: u32 = 0
+        let fec_k: u16 = 0
+        let fec_m: u16 = 0
         let dict_path = ""
         let i: u64 = 3
         while i < args.len() {
@@ -88,6 +91,12 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
                 i += 2
             } else if a == "--tx" && i + 1 < args.len() {
                 if parse_tx(args[i + 1]) is .Some(t) { tx = t; tx_set = true }
+                i += 2
+            } else if a == "--fec-k" && i + 1 < args.len() {
+                fec_k = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u16()
+                i += 2
+            } else if a == "--fec-m" && i + 1 < args.len() {
+                fec_m = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u16()
                 i += 2
             } else if a == "--seek" {
                 want_seek = true; i += 1
@@ -104,6 +113,8 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         }
         let p = Params.default_for(prof)
         if tx_set { p.tx_mode = tx }
+        if fec_k > 0 { p.fec_group_k = fec_k }
+        if fec_m > 0 { p.fec_group_m = fec_m }
         if want_seek { p.flags |= FLAG_WRITE_SEEK_TBL }
         p.num_threads = nt
         let dict = load_opt_dict(dict_path)

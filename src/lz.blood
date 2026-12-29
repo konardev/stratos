@@ -237,6 +237,8 @@ pub struct DcDecWs {
     pub seq_dt: Vec<u64>     // 12 KiB unified [ll:512 | ml:512 | of:512] -> 1 single base GPR in decode leaf!
     pub fse10: Fse10DecTable // 4 KiB
     pub tf_buf: Vec<u8>      // lazy
+    pub sp_rows: Vec<u32>    // lazy zero-fill STRD_ENC_SPARSE exception rows
+    pub sp_vals: Vec<u8>     // lazy zero-fill STRD_ENC_SPARSE exception values
 }
 
 pub fn DcDecWs.new() -> DcDecWs {
@@ -249,6 +251,8 @@ pub fn DcDecWs.new() -> DcDecWs {
         seq_dt: Vec.filled(FSE_MAX_TBL * 3, 0u64),
         fse10: Fse10DecTable.new(),
         tf_buf: [],
+        sp_rows: [],
+        sp_vals: [],
     }
 }
 
@@ -268,6 +272,7 @@ pub struct DcEncWs {
     pub h_short: Vec<u32>    // 0 B FAST / 512 KiB BAL (4-way 32K h5) / 256 KiB HIGH (64K h4)
     pub chain: Vec<u32>      // 0 B FAST/BAL / 2048 KiB HIGH (512K full chain window!)
     pub h3: Vec<u32>         // 0 B FAST/BAL / 64 KiB HIGH (16K 3-byte short-offset hash!)
+    pub h_turbo: Vec<u16>    // 0 B FAST/BAL/HIGH / 32 KiB TURBO (16K L1D-hot zero-epoch u16 hash!)
     pub opt_dp: Vec<u32>     // 0 B FAST/BAL / 72 KiB HIGH (AoS 8-u32 OptNodes + backtrack!)
     pub epoch_base: u32
     pub lits: Vec<u8>        // 128 KiB + 96B slack
@@ -289,6 +294,7 @@ pub fn DcEncWs.new() -> DcEncWs {
         h_short: [],
         chain: [],
         h3: [],
+        h_turbo: [],
         opt_dp: [],
         epoch_base: 1,
         lits: Vec.filled(DC_SUB_BLK.to_u64() + DECODE_SLACK, 0u8),
@@ -312,7 +318,7 @@ pub fn DcEncWs.ensure_tf(mut ws: DcEncWs, need: u64) {
 }
 
 pub fn DcEncWs.allocated_bytes(ws: DcEncWs) -> u64 {
-    ws.h_long.len() * 4 + ws.h_short.len() * 4 + ws.chain.len() * 4 + ws.h3.len() * 4 + ws.opt_dp.len() * 4
+    ws.h_long.len() * 4 + ws.h_short.len() * 4 + ws.chain.len() * 4 + ws.h3.len() * 4 + ws.h_turbo.len() * 2 + ws.opt_dp.len() * 4
         + ws.lits.len() + ws.seqs.len() * 8 + ws.seq_bits.len() + ws.tf_buf.len() + 8_000
 }
 
@@ -321,7 +327,7 @@ priv const OPT_WIN: u64 = 2_048
 @overflow(wrap)
 priv fn DcEncWs.next_epoch(mut ws: DcEncWs, span: u32, lvl: LzLevel) -> u32 {
     let hi_big = lvl == .High && span > 700_000
-    let want_hl: u64 = if hi_big { 0 } else if lvl == .High { 131_072 } else { 65_536 }
+    let want_hl: u64 = if hi_big { 0 } else if lvl == .Turbo { 8_192 } else if lvl == .High { 131_072 } else { 65_536 }
     if want_hl > 0 && ws.h_long.len() < want_hl {
         ws.h_long = Vec.filled(want_hl, 0u32)
         ws.epoch_base = 1
@@ -613,7 +619,131 @@ pub fn rpc_t0_compress(
     sp - d_at
 }
 
-/// Call-free zero-dict T0-Ultra decode fast leaf (provably zero-trap sliced `s` and `out`, inlined SIMD!).
+/// Call-free 16K-u16 (32 KiB 100%-L1D-hot, zero-epoch, zero-tag!) STR5-TURBO compressor leaf!
+@inline(never)
+@overflow(wrap)
+priv fn turbo_lz_compress_leaf(
+    src: [u8], mut dst: [u8], mut htab: [u16],
+) -> u64 {
+    let n = src.len()
+    let dlen = dst.len()
+    if n < 32 || dlen < n + 1 || htab.len() != 16_384 { return 0 }
+    let sp: u64 = 1
+    let pos: u64 = 1
+    let anchor: u64 = 0
+    let limit = n - 16
+    let mlimit = n - 5
+    let h0 = ((std.bytes.load_u32_le(src, 0) * 2_654_435_761) >> 18).to_u64()
+    htab[h0 & 16_383] = 0
+
+    while pos < limit {
+        let c4 = std.bytes.load_u32_le(src, pos)
+        let h = ((c4 * 2_654_435_761) >> 18).to_u64()
+        let prev16 = htab[h & 16_383].to_u64()
+        htab[h & 16_383] = (pos & 65_535).to_u16()
+
+        let off0 = (pos - prev16) & 65_535
+        if off0 > 0 && off0 <= pos {
+            let cand = pos - off0
+            if std.bytes.load_u32_le(src, cand) == c4 {
+                let ml: u64 = if pos + 12 <= mlimit {
+                    let x = std.bytes.load_u64_le(src, pos + 4) ^ std.bytes.load_u64_le(src, cand + 4)
+                    if x != 0 { 4 + (x.trailing_zeros() >> 3) }
+                    else { 12 + match_len(src, pos + 12, cand + 12, mlimit) }
+                } else {
+                    4 + match_len(src, pos + 4, cand + 4, mlimit)
+                }
+                let mpos = pos
+                let mcand = cand
+                while mpos > anchor && mcand > 0 && src[mpos - 1] == src[mcand - 1] {
+                    mpos -= 1; mcand -= 1; ml += 1
+                }
+                let off = mpos - mcand
+                let ll = mpos - anchor
+                let ml_m4 = ml - 4
+                let ll_c = if ll < 15 { ll } else { 15 }
+                let ml_c = if ml_m4 < 15 { ml_m4 } else { 15 }
+                let need = 36 + ll + ext255_len(ll, 15) + ext255_len(ml_m4, 15)
+                if need > dlen - sp { return 0 }
+                dst[sp] = ((ll_c << 4) | ml_c).to_u8()
+                sp += 1
+                if ll_c == 15 { sp = put_ext255(mut dst, sp, ll - 15) }
+                if ll <= 16 && anchor + 16 <= n {
+                    std.simd.u8x16.store(std.simd.u8x16.load(src, anchor), mut dst, sp)
+                    sp += ll
+                } else if ll <= 32 && anchor + 32 <= n {
+                    std.simd.u8x32.store(std.simd.u8x32.load(src, anchor), mut dst, sp)
+                    sp += ll
+                } else {
+                    copy_bytes(mut dst, sp, src, anchor, ll)
+                    sp += ll
+                }
+                std.bytes.store_u16_le_slice(mut dst, sp, (off - 1).to_u16())
+                sp += 2
+                if ml_c == 15 { sp = put_ext255(mut dst, sp, ml_m4 - 15) }
+                pos = mpos + ml
+                anchor = pos
+                if pos < limit {
+                    let p2 = pos - 2
+                    let h2 = ((std.bytes.load_u32_le(src, p2) * 2_654_435_761) >> 18).to_u64()
+                    htab[h2 & 16_383] = (p2 & 65_535).to_u16()
+                }
+                continue
+            }
+        }
+        pos += 1 + ((pos - anchor) >> 5)
+    }
+    let rem = n - anchor
+    if rem > 0 {
+        let ll_c = if rem < 15 { rem } else { 15 }
+        let need = 8 + rem + ext255_len(rem, 15)
+        if need > dlen - sp { return 0 }
+        dst[sp] = (ll_c << 4).to_u8()
+        sp += 1
+        if ll_c == 15 { sp = put_ext255(mut dst, sp, rem - 15) }
+        copy_bytes(mut dst, sp, src, anchor, rem)
+        sp += rem
+    }
+    if sp - 1 >= n { return 0 }
+    dst[0] = 1
+    sp
+}
+
+@overflow(wrap)
+pub fn turbo_lz_compress(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    let cap = if d_end > d_at { d_end - d_at } else { 0 }
+    if n == 0 {
+        if cap < 1 { return 0 }
+        dst[d_at] = 0
+        return 1
+    }
+    if cap < n + 1 { return 0 }
+    if n < 32 {
+        dst[d_at] = 0
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return n + 1
+    }
+    if ws.h_turbo.len() < 16_384 { ws.h_turbo = Vec.filled(16_384, 0u16) }
+    let htab = ws.h_turbo.items.slice_mut(0, 16_384)
+    let sp_lim = d_at + n + 1
+    let cs = turbo_lz_compress_leaf(src, mut dst[d_at..sp_lim], mut htab)
+    if cs > 0 { return cs }
+    dst[d_at] = 0
+    copy_bytes(mut dst, d_at + 1, src, 0, n)
+    n + 1
+}
+
+pub fn turbo_lz_decompress(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let empty_d: [u8] = []
+    rpc_t0_decode(src, s_at, s_end, mut dst, d_at, orig_n, empty_d)
+}
+
+/// Call-free zero-dict T0-Ultra / STR5-TURBO decode fast leaf (provably zero-trap, 0 calls, single 32B match fast path!).
 /// Returns `(consumed_src, written_dst, ok)`.
 @inline(never)
 @overflow(wrap)
@@ -633,7 +763,10 @@ priv fn rpc_t0_decode_fast_leaf(
         let tag = s[ip].to_u64()
         ip += 1
         let ll = tag >> 4
-        if ll == 15 {
+        if ll < 15 {
+            std.simd.u8x16.store(std.simd.u8x16.load(s, ip), mut out, op)
+            ip += ll; op += ll
+        } else {
             loop {
                 if ip >= slen { return (ip, op, false) }
                 let b = s[ip].to_u64(); ip += 1
@@ -641,50 +774,92 @@ priv fn rpc_t0_decode_fast_leaf(
                 if ll > dlen - op { return (ip, op, false) }
                 if b != 255 { break }
             }
-        }
-        if ll <= 16 {
-            std.simd.u8x16.store(std.simd.u8x16.load(s, ip), mut out, op)
-            ip += ll; op += ll
-        } else if ll <= 64 && ip + 64 <= slen && op + 64 <= dlen {
-            std.simd.u8x32.store(std.simd.u8x32.load(s, ip), mut out, op)
-            std.simd.u8x32.store(std.simd.u8x32.load(s, ip + 32), mut out, op + 32)
-            ip += ll; op += ll
-        } else {
-            if ll > slen - ip || ll > dlen - op { return (ip, op, false) }
-            copy_bytes(mut out, op, s, ip, ll)
+            if ll > slen - ip { return (ip, op, false) }
+            if ll <= 64 && ip + 64 <= slen && op + 64 <= dlen {
+                std.simd.u8x32.store(std.simd.u8x32.load(s, ip), mut out, op)
+                std.simd.u8x32.store(std.simd.u8x32.load(s, ip + 32), mut out, op + 32)
+            } else {
+                copy_bytes(mut out, op, s, ip, ll)
+            }
             ip += ll; op += ll
             if op == dlen { return (ip, op, (tag & 15) == 0 && ip == slen) }
+            if slen - ip < 2 { return (ip, op, false) }
         }
-        if slen - ip < 2 { return (ip, op, false) }
         let off = std.bytes.load_u16_le(s, ip).to_u64() + 1
         ip += 2
         if off > op { return (ip, op, false) }
-        let ml = (tag & 15) + 4
-        if ml == 19 {
-            loop {
-                if ip >= slen { return (ip, op, false) }
-                let b = s[ip].to_u64(); ip += 1
-                ml += b
-                if ml > dlen - op { return (ip, op, false) }
-                if b != 255 { break }
-            }
-        }
+        let ml_raw = tag & 15
+        let ml = ml_raw + 4
         let msrc = op - off
-        if ml <= 16 && off >= 16 && op + 16 <= dlen {
-            std.simd.u8x16.store(std.simd.u8x16.load(out, msrc), mut out, op)
-            op += ml
-        } else if ml <= 32 && off >= 16 && op + 32 <= dlen {
-            std.simd.u8x16.store(std.simd.u8x16.load(out, msrc), mut out, op)
-            std.simd.u8x16.store(std.simd.u8x16.load(out, msrc + 16), mut out, op + 16)
-            op += ml
-        } else if dlen - op >= ml + 32 {
-            match_copy_fast(mut out, op, off, ml)
+        if ml_raw < 15 && op < op_fast {
+            if off >= 32 {
+                std.simd.u8x32.store(std.simd.u8x32.load(out, msrc), mut out, op)
+            } else if off >= 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(out, msrc), mut out, op)
+                if ml > 16 { std.simd.u8x16.store(std.simd.u8x16.load(out, msrc + 16), mut out, op + 16) }
+            } else {
+                let row = (off & 15) << 4
+                let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
+                std.simd.u8x16.store(v0, mut out, op)
+                if ml > 16 {
+                    let v1 = std.simd.u8x16.swizzle(v0, std.simd.u8x16.load(OVERLAP_STEP, row))
+                    std.simd.u8x16.store(v1, mut out, op + 16)
+                }
+            }
             op += ml
         } else {
+            if ml_raw == 15 {
+                loop {
+                    if ip >= slen { return (ip, op, false) }
+                    let b = s[ip].to_u64(); ip += 1
+                    ml += b
+                    if ml > dlen - op { return (ip, op, false) }
+                    if b != 255 { break }
+                }
+            }
             if ml > dlen - op { return (ip, op, false) }
-            match_copy_safe(mut out, op, off, ml)
-            op += ml
-            break
+            if op < op_fast && ml <= dlen - op - DECODE_SLACK {
+                if off >= 32 {
+                    let k: u64 = 0
+                    while k < ml && op + k < op_fast {
+                        std.simd.u8x32.store(std.simd.u8x32.load(out, msrc + k), mut out, op + k)
+                        k += 32
+                    }
+                    while k < ml { out[op + k] = out[msrc + k]; k += 1 }
+                } else if off >= 16 {
+                    let k: u64 = 0
+                    while k < ml && op + k < op_fast {
+                        std.simd.u8x16.store(std.simd.u8x16.load(out, msrc + k), mut out, op + k)
+                        k += 16
+                    }
+                    while k < ml { out[op + k] = out[msrc + k]; k += 1 }
+                } else if off == 1 {
+                    let v = std.simd.u8x32.splat(out[msrc])
+                    let k: u64 = 0
+                    while k < ml && op + k < op_fast {
+                        std.simd.u8x32.store(v, mut out, op + k)
+                        k += 32
+                    }
+                    while k < ml { out[op + k] = out[msrc + k]; k += 1 }
+                } else {
+                    let row = (off & 15) << 4
+                    let step_m = std.simd.u8x16.load(OVERLAP_STEP, row)
+                    let cur = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, msrc), std.simd.u8x16.load(OVERLAP_INIT, row))
+                    std.simd.u8x16.store(cur, mut out, op)
+                    let k: u64 = 16
+                    while k < ml && op + k < op_fast {
+                        cur = std.simd.u8x16.swizzle(cur, step_m)
+                        std.simd.u8x16.store(cur, mut out, op + k)
+                        k += 16
+                    }
+                    while k < ml { out[op + k] = out[msrc + k]; k += 1 }
+                }
+                op += ml
+            } else {
+                match_copy_safe(mut out, op, off, ml)
+                op += ml
+                break
+            }
         }
     }
     (ip, op, true)
@@ -1844,8 +2019,9 @@ priv fn dc_find_high_opt(
 /// Unified DC5 block compressor (FAST / BALANCED / HIGH, 128 KiB sub-blocks, 1 MiB window).
 @overflow(wrap)
 pub fn dc_compress(
-    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, lvl: LzLevel,
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, lvl_in: LzLevel,
 ) -> u64 {
+    let lvl = if lvl_in == .Turbo { LzLevel.Fast } else { lvl_in }
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
     if n == 0 {
@@ -2318,7 +2494,7 @@ priv fn dc_decode_seq_fast_leaf(
                 let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
                 return SeqFastOut { t: (ntok - 1) - rem, lp, op, st, reps, br_ptr: bp, br_acc: acc, br_bc: bc, ok: false }
             }
-            // Fast 16B literal wildcopy (`lp <= llen - 64`, `op < dlen - 96` -> 0 bounds checks, 0 calls!)
+            // Fast 16B literal wildcopy (`lp <= llen - 64`, `op < dlen - 96` -> 0 bounds checks, 0 calls, 0 branch mispredict!)
             std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
             if ll > 16 {
                 let k: u64 = 16

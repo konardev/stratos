@@ -510,7 +510,69 @@ priv fn huf_decode_4x4_leaf(
         && min_l <= dlen - (o0 + q3)
     {
         let dt = dt_in[0..2048]
-        let o0_lim = o0 + min_l - 4
+        // 2x unrolled 8-byte u64 store fast loop (32 decoded bytes/iter -> 2x fewer stores & loop checks!)
+        if min_l >= 8 && e0 >= 16 && e1 >= 16 && e2 >= 16 && e3 >= 16 {
+            let o0_lim8 = o0 + min_l - 8
+            let l0_8 = (e0 - 15) << 3; let l1_8 = (e1 - 15) << 3; let l2_8 = (e2 - 15) << 3; let l3_8 = (e3 - 15) << 3
+            while o0 <= o0_lim8 && bp0 <= l0_8 && bp1 <= l1_8 && bp2 <= l2_8 && bp3 <= l3_8 {
+                let a0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
+                let a1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
+                let a2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
+                let a3 = std.bytes.load_u64_le(src, bp3 >> 3) >> (bp3 & 7)
+
+                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; let w0 = d0 & 255
+                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; let w1 = d1 & 255
+                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; let w2 = d2 & 255
+                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; let w3 = d3 & 255
+
+                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 8
+                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 8
+                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 8
+                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 8
+
+                let d0 = dt[a0 & 2047].to_u64(); let n0 = d0 >> 8; a0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 16
+                let d1 = dt[a1 & 2047].to_u64(); let n1 = d1 >> 8; a1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 16
+                let d2 = dt[a2 & 2047].to_u64(); let n2 = d2 >> 8; a2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 16
+                let d3 = dt[a3 & 2047].to_u64(); let n3 = d3 >> 8; a3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 16
+
+                let d0 = dt[a0 & 2047].to_u64(); bp0 += d0 >> 8; w0 |= (d0 & 255) << 24
+                let d1 = dt[a1 & 2047].to_u64(); bp1 += d1 >> 8; w1 |= (d1 & 255) << 24
+                let d2 = dt[a2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 24
+                let d3 = dt[a3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 24
+
+                let b0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
+                let b1 = std.bytes.load_u64_le(src, bp1 >> 3) >> (bp1 & 7)
+                let b2 = std.bytes.load_u64_le(src, bp2 >> 3) >> (bp2 & 7)
+                let b3 = std.bytes.load_u64_le(src, bp3 >> 3) >> (bp3 & 7)
+
+                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 32
+                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 32
+                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 32
+                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 32
+
+                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 40
+                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 40
+                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 40
+                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 40
+
+                let d0 = dt[b0 & 2047].to_u64(); let n0 = d0 >> 8; b0 >>= n0; bp0 += n0; w0 |= (d0 & 255) << 48
+                let d1 = dt[b1 & 2047].to_u64(); let n1 = d1 >> 8; b1 >>= n1; bp1 += n1; w1 |= (d1 & 255) << 48
+                let d2 = dt[b2 & 2047].to_u64(); let n2 = d2 >> 8; b2 >>= n2; bp2 += n2; w2 |= (d2 & 255) << 48
+                let d3 = dt[b3 & 2047].to_u64(); let n3 = d3 >> 8; b3 >>= n3; bp3 += n3; w3 |= (d3 & 255) << 48
+
+                let d0 = dt[b0 & 2047].to_u64(); bp0 += d0 >> 8; w0 |= (d0 & 255) << 56
+                let d1 = dt[b1 & 2047].to_u64(); bp1 += d1 >> 8; w1 |= (d1 & 255) << 56
+                let d2 = dt[b2 & 2047].to_u64(); bp2 += d2 >> 8; w2 |= (d2 & 255) << 56
+                let d3 = dt[b3 & 2047].to_u64(); bp3 += d3 >> 8; w3 |= (d3 & 255) << 56
+
+                std.bytes.store_u64_le_slice(mut dst, o0, w0)
+                std.bytes.store_u64_le_slice(mut dst, o0 + q, w1)
+                std.bytes.store_u64_le_slice(mut dst, o0 + q2, w2)
+                std.bytes.store_u64_le_slice(mut dst, o0 + q3, w3)
+                o0 += 8
+            }
+        }
+        let o0_lim = o0_in + min_l - 4
         let l0 = (e0 - 8) << 3; let l1 = (e1 - 8) << 3; let l2 = (e2 - 8) << 3; let l3 = (e3 - 8) << 3
         while o0 <= o0_lim && bp0 <= l0 && bp1 <= l1 && bp2 <= l2 && bp3 <= l3 {
             let a0 = std.bytes.load_u64_le(src, bp0 >> 3) >> (bp0 & 7)
@@ -1133,6 +1195,29 @@ pub fn fse_encode_sym(mut state: u32, ct: FseEncTable, sym: u8, mut bw: BitWrite
 pub const FSE10_LOG: u32 = 10
 pub const FSE10_TBL: u64 = 1_024
 
+/// Compile-time exact `round(2^24 * log2((q + 1) / q))` for globally optimal KL-divergence frequency quantization!
+priv fn build_kl_log2_step() -> [u32; 1025] {
+    let t = [0u32; 1025]
+    for q in 1..1025u64 {
+        let u = 1.0 / (2.0 * q.to_f64() + 1.0)
+        let u2 = u * u
+        let term = u
+        let sum = u
+        let k: f64 = 3.0
+        for _ in 0..6u64 {
+            term *= u2
+            sum += term / k
+            k += 2.0
+        }
+        // log2((q+1)/q) = (2 * sum) / ln(2)
+        let v = (2.0 * sum) * 1.4426950408889634 * 16_777_216.0 + 0.5
+        t[q] = v.to_u64().to_u32()
+    }
+    t
+}
+
+pub const KL_LOG2_STEP: [u32; 1025] = build_kl_log2_step()
+
 @derive(Copy)
 pub struct Fse10DecTable {
     /// Packed `u32`: `[sym: 8 | nb_bits: 8 | new_state: 16]`.
@@ -1172,33 +1257,43 @@ pub fn fse10_encode_with_counts(src: [u8], counts: [u32; 256], mut dst: [u8], d_
         return n + 1
     }
 
+    // Exact globally optimal KL-divergence frequency quantization (`min -sum c_s * log2(norm_s)`!)
     let norm = [0u16; 256]
     let sum: u32 = 0
-    let max_i: u64 = 0
     for s in 0..256u64 {
         let c = counts[s]
         if c > 0 {
-            let v = ((c.to_u64() * FSE10_TBL + (n >> 1)) / n).to_u32()
+            let v = ((c.to_u64() * FSE10_TBL) / n).to_u32()
             let v = if v < 1 { 1 } else { v }
             norm[s] = v.to_u16()
             sum += v
-            if norm[s] > norm[max_i] { max_i = s }
         }
     }
-    if sum < 1024 {
-        norm[max_i] = (norm[max_i].to_u32() + (1024 - sum)).to_u16()
-    } else if sum > 1024 {
-        let diff = sum - 1024
-        while diff > 0 {
-            let bi: u64 = 256
-            for s in 0..256u64 {
-                if norm[s] > 1 && (bi == 256 || norm[s] > norm[bi]) { bi = s }
+    while sum < 1024 {
+        let bi: u64 = 256
+        let best_g: u64 = 0
+        for s in 0..256u64 {
+            let q = norm[s].to_u64()
+            if q > 0 && q < 1024 {
+                let g = counts[s].to_u64() * KL_LOG2_STEP[q].to_u64()
+                if bi == 256 || g > best_g { bi = s; best_g = g }
             }
-            if bi == 256 { break }
-            let take = std.num.min(diff, norm[bi].to_u32() - 1)
-            norm[bi] = (norm[bi].to_u32() - take).to_u16()
-            diff -= take
         }
+        if bi == 256 { break }
+        norm[bi] += 1; sum += 1
+    }
+    while sum > 1024 {
+        let bi: u64 = 256
+        let best_l: u64 = std.u64.MAX
+        for s in 0..256u64 {
+            let q = norm[s].to_u64()
+            if q > 1 {
+                let l = counts[s].to_u64() * KL_LOG2_STEP[q - 1].to_u64()
+                if bi == 256 || l < best_l { bi = s; best_l = l }
+            }
+        }
+        if bi == 256 { break }
+        norm[bi] -= 1; sum -= 1
     }
 
     let step: u64 = 643
