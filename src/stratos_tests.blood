@@ -4945,3 +4945,271 @@ test "v129_avro_ocf_and_pcap_pcapng_ast_regression" {
         assert detect_pcap_stream(gen_text(16_384)).0 == 0u8
     }
 }
+
+priv fn t130_push_uvarint(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v >>= 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn t130_push_zz32(mut b: std.bytes.Bytes, val: i32) {
+    let u = ((val << 1) ^ (val >> 31)).to_u32().to_u64()
+    t130_push_uvarint(mut b, u)
+}
+
+priv fn t130_push_pq_page(
+    mut out: std.bytes.Bytes, ptype: i32, ulen: i32, clen: i32, nv: i32, enc: i32, pay: [u8],
+) {
+    // Thrift Compact PageHeader: fid 1=ptype(i32), fid 2=ulen(i32), fid 3=clen(i32), fid 5 or 7=sub-struct
+    out.push_byte(0x15u8); t130_push_zz32(mut out, ptype)
+    out.push_byte(0x15u8); t130_push_zz32(mut out, ulen)
+    out.push_byte(0x15u8); t130_push_zz32(mut out, clen)
+    if ptype == 0 {
+        out.push_byte(0x2Cu8) // delta=2 -> fid 5, STRUCT
+        out.push_byte(0x15u8); t130_push_zz32(mut out, nv)
+        out.push_byte(0x15u8); t130_push_zz32(mut out, enc)
+        out.push_byte(0x15u8); t130_push_zz32(mut out, 3) // RLE def
+        out.push_byte(0x15u8); t130_push_zz32(mut out, 3) // RLE rep
+        out.push_byte(0x00u8)
+    } else {
+        out.push_byte(0x4Cu8) // delta=4 -> fid 7, STRUCT (DICTIONARY_PAGE)
+        out.push_byte(0x15u8); t130_push_zz32(mut out, nv)
+        out.push_byte(0x15u8); t130_push_zz32(mut out, 0) // PLAIN
+        out.push_byte(0x00u8)
+    }
+    out.push_byte(0x00u8) // end PageHeader
+    out.push_bytes(pay)
+}
+
+@overflow(wrap)
+priv fn t130_build_parquet(n_rows: u64, compressed_flag: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PAR1")
+
+    // Helper: RLE all-non-null def_levels for `n_rows`
+    let def_buf = std.bytes.Bytes.new()
+    let def_body = std.bytes.Bytes.new()
+    t130_push_uvarint(mut def_body, n_rows << 1)
+    def_body.push_byte(1u8)
+    def_buf.push_u32_le(def_body.len().to_u32())
+    def_buf.push_bytes(def_body.view_of())
+
+    // Page 1: PLAIN INT64 monotonic timestamp
+    let p1 = std.bytes.Bytes.new()
+    p1.push_bytes(def_buf.view_of())
+    for i in 0..n_rows { p1.push_u64_le(1_735_560_000_000u64 + i * 100 + ((i * 17) & 31)) }
+    let cl1 = if compressed_flag { (p1.len() / 2).to_i32() } else { p1.len().to_i32() }
+    t130_push_pq_page(mut out, 0, p1.len().to_i32(), cl1, n_rows.to_i32(), 0, p1.view_of()[0..cl1.to_u64()])
+
+    // Page 2: PLAIN DOUBLE decimal prices (ALP-F64!)
+    let p2 = std.bytes.Bytes.new()
+    p2.push_bytes(def_buf.view_of())
+    for i in 0..n_rows {
+        let cents: i64 = 10_000 + ((i * 7) % 400).to_i64()
+        let fv: f64 = cents.to_f64() / 100.0
+        p2.push_u64_le(fv.to_bits())
+    }
+    let cl2 = if compressed_flag { (p2.len() / 2).to_i32() } else { p2.len().to_i32() }
+    t130_push_pq_page(mut out, 0, p2.len().to_i32(), cl2, n_rows.to_i32(), 0, p2.view_of()[0..cl2.to_u64()])
+
+    // Page 3: PLAIN FLOAT decimal latency (ALP-F32!)
+    let p3 = std.bytes.Bytes.new()
+    p3.push_bytes(def_buf.view_of())
+    for i in 0..n_rows {
+        let tenths: i32 = 10 + ((i * 13) % 300).to_i32()
+        let fv: f32 = tenths.to_f32() / 10.0
+        p3.push_u32_le(std.f32.to_bits(fv))
+    }
+    let cl3 = if compressed_flag { (p3.len() / 2).to_i32() } else { p3.len().to_i32() }
+    t130_push_pq_page(mut out, 0, p3.len().to_i32(), cl3, n_rows.to_i32(), 0, p3.view_of()[0..cl3.to_u64()])
+
+    // Page 4: PLAIN BYTE_ARRAY strings
+    let p4 = std.bytes.Bytes.new()
+    p4.push_bytes(def_buf.view_of())
+    let regs = ["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"]
+    for i in 0..n_rows {
+        let s = regs[i & 3]
+        p4.push_u32_le(s.len().to_u32())
+        p4.push_str(s)
+    }
+    let cl4 = if compressed_flag { (p4.len() / 2).to_i32() } else { p4.len().to_i32() }
+    t130_push_pq_page(mut out, 0, p4.len().to_i32(), cl4, n_rows.to_i32(), 0, p4.view_of()[0..cl4.to_u64()])
+
+    // Page 5 & 6: DICTIONARY_PAGE (PLAIN INT64) + RLE_DICTIONARY (13-bit bit-packed 0,1,2,...)
+    let p5 = std.bytes.Bytes.new()
+    for i in 0..n_rows { p5.push_u64_le(50_000_000u64 + i) }
+    let cl5 = if compressed_flag { (p5.len() / 2).to_i32() } else { p5.len().to_i32() }
+    t130_push_pq_page(mut out, 2, p5.len().to_i32(), cl5, n_rows.to_i32(), 0, p5.view_of()[0..cl5.to_u64()])
+
+    let p6 = std.bytes.Bytes.new()
+    p6.push_bytes(def_buf.view_of())
+    let bw: u64 = 13
+    p6.push_byte(bw.to_u8())
+    let ng = (n_rows + 7) / 8
+    t130_push_uvarint(mut p6, (ng << 1) | 1u64)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for i in 0..(ng * 8) {
+        let v = if i < n_rows { i } else { 0 }
+        acc |= (v & 8191u64) << bits
+        bits += bw
+        while bits >= 8 {
+            p6.push_byte((acc & 0xFFu64).to_u8())
+            acc >>= 8; bits -= 8
+        }
+    }
+    let cl6 = if compressed_flag { (p6.len() / 2).to_i32() } else { p6.len().to_i32() }
+    t130_push_pq_page(mut out, 0, p6.len().to_i32(), cl6, n_rows.to_i32(), 8, p6.view_of()[0..cl6.to_u64()])
+
+    // Minimal valid Parquet footer (`FileMetaData` blob + u32 flen + "PAR1")
+    let ftr = std.bytes.Bytes.new()
+    ftr.push_byte(0x15u8); ftr.push_byte(0x02u8) // version = 1
+    ftr.push_byte(0x19u8); ftr.push_byte(0x0Cu8) // empty schema list
+    ftr.push_byte(0x00u8)
+    ftr.push_str("PARQUET_META_PAD_12345678")
+    out.push_bytes(ftr.view_of())
+    out.push_u32_le(ftr.len().to_u32())
+    out.push_str("PAR1")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t130_build_stl(nx: u64, ny: u64) -> Vec<u8> {
+    let n_tri = (nx - 1) * (ny - 1) * 2
+    let out = std.bytes.Bytes.with_capacity(84 + n_tri * 50)
+    out.push_str("STRATOS Binary STL Unit Test Mesh")
+    while out.len() < 80 { out.push_byte(0u8) }
+    out.push_u32_le(n_tri.to_u32())
+    let n0_x = std.f32.to_bits(0.0f32)
+    let n0_y = std.f32.to_bits(0.0f32)
+    let n0_z = std.f32.to_bits(1.0f32)
+    for y in 0..(ny - 1) {
+        for x in 0..(nx - 1) {
+            let x0 = x.to_f32() * 0.5f32
+            let x1 = (x + 1).to_f32() * 0.5f32
+            let y0 = y.to_f32() * 0.5f32
+            let y1 = (y + 1).to_f32() * 0.5f32
+            let z00 = (x + y).to_f32() * 0.02f32
+            let z10 = (x + 1 + y).to_f32() * 0.02f32
+            let z01 = (x + y + 1).to_f32() * 0.02f32
+            let z11 = (x + 1 + y + 1).to_f32() * 0.02f32
+            // Tri 0: (x0,y0,z00), (x1,y0,z10), (x1,y1,z11)
+            out.push_u32_le(n0_x); out.push_u32_le(n0_y); out.push_u32_le(n0_z)
+            out.push_u32_le(std.f32.to_bits(x0)); out.push_u32_le(std.f32.to_bits(y0)); out.push_u32_le(std.f32.to_bits(z00))
+            out.push_u32_le(std.f32.to_bits(x1)); out.push_u32_le(std.f32.to_bits(y0)); out.push_u32_le(std.f32.to_bits(z10))
+            out.push_u32_le(std.f32.to_bits(x1)); out.push_u32_le(std.f32.to_bits(y1)); out.push_u32_le(std.f32.to_bits(z11))
+            out.push_u16_le(0u16)
+            // Tri 1: (x0,y0,z00), (x1,y1,z11), (x0,y1,z01)
+            out.push_u32_le(n0_x); out.push_u32_le(n0_y); out.push_u32_le(n0_z)
+            out.push_u32_le(std.f32.to_bits(x0)); out.push_u32_le(std.f32.to_bits(y0)); out.push_u32_le(std.f32.to_bits(z00))
+            out.push_u32_le(std.f32.to_bits(x1)); out.push_u32_le(std.f32.to_bits(y1)); out.push_u32_le(std.f32.to_bits(z11))
+            out.push_u32_le(std.f32.to_bits(x0)); out.push_u32_le(std.f32.to_bits(y1)); out.push_u32_le(std.f32.to_bits(z01))
+            out.push_u16_le(0u16)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v130_parquet_and_stl_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
+
+        // 1. Uncompressed Apache Parquet (PLAIN INT64/DOUBLE/FLOAT/BYTE_ARRAY + DICTIONARY_PAGE + 13-bit RLE_DICTIONARY!)
+        let pq = t130_build_parquet(4_096, false)
+        assert detect_parquet_stream(pq, pq.len())
+        // Already-compressed Parquet MUST cleanly skip PARQUET_AST!
+        let pq_comp = t130_build_parquet(256, true)
+        assert !detect_parquet_stream(pq_comp, pq_comp.len())
+
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(pq.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(pq, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < pq.len() * 10 // >90% reduction!
+            let dec = Vec.filled(pq.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == pq.len() && eq_bytes(pq, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, pq.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, pq[pq.len() / 2..pq.len() / 2 + 1_024])
+        }
+
+        // 2. Binary 3D STL Mesh (shared vertices + smooth coords + planar normals + ASCII STL rejection!)
+        let stl = t130_build_stl(40, 40) // 3,042 tris = 152,184 B
+        assert detect_stl_stream(stl, stl.len())
+        let ascii_stl = std.bytes.of_str("solid test\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n")
+        assert !detect_stl_stream(ascii_stl, ascii_stl.len())
+
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(stl.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(stl, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < stl.len() * 10 // >90% reduction on watertight grid mesh!
+            let dec = Vec.filled(stl.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == stl.len() && eq_bytes(stl, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, stl.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, stl[stl.len() / 2..stl.len() / 2 + 1_024])
+        }
+
+        // 3. Corrupt Parquet & STL fail-closed rejection
+        let cbq = Vec.filled(compress_bound(pq.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szq) = eng.compress(pq, mut cbq.items.slice_mut(0, cbq.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let badq = cbq.slice(0, szq)
+        badq[STR5_HDR_BYTES + STR5_FRAME_HDR + 4] ^= 0x5Au8
+        let dq = Vec.filled(pq.len(), 0u8)
+        assert eng.decompress(badq, mut dq.items.slice_mut(0, dq.len()), Dict.empty(), 0).is_err()
+
+        let cbt = Vec.filled(compress_bound(stl.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szt) = eng.compress(stl, mut cbt.items.slice_mut(0, cbt.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let badt = cbt.slice(0, szt)
+        badt[STR5_HDR_BYTES + STR5_FRAME_HDR + 4] ^= 0x5Au8
+        let dt = Vec.filled(stl.len(), 0u8)
+        assert eng.decompress(badt, mut dt.items.slice_mut(0, dt.len()), Dict.empty(), 0).is_err()
+
+        // 4. Bounded-RAM live CStream pipes on BOTH Parquet and Binary STL!
+        let pipes = [pq, stl]
+        for pi in 0..2u64 {
+            let src_p = pipes[pi].view_of()
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 65_536
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_331)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            assert sop * 100 < src_p.len() * 12
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 5. Zero false positives on random, telemetry, text!
+        assert !detect_parquet_stream(gen_random(16_384, 132), 16_384)
+        assert !detect_parquet_stream(gen_text(16_384), 16_384)
+        assert !detect_stl_stream(gen_random(16_384, 133), 16_384)
+        assert !detect_stl_stream(gen_telemetry(16_384, 32), 16_384)
+        assert !detect_stl_stream(gen_text(16_384), 16_384)
+    }
+}

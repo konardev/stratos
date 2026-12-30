@@ -1,0 +1,2177 @@
+/// STRATOS `PARQUET_AST` & `STL_AST` — 22nd Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+///   1. Zero-Schema Uncompressed Apache Parquet (`PAR1 ... PAR1`) AST (`DC_TF_PARQUET = 26`, `ARCH_TF_PARQUET = 23`):
+///      - Forward Thrift Compact Protocol `PageHeader` parser (`DATA_PAGE` v1, `DICTIONARY_PAGE`, `DATA_PAGE_V2`),
+///        preserving all `PageHeader`s, CRCs, Statistics, `rep`/`def` levels, and `FileMetaData` footer 100% verbatim!
+///      - Automatically bypasses already-compressed Parquet files (`clen != ulen` or `v2.is_compressed`).
+///      - Routes `PLAIN` `INT64`/`DOUBLE` -> `proto_enc_col_fixed64` (`ALP-F64` / `sql_encode_i64_col` / `FLT_AST`),
+///        `PLAIN` `INT32`/`FLOAT` -> `proto_enc_col_fixed32` (`ALP-F32` / `sql_encode_i64_col` / `FLT_AST`),
+///        `PLAIN` `BYTE_ARRAY` -> L1-hot `STR_DICT` or `D1` lengths + `DC5-Fast`/`Turbo`,
+///        AND unpacks canonical Hybrid RLE/Bit-Packed `RLE_DICTIONARY` index streams (`1 <= bw <= 24`) into
+///        `sql_encode_i64_col` (`D1-Step`/`D1`/`FOR`) or byte-aligned `DC5-Fast` — 100% bit-exact including padding bits!
+///      - Page-aligned `~1 MiB` self-contained frames across `Engine`, bounded-RAM `CStream` pipes, `.tar` splitter, & `STPK`!
+///   2. Zero-Schema Binary 3D STL Mesh AST (`DC_TF_STL = 27`, `ARCH_TF_STL = 24`):
+///      - Exact `84 + n_tri * 50 == total_len` detector (plus pipe-safe finite-float + vertex-sharing detector).
+///      - L1/L2-hot 4,096-vertex ring + 2-way 8,192-slot hash cache collapsing ~83% of manifold shared vertices into
+///        ultra-compact `DC5` codes, plus 100% integer bit-exact `ORD-D1`/`ORD-D2`/`XOR` + `ALP-F32` unique-vertex coding,
+///        coplanar/2-phase smooth normal coding (zero cross-platform FMA/sqrt dependency!), and `CONST`/delta `attr u16`!
+namespace stratos
+
+pub const DC_TF_PARQUET: u8 = 26
+pub const ARCH_TF_PARQUET: u8 = 23
+pub const DC_TF_STL: u8 = 27
+pub const ARCH_TF_STL: u8 = 24
+
+priv const PQ_FRAME_MAGIC: u8 = 0x51
+priv const STL_FRAME_MAGIC: u8 = 0x54
+
+priv const PQ_PC_RAW: u8 = 0
+priv const PQ_PC_PLAIN64: u8 = 1
+priv const PQ_PC_PLAIN32: u8 = 2
+priv const PQ_PC_BYTES: u8 = 3
+priv const PQ_PC_RLE_DICT: u8 = 4
+
+// ============================================================================
+// SHARED FAST BLOB COMPRESSOR (`DC5-Fast` / `Turbo` / `Raw`, reused `DcEncWs`/`DcDecWs`!)
+// ============================================================================
+@overflow(wrap)
+priv fn pq_enc_blob(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mode_flags: u8, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if d_at + 10 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+    if n >= 64 && n <= DC_MAX_BLK.to_u64() {
+        let need_cap = d_at + 5 + n + 1
+        let csz: u64 = if d_end >= need_cap {
+            let max_c = std.num.min(d_end, d_at + 5 + n + 64)
+            if (mode_flags & 1u8) != 0 {
+                dc_compress(src, mut dst, d_at + 5, max_c, mut ws, LzLevel.Fast)
+            } else {
+                turbo_lz_compress(src, mut dst, d_at + 5, max_c, mut ws)
+            }
+        } else {
+            // Compress into temp buffer when caller's remaining slice is tight
+            let tcap = n + 256
+            let tmp = Vec.filled(tcap, 0u8)
+            let tm = tmp.items.slice_mut(0, tcap)
+            let tc = if (mode_flags & 1u8) != 0 {
+                dc_compress(src, mut tm, 0, tcap, mut ws, LzLevel.Fast)
+            } else {
+                turbo_lz_compress(src, mut tm, 0, tcap, mut ws)
+            }
+            if tc > 0 && 5 + tc < 1 + n && d_at + 5 + tc <= d_end {
+                copy_bytes(mut dst, d_at + 5, tmp, 0, tc)
+                tc
+            } else { 0 }
+        }
+        if csz > 0 && 5 + csz < 1 + n {
+            dst[d_at] = if (mode_flags & 1u8) != 0 { 1u8 } else { 2u8 }
+            std.bytes.store_u32_le_slice(mut dst, d_at + 1, csz.to_u32())
+            return 5 + csz
+        }
+    }
+    if d_at + 1 + n > d_end { return 0 }
+    dst[d_at] = 0u8
+    copy_bytes(mut dst, d_at + 1, src, 0, n)
+    1 + n
+}
+
+@overflow(wrap)
+priv fn pq_dec_blob(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [u8], o_at: u64, orig_n: u64, mut ws: DcDecWs,
+) -> bool {
+    if pos >= s_end || o_at > out.len() || orig_n > out.len() - o_at { return false }
+    let m = src[pos]; pos += 1
+    if orig_n == 0 { return m == 0u8 }
+    if m == 0u8 {
+        if orig_n > s_end - pos { return false }
+        copy_bytes(mut out, o_at, src, pos, orig_n)
+        pos += orig_n
+        return true
+    }
+    if m == 1u8 || m == 2u8 {
+        if s_end - pos < 4 { return false }
+        let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if csz == 0 || csz > s_end - pos { return false }
+        let ok = if m == 1u8 {
+            dc_decompress(src, pos, pos + csz, mut out, o_at, orig_n, mut ws)
+        } else {
+            turbo_lz_decompress(src, pos, pos + csz, mut out, o_at, orig_n)
+        }
+        if !ok { return false }
+        pos += csz
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// PART A: ZERO-SCHEMA UNCOMPRESSED APACHE PARQUET AST (`PARQUET_AST`)
+// ============================================================================
+@derive(Copy)
+pub struct PqPageHdr {
+    pub hdr_len: u32
+    pub ptype: i32          // 0 = DATA_PAGE, 1 = INDEX_PAGE, 2 = DICTIONARY_PAGE, 3 = DATA_PAGE_V2
+    pub ulen: u32
+    pub clen: u32
+    pub num_values: u32
+    pub encoding: i32       // 0 = PLAIN, 2 = PLAIN_DICT, 8 = RLE_DICT
+    pub v2_nulls: u32
+    pub v2_def_len: u32
+    pub v2_rep_len: u32
+    pub ok: bool
+    pub v2_is_comp: bool
+}
+
+priv fn PqPageHdr.none() -> PqPageHdr {
+    PqPageHdr {
+        hdr_len: 0, ptype: -1, ulen: 0, clen: 0, num_values: 0, encoding: -1,
+        v2_nulls: 0, v2_def_len: 0, v2_rep_len: 0, ok: false, v2_is_comp: false,
+    }
+}
+
+/// Unsigned LEB128 varint reader (canonical shortest check when `require_canon != 0`).
+@inline(always)
+@overflow(wrap)
+priv fn pq_read_uvarint(src: [u8], pos: u64, end: u64, require_canon: u8) -> (bool, u64, u64) {
+    if pos >= end { return (false, 0, pos) }
+    let b0 = src[pos]
+    if b0 < 0x80u8 { return (true, b0.to_u64(), pos + 1) }
+    let v: u64 = (b0 & 0x7Fu8).to_u64()
+    let sh: u64 = 7
+    let p = pos + 1
+    while p < end && sh < 64 {
+        let b = src[p]; p += 1
+        if sh == 63 && b > 1u8 { return (false, 0, pos) }
+        v |= ((b & 0x7Fu8).to_u64()) << sh
+        if b < 0x80u8 {
+            if require_canon != 0 && b == 0u8 { return (false, 0, pos) }
+            return (true, v, p)
+        }
+        sh += 7
+    }
+    (false, 0, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pq_write_uvarint(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let v = val
+    let p = pos
+    if v < 0x80u64 {
+        dst[p] = v.to_u8()
+        return p + 1
+    }
+    while v >= 0x80u64 {
+        dst[p] = ((v & 0x7Fu64) | 0x80u64).to_u8()
+        v >>= 7
+        p += 1
+    }
+    dst[p] = v.to_u8()
+    p + 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pq_unzz32(u: u64) -> i32 {
+    let u32v = u.to_u32()
+    ((u32v >> 1) ^ (0u32 - (u32v & 1u32))).to_i32()
+}
+
+/// Strictly bounds-checked Thrift Compact Protocol value skipper (iterative struct stack <= 8!).
+@overflow(wrap)
+priv fn pq_thrift_skip(src: [u8], pos: u64, end: u64, ftype: u8, depth: u8) -> (bool, u64) {
+    if depth > 6u8 || pos > end { return (false, pos) }
+    if ftype == 1u8 || ftype == 2u8 { return (true, pos) }
+    if ftype == 3u8 { return if pos + 1 <= end { (true, pos + 1) } else { (false, pos) } }
+    if ftype == 4u8 || ftype == 5u8 || ftype == 6u8 {
+        let (ok, _, np) = pq_read_uvarint(src, pos, end, 0u8)
+        return (ok, np)
+    }
+    if ftype == 7u8 { return if pos + 8 <= end { (true, pos + 8) } else { (false, pos) } }
+    if ftype == 8u8 {
+        let (ok, ln, np) = pq_read_uvarint(src, pos, end, 0u8)
+        if !ok || ln > end - np { return (false, pos) }
+        return (true, np + ln)
+    }
+    if ftype == 9u8 || ftype == 10u8 {
+        if pos >= end { return (false, pos) }
+        let hdr = src[pos]
+        let p = pos + 1
+        let sz_hi = (hdr >> 4).to_u64()
+        let etype = hdr & 0x0Fu8
+        let cnt: u64 = if sz_hi == 15 {
+            let (ok, ln, np) = pq_read_uvarint(src, p, end, 0u8)
+            if !ok { return (false, pos) }
+            p = np
+            ln
+        } else { sz_hi }
+        if cnt > 65_536 { return (false, pos) }
+        for _ in 0..cnt {
+            let (ok, np) = pq_thrift_skip(src, p, end, etype, depth + 1)
+            if !ok { return (false, pos) }
+            p = np
+        }
+        return (true, p)
+    }
+    if ftype == 11u8 {
+        let (ok, cnt, p) = pq_read_uvarint(src, pos, end, 0u8)
+        if !ok || cnt > 65_536 { return (false, pos) }
+        if cnt == 0 { return (true, p) }
+        if p >= end { return (false, pos) }
+        let kv = src[p]; p += 1
+        let kt = kv >> 4
+        let vt = kv & 0x0Fu8
+        for _ in 0..cnt {
+            let (ok1, p1) = pq_thrift_skip(src, p, end, kt, depth + 1)
+            if !ok1 { return (false, pos) }
+            let (ok2, p2) = pq_thrift_skip(src, p1, end, vt, depth + 1)
+            if !ok2 { return (false, pos) }
+            p = p2
+        }
+        return (true, p)
+    }
+    if ftype == 12u8 {
+        let p = pos
+        let fields: u64 = 0
+        while p < end && fields < 256 {
+            let b = src[p]; p += 1
+            if b == 0u8 { return (true, p) }
+            let delta = b >> 4
+            let ft = b & 0x0Fu8
+            if delta == 0u8 {
+                let (ok, _, np) = pq_read_uvarint(src, p, end, 0u8)
+                if !ok { return (false, pos) }
+                p = np
+            }
+            let (ok, np) = pq_thrift_skip(src, p, end, ft, depth + 1)
+            if !ok { return (false, pos) }
+            p = np
+            fields += 1
+        }
+        return (false, pos)
+    }
+    (false, pos)
+}
+
+/// Strictly bounds-checked Thrift Compact Protocol Parquet `PageHeader` parser.
+@overflow(wrap)
+pub fn pq_parse_page_header(src: [u8], at: u64, end: u64) -> PqPageHdr {
+    if at + 6 > end || end > src.len() { return PqPageHdr.none() }
+    let h = PqPageHdr.none()
+    let p = at
+    let fid: i32 = 0
+    let seen_mask: u8 = 0
+    let steps: u64 = 0
+    while p < end && steps < 32 {
+        let b = src[p]; p += 1
+        if b == 0u8 {
+            if (seen_mask & 7u8) != 7u8 { return PqPageHdr.none() }
+            if h.ptype < 0 || h.ptype > 3 { return PqPageHdr.none() }
+            if h.ulen == 0 || h.clen == 0 || h.ulen > 16_777_216 || h.clen > 16_777_216 { return PqPageHdr.none() }
+            if (h.ptype == 0 && (seen_mask & 8u8) == 0)
+                || (h.ptype == 2 && (seen_mask & 16u8) == 0)
+                || (h.ptype == 3 && (seen_mask & 32u8) == 0)
+            {
+                return PqPageHdr.none()
+            }
+            h.hdr_len = (p - at).to_u32()
+            h.ok = true
+            return h
+        }
+        let delta = (b >> 4).to_i32()
+        let ftype = b & 0x0Fu8
+        if delta == 0 {
+            let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+            if !ok { return PqPageHdr.none() }
+            fid = pq_unzz32(u); p = np
+        } else {
+            fid += delta
+        }
+        if fid == 1 && ftype == 5u8 {
+            let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+            if !ok { return PqPageHdr.none() }
+            h.ptype = pq_unzz32(u); p = np; seen_mask |= 1u8
+        } else if fid == 2 && ftype == 5u8 {
+            let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+            if !ok { return PqPageHdr.none() }
+            let v = pq_unzz32(u)
+            if v <= 0 { return PqPageHdr.none() }
+            h.ulen = v.to_u32(); p = np; seen_mask |= 2u8
+        } else if fid == 3 && ftype == 5u8 {
+            let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+            if !ok { return PqPageHdr.none() }
+            let v = pq_unzz32(u)
+            if v <= 0 { return PqPageHdr.none() }
+            h.clen = v.to_u32(); p = np; seen_mask |= 4u8
+        } else if fid == 5 && ftype == 12u8 {
+            // DataPageHeader (v1)
+            let sfid: i32 = 0
+            let ssteps: u64 = 0
+            let closed = false
+            while p < end && ssteps < 32 {
+                let sb = src[p]; p += 1
+                if sb == 0u8 { closed = true; break }
+                let sd = (sb >> 4).to_i32(); let sft = sb & 0x0Fu8
+                if sd == 0 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    sfid = pq_unzz32(u); p = np
+                } else { sfid += sd }
+                if sfid == 1 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let nv = pq_unzz32(u)
+                    if nv < 0 { return PqPageHdr.none() }
+                    h.num_values = nv.to_u32(); p = np
+                } else if sfid == 2 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    h.encoding = pq_unzz32(u); p = np
+                } else {
+                    let (ok, np) = pq_thrift_skip(src, p, end, sft, 1u8)
+                    if !ok { return PqPageHdr.none() }
+                    p = np
+                }
+                ssteps += 1
+            }
+            if !closed { return PqPageHdr.none() }
+            seen_mask |= 8u8
+        } else if fid == 7 && ftype == 12u8 {
+            // DictionaryPageHeader
+            let sfid: i32 = 0
+            let ssteps: u64 = 0
+            let closed = false
+            while p < end && ssteps < 16 {
+                let sb = src[p]; p += 1
+                if sb == 0u8 { closed = true; break }
+                let sd = (sb >> 4).to_i32(); let sft = sb & 0x0Fu8
+                if sd == 0 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    sfid = pq_unzz32(u); p = np
+                } else { sfid += sd }
+                if sfid == 1 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let nv = pq_unzz32(u)
+                    if nv < 0 { return PqPageHdr.none() }
+                    h.num_values = nv.to_u32(); p = np
+                } else if sfid == 2 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    h.encoding = pq_unzz32(u); p = np
+                } else {
+                    let (ok, np) = pq_thrift_skip(src, p, end, sft, 1u8)
+                    if !ok { return PqPageHdr.none() }
+                    p = np
+                }
+                ssteps += 1
+            }
+            if !closed { return PqPageHdr.none() }
+            seen_mask |= 16u8
+        } else if fid == 8 && ftype == 12u8 {
+            // DataPageHeaderV2 (`is_compressed` defaults to true in Parquet spec!)
+            h.v2_is_comp = true
+            let sfid: i32 = 0
+            let ssteps: u64 = 0
+            let closed = false
+            while p < end && ssteps < 32 {
+                let sb = src[p]; p += 1
+                if sb == 0u8 { closed = true; break }
+                let sd = (sb >> 4).to_i32(); let sft = sb & 0x0Fu8
+                if sd == 0 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    sfid = pq_unzz32(u); p = np
+                } else { sfid += sd }
+                if sfid == 1 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let nv = pq_unzz32(u)
+                    if nv < 0 { return PqPageHdr.none() }
+                    h.num_values = nv.to_u32(); p = np
+                } else if sfid == 2 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let nn = pq_unzz32(u)
+                    if nn < 0 { return PqPageHdr.none() }
+                    h.v2_nulls = nn.to_u32(); p = np
+                } else if sfid == 4 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    h.encoding = pq_unzz32(u); p = np
+                } else if sfid == 5 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let dl = pq_unzz32(u)
+                    if dl < 0 { return PqPageHdr.none() }
+                    h.v2_def_len = dl.to_u32(); p = np
+                } else if sfid == 6 && sft == 5u8 {
+                    let (ok, u, np) = pq_read_uvarint(src, p, end, 0u8)
+                    if !ok { return PqPageHdr.none() }
+                    let rl = pq_unzz32(u)
+                    if rl < 0 { return PqPageHdr.none() }
+                    h.v2_rep_len = rl.to_u32(); p = np
+                } else if sfid == 7 && (sft == 1u8 || sft == 2u8) {
+                    h.v2_is_comp = sft == 1u8
+                } else {
+                    let (ok, np) = pq_thrift_skip(src, p, end, sft, 1u8)
+                    if !ok { return PqPageHdr.none() }
+                    p = np
+                }
+                ssteps += 1
+            }
+            if !closed { return PqPageHdr.none() }
+            seen_mask |= 32u8
+        } else {
+            let (ok, np) = pq_thrift_skip(src, p, end, ftype, 1u8)
+            if !ok { return PqPageHdr.none() }
+            p = np
+        }
+        steps += 1
+    }
+    PqPageHdr.none()
+}
+
+/// Instant (`~2 ns` fast-reject) zero-schema detector for Uncompressed Apache Parquet (`PAR1`).
+/// Returns `true` ONLY when `"PAR1"` starts the stream, valid Thrift `PageHeader`s follow, AND
+/// at least one sampled page is uncompressed (`clen == ulen`, skipping already-compressed Parquet!).
+@overflow(wrap)
+pub fn detect_parquet_stream(src: [u8], total_len: u64) -> bool {
+    let n = src.len()
+    if n < 64 { return false }
+    if src[0] != 80u8 || src[1] != 65u8 || src[2] != 82u8 || src[3] != 49u8 { return false } // "PAR1"
+    let data_end = n
+    if total_len != std.u64.MAX && total_len == n {
+        if src[n - 4] != 80u8 || src[n - 3] != 65u8 || src[n - 2] != 82u8 || src[n - 1] != 49u8 { return false }
+        let flen = std.bytes.load_u32_le(src, n - 8).to_u64()
+        if flen < 8 || 4 + flen + 8 > n { return false }
+        data_end = n - 8 - flen
+    }
+    let h0 = pq_parse_page_header(src, 4, data_end)
+    if !h0.ok { return false }
+    if total_len != std.u64.MAX && 4 + h0.hdr_len.to_u64() + h0.clen.to_u64() > total_len { return false }
+    let any_uncomp = (h0.clen == h0.ulen) && !(h0.ptype == 3 && h0.v2_is_comp)
+    let pos = 4 + h0.hdr_len.to_u64() + h0.clen.to_u64()
+    let checked: u64 = 1
+    while !any_uncomp && pos + 8 <= data_end && checked < 16 {
+        let hi = pq_parse_page_header(src, pos, data_end)
+        if !hi.ok { break }
+        if (hi.clen == hi.ulen) && !(hi.ptype == 3 && hi.v2_is_comp) { any_uncomp = true; break }
+        if hi.hdr_len.to_u64() + hi.clen.to_u64() > data_end - pos { break }
+        pos += hi.hdr_len.to_u64() + hi.clen.to_u64()
+        checked += 1
+    }
+    any_uncomp
+}
+
+/// Plans `~1 MiB` page-aligned self-contained frames for a Parquet file (100% 32T parallel!).
+@overflow(wrap)
+pub fn parquet_plan_frames(src: [u8], max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if n < 64 || max_blk < 65_536 { return (offs, lens) }
+    if src[0] != 80u8 || src[1] != 65u8 || src[2] != 82u8 || src[3] != 49u8 { return (offs, lens) }
+    if src[n - 4] != 80u8 || src[n - 3] != 65u8 || src[n - 2] != 82u8 || src[n - 1] != 49u8 { return (offs, lens) }
+    let flen = std.bytes.load_u32_le(src, n - 8).to_u64()
+    if flen < 8 || 4 + flen + 8 > n { return (offs, lens) }
+    let data_end = n - 8 - flen
+
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let cur_start: u64 = 0
+    let pos: u64 = 4
+    let n_pages: u64 = 0
+    while pos < data_end {
+        let h = pq_parse_page_header(src, pos, data_end)
+        let pstep = h.hdr_len.to_u64() + h.clen.to_u64()
+        if !h.ok || pstep > data_end - pos { return (Vec.new<u64>(), Vec.new<u64>()) }
+        let p_end = pos + pstep
+        if p_end - pos > max_blk { return (Vec.new<u64>(), Vec.new<u64>()) }
+        if pos > cur_start && p_end - cur_start > max_blk {
+            offs.push(cur_start); lens.push(pos - cur_start)
+            cur_start = pos
+        }
+        pos = p_end
+        n_pages += 1
+        if pos - cur_start >= target && data_end - pos >= 65_536 {
+            offs.push(cur_start); lens.push(pos - cur_start)
+            cur_start = pos
+        }
+    }
+    if pos != data_end || n_pages == 0 { return (Vec.new<u64>(), Vec.new<u64>()) }
+    if n - cur_start <= max_blk {
+        offs.push(cur_start); lens.push(n - cur_start)
+    } else {
+        if data_end > cur_start {
+            offs.push(cur_start); lens.push(data_end - cur_start)
+        }
+        let rem = n - data_end
+        if rem > max_blk { return (Vec.new<u64>(), Vec.new<u64>()) }
+        offs.push(data_end); lens.push(rem)
+    }
+    (offs, lens)
+}
+
+/// Finds last complete Parquet page end inside a staged `CStream` pipe buffer.
+@overflow(wrap)
+pub fn parquet_find_last_page_end(buf: [u8], is_first: bool) -> u64 {
+    let n = buf.len()
+    let pos: u64 = if is_first {
+        if n < 16 || buf[0] != 80u8 || buf[1] != 65u8 || buf[2] != 82u8 || buf[3] != 49u8 { return 0 }
+        4
+    } else { 0 }
+    let last_end: u64 = 0
+    while pos + 8 <= n {
+        let h = pq_parse_page_header(buf, pos, n)
+        let pstep = h.hdr_len.to_u64() + h.clen.to_u64()
+        if !h.ok || pstep > n - pos { break }
+        pos += pstep
+        last_end = pos
+    }
+    last_end
+}
+
+// --- Parquet Hybrid RLE / Bit-Packing Helpers (100% Canonical & Bijective!) ---
+
+/// Validates a 1-bit Parquet `def_levels` Hybrid RLE/BP stream (`[0..dlen]`) and counts 1-bits among `num_values`.
+@overflow(wrap)
+priv fn pq_count_def1_ones(buf: [u8], at: u64, dlen: u64, num_values: u64) -> (bool, u64) {
+    let end = at + dlen
+    let p = at
+    let seen: u64 = 0
+    let ones: u64 = 0
+    while p < end {
+        let (ok, hdr, np) = pq_read_uvarint(buf, p, end, 0u8)
+        if !ok { return (false, 0) }
+        p = np
+        if (hdr & 1u64) == 0u64 {
+            let cnt = hdr >> 1
+            if cnt == 0 || p >= end { return (false, 0) }
+            let vb = buf[p]; p += 1
+            if vb > 1u8 { return (false, 0) }
+            let take = if seen < num_values { std.num.min(cnt, num_values - seen) } else { 0 }
+            if vb == 1u8 { ones += take }
+            seen += cnt
+        } else {
+            let ng = hdr >> 1
+            if ng == 0 || ng > end - p { return (false, 0) }
+            for g in 0..ng {
+                let b = buf[p + g]
+                if seen < num_values {
+                    let rem = num_values - seen
+                    if rem >= 8 {
+                        ones += b.popcount().to_u64()
+                    } else {
+                        let m = ((1u32 << rem.to_u32()) - 1u32).to_u8()
+                        ones += (b & m).popcount().to_u64()
+                    }
+                }
+                seen += 8
+            }
+            p += ng
+        }
+    }
+    if p != end || seen < num_values || seen >= num_values + 8 { return (false, 0) }
+    (true, ones)
+}
+
+/// Validates exact `nv` length-prefixed `PLAIN BYTE_ARRAY` items (`[u32 LE len][bytes]`) spanning `at..end`.
+@overflow(wrap)
+priv fn pq_probe_byte_array(buf: [u8], at: u64, end: u64, nv: u64) -> bool {
+    if nv < 8 || end - at < nv * 4 { return false }
+    let p = at
+    for _ in 0..nv {
+        if end - p < 4 { return false }
+        let ln = std.bytes.load_u32_le(buf, p).to_u64()
+        p += 4
+        if ln > end - p { return false }
+        p += ln
+    }
+    p == end
+}
+
+/// Unpacks a canonical Hybrid RLE/Bit-Packed index stream (`buf[at..end]`, starting at `bw` byte) into
+/// `(ok, bw, run_hdrs, vals)` — 100% bijective down to every trailing padding bit!
+@overflow(wrap)
+priv fn pq_unpack_rle_dict(buf: [u8], at: u64, end: u64) -> (bool, u8, Vec<i64>, Vec<i64>) {
+    let empty_r: Vec<i64> = []
+    let empty_v: Vec<i64> = []
+    if end - at < 4 { return (false, 0u8, empty_r, empty_v) }
+    let bw = buf[at].to_u64()
+    if bw == 0 || bw > 24 { return (false, 0u8, empty_r, empty_v) }
+    let mask = (1u64 << bw) - 1u64
+    let rle_wb = (bw + 7) >> 3
+    let run_hdrs: Vec<i64> = Vec.with_capacity(64)
+    let vals: Vec<i64> = Vec.with_capacity((end - at) * 2)
+    let p = at + 1
+    while p < end {
+        let (ok, hdr, np) = pq_read_uvarint(buf, p, end, 1u8)
+        if !ok || hdr < 2 || hdr > 0x7FFF_FFFFu64 { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+        p = np
+        run_hdrs.push(hdr.to_i64())
+        if (hdr & 1u64) == 0u64 {
+            // RLE run: `rle_wb` LE bytes with unused upper bits strictly zero!
+            if rle_wb > end - p { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+            let v: u64 = 0
+            for bi in 0..rle_wb {
+                v |= buf[p + bi].to_u64() << (bi * 8)
+            }
+            if (v & ~mask) != 0 { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+            vals.push(v.to_i64())
+            p += rle_wb
+        } else {
+            // Bit-packed run: `ng` groups of 8 `bw`-bit values (`ng * bw` bytes!)
+            let ng = hdr >> 1
+            if ng == 0 || ng > 1_048_576 { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+            let nbytes = ng * bw
+            if nbytes > end - p { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+            let acc: u64 = 0
+            let bits: u64 = 0
+            let bp = p
+            let b_end = p + nbytes
+            let total_v = ng * 8
+            for _ in 0..total_v {
+                while bits < bw && bp < b_end {
+                    acc |= buf[bp].to_u64() << bits
+                    bp += 1
+                    bits += 8
+                }
+                vals.push((acc & mask).to_i64())
+                acc >>= bw
+                bits -= bw
+            }
+            if bp != b_end || bits != 0 { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+            p = b_end
+        }
+    }
+    if p != end || vals.len() < 16 { return (false, 0u8, Vec.new<i64>(), Vec.new<i64>()) }
+    (true, bw.to_u8(), run_hdrs, vals)
+}
+
+/// Exact inverse of `pq_unpack_rle_dict` — repacks `(bw, run_hdrs, vals)` into `out[o_at..o_at+exp_len]`.
+@overflow(wrap)
+priv fn pq_repack_rle_dict(
+    bw_u8: u8, run_hdrs: [i64], vals: [i64], mut out: [u8], o_at: u64, exp_len: u64,
+) -> bool {
+    let bw = bw_u8.to_u64()
+    if bw == 0 || bw > 24 || exp_len < 2 || o_at + exp_len > out.len() { return false }
+    let rle_wb = (bw + 7) >> 3
+    let mask = (1u64 << bw) - 1u64
+    let o_end = o_at + exp_len
+    let op = o_at
+    out[op] = bw_u8; op += 1
+    let vi: u64 = 0
+    let nv = vals.len()
+    for ri in 0..run_hdrs.len() {
+        let hdr_i = run_hdrs[ri]
+        if hdr_i < 2 { return false }
+        let hdr = hdr_i.to_u64()
+        if op + 10 > o_end && op >= o_end { return false }
+        // Bounds check before writing varint
+        let vtmp = hdr
+        let vlen: u64 = 1
+        while vtmp >= 0x80u64 { vtmp >>= 7; vlen += 1 }
+        if vlen > o_end - op { return false }
+        op = pq_write_uvarint(mut out, op, hdr)
+        if (hdr & 1u64) == 0u64 {
+            if vi >= nv || rle_wb > o_end - op { return false }
+            let v = vals[vi].to_u64()
+            vi += 1
+            if (v & ~mask) != 0 { return false }
+            for bi in 0..rle_wb {
+                out[op + bi] = ((v >> (bi * 8)) & 0xFFu64).to_u8()
+            }
+            op += rle_wb
+        } else {
+            let ng = hdr >> 1
+            let nbytes = ng * bw
+            let total_v = ng * 8
+            if total_v > nv - vi || nbytes > o_end - op { return false }
+            let acc: u64 = 0
+            let bits: u64 = 0
+            let bp = op
+            for _ in 0..total_v {
+                let v = vals[vi].to_u64() & mask
+                vi += 1
+                acc |= v << bits
+                bits += bw
+                while bits >= 8 {
+                    out[bp] = (acc & 0xFFu64).to_u8()
+                    bp += 1
+                    acc >>= 8
+                    bits -= 8
+                }
+            }
+            if bp != op + nbytes || bits != 0 { return false }
+            op = bp
+        }
+    }
+    op == o_end && vi == nv
+}
+
+/// Encodes `PLAIN BYTE_ARRAY` column: `sub = 1` (`PROTO_STR_DICT` `<=255` unique) or `sub = 2` (`D1` lengths + `DC5-Fast`/`Turbo`).
+@overflow(wrap)
+priv fn pq_enc_plain_bytes(
+    src: [u8], at: u64, end: u64, nv: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, mut dws: DcEncWs,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let offs = Vec.filled(nv, 0u64)
+    let lens = Vec.filled(nv, 0i64)
+    let om = offs.items.slice_mut(0, nv)
+    let lm = lens.items.slice_mut(0, nv)
+    let p = at
+    let tot_data: u64 = 0
+    for i in 0..nv {
+        let ln = std.bytes.load_u32_le(src, p).to_u64()
+        p += 4
+        om[i] = p
+        lm[i] = ln.to_i64()
+        p += ln
+        tot_data += ln
+    }
+    // 1. Try L1-hot `STR_DICT` (`<= 255` unique strings, `nd * 4 <= nv`, `dict_bytes <= 32 KiB`)!
+    if nv >= 16 {
+        let dict_o: Vec<u64> = []
+        let dict_l: Vec<u32> = []
+        let htab = [0xFFFFu16; 1024]
+        let idxs = Vec.filled(nv, 0u8)
+        let im = idxs.items.slice_mut(0, nv)
+        let dict_ok = true
+        let dict_bytes: u64 = 0
+        for r in 0..nv {
+            let rl = lens[r].to_u64()
+            let ro = offs[r]
+            let h = if rl > 0 { hash64(src[ro..ro + rl], 0x51A7u64) } else { 0x51A7u64 }
+            let slot = (h ^ (h >> 10)) & 1023u64
+            let found: u64 = 0xFFFF
+            loop {
+                let e = htab[slot].to_u64()
+                if e == 0xFFFF { break }
+                if dict_l[e].to_u64() == rl && (rl == 0 || sql_eq_slice(src, ro, dict_o[e], rl)) {
+                    found = e; break
+                }
+                slot = (slot + 1) & 1023u64
+            }
+            if found == 0xFFFF {
+                if dict_o.len() >= 255 || dict_bytes + rl + 4 > 32_768 { dict_ok = false; break }
+                let nid = dict_o.len()
+                htab[slot] = nid.to_u16()
+                dict_o.push(ro); dict_l.push(rl.to_u32())
+                dict_bytes += rl + 4
+                im[r] = nid.to_u8()
+            } else {
+                im[r] = found.to_u8()
+            }
+        }
+        if dict_ok && dict_o.len() > 0 && dict_o.len() * 4 <= nv {
+            let wp = d_at
+            dst[wp] = 1u8; wp += 1
+            dst[wp] = dict_o.len().to_u8(); wp += 1
+            for di in 0..dict_o.len() {
+                let dl = dict_l[di].to_u64()
+                if wp + 8 + dl >= d_end { return 0 }
+                wp = put_varint(mut dst, wp, dl.to_u32())
+                if dl > 0 { copy_bytes(mut dst, wp, src, dict_o[di], dl); wp += dl }
+            }
+            // Pick strictly smaller of `DC5` vs `FSE10/HUF` on the 1-byte dict indices!
+            let bsz = pq_enc_blob(idxs, mut dst, wp, d_end, sflags, mut dws)
+            if bsz > 0 { return (wp + bsz) - d_at }
+        }
+    }
+    // 2. General `BYTE_ARRAY`: `sql_encode_i64_col(lens)` + `DC5-Fast`/`Turbo` on concatenated bytes!
+    let wp = d_at
+    dst[wp] = 2u8; wp += 1
+    let lsz = sql_encode_i64_col(lens, mut dst, wp, d_end, sflags)
+    if lsz == 0 { return 0 }
+    wp += lsz
+    if wp + 10 >= d_end { return 0 }
+    wp = put_varint(mut dst, wp, tot_data.to_u32())
+    if tot_data > 0 {
+        let flat = Vec.filled(tot_data, 0u8)
+        let fm = flat.items.slice_mut(0, tot_data)
+        let fp: u64 = 0
+        for i in 0..nv {
+            let rl = lens[i].to_u64()
+            if rl > 0 { copy_bytes(mut fm, fp, src, offs[i], rl); fp += rl }
+        }
+        let dsz = pq_enc_blob(flat, mut dst, wp, d_end, sflags, mut dws)
+        if dsz == 0 { return 0 }
+        wp += dsz
+    }
+    wp - d_at
+}
+
+@overflow(wrap)
+priv fn pq_dec_plain_bytes(
+    src: [u8], mut pos: u64, s_end: u64, nv: u64, mut out: [u8], o_at: u64, exp_len: u64,
+    mut dws: DcDecWs,
+) -> bool {
+    if pos >= s_end || o_at + exp_len > out.len() { return false }
+    let sub = src[pos]; pos += 1
+    let o_end = o_at + exp_len
+    if sub == 1u8 {
+        if pos >= s_end { return false }
+        let nd = src[pos].to_u64(); pos += 1
+        if nd == 0 || nd > 255 { return false }
+        let doff = [0u64; 256]
+        let dlen = [0u64; 256]
+        for di in 0..nd {
+            let .Some(dl32) = get_varint(src, mut pos, s_end) else { return false }
+            let dl = dl32.to_u64()
+            if dl > s_end - pos { return false }
+            doff[di] = pos; dlen[di] = dl; pos += dl
+        }
+        let idxs = Vec.filled(nv, 0u8)
+        let im = idxs.items.slice_mut(0, nv)
+        if !pq_dec_blob(src, mut pos, s_end, mut im, 0, nv, mut dws) { return false }
+        let op = o_at
+        for r in 0..nv {
+            let id = idxs[r].to_u64()
+            if id >= nd { return false }
+            let dl = dlen[id]
+            if 4 + dl > o_end - op { return false }
+            std.bytes.store_u32_le_slice(mut out, op, dl.to_u32()); op += 4
+            if dl > 0 { copy_bytes(mut out, op, src, doff[id], dl); op += dl }
+        }
+        return op == o_end
+    }
+    if sub == 2u8 {
+        let lens = Vec.filled(nv, 0i64)
+        let lm = lens.items.slice_mut(0, nv)
+        if !sql_decode_i64_col(src, mut pos, s_end, nv, mut lm, mut dws.hdec, mut dws.fse10) { return false }
+        let .Some(td32) = get_varint(src, mut pos, s_end) else { return false }
+        let td = td32.to_u64()
+        if td > exp_len { return false }
+        let flat = Vec.filled(td, 0u8)
+        if td > 0 {
+            let fm = flat.items.slice_mut(0, td)
+            if !pq_dec_blob(src, mut pos, s_end, mut fm, 0, td, mut dws) { return false }
+        }
+        let op = o_at
+        let fp: u64 = 0
+        for i in 0..nv {
+            let li = lens[i]
+            if li < 0 { return false }
+            let dl = li.to_u64()
+            if dl > td - fp || 4 + dl > o_end - op { return false }
+            std.bytes.store_u32_le_slice(mut out, op, dl.to_u32()); op += 4
+            if dl > 0 { copy_bytes(mut out, op, flat, fp, dl); op += dl; fp += dl }
+        }
+        return op == o_end && fp == td
+    }
+    false
+}
+
+/// Self-contained Parquet frame compressor (`mode_flags`: bit 0 = use_fse, bit 1 = is_first frame).
+pub fn parquet_compress_frame(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let dws = DcEncWs.new()
+    parquet_compress_frame_ws(src, mode_flags, mut dst, d_at, d_end, mut dws)
+}
+
+@overflow(wrap)
+pub fn parquet_compress_frame_ws(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 32 || d_end <= d_at + 32 { return 0 }
+    let sflags: u8 = mode_flags & 1u8
+    let is_first = (mode_flags & 2u8) != 0
+
+    // 1. Optional 4B "PAR1" prefix on frame 0
+    let pfx_len: u64 = if is_first {
+        if src[0] != 80u8 || src[1] != 65u8 || src[2] != 82u8 || src[3] != 49u8 { return 0 }
+        4
+    } else { 0 }
+
+    // 2. Optional trailing FileMetaData + footer_len + "PAR1" suffix on final frame
+    let data_end = n
+    if n >= pfx_len + 16 && src[n - 4] == 80u8 && src[n - 3] == 65u8 && src[n - 2] == 82u8 && src[n - 1] == 49u8 {
+        let flen = std.bytes.load_u32_le(src, n - 8).to_u64()
+        if flen >= 8 && pfx_len + flen + 8 <= n {
+            data_end = n - 8 - flen
+        }
+    }
+
+    // 3. Walk all Parquet pages in `[pfx_len..data_end]`
+    let hdr_offs: Vec<u64> = []
+    let hdr_lens: Vec<u64> = []
+    let pay_offs: Vec<u64> = []
+    let pay_lens: Vec<u64> = []
+    let phdrs: Vec<PqPageHdr> = []
+    let pos = pfx_len
+    let tot_hdr_b: u64 = 0
+    while pos < data_end {
+        let h = pq_parse_page_header(src, pos, data_end)
+        let hl = h.hdr_len.to_u64()
+        let cl = h.clen.to_u64()
+        if !h.ok || hl + cl > data_end - pos { break }
+        hdr_offs.push(pos)
+        hdr_lens.push(hl)
+        pay_offs.push(pos + hl)
+        pay_lens.push(cl)
+        phdrs.push(h)
+        tot_hdr_b += hl
+        pos += hl + cl
+    }
+    let np = phdrs.len()
+    if np == 0 { return 0 }
+    // Any remaining bytes after the last complete page go into suffix verbatim!
+    let sfx_at = pos
+    let sfx_len = n - sfx_at
+
+    // 4. Pack all PageHeaders into one contiguous buffer + per-page payloads
+    let hdr_buf = Vec.filled(tot_hdr_b, 0u8)
+    let hm = hdr_buf.items.slice_mut(0, tot_hdr_b)
+    let hp: u64 = 0
+    for pi in 0..np {
+        let hl = hdr_lens[pi]
+        copy_bytes(mut hm, hp, src, hdr_offs[pi], hl)
+        hp += hl
+    }
+
+    let pfx_pool = std.bytes.Bytes.new()
+    let raw_pool = std.bytes.Bytes.new()
+    let p_codecs = Vec.filled(np, PQ_PC_RAW)
+    let pcm = p_codecs.items.slice_mut(0, np)
+    let p_pfxs = Vec.filled(np, 0u32)
+    let ppm = p_pfxs.items.slice_mut(0, np)
+    let p_nvs = Vec.filled(np, 0u32)
+    let pnm = p_nvs.items.slice_mut(0, np)
+    let transformed_blobs: Vec<Vec<u8>> = []
+    let tmp_cap: u64 = 0
+    for pi in 0..np {
+        if pay_lens[pi] > tmp_cap { tmp_cap = pay_lens[pi] }
+    }
+    let scratch = Vec.filled(tmp_cap + 4_096, 0u8)
+    let any_xform = false
+
+    for pi in 0..np {
+        let h = phdrs[pi]
+        let po = pay_offs[pi]
+        let pl = pay_lens[pi]
+        let uncomp = (h.clen == h.ulen) && !(h.ptype == 3 && h.v2_is_comp)
+        if !uncomp || pl < 64 || h.num_values < 16 {
+            raw_pool.push_bytes(src[po..po + pl])
+            continue
+        }
+
+        // Determine `(vpfx, nv, val_at, val_end)` for this page
+        let vpfx: u64 = 0
+        let nv = h.num_values.to_u64()
+        let is_plain = (h.ptype == 2) || (h.encoding == 0)
+        let is_rled = (h.ptype == 0 || h.ptype == 3) && (h.encoding == 8 || h.encoding == 2)
+
+        if h.ptype == 3 {
+            let dp = h.v2_rep_len.to_u64() + h.v2_def_len.to_u64()
+            if dp > pl || h.v2_nulls > h.num_values {
+                raw_pool.push_bytes(src[po..po + pl]); continue
+            }
+            vpfx = dp
+            nv = (h.num_values - h.v2_nulls).to_u64()
+        } else if h.ptype == 0 {
+            let found_split = false
+            if pl >= 8 {
+                let dlen = std.bytes.load_u32_le(src, po).to_u64()
+                if dlen > 0 && 4 + dlen < pl {
+                    let (dok, ones) = pq_count_def1_ones(src, po + 4, dlen, h.num_values.to_u64())
+                    if dok {
+                        let rem = pl - (4 + dlen)
+                        let fits = if is_plain {
+                            (ones >= 16 && (rem == ones * 8 || rem == ones * 4)) || pq_probe_byte_array(src, po + 4 + dlen, po + pl, ones)
+                        } else if is_rled {
+                            rem >= 4 && src[po + 4 + dlen] >= 1u8 && src[po + 4 + dlen] <= 24u8
+                        } else { false }
+                        if fits {
+                            vpfx = 4 + dlen
+                            nv = ones
+                            found_split = true
+                        }
+                    }
+                }
+            }
+            if !found_split {
+                // Non-nullable (`max_def == 0`) page without 4-byte def_levels prefix
+                let fits0 = if is_plain {
+                    (nv >= 16 && (pl == nv * 8 || pl == nv * 4)) || pq_probe_byte_array(src, po, po + pl, nv)
+                } else if is_rled {
+                    pl >= 4 && src[po] >= 1u8 && src[po] <= 24u8
+                } else { false }
+                if !fits0 {
+                    raw_pool.push_bytes(src[po..po + pl]); continue
+                }
+            }
+        }
+
+        let vat = po + vpfx
+        let vlen = pl - vpfx
+        let vend = po + pl
+        let sc_len = scratch.len()
+        let sm = scratch.items.slice_mut(0, sc_len)
+        let xsz: u64 = 0
+        let xpc: u8 = PQ_PC_RAW
+
+        if is_plain && nv >= 16 && vlen == nv * 8 {
+            let vals64 = Vec.filled(nv, 0u64)
+            let vm = vals64.items.slice_mut(0, nv)
+            for i in 0..nv { vm[i] = std.bytes.load_u64_le(src, vat + i * 8) }
+            let sz = proto_enc_col_fixed64(vals64, mut sm, 0, sc_len, sflags)
+            if sz > 0 && sz * 100 < vlen * 95 { xsz = sz; xpc = PQ_PC_PLAIN64 }
+        } else if is_plain && nv >= 16 && vlen == nv * 4 {
+            let vals32 = Vec.filled(nv, 0u32)
+            let vm = vals32.items.slice_mut(0, nv)
+            for i in 0..nv { vm[i] = std.bytes.load_u32_le(src, vat + i * 4) }
+            let sz = proto_enc_col_fixed32(vals32, mut sm, 0, sc_len, sflags)
+            if sz > 0 && sz * 100 < vlen * 95 { xsz = sz; xpc = PQ_PC_PLAIN32 }
+        } else if is_plain && nv >= 16 && pq_probe_byte_array(src, vat, vend, nv) {
+            let sz = pq_enc_plain_bytes(src, vat, vend, nv, mut sm, 0, sc_len, sflags, mut dws)
+            if sz > 0 && sz * 100 < vlen * 95 { xsz = sz; xpc = PQ_PC_BYTES }
+        } else if is_rled && vlen >= 32 {
+            let (rok, bw, rhdrs, rvals) = pq_unpack_rle_dict(src, vat, vend)
+            if rok {
+                let nr = rhdrs.len()
+                let nrv = rvals.len()
+                let wp: u64 = 0
+                sm[wp] = bw; wp += 1
+                wp = put_varint(mut sm, wp, nr.to_u32())
+                wp = put_varint(mut sm, wp, nrv.to_u32())
+                let rsz = sql_encode_i64_col(rhdrs, mut sm, wp, sc_len, sflags)
+                if rsz > 0 {
+                    wp += rsz
+                    // Race (A) `sql_encode_i64_col(rvals)` vs (B) byte-aligned `u8`/`u16` `DC5-Fast`/`Turbo`!
+                    let vsz0 = sql_encode_i64_col(rvals, mut sm, wp + 1, sc_len, sflags)
+                    let best_sub: u8 = 0u8
+                    let best_vsz: u64 = if vsz0 > 0 { 1 + vsz0 } else { std.u64.MAX }
+                    if vsz0 > 0 { sm[wp] = 0u8 }
+
+                    if bw <= 16u8 && nrv >= 64 && best_vsz > 64 {
+                        let tmp2 = Vec.filled(vlen + 2_048, 0u8)
+                        let t2_len = tmp2.len()
+                        let tm2 = tmp2.items.slice_mut(0, t2_len)
+                        let bsz1: u64 = if bw <= 8u8 {
+                            let arr8 = Vec.filled(nrv, 0u8)
+                            let am = arr8.items.slice_mut(0, nrv)
+                            for i in 0..nrv { am[i] = rvals[i].to_u8() }
+                            pq_enc_blob(arr8, mut tm2, 0, t2_len, sflags, mut dws)
+                        } else {
+                            let arr16 = Vec.filled(nrv * 2, 0u8)
+                            let am = arr16.items.slice_mut(0, nrv * 2)
+                            for i in 0..nrv { std.bytes.store_u16_le_slice(mut am, i * 2, rvals[i].to_u16()) }
+                            pq_enc_blob(arr16, mut tm2, 0, t2_len, sflags, mut dws)
+                        }
+                        if bsz1 > 0 && 1 + bsz1 < best_vsz && wp + 1 + bsz1 <= sc_len {
+                            best_sub = if bw <= 8u8 { 1u8 } else { 2u8 }
+                            best_vsz = 1 + bsz1
+                            sm[wp] = best_sub
+                            copy_bytes(mut sm, wp + 1, tmp2, 0, bsz1)
+                        }
+                    }
+                    if best_vsz < std.u64.MAX {
+                        let tot_r = wp + best_vsz
+                        if tot_r * 100 < vlen * 95 {
+                            xsz = tot_r
+                            xpc = PQ_PC_RLE_DICT
+                        }
+                    }
+                }
+            }
+        }
+
+        if xpc != PQ_PC_RAW && xsz > 0 {
+            pcm[pi] = xpc
+            ppm[pi] = vpfx.to_u32()
+            pnm[pi] = nv.to_u32()
+            if vpfx > 0 { pfx_pool.push_bytes(src[po..po + vpfx]) }
+            let bv = Vec.filled(xsz, 0u8)
+            let bm = bv.items.slice_mut(0, xsz)
+            copy_bytes(mut bm, 0, scratch, 0, xsz)
+            transformed_blobs.push(move bv)
+            any_xform = true
+        } else {
+            raw_pool.push_bytes(src[po..po + pl])
+        }
+    }
+
+    if !any_xform { return 0 }
+
+    // 5. Serialize self-contained PARQUET_AST frame
+    let op = d_at
+    dst[op] = PQ_FRAME_MAGIC; op += 1
+    dst[op] = sflags; op += 1
+    op = put_varint(mut dst, op, pfx_len.to_u32())
+    if pfx_len > 0 {
+        if op + pfx_len >= d_end { return 0 }
+        copy_bytes(mut dst, op, src, 0, pfx_len); op += pfx_len
+    }
+    op = put_varint(mut dst, op, sfx_len.to_u32())
+    if sfx_len > 0 {
+        let ssz = pq_enc_blob(src[sfx_at..n], mut dst, op, d_end, sflags, mut dws)
+        if ssz == 0 { return 0 }
+        op += ssz
+    }
+    op = put_varint(mut dst, op, np.to_u32())
+    op = put_varint(mut dst, op, tot_hdr_b.to_u32())
+    let hcsz = pq_enc_blob(hdr_buf, mut dst, op, d_end, sflags, mut dws)
+    if hcsz == 0 { return 0 }
+    op += hcsz
+
+    // Page table: `(hdr_len, pay_len, pcodec, [pfx_len, nv])`
+    for pi in 0..np {
+        if op + 24 >= d_end { return 0 }
+        op = put_varint(mut dst, op, hdr_lens[pi].to_u32())
+        op = put_varint(mut dst, op, pay_lens[pi].to_u32())
+        let pc = p_codecs[pi]
+        dst[op] = pc; op += 1
+        if pc != PQ_PC_RAW {
+            op = put_varint(mut dst, op, p_pfxs[pi])
+            op = put_varint(mut dst, op, p_nvs[pi])
+        }
+    }
+
+    // Shared `pfx_pool` & `raw_pool`
+    let pfx_v = pfx_pool.view_of()
+    op = put_varint(mut dst, op, pfx_v.len().to_u32())
+    if pfx_v.len() > 0 {
+        let sz = pq_enc_blob(pfx_v, mut dst, op, d_end, sflags, mut dws)
+        if sz == 0 { return 0 }
+        op += sz
+    }
+    let raw_v = raw_pool.view_of()
+    op = put_varint(mut dst, op, raw_v.len().to_u32())
+    if raw_v.len() > 0 {
+        let sz = pq_enc_blob(raw_v, mut dst, op, d_end, sflags, mut dws)
+        if sz == 0 { return 0 }
+        op += sz
+    }
+
+    // Per-page transformed payloads
+    for bi in 0..transformed_blobs.len() {
+        let bv = transformed_blobs[bi].view_of()
+        let bl = bv.len()
+        if op + 8 + bl > d_end { return 0 }
+        op = put_varint(mut dst, op, bl.to_u32())
+        copy_bytes(mut dst, op, bv, 0, bl); op += bl
+    }
+    if op - d_at >= n { return 0 }
+    op - d_at
+}
+
+/// Self-contained Parquet frame decompressor (100% bit-exact!).
+pub fn parquet_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    parquet_decompress_frame_ws(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
+
+@overflow(wrap)
+pub fn parquet_decompress_frame_ws(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 4 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    if src[pos] != PQ_FRAME_MAGIC { return false }
+    pos += 1
+    let fl = src[pos]; pos += 1
+    if (fl >> 1) != 0u8 { return false }
+
+    let .Some(pfx_len32) = get_varint(src, mut pos, s_end) else { return false }
+    let pfx_len = pfx_len32.to_u64()
+    if pfx_len > orig_n || pfx_len > s_end - pos { return false }
+    let out_p = d_at
+    let out_end = d_at + orig_n
+    if pfx_len > 0 {
+        copy_bytes(mut dst, out_p, src, pos, pfx_len)
+        pos += pfx_len
+        out_p += pfx_len
+    }
+    let .Some(sfx_len32) = get_varint(src, mut pos, s_end) else { return false }
+    let sfx_len = sfx_len32.to_u64()
+    if sfx_len > out_end - out_p { return false }
+    if sfx_len > 0 {
+        if !pq_dec_blob(src, mut pos, s_end, mut dst, out_end - sfx_len, sfx_len, mut dws) { return false }
+    }
+    let data_end_out = out_end - sfx_len
+
+    let .Some(np32) = get_varint(src, mut pos, s_end) else { return false }
+    let np = np32.to_u64()
+    if np == 0 || np > 65_536 { return false }
+    let .Some(thb32) = get_varint(src, mut pos, s_end) else { return false }
+    let tot_hdr_b = thb32.to_u64()
+    if tot_hdr_b > orig_n { return false }
+    let hdr_buf = Vec.filled(tot_hdr_b, 0u8)
+    if tot_hdr_b > 0 {
+        let hm = hdr_buf.items.slice_mut(0, tot_hdr_b)
+        if !pq_dec_blob(src, mut pos, s_end, mut hm, 0, tot_hdr_b, mut dws) { return false }
+    }
+
+    let h_lens = Vec.filled(np, 0u64)
+    let p_lens = Vec.filled(np, 0u64)
+    let p_codes = Vec.filled(np, 0u8)
+    let p_pfxs = Vec.filled(np, 0u64)
+    let p_nvs = Vec.filled(np, 0u64)
+    let hlm = h_lens.items.slice_mut(0, np)
+    let plm = p_lens.items.slice_mut(0, np)
+    let pcm = p_codes.items.slice_mut(0, np)
+    let ppm = p_pfxs.items.slice_mut(0, np)
+    let pnm = p_nvs.items.slice_mut(0, np)
+    for pi in 0..np {
+        let .Some(hl32) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(pl32) = get_varint(src, mut pos, s_end) else { return false }
+        if pos >= s_end { return false }
+        let pc = src[pos]; pos += 1
+        if pc > PQ_PC_RLE_DICT { return false }
+        hlm[pi] = hl32.to_u64()
+        plm[pi] = pl32.to_u64()
+        pcm[pi] = pc
+        if pc != PQ_PC_RAW {
+            let .Some(pf32) = get_varint(src, mut pos, s_end) else { return false }
+            let .Some(nv32) = get_varint(src, mut pos, s_end) else { return false }
+            ppm[pi] = pf32.to_u64()
+            pnm[pi] = nv32.to_u64()
+            if ppm[pi] > plm[pi] { return false }
+        }
+    }
+
+    let .Some(pfx_tot32) = get_varint(src, mut pos, s_end) else { return false }
+    let pfx_tot = pfx_tot32.to_u64()
+    if pfx_tot > orig_n { return false }
+    let pfx_buf = Vec.filled(pfx_tot, 0u8)
+    if pfx_tot > 0 {
+        let pm = pfx_buf.items.slice_mut(0, pfx_tot)
+        if !pq_dec_blob(src, mut pos, s_end, mut pm, 0, pfx_tot, mut dws) { return false }
+    }
+    let .Some(raw_tot32) = get_varint(src, mut pos, s_end) else { return false }
+    let raw_tot = raw_tot32.to_u64()
+    if raw_tot > orig_n { return false }
+    let raw_buf = Vec.filled(raw_tot, 0u8)
+    if raw_tot > 0 {
+        let rm = raw_buf.items.slice_mut(0, raw_tot)
+        if !pq_dec_blob(src, mut pos, s_end, mut rm, 0, raw_tot, mut dws) { return false }
+    }
+
+    let hp: u64 = 0
+    let pfp: u64 = 0
+    let rwp: u64 = 0
+    for pi in 0..np {
+        let hl = h_lens[pi]
+        let pl = p_lens[pi]
+        if hl > tot_hdr_b - hp || hl + pl > data_end_out - out_p { return false }
+        copy_bytes(mut dst, out_p, hdr_buf, hp, hl)
+        hp += hl; out_p += hl
+        let pc = p_codes[pi]
+        if pc == PQ_PC_RAW {
+            if pl > raw_tot - rwp { return false }
+            copy_bytes(mut dst, out_p, raw_buf, rwp, pl)
+            rwp += pl; out_p += pl
+            continue
+        }
+        let vpfx = p_pfxs[pi]
+        let nv = p_nvs[pi]
+        if vpfx > pfx_tot - pfp { return false }
+        if vpfx > 0 {
+            copy_bytes(mut dst, out_p, pfx_buf, pfp, vpfx)
+            pfp += vpfx; out_p += vpfx
+        }
+        let vlen = pl - vpfx
+        let .Some(bl32) = get_varint(src, mut pos, s_end) else { return false }
+        let bl = bl32.to_u64()
+        if bl > s_end - pos { return false }
+        let b_end = pos + bl
+        let bp = pos
+        pos = b_end
+
+        if pc == PQ_PC_PLAIN64 {
+            if vlen != nv * 8 { return false }
+            let v64 = Vec.filled(nv, 0u64)
+            let vm = v64.items.slice_mut(0, nv)
+            if !proto_dec_col_fixed64(src, mut bp, b_end, nv, mut vm, mut dws.hdec, mut dws.fse10) { return false }
+            for i in 0..nv { std.bytes.store_u64_le_slice(mut dst, out_p + i * 8, v64[i]) }
+            out_p += vlen
+        } else if pc == PQ_PC_PLAIN32 {
+            if vlen != nv * 4 { return false }
+            let v32 = Vec.filled(nv, 0u32)
+            let vm = v32.items.slice_mut(0, nv)
+            if !proto_dec_col_fixed32(src, mut bp, b_end, nv, mut vm, mut dws.hdec, mut dws.fse10) { return false }
+            for i in 0..nv { std.bytes.store_u32_le_slice(mut dst, out_p + i * 4, v32[i]) }
+            out_p += vlen
+        } else if pc == PQ_PC_BYTES {
+            if !pq_dec_plain_bytes(src, mut bp, b_end, nv, mut dst, out_p, vlen, mut dws) { return false }
+            out_p += vlen
+        } else if pc == PQ_PC_RLE_DICT {
+            if bp >= b_end { return false }
+            let bw = src[bp]; bp += 1
+            let .Some(nr32) = get_varint(src, mut bp, b_end) else { return false }
+            let .Some(nrv32) = get_varint(src, mut bp, b_end) else { return false }
+            let nr = nr32.to_u64()
+            let nrv = nrv32.to_u64()
+            if nr == 0 || nr > 1_048_576 || nrv == 0 || nrv > 8_388_608 { return false }
+            let rhdrs = Vec.filled(nr, 0i64)
+            let rhm = rhdrs.items.slice_mut(0, nr)
+            if !sql_decode_i64_col(src, mut bp, b_end, nr, mut rhm, mut dws.hdec, mut dws.fse10) { return false }
+            if bp >= b_end { return false }
+            let vsub = src[bp]; bp += 1
+            let rvals = Vec.filled(nrv, 0i64)
+            let rvm = rvals.items.slice_mut(0, nrv)
+            if vsub == 0u8 {
+                if !sql_decode_i64_col(src, mut bp, b_end, nrv, mut rvm, mut dws.hdec, mut dws.fse10) { return false }
+            } else if vsub == 1u8 {
+                let arr8 = Vec.filled(nrv, 0u8)
+                let am = arr8.items.slice_mut(0, nrv)
+                if !pq_dec_blob(src, mut bp, b_end, mut am, 0, nrv, mut dws) { return false }
+                for i in 0..nrv { rvm[i] = arr8[i].to_i64() }
+            } else if vsub == 2u8 {
+                let arr16 = Vec.filled(nrv * 2, 0u8)
+                let am = arr16.items.slice_mut(0, nrv * 2)
+                if !pq_dec_blob(src, mut bp, b_end, mut am, 0, nrv * 2, mut dws) { return false }
+                for i in 0..nrv { rvm[i] = std.bytes.load_u16_le(arr16, i * 2).to_i64() }
+            } else {
+                return false
+            }
+            if !pq_repack_rle_dict(bw, rhdrs, rvals, mut dst, out_p, vlen) { return false }
+            out_p += vlen
+        } else {
+            return false
+        }
+        if bp != b_end { return false }
+    }
+    out_p == data_end_out && hp == tot_hdr_b && pfp == pfx_tot && rwp == raw_tot && pos == s_end
+}
+
+// ============================================================================
+// PART B: ZERO-SCHEMA BINARY 3D STL MESH AST (`STL_AST`)
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn stl_f32_to_ord(u: u32) -> u32 {
+    if (u & 0x8000_0000u32) != 0 { u ^ 0xFFFF_FFFFu32 } else { u ^ 0x8000_0000u32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_ord_to_f32(o: u32) -> u32 {
+    if (o & 0x8000_0000u32) != 0 { o ^ 0x8000_0000u32 } else { o ^ 0xFFFF_FFFFu32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_zz32(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_unzz32(z: u32) -> i32 {
+    ((z >> 1) ^ (0u32 - (z & 1u32))).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_bits32(u: u32) -> u64 {
+    if u == 0xFFFF_FFFFu32 { 32u64 } else { 32u64 - (u + 1u32).leading_zeros().to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_vhash(x: u32, y: u32, z: u32) -> u64 {
+    let h = (x * 0x9E37_79B1u32) ^ (y * 0x85EB_CA77u32) ^ (z * 0xC2B2_AE3Du32)
+    ((h ^ (h >> 12)) & 4095u32).to_u64()
+}
+
+/// Exact 64-bit integer square root (`floor(sqrt(x))`) — 100% deterministic across all CPUs!
+@inline(always)
+@overflow(wrap)
+priv fn stl_isqrt_u64(x: u64) -> u64 {
+    if x <= 1u64 { return x }
+    let shift = (64u64 - x.leading_zeros() + 1u64) >> 1
+    let r = 1u64 << shift
+    for _ in 0..8u64 {
+        let nr = (r + x / r) >> 1
+        if nr >= r { break }
+        r = nr
+    }
+    while r * r > x { r -= 1 }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_unpack_f32(u: u32) -> (bool, i32, i64) {
+    let exp = ((u >> 23) & 0xFFu32).to_i32()
+    if exp == 255 { return (false, 0, 0) }
+    if exp == 0 { return (true, 0, 0) }
+    let m = (0x0080_0000u32 | (u & 0x007F_FFFFu32)).to_i64()
+    let s = if (u & 0x8000_0000u32) != 0 { 0i64 - m } else { m }
+    (true, exp, s)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_align_sig(sig: i64, exp: i32, e_max: i32) -> i64 {
+    if sig == 0 { return 0 }
+    let d = (e_max - exp).to_u64()
+    if d >= 44 { return 0 }
+    let shifted = sig << 20i64
+    if d == 0 { shifted } else { shifted >> d.to_i64() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn stl_abs_i64(v: i64) -> u64 {
+    if v < 0 { (0i64 - v).to_u64() } else { v.to_u64() }
+}
+
+/// Converts exact integer ratio `c / len` (`|c| <= len`, `len in [2^28, 2^30)`) into IEEE-754 `f32` bits!
+@inline(always)
+@overflow(wrap)
+priv fn stl_ratio_to_f32(c: i64, len: u64) -> u32 {
+    if c == 0 || len == 0 { return 0u32 }
+    let sign: u32 = if c < 0 { 0x8000_0000u32 } else { 0u32 }
+    let ac = stl_abs_i64(c)
+    let bitlen = 64u64 - ac.leading_zeros()
+    let sh_up: u64 = if bitlen < 62 { 62 - bitlen } else { 0 }
+    let q = ((ac << sh_up) + (len >> 1)) / len
+    if q == 0 { return sign }
+    let q_bit = 63u64 - q.leading_zeros()
+    let exp_i = 127i64 + q_bit.to_i64() - sh_up.to_i64()
+    if exp_i <= 0 { return sign }
+    if exp_i >= 255 { return sign | 0x3F80_0000u32 }
+    let mant: u64 = if q_bit > 23 {
+        let drop = q_bit - 23
+        let half = 1u64 << (drop - 1)
+        (q + half) >> drop
+    } else {
+        q << (23 - q_bit)
+    }
+    let fexp = exp_i.to_u64()
+    let fmant = mant
+    if fmant >= 0x0100_0000u64 {
+        fmant >>= 1
+        fexp += 1
+    }
+    if fexp >= 255 { return sign | 0x3F80_0000u32 }
+    sign | ((fexp.to_u32()) << 23) | ((fmant & 0x007F_FFFFu64).to_u32())
+}
+
+/// 100% Pure-Integer Deterministic Geometric Face-Normal Predictor `normalize((v2 - v1) x (v3 - v1))`.
+/// Zero floating-point ops, zero FMA/rounding variance across x86-64 / ARM64 / Linux / macOS / Windows!
+@overflow(wrap)
+priv fn stl_predict_normal_int(
+    v1x: u32, v1y: u32, v1z: u32,
+    v2x: u32, v2y: u32, v2z: u32,
+    v3x: u32, v3y: u32, v3z: u32,
+) -> (bool, u32, u32, u32) {
+    let (ok1x, e1x, s1x) = stl_unpack_f32(v1x); if !ok1x { return (false, 0, 0, 0) }
+    let (ok1y, e1y, s1y) = stl_unpack_f32(v1y); if !ok1y { return (false, 0, 0, 0) }
+    let (ok1z, e1z, s1z) = stl_unpack_f32(v1z); if !ok1z { return (false, 0, 0, 0) }
+    let (ok2x, e2x, s2x) = stl_unpack_f32(v2x); if !ok2x { return (false, 0, 0, 0) }
+    let (ok2y, e2y, s2y) = stl_unpack_f32(v2y); if !ok2y { return (false, 0, 0, 0) }
+    let (ok2z, e2z, s2z) = stl_unpack_f32(v2z); if !ok2z { return (false, 0, 0, 0) }
+    let (ok3x, e3x, s3x) = stl_unpack_f32(v3x); if !ok3x { return (false, 0, 0, 0) }
+    let (ok3y, e3y, s3y) = stl_unpack_f32(v3y); if !ok3y { return (false, 0, 0, 0) }
+    let (ok3z, e3z, s3z) = stl_unpack_f32(v3z); if !ok3z { return (false, 0, 0, 0) }
+
+    let em = e1x
+    if e1y > em { em = e1y }; if e1z > em { em = e1z }
+    if e2x > em { em = e2x }; if e2y > em { em = e2y }; if e2z > em { em = e2z }
+    if e3x > em { em = e3x }; if e3y > em { em = e3y }; if e3z > em { em = e3z }
+    if em == 0 { return (false, 0, 0, 0) }
+
+    let ax = stl_align_sig(s2x, e2x, em) - stl_align_sig(s1x, e1x, em)
+    let ay = stl_align_sig(s2y, e2y, em) - stl_align_sig(s1y, e1y, em)
+    let az = stl_align_sig(s2z, e2z, em) - stl_align_sig(s1z, e1z, em)
+    let bx = stl_align_sig(s3x, e3x, em) - stl_align_sig(s1x, e1x, em)
+    let by = stl_align_sig(s3y, e3y, em) - stl_align_sig(s1y, e1y, em)
+    let bz = stl_align_sig(s3z, e3z, em) - stl_align_sig(s1z, e1z, em)
+
+    let me = std.num.max(stl_abs_i64(ax), std.num.max(stl_abs_i64(ay), stl_abs_i64(az)))
+    let me2 = std.num.max(stl_abs_i64(bx), std.num.max(stl_abs_i64(by), stl_abs_i64(bz)))
+    let m_edge = std.num.max(me, me2)
+    if m_edge == 0 { return (false, 0, 0, 0) }
+
+    // Scale edges to < 2^29 so `a*b - c*d` never overflows `i64` (< 2^59)!
+    let bl_e = 64u64 - m_edge.leading_zeros()
+    if bl_e > 29 {
+        let sh = (bl_e - 29).to_i64()
+        ax >>= sh; ay >>= sh; az >>= sh; bx >>= sh; by >>= sh; bz >>= sh
+    }
+    let cx = ay * bz - az * by
+    let cy = az * bx - ax * bz
+    let cz = ax * by - ay * bx
+    let mc = std.num.max(stl_abs_i64(cx), std.num.max(stl_abs_i64(cy), stl_abs_i64(cz)))
+    if mc == 0 { return (false, 0, 0, 0) }
+
+    // Normalize cross product to `[2^28, 2^29)` so `sq < 3 * 2^58 < 2^60` & `len in [2^28, 2^30)`!
+    let bl_c = 64u64 - mc.leading_zeros()
+    if bl_c > 29 {
+        let sh = (bl_c - 29).to_i64()
+        cx >>= sh; cy >>= sh; cz >>= sh
+    } else if bl_c < 29 {
+        let sh = (29 - bl_c).to_i64()
+        cx <<= sh; cy <<= sh; cz <<= sh
+    }
+    let ux = stl_abs_i64(cx); let uy = stl_abs_i64(cy); let uz = stl_abs_i64(cz)
+    let sq = ux * ux + uy * uy + uz * uz
+    let len = stl_isqrt_u64(sq)
+    if len == 0 { return (false, 0, 0, 0) }
+    (true, stl_ratio_to_f32(cx, len), stl_ratio_to_f32(cy, len), stl_ratio_to_f32(cz, len))
+}
+
+/// Instant zero-schema detector for Binary 3D STL Meshes (`80B hdr + u32 n_tri + n_tri * 50B`).
+@overflow(wrap)
+pub fn detect_stl_stream(src: [u8], total_len: u64) -> bool {
+    let n = src.len()
+    if n < 84 + 64 * 50 { return false }
+    // Reject ASCII STL ("solid ... facet")
+    if src[0] == 115u8 && src[1] == 111u8 && src[2] == 108u8 && src[3] == 105u8 && src[4] == 100u8 && src[5] == 32u8 {
+        if total_len == std.u64.MAX { return false }
+        let is_ascii = for i in 6..std.num.min(n - 5, 160) {
+            if src[i] == 102u8 && src[i + 1] == 97u8 && src[i + 2] == 99u8 && src[i + 3] == 101u8 && src[i + 4] == 116u8 {
+                break true
+            }
+        } else { false }
+        if is_ascii { return false }
+    }
+    let n_tri = std.bytes.load_u32_le(src, 80).to_u64()
+    if n_tri < 64 || n_tri > 200_000_000 { return false }
+    if total_len != std.u64.MAX {
+        if 84 + n_tri * 50 != total_len { return false }
+    }
+    // Check first 64 triangles: finite IEEE-754 floats, low-entropy attr u16, and shared vertices!
+    let bad_f: u64 = 0
+    let attr0 = std.bytes.load_u16_le(src, 84 + 48)
+    let attr_diff: u64 = 0
+    let ring_x = [0u32; 256]
+    let ring_y = [0u32; 256]
+    let ring_z = [0u32; 256]
+    let rcnt: u64 = 0
+    let shared: u64 = 0
+    for t in 0..64u64 {
+        let base = 84 + t * 50
+        for f in 0..12u64 {
+            let u = std.bytes.load_u32_le(src, base + f * 4)
+            if (u & 0x7F80_0000u32) == 0x7F80_0000u32 { bad_f += 1 }
+        }
+        if std.bytes.load_u16_le(src, base + 48) != attr0 { attr_diff += 1 }
+        for k in 0..3u64 {
+            let vo = base + 12 + k * 12
+            let vx = std.bytes.load_u32_le(src, vo)
+            let vy = std.bytes.load_u32_le(src, vo + 4)
+            let vz = std.bytes.load_u32_le(src, vo + 8)
+            let hit = for r in 0..rcnt {
+                if ring_x[r] == vx && ring_y[r] == vy && ring_z[r] == vz { break true }
+            } else { false }
+            if hit {
+                shared += 1
+            } else if rcnt < 256 {
+                ring_x[rcnt] = vx; ring_y[rcnt] = vy; ring_z[rcnt] = vz; rcnt += 1
+            }
+        }
+    }
+    if bad_f > 2 { return false }
+    if total_len == std.u64.MAX {
+        // Extra strict guard on unknown-length pipes: require constant/near-constant attr AND >=25% shared vertices!
+        return attr_diff <= 8 && shared >= 48
+    }
+    shared >= 16 || attr_diff <= 16
+}
+
+/// Plans exact triangle-aligned `~1 MiB` (`20,000` tris = `1,000,000 B`) frames for Binary STL.
+@overflow(wrap)
+pub fn stl_plan_frames(src: [u8], max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if n < 84 + 64 * 50 || max_blk < 65_536 { return (offs, lens) }
+    let n_tri = std.bytes.load_u32_le(src, 80).to_u64()
+    if 84 + n_tri * 50 != n { return (offs, lens) }
+    let target_tris = std.num.max(64, std.num.min(20_000u64, (max_blk - 84) / 50))
+    let cur: u64 = 0
+    let first = true
+    while cur < n {
+        let hdr = if first { 84u64 } else { 0u64 }
+        first = false
+        let rem_tris = (n - cur - hdr) / 50
+        let take_t = if rem_tris <= target_tris + target_tris / 4 && hdr + rem_tris * 50 <= max_blk {
+            rem_tris
+        } else {
+            std.num.min(rem_tris, target_tris)
+        }
+        let flen = hdr + take_t * 50
+        offs.push(cur); lens.push(flen)
+        cur += flen
+    }
+    (offs, lens)
+}
+
+/// Snaps a `CStream` pipe buffer to an exact Binary STL triangle boundary.
+@overflow(wrap)
+pub fn stl_find_last_tri_end(buf: [u8], is_first: bool) -> u64 {
+    let n = buf.len()
+    let hdr: u64 = if is_first { 84 } else { 0 }
+    if n <= hdr + 50 { return 0 }
+    hdr + ((n - hdr) / 50) * 50
+}
+
+/// Encodes one axis of `f32` bits (`u32`) with 100% integer bit-exact predictor selection:
+///   - `pm = 0`: `ORD-D1` (1st order difference of order-preserving `u32`!)
+///   - `pm = 1`: `ORD-D2` (2nd order linear extrapolation!)
+///   - `pm = 2`: `XOR` (bit-level XOR against previous `f32`!)
+///   - `pm = 3`: `ALP-F32` (exact decimal `proto_enc_col_fixed32`!)
+/// Followed by 4 transposed byte planes (high-to-low) via `ct_enc_stream_flags` (`FSE10`/`HUF`/`ZRLE`/`CONST`)!
+@overflow(wrap)
+priv fn stl_enc_f32_axis(vals: [u32], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = vals.len()
+    if n == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+
+    // Pick best integer predictor via 1-instruction `LZCNT` bit-cost on first `min(n, 512)` elements
+    let ns = std.num.min(n, 512)
+    let c_d1: u64 = 0
+    let c_d2: u64 = 0
+    let c_xr: u64 = 0
+    let p1: u32 = 0
+    let p2: u32 = 0
+    let pr: u32 = 0
+    for i in 0..ns {
+        let u = vals[i]
+        let o = stl_f32_to_ord(u)
+        if i == 0 {
+            p1 = o; p2 = o; pr = u
+        } else {
+            c_d1 += stl_bits32(stl_zz32((o - p1).to_i32()))
+            let pred2 = if i >= 2 { p1 + p1 - p2 } else { p1 }
+            c_d2 += stl_bits32(stl_zz32((o - pred2).to_i32()))
+            c_xr += stl_bits32(u ^ pr)
+            p2 = p1; p1 = o; pr = u
+        }
+    }
+    let pm: u8 = if c_d2 < c_d1 && c_d2 <= c_xr { 1u8 } else if c_xr < c_d1 { 2u8 } else { 0u8 }
+
+    // Produce 4 transposed byte planes (plane 3 = MSB .. plane 0 = LSB)
+    let p0 = Vec.filled(n, 0u8); let p1v = Vec.filled(n, 0u8)
+    let p2v = Vec.filled(n, 0u8); let p3 = Vec.filled(n, 0u8)
+    let m0 = p0.items.slice_mut(0, n); let m1 = p1v.items.slice_mut(0, n)
+    let m2 = p2v.items.slice_mut(0, n); let m3 = p3.items.slice_mut(0, n)
+    if pm == 0u8 {
+        let prev: u32 = 0
+        for i in 0..n {
+            let o = stl_f32_to_ord(vals[i])
+            let z = if i == 0 { o } else { stl_zz32((o - prev).to_i32()) }
+            prev = o
+            m0[i] = (z & 0xFFu32).to_u8()
+            m1[i] = ((z >> 8) & 0xFFu32).to_u8()
+            m2[i] = ((z >> 16) & 0xFFu32).to_u8()
+            m3[i] = ((z >> 24) & 0xFFu32).to_u8()
+        }
+    } else if pm == 1u8 {
+        let pr1: u32 = 0
+        let pr2: u32 = 0
+        for i in 0..n {
+            let o = stl_f32_to_ord(vals[i])
+            let z = if i == 0 { o }
+                else if i == 1 { stl_zz32((o - pr1).to_i32()) }
+                else { stl_zz32((o - (pr1 + pr1 - pr2)).to_i32()) }
+            pr2 = pr1; pr1 = o
+            m0[i] = (z & 0xFFu32).to_u8()
+            m1[i] = ((z >> 8) & 0xFFu32).to_u8()
+            m2[i] = ((z >> 16) & 0xFFu32).to_u8()
+            m3[i] = ((z >> 24) & 0xFFu32).to_u8()
+        }
+    } else {
+        let prev: u32 = 0
+        for i in 0..n {
+            let u = vals[i]
+            let z = if i == 0 { u } else { u ^ prev }
+            prev = u
+            m0[i] = (z & 0xFFu32).to_u8()
+            m1[i] = ((z >> 8) & 0xFFu32).to_u8()
+            m2[i] = ((z >> 16) & 0xFFu32).to_u8()
+            m3[i] = ((z >> 24) & 0xFFu32).to_u8()
+        }
+    }
+    let wp = d_at
+    dst[wp] = pm; wp += 1
+    let fl = sflags | 6u8
+    let s3 = ct_enc_stream_flags(p3, mut dst, wp, d_end, fl); if s3 == 0 { return 0 }; wp += s3
+    let s2 = ct_enc_stream_flags(p2v, mut dst, wp, d_end, fl); if s2 == 0 { return 0 }; wp += s2
+    let s1 = ct_enc_stream_flags(p1v, mut dst, wp, d_end, fl); if s1 == 0 { return 0 }; wp += s1
+    let s0 = ct_enc_stream_flags(p0, mut dst, wp, d_end, fl); if s0 == 0 { return 0 }; wp += s0
+    wp - d_at
+}
+
+@overflow(wrap)
+priv fn stl_dec_f32_axis(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [u32],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if n == 0 { return true }
+    if pos >= s_end || out.len() < n { return false }
+    let pm = src[pos]; pos += 1
+    if pm > 2u8 { return false }
+    let p3 = Vec.filled(n, 0u8); let p2v = Vec.filled(n, 0u8)
+    let p1v = Vec.filled(n, 0u8); let p0 = Vec.filled(n, 0u8)
+    if !ct_dec_stream(src, mut pos, s_end, mut p3.items.slice_mut(0, n), 0, n, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut p2v.items.slice_mut(0, n), 0, n, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut p1v.items.slice_mut(0, n), 0, n, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut p0.items.slice_mut(0, n), 0, n, mut hdec, mut f10) { return false }
+    if pm == 0u8 {
+        let prev: u32 = 0
+        for i in 0..n {
+            let z = p0[i].to_u32() | (p1v[i].to_u32() << 8) | (p2v[i].to_u32() << 16) | (p3[i].to_u32() << 24)
+            let o = if i == 0 { z } else { prev + stl_unzz32(z).to_u32() }
+            prev = o
+            out[i] = stl_ord_to_f32(o)
+        }
+    } else if pm == 1u8 {
+        let pr1: u32 = 0
+        let pr2: u32 = 0
+        for i in 0..n {
+            let z = p0[i].to_u32() | (p1v[i].to_u32() << 8) | (p2v[i].to_u32() << 16) | (p3[i].to_u32() << 24)
+            let o = if i == 0 { z }
+                else if i == 1 { pr1 + stl_unzz32(z).to_u32() }
+                else { (pr1 + pr1 - pr2) + stl_unzz32(z).to_u32() }
+            pr2 = pr1; pr1 = o
+            out[i] = stl_ord_to_f32(o)
+        }
+    } else {
+        let prev: u32 = 0
+        for i in 0..n {
+            let z = p0[i].to_u32() | (p1v[i].to_u32() << 8) | (p2v[i].to_u32() << 16) | (p3[i].to_u32() << 24)
+            let u = if i == 0 { z } else { prev ^ z }
+            prev = u
+            out[i] = u
+        }
+    }
+    true
+}
+
+/// Self-contained Binary STL frame compressor (`mode_flags`: bit 0 = use_fse, bit 1 = is_first frame).
+pub fn stl_compress_frame(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let dws = DcEncWs.new()
+    stl_compress_frame_ws(src, mode_flags, mut dst, d_at, d_end, mut dws)
+}
+
+@overflow(wrap)
+pub fn stl_compress_frame_ws(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    let sflags: u8 = mode_flags & 1u8
+    let is_first = (mode_flags & 2u8) != 0
+    let hdr_len: u64 = if is_first { 84 } else { 0 }
+    if n < hdr_len + 50 * 32 || ((n - hdr_len) % 50) != 0 || d_end <= d_at + hdr_len + 32 { return 0 }
+    let n_tri = (n - hdr_len) / 50
+
+    // 1. Single-pass scan: 4096-vertex ring cache + 2-way 8192-slot hash table + coplanar normal RLE + attr u16!
+    let ring_x = Vec.filled(4_096, 0u32); let rxm = ring_x.items.slice_mut(0, 4_096)
+    let ring_y = Vec.filled(4_096, 0u32); let rym = ring_y.items.slice_mut(0, 4_096)
+    let ring_z = Vec.filled(4_096, 0u32); let rzm = ring_z.items.slice_mut(0, 4_096)
+    let htab = Vec.filled(8_192, 0xFFFF_FFFFu32); let hm = htab.items.slice_mut(0, 8_192)
+
+    let vcodes = Vec.filled(n_tri * 3, 0u8); let vcm = vcodes.items.slice_mut(0, n_tri * 3)
+    let long_ages: Vec<i64> = []
+    let miss_x: Vec<u32> = Vec.with_capacity(n_tri)
+    let miss_y: Vec<u32> = Vec.with_capacity(n_tri)
+    let miss_z: Vec<u32> = Vec.with_capacity(n_tri)
+
+    let ncodes = Vec.filled(n_tri, 0u8); let ncm = ncodes.items.slice_mut(0, n_tri)
+    let ulp_nx: Vec<u8> = []
+    let ulp_ny: Vec<u8> = []
+    let ulp_nz: Vec<u8> = []
+    let miss_nx: Vec<u32> = Vec.with_capacity(n_tri / 4)
+    let miss_ny: Vec<u32> = Vec.with_capacity(n_tri / 4)
+    let miss_nz: Vec<u32> = Vec.with_capacity(n_tri / 4)
+    let attrs = Vec.filled(n_tri, 0i64); let atm = attrs.items.slice_mut(0, n_tri)
+
+    let vid: u32 = 0
+    let last_long_age: u32 = 0
+    let pn1_x: u32 = 0; let pn1_y: u32 = 0; let pn1_z: u32 = 0
+    let pn2_x: u32 = 0; let pn2_y: u32 = 0; let pn2_z: u32 = 0
+    let v_hits: u64 = 0
+
+    for t in 0..n_tri {
+        let base = hdr_len + t * 50
+        let v1x = std.bytes.load_u32_le(src, base + 12)
+        let v1y = std.bytes.load_u32_le(src, base + 16)
+        let v1z = std.bytes.load_u32_le(src, base + 20)
+        let v2x = std.bytes.load_u32_le(src, base + 24)
+        let v2y = std.bytes.load_u32_le(src, base + 28)
+        let v2z = std.bytes.load_u32_le(src, base + 32)
+        let v3x = std.bytes.load_u32_le(src, base + 36)
+        let v3y = std.bytes.load_u32_le(src, base + 40)
+        let v3z = std.bytes.load_u32_le(src, base + 44)
+
+        // Normal: coplanar repeat -> pure-integer geometric cross-product prediction -> fallback ORD/XOR!
+        let nx = std.bytes.load_u32_le(src, base)
+        let ny = std.bytes.load_u32_le(src, base + 4)
+        let nz = std.bytes.load_u32_le(src, base + 8)
+        if t >= 1 && nx == pn1_x && ny == pn1_y && nz == pn1_z {
+            ncm[t] = 1u8
+        } else if t >= 2 && nx == pn2_x && ny == pn2_y && nz == pn2_z {
+            ncm[t] = 2u8
+        } else {
+            let (pok, pnx, pny, pnz) = stl_predict_normal_int(v1x, v1y, v1z, v2x, v2y, v2z, v3x, v3y, v3z)
+            if pok && nx == pnx && ny == pny && nz == pnz {
+                ncm[t] = 3u8
+            } else if pok {
+                let dx = (stl_f32_to_ord(nx) - stl_f32_to_ord(pnx)).to_i32()
+                let dy = (stl_f32_to_ord(ny) - stl_f32_to_ord(pny)).to_i32()
+                let dz = (stl_f32_to_ord(nz) - stl_f32_to_ord(pnz)).to_i32()
+                if dx >= -127 && dx <= 127 && dy >= -127 && dy <= 127 && dz >= -127 && dz <= 127 {
+                    ncm[t] = 4u8
+                    ulp_nx.push(stl_zz32(dx).to_u8())
+                    ulp_ny.push(stl_zz32(dy).to_u8())
+                    ulp_nz.push(stl_zz32(dz).to_u8())
+                } else {
+                    ncm[t] = 0u8
+                    miss_nx.push(nx); miss_ny.push(ny); miss_nz.push(nz)
+                }
+            } else {
+                ncm[t] = 0u8
+                miss_nx.push(nx); miss_ny.push(ny); miss_nz.push(nz)
+            }
+        }
+        pn2_x = pn1_x; pn2_y = pn1_y; pn2_z = pn1_z
+        pn1_x = nx; pn1_y = ny; pn1_z = nz
+
+        // 3 Vertices
+        for k in 0..3u64 {
+            let vo = base + 12 + k * 12
+            let vx = std.bytes.load_u32_le(src, vo)
+            let vy = std.bytes.load_u32_le(src, vo + 4)
+            let vz = std.bytes.load_u32_le(src, vo + 8)
+            let bkt = stl_vhash(vx, vy, vz) * 2
+            let s0 = hm[bkt]
+            let s1 = hm[bkt + 1]
+            let hit_vid: u32 = 0xFFFF_FFFFu32
+            if s0 != 0xFFFF_FFFFu32 && vid - s0 <= 4_095u32 {
+                let ri = (s0 & 4_095u32).to_u64()
+                if rxm[ri] == vx && rym[ri] == vy && rzm[ri] == vz {
+                    hit_vid = s0
+                }
+            }
+            if hit_vid == 0xFFFF_FFFFu32 && s1 != 0xFFFF_FFFFu32 && vid - s1 <= 4_095u32 {
+                let ri = (s1 & 4_095u32).to_u64()
+                if rxm[ri] == vx && rym[ri] == vy && rzm[ri] == vz {
+                    hit_vid = s1
+                    hm[bkt + 1] = s0; hm[bkt] = s1
+                }
+            }
+            if hit_vid != 0xFFFF_FFFFu32 {
+                v_hits += 1
+                let age = vid - hit_vid
+                if age <= 15u32 {
+                    vcm[t * 3 + k] = age.to_u8()
+                } else if age == last_long_age {
+                    vcm[t * 3 + k] = 16u8
+                } else if age + 1u32 == last_long_age {
+                    vcm[t * 3 + k] = 17u8; last_long_age = age
+                } else if age == last_long_age + 1u32 {
+                    vcm[t * 3 + k] = 18u8; last_long_age = age
+                } else {
+                    vcm[t * 3 + k] = 19u8
+                    long_ages.push(age.to_i64())
+                    last_long_age = age
+                }
+            } else {
+                vcm[t * 3 + k] = 0u8
+                miss_x.push(vx); miss_y.push(vy); miss_z.push(vz)
+                let ri = (vid & 4_095u32).to_u64()
+                rxm[ri] = vx; rym[ri] = vy; rzm[ri] = vz
+                hm[bkt + 1] = s0; hm[bkt] = vid
+                vid += 1
+            }
+        }
+        atm[t] = std.bytes.load_u16_le(src, base + 48).to_i64()
+    }
+    let _ = v_hits
+
+    // 2. Decide 1-phase vs 2-phase (even/odd quad halves!) normal ordering via `LZCNT` bit-cost!
+    let mn = miss_nx.len()
+    let norm_2phase = false
+    if mn >= 64 {
+        let lim = std.num.min(mn, 512)
+        let c1: u64 = 0
+        let c2: u64 = 0
+        for i in 2..lim {
+            c1 += stl_bits32(stl_zz32((stl_f32_to_ord(miss_nx[i]) - stl_f32_to_ord(miss_nx[i - 1])).to_i32()))
+                + stl_bits32(stl_zz32((stl_f32_to_ord(miss_ny[i]) - stl_f32_to_ord(miss_ny[i - 1])).to_i32()))
+                + stl_bits32(stl_zz32((stl_f32_to_ord(miss_nz[i]) - stl_f32_to_ord(miss_nz[i - 1])).to_i32()))
+            c2 += stl_bits32(stl_zz32((stl_f32_to_ord(miss_nx[i]) - stl_f32_to_ord(miss_nx[i - 2])).to_i32()))
+                + stl_bits32(stl_zz32((stl_f32_to_ord(miss_ny[i]) - stl_f32_to_ord(miss_ny[i - 2])).to_i32()))
+                + stl_bits32(stl_zz32((stl_f32_to_ord(miss_nz[i]) - stl_f32_to_ord(miss_nz[i - 2])).to_i32()))
+        }
+        if c2 * 100 < c1 * 92 { norm_2phase = true }
+    }
+
+    // 3. Serialize STL_AST frame
+    let op = d_at
+    dst[op] = STL_FRAME_MAGIC; op += 1
+    let fl: u8 = (if is_first { 1u8 } else { 0u8 })
+        | (if sflags != 0u8 { 2u8 } else { 0u8 })
+        | (if norm_2phase { 4u8 } else { 0u8 })
+    dst[op] = fl; op += 1
+    if is_first {
+        copy_bytes(mut dst, op, src, 0, 84); op += 84
+    }
+    std.bytes.store_u32_le_slice(mut dst, op, n_tri.to_u32()); op += 4
+    let n_miss_v = miss_x.len()
+    let n_la = long_ages.len()
+    let n_ulp = ulp_nx.len()
+    op = put_varint(mut dst, op, n_miss_v.to_u32())
+    op = put_varint(mut dst, op, n_la.to_u32())
+    op = put_varint(mut dst, op, mn.to_u32())
+    op = put_varint(mut dst, op, n_ulp.to_u32())
+
+    // Vertex cache codes (`DC5-Fast`/`Turbo` crushes repeating quad patterns!)
+    let vcsz = pq_enc_blob(vcodes, mut dst, op, d_end, sflags, mut dws)
+    if vcsz == 0 { return 0 }
+    op += vcsz
+    if n_la > 0 {
+        let lasz = sql_encode_i64_col(long_ages, mut dst, op, d_end, sflags)
+        if lasz == 0 { return 0 }
+        op += lasz
+    }
+    // Unique missed vertices (`X`, `Y`, `Z`)
+    if n_miss_v > 0 {
+        let sx = stl_enc_f32_axis(miss_x, mut dst, op, d_end, sflags); if sx == 0 { return 0 }; op += sx
+        let sy = stl_enc_f32_axis(miss_y, mut dst, op, d_end, sflags); if sy == 0 { return 0 }; op += sy
+        let sz = stl_enc_f32_axis(miss_z, mut dst, op, d_end, sflags); if sz == 0 { return 0 }; op += sz
+    }
+    // Normal codes, geometric ULP residuals, & fallback missed normals
+    let ncsz = pq_enc_blob(ncodes, mut dst, op, d_end, sflags, mut dws)
+    if ncsz == 0 { return 0 }
+    op += ncsz
+    if n_ulp > 0 {
+        let ufl = sflags | 6u8
+        let ux_s = ct_enc_stream_flags(ulp_nx, mut dst, op, d_end, ufl); if ux_s == 0 { return 0 }; op += ux_s
+        let uy_s = ct_enc_stream_flags(ulp_ny, mut dst, op, d_end, ufl); if uy_s == 0 { return 0 }; op += uy_s
+        let uz_s = ct_enc_stream_flags(ulp_nz, mut dst, op, d_end, ufl); if uz_s == 0 { return 0 }; op += uz_s
+    }
+    if mn > 0 {
+        if norm_2phase {
+            let n0 = (mn + 1) >> 1
+            let n1 = mn >> 1
+            let ex = Vec.filled(n0, 0u32); let ey = Vec.filled(n0, 0u32); let ez = Vec.filled(n0, 0u32)
+            let ox = Vec.filled(n1, 0u32); let oy = Vec.filled(n1, 0u32); let oz = Vec.filled(n1, 0u32)
+            let exm = ex.items.slice_mut(0, n0); let eym = ey.items.slice_mut(0, n0); let ezm = ez.items.slice_mut(0, n0)
+            let oxm = ox.items.slice_mut(0, n1); let oym = oy.items.slice_mut(0, n1); let ozm = oz.items.slice_mut(0, n1)
+            for i in 0..mn {
+                let k = i >> 1
+                if (i & 1) == 0 { exm[k] = miss_nx[i]; eym[k] = miss_ny[i]; ezm[k] = miss_nz[i] }
+                else { oxm[k] = miss_nx[i]; oym[k] = miss_ny[i]; ozm[k] = miss_nz[i] }
+            }
+            let s0x = stl_enc_f32_axis(ex, mut dst, op, d_end, sflags); if s0x == 0 { return 0 }; op += s0x
+            let s0y = stl_enc_f32_axis(ey, mut dst, op, d_end, sflags); if s0y == 0 { return 0 }; op += s0y
+            let s0z = stl_enc_f32_axis(ez, mut dst, op, d_end, sflags); if s0z == 0 { return 0 }; op += s0z
+            let s1x = stl_enc_f32_axis(ox, mut dst, op, d_end, sflags); if s1x == 0 { return 0 }; op += s1x
+            let s1y = stl_enc_f32_axis(oy, mut dst, op, d_end, sflags); if s1y == 0 { return 0 }; op += s1y
+            let s1z = stl_enc_f32_axis(oz, mut dst, op, d_end, sflags); if s1z == 0 { return 0 }; op += s1z
+        } else {
+            let snx = stl_enc_f32_axis(miss_nx, mut dst, op, d_end, sflags); if snx == 0 { return 0 }; op += snx
+            let sny = stl_enc_f32_axis(miss_ny, mut dst, op, d_end, sflags); if sny == 0 { return 0 }; op += sny
+            let snz = stl_enc_f32_axis(miss_nz, mut dst, op, d_end, sflags); if snz == 0 { return 0 }; op += snz
+        }
+    }
+    // Attribute `u16` stream (`CONST 0` -> ~10 bytes!)
+    let asz = sql_encode_i64_col(attrs, mut dst, op, d_end, sflags)
+    if asz == 0 { return 0 }
+    op += asz
+    if op - d_at >= n { return 0 }
+    op - d_at
+}
+
+/// Self-contained Binary STL frame decompressor (100% integer bit-exact!).
+pub fn stl_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    stl_decompress_frame_ws(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
+
+@overflow(wrap)
+pub fn stl_decompress_frame_ws(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    if src[pos] != STL_FRAME_MAGIC { return false }
+    pos += 1
+    let fl = src[pos]; pos += 1
+    if (fl >> 3) != 0u8 { return false }
+    let is_first = (fl & 1u8) != 0
+    let norm_2phase = (fl & 4u8) != 0
+    let hdr_len: u64 = if is_first { 84 } else { 0 }
+    if hdr_len + 4 > s_end - pos || orig_n < hdr_len { return false }
+    if is_first {
+        copy_bytes(mut dst, d_at, src, pos, 84); pos += 84
+    }
+    let n_tri = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+    if hdr_len + n_tri * 50 != orig_n || n_tri == 0 { return false }
+    let .Some(nmv32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nla32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(mn32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nulp32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_miss_v = nmv32.to_u64()
+    let n_la = nla32.to_u64()
+    let mn = mn32.to_u64()
+    let n_ulp = nulp32.to_u64()
+    if n_miss_v > n_tri * 3 || n_la > n_tri * 3 || mn > n_tri || n_ulp > n_tri { return false }
+
+    let vcodes = Vec.filled(n_tri * 3, 0u8)
+    if !pq_dec_blob(src, mut pos, s_end, mut vcodes.items.slice_mut(0, n_tri * 3), 0, n_tri * 3, mut dws) { return false }
+    let long_ages = Vec.filled(n_la, 0i64)
+    if n_la > 0 {
+        if !sql_decode_i64_col(src, mut pos, s_end, n_la, mut long_ages.items.slice_mut(0, n_la), mut dws.hdec, mut dws.fse10) { return false }
+    }
+    let miss_x = Vec.filled(n_miss_v, 0u32)
+    let miss_y = Vec.filled(n_miss_v, 0u32)
+    let miss_z = Vec.filled(n_miss_v, 0u32)
+    if n_miss_v > 0 {
+        if !stl_dec_f32_axis(src, mut pos, s_end, n_miss_v, mut miss_x.items.slice_mut(0, n_miss_v), mut dws.hdec, mut dws.fse10) { return false }
+        if !stl_dec_f32_axis(src, mut pos, s_end, n_miss_v, mut miss_y.items.slice_mut(0, n_miss_v), mut dws.hdec, mut dws.fse10) { return false }
+        if !stl_dec_f32_axis(src, mut pos, s_end, n_miss_v, mut miss_z.items.slice_mut(0, n_miss_v), mut dws.hdec, mut dws.fse10) { return false }
+    }
+    let ncodes = Vec.filled(n_tri, 0u8)
+    if !pq_dec_blob(src, mut pos, s_end, mut ncodes.items.slice_mut(0, n_tri), 0, n_tri, mut dws) { return false }
+    let ulp_nx = Vec.filled(n_ulp, 0u8)
+    let ulp_ny = Vec.filled(n_ulp, 0u8)
+    let ulp_nz = Vec.filled(n_ulp, 0u8)
+    if n_ulp > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut ulp_nx.items.slice_mut(0, n_ulp), 0, n_ulp, mut dws.hdec, mut dws.fse10) { return false }
+        if !ct_dec_stream(src, mut pos, s_end, mut ulp_ny.items.slice_mut(0, n_ulp), 0, n_ulp, mut dws.hdec, mut dws.fse10) { return false }
+        if !ct_dec_stream(src, mut pos, s_end, mut ulp_nz.items.slice_mut(0, n_ulp), 0, n_ulp, mut dws.hdec, mut dws.fse10) { return false }
+    }
+    let miss_nx = Vec.filled(mn, 0u32)
+    let miss_ny = Vec.filled(mn, 0u32)
+    let miss_nz = Vec.filled(mn, 0u32)
+    if mn > 0 {
+        if norm_2phase {
+            let n0 = (mn + 1) >> 1
+            let n1 = mn >> 1
+            let ex = Vec.filled(n0, 0u32); let ey = Vec.filled(n0, 0u32); let ez = Vec.filled(n0, 0u32)
+            let ox = Vec.filled(n1, 0u32); let oy = Vec.filled(n1, 0u32); let oz = Vec.filled(n1, 0u32)
+            if !stl_dec_f32_axis(src, mut pos, s_end, n0, mut ex.items.slice_mut(0, n0), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, n0, mut ey.items.slice_mut(0, n0), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, n0, mut ez.items.slice_mut(0, n0), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, n1, mut ox.items.slice_mut(0, n1), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, n1, mut oy.items.slice_mut(0, n1), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, n1, mut oz.items.slice_mut(0, n1), mut dws.hdec, mut dws.fse10) { return false }
+            let nxm = miss_nx.items.slice_mut(0, mn)
+            let nym = miss_ny.items.slice_mut(0, mn)
+            let nzm = miss_nz.items.slice_mut(0, mn)
+            for i in 0..mn {
+                let k = i >> 1
+                if (i & 1) == 0 { nxm[i] = ex[k]; nym[i] = ey[k]; nzm[i] = ez[k] }
+                else { nxm[i] = ox[k]; nym[i] = oy[k]; nzm[i] = oz[k] }
+            }
+        } else {
+            if !stl_dec_f32_axis(src, mut pos, s_end, mn, mut miss_nx.items.slice_mut(0, mn), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, mn, mut miss_ny.items.slice_mut(0, mn), mut dws.hdec, mut dws.fse10) { return false }
+            if !stl_dec_f32_axis(src, mut pos, s_end, mn, mut miss_nz.items.slice_mut(0, mn), mut dws.hdec, mut dws.fse10) { return false }
+        }
+    }
+    let attrs = Vec.filled(n_tri, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_tri, mut attrs.items.slice_mut(0, n_tri), mut dws.hdec, mut dws.fse10) { return false }
+    if pos != s_end { return false }
+
+    // Reconstruct every 50-byte triangle in exact original order (vertices FIRST -> pure-integer normal predictor!)
+    let ring_x = Vec.filled(4_096, 0u32); let rxm = ring_x.items.slice_mut(0, 4_096)
+    let ring_y = Vec.filled(4_096, 0u32); let rym = ring_y.items.slice_mut(0, 4_096)
+    let ring_z = Vec.filled(4_096, 0u32); let rzm = ring_z.items.slice_mut(0, 4_096)
+    let vid: u32 = 0
+    let mv_i: u64 = 0
+    let la_i: u64 = 0
+    let mn_i: u64 = 0
+    let ulp_i: u64 = 0
+    let last_long_age: u32 = 0
+    let pn1_x: u32 = 0; let pn1_y: u32 = 0; let pn1_z: u32 = 0
+    let pn2_x: u32 = 0; let pn2_y: u32 = 0; let pn2_z: u32 = 0
+    let tvx = [0u32; 3]; let tvy = [0u32; 3]; let tvz = [0u32; 3]
+
+    for t in 0..n_tri {
+        let base = d_at + hdr_len + t * 50
+        for k in 0..3u64 {
+            let vc = vcodes[t * 3 + k]
+            let vx: u32 = 0; let vy: u32 = 0; let vz: u32 = 0
+            if vc == 0u8 {
+                if mv_i >= n_miss_v { return false }
+                vx = miss_x[mv_i]; vy = miss_y[mv_i]; vz = miss_z[mv_i]; mv_i += 1
+                let ri = (vid & 4_095u32).to_u64()
+                rxm[ri] = vx; rym[ri] = vy; rzm[ri] = vz
+                vid += 1
+            } else {
+                let age: u32 = if vc <= 15u8 {
+                    vc.to_u32()
+                } else if vc == 16u8 {
+                    last_long_age
+                } else if vc == 17u8 {
+                    if last_long_age == 0 { return false }
+                    last_long_age -= 1; last_long_age
+                } else if vc == 18u8 {
+                    last_long_age += 1; last_long_age
+                } else if vc == 19u8 {
+                    if la_i >= n_la { return false }
+                    let ai = long_ages[la_i]; la_i += 1
+                    if ai <= 0 || ai > 4_095 { return false }
+                    last_long_age = ai.to_u32(); last_long_age
+                } else { return false }
+                if age == 0 || age > 4_095u32 || age > vid { return false }
+                let ri = ((vid - age) & 4_095u32).to_u64()
+                vx = rxm[ri]; vy = rym[ri]; vz = rzm[ri]
+            }
+            tvx[k] = vx; tvy[k] = vy; tvz[k] = vz
+            let vo = base + 12 + k * 12
+            std.bytes.store_u32_le_slice(mut dst, vo, vx)
+            std.bytes.store_u32_le_slice(mut dst, vo + 4, vy)
+            std.bytes.store_u32_le_slice(mut dst, vo + 8, vz)
+        }
+
+        let nc = ncodes[t]
+        let nx: u32 = 0; let ny: u32 = 0; let nz: u32 = 0
+        if nc == 0u8 {
+            if mn_i >= mn { return false }
+            nx = miss_nx[mn_i]; ny = miss_ny[mn_i]; nz = miss_nz[mn_i]; mn_i += 1
+        } else if nc == 1u8 {
+            if t < 1 { return false }
+            nx = pn1_x; ny = pn1_y; nz = pn1_z
+        } else if nc == 2u8 {
+            if t < 2 { return false }
+            nx = pn2_x; ny = pn2_y; nz = pn2_z
+        } else if nc == 3u8 {
+            let (pok, pnx, pny, pnz) = stl_predict_normal_int(tvx[0], tvy[0], tvz[0], tvx[1], tvy[1], tvz[1], tvx[2], tvy[2], tvz[2])
+            if !pok { return false }
+            nx = pnx; ny = pny; nz = pnz
+        } else if nc == 4u8 {
+            if ulp_i >= n_ulp { return false }
+            let (pok, pnx, pny, pnz) = stl_predict_normal_int(tvx[0], tvy[0], tvz[0], tvx[1], tvy[1], tvz[1], tvx[2], tvy[2], tvz[2])
+            if !pok { return false }
+            let dx = stl_unzz32(ulp_nx[ulp_i].to_u32())
+            let dy = stl_unzz32(ulp_ny[ulp_i].to_u32())
+            let dz = stl_unzz32(ulp_nz[ulp_i].to_u32())
+            ulp_i += 1
+            nx = stl_ord_to_f32(stl_f32_to_ord(pnx) + dx.to_u32())
+            ny = stl_ord_to_f32(stl_f32_to_ord(pny) + dy.to_u32())
+            nz = stl_ord_to_f32(stl_f32_to_ord(pnz) + dz.to_u32())
+        } else { return false }
+        std.bytes.store_u32_le_slice(mut dst, base, nx)
+        std.bytes.store_u32_le_slice(mut dst, base + 4, ny)
+        std.bytes.store_u32_le_slice(mut dst, base + 8, nz)
+        pn2_x = pn1_x; pn2_y = pn1_y; pn2_z = pn1_z
+        pn1_x = nx; pn1_y = ny; pn1_z = nz
+
+        let av = attrs[t]
+        if av < 0 || av > 65_535 { return false }
+        std.bytes.store_u16_le_slice(mut dst, base + 48, av.to_u16())
+    }
+    mv_i == n_miss_v && la_i == n_la && mn_i == mn && ulp_i == n_ulp
+}

@@ -216,14 +216,15 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
             return (2, false)
         }
         if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" { return (3, false) }
-        if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" { return (4, false) }
+        if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" { return (4, false) }
         if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
             || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
             || ext == "dylib" || ext == "o" || ext == "a" || ext == "wasm"
             || ext == "sqlite" || ext == "sqlite3" || ext == "db" || ext == "gpkg"
-            || ext == "arrow" || ext == "arrows" || ext == "feather"
+            || ext == "arrow" || ext == "arrows" || ext == "feather" || ext == "parquet"
             || ext == "pb" || ext == "proto" || ext == "protobuf" || ext == "binpb"
-            || ext == "msgpack" || ext == "mp" || ext == "cbor"
+            || ext == "msgpack" || ext == "mp" || ext == "cbor" || ext == "bson"
+            || ext == "avro" || ext == "pcap" || ext == "pcapng" || ext == "cap"
         {
             return (5, false)
         }
@@ -255,15 +256,16 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" {
         return (3, fsize >= 8_192)
     }
-    // Group 4: 3D LiDAR / PLY point clouds (>= 8 KiB -> isolated for SPATIAL_AST + SpatialHint!)
-    if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" {
+    // Group 4: 3D LiDAR / PLY point clouds & Binary STL meshes (>= 8 KiB -> isolated for SPATIAL_AST / STL_AST!)
+    if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" {
         return (4, fsize >= 8_192)
     }
-    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs, Arrow IPC, Protobuf, MsgPack/CBOR & WASM
+    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs, Arrow/Parquet, Protobuf, MsgPack/CBOR/BSON/Avro/PCAP & WASM
     if ext == "sqlite" || ext == "sqlite3" || ext == "db" || ext == "gpkg" || ext == "wasm"
-        || ext == "arrow" || ext == "arrows" || ext == "feather"
+        || ext == "arrow" || ext == "arrows" || ext == "feather" || ext == "parquet"
         || ext == "pb" || ext == "proto" || ext == "protobuf" || ext == "binpb"
-        || ext == "msgpack" || ext == "mp" || ext == "cbor"
+        || ext == "msgpack" || ext == "mp" || ext == "cbor" || ext == "bson"
+        || ext == "avro" || ext == "pcap" || ext == "pcapng" || ext == "cap"
     {
         return (5, fsize >= 4_096)
     }
@@ -1236,6 +1238,100 @@ priv fn stpk_plan_pcap_fd(
     (pcm, pclt, move lens)
 }
 
+/// Streams uncompressed Apache Parquet page boundaries from an open file in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_parquet_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 64 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let tail8 = match try std.sys.Fs.read_exact_at(fd, file_size - 8, 8) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    if head[0] != 80u8 || head[1] != 65u8 || head[2] != 82u8 || head[3] != 49u8 { return (0u8, empty_l) }
+    if tail8[4] != 80u8 || tail8[5] != 65u8 || tail8[6] != 82u8 || tail8[7] != 49u8 { return (0u8, empty_l) }
+    let flen = std.bytes.load_u32_le(tail8, 0).to_u64()
+    if flen < 8 || 4 + flen + 8 > file_size { return (0u8, empty_l) }
+    let data_end = file_size - 8 - flen
+
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let pos: u64 = 4
+    let any_uncomp = false
+    while pos < data_end {
+        let want = std.num.min(512, data_end - pos)
+        let hb = match try std.sys.Fs.read_exact_at(fd, pos, want) {
+            .Ok(v) => v
+            .Err(_) => return (0u8, Vec.new<u64>())
+        }
+        let h = pq_parse_page_header(hb, 0, want)
+        let pstep = h.hdr_len.to_u64() + h.clen.to_u64()
+        if !h.ok || pstep > data_end - pos { return (0u8, Vec.new<u64>()) }
+        if (h.clen == h.ulen) && !(h.ptype == 3 && h.v2_is_comp) { any_uncomp = true }
+        let p_end = pos + pstep
+        if p_end - pos > max_blk { return (0u8, Vec.new<u64>()) }
+        if pos > cur_start && p_end - cur_start > max_blk {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+        pos = p_end
+        if pos - cur_start >= target && data_end - pos >= 65_536 {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+    }
+    if !any_uncomp || pos != data_end { return (0u8, Vec.new<u64>()) }
+    if file_size - cur_start <= max_blk {
+        lens.push(file_size - cur_start)
+    } else {
+        if data_end > cur_start { lens.push(data_end - cur_start) }
+        let rem = file_size - data_end
+        if rem > max_blk { return (0u8, Vec.new<u64>()) }
+        lens.push(rem)
+    }
+    if lens.len() == 0 { return (0u8, empty_l) }
+    (1u8, move lens)
+}
+
+/// Plans triangle-aligned `~1 MiB` frames for a Binary 3D STL file from its first 4 KiB header!
+@overflow(wrap)
+priv fn stpk_plan_stl_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 84 + 64 * 50 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 4_096)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    if !detect_stl_stream(head, file_size) { return (0u8, empty_l) }
+    let target_tris = std.num.max(64, std.num.min(20_000u64, (max_blk - 84) / 50))
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    let first = true
+    while cur < file_size {
+        let hdr = if first { 84u64 } else { 0u64 }
+        first = false
+        let rem_tris = (file_size - cur - hdr) / 50
+        let take_t = if rem_tris <= target_tris + target_tris / 4 && hdr + rem_tris * 50 <= max_blk {
+            rem_tris
+        } else {
+            std.num.min(rem_tris, target_tris)
+        }
+        let flen = hdr + take_t * 50
+        lens.push(flen)
+        cur += flen
+    }
+    if cur != file_size || lens.len() == 0 { return (0u8, empty_l) }
+    (1u8, move lens)
+}
+
 /// Plans exact row-aligned frames for a FITS 16-bit / PGM16 file from its first 64 KiB header!
 @overflow(wrap)
 priv fn stpk_plan_med16_fd(
@@ -1306,7 +1402,7 @@ pub fn stpk_pack(
             n_files += 1
             if items[i].file_size > STR5_MAX_OUT - total_raw { return .Err(.FrameTooLarge) }
             total_raw += items[i].file_size
-            if items[i].isolated && (items[i].ext == "arrow" || items[i].ext == "arrows" || items[i].ext == "feather") {
+            if items[i].isolated && (items[i].ext == "arrow" || items[i].ext == "arrows" || items[i].ext == "feather" || items[i].ext == "parquet") {
                 has_arrow_iso = true
             }
         }
@@ -1432,6 +1528,12 @@ pub fn stpk_pack(
                 } else if it.ext == "pcap" || it.ext == "pcapng" || it.ext == "cap" {
                     let (pcm, pclt, pl) = stpk_plan_pcap_fd(in_fd, it.file_size, lim_blk)
                     if pcm > 0 && pl.len() > 0 { plan_h.pcap_mode = pcm; plan_h.pcap_linktype = pclt; plan_lens = move pl }
+                } else if it.ext == "parquet" {
+                    let (pqm, pql) = stpk_plan_parquet_fd(in_fd, it.file_size, lim_blk)
+                    if pqm > 0 && pql.len() > 0 { plan_h.parquet_mode = pqm; plan_lens = move pql }
+                } else if it.ext == "stl" {
+                    let (stm, stl) = stpk_plan_stl_fd(in_fd, it.file_size, lim_blk)
+                    if stm > 0 && stl.len() > 0 { plan_h.stl_mode = stm; plan_lens = move stl }
                 } else if it.ext == "fits" || it.ext == "fit" || it.ext == "fts" || it.ext == "pgm" {
                     let (mh, ml) = stpk_plan_med16_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mh.w > 0 && ml.len() > 0 { plan_h.med16 = mh; plan_lens = move ml }
