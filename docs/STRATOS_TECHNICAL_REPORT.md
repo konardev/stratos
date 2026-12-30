@@ -1,7 +1,7 @@
-# STRATOS Technical Report (v1.26.0 — Pure Blood Architecture)
+# STRATOS Technical Report (v1.27.0 — Pure Blood Architecture)
 
-**Status:** Release `v1.26.0` (MIT License)  
-**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 19 modules, 52,398 LOC, 2,353,709 bytes, **0 `unsafe` blocks**, **0 external C dependencies**, plus zero-dep Python 3 `ctypes` w/ `StratosTrapError` diagnostics, CMake `Stratos::stratos`, and `pkg-config`)  
+**Status:** Release `v1.27.0` (MIT License)  
+**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 19 modules, 52,398 LOC, 2,353,709 bytes, **0 `unsafe` blocks**, **0 external C dependencies**, plus zero-dep **Rust**, **Go**, and **Python 3** bindings w/ `blood_last_trap_code()` diagnostics, CMake `Stratos::stratos`, and `pkg-config`)  
 **Reference Benchmark Platform:** AMD Ryzen 9 9950X3D (16C/32T), DDR5, Blood `--release --opt 3 --lto full`, Med-5 every-run byte-exact verified  
 **Primary Raw Logs:** [`docs/results_blood/52_blood_v1_26_all.txt`](results_blood/52_blood_v1_26_all.txt), [`docs/results_blood/53_blood_v1_26_roofline.txt`](results_blood/53_blood_v1_26_roofline.txt), [`docs/results_blood/50_blood_v1_25_all.txt`](results_blood/50_blood_v1_25_all.txt), [`docs/results_blood/48_blood_v1_24_all.txt`](results_blood/48_blood_v1_24_all.txt), [`docs/results_blood/46_blood_v1_23_all.txt`](results_blood/46_blood_v1_23_all.txt), [`docs/results_blood/43_blood_v1_21_stpk_bench.txt`](results_blood/43_blood_v1_21_stpk_bench.txt), [`docs/results_v5/03_native_competitors_with_zstd19.txt`](results_v5/03_native_competitors_with_zstd19.txt), [`docs/results_v5/08_domain_sota_matrix_v51.txt`](results_v5/08_domain_sota_matrix_v51.txt), [`docs/results_v4/12_blosc2_native.txt`](results_v4/12_blosc2_native.txt)
 

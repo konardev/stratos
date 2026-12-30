@@ -905,7 +905,11 @@ class StreamDecoder:
         )
         _check_trap(self._lib, "stratos_stream_dec_frame")
         if rc == Status.TRUNCATED and consumed.value == 0:
-            raise NeedMoreInputError(rc, "stratos_stream_dec_frame")
+            need_eos = 24 if (int(self._state.flags) & int(Flag.STREAM_DIGEST)) else 16
+            raw_in = bytes(src) if not isinstance(src, (bytes, bytearray)) else src
+            is_complete_eos = len(raw_in) >= need_eos and raw_in[8] == 0xFF
+            if not is_complete_eos:
+                raise NeedMoreInputError(rc, "stratos_stream_dec_frame")
         if rc < 0:
             raise StratosError(rc, "stratos_stream_dec_frame")
         return out.raw[:rc], int(consumed.value)

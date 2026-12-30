@@ -92,29 +92,43 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           STAGE="dist/stratos-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}/python"
+          mkdir -p "${STAGE}/python" "${STAGE}/rust/src" "${STAGE}/rust/tests" "${STAGE}/go"
           blood build stratos.main --release --opt 3 --lto full -o "${STAGE}/${{ matrix.bin }}"
           blood build stratos --release --opt 3 --lto full --emit cdylib --emit-header "${STAGE}/stratos.h" -o "${STAGE}/${{ matrix.lib }}"
           cp README.md LICENSE packaging/StratosConfig.cmake "${STAGE}/"
           cp bindings/python/stratos.py "${STAGE}/python/stratos.py"
+          cp bindings/rust/Cargo.toml bindings/rust/build.rs bindings/rust/README.md "${STAGE}/rust/"
+          cp bindings/rust/src/*.rs "${STAGE}/rust/src/"
+          cp bindings/rust/tests/*.rs "${STAGE}/rust/tests/"
+          cp bindings/go/go.mod bindings/go/README.md bindings/go/*.go "${STAGE}/go/"
           sed -e "s|@PREFIX@|/usr/local|g" -e "s|@VERSION@|${VER}|g" packaging/stratos.pc.in > "${STAGE}/stratos.pc"
           clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only "${STAGE}/stratos.h"
           mkdir -p _c11_smoke_inc
           cp "${STAGE}/stratos.h" _c11_smoke_inc/stratos_blood.h
           if [ "${{ runner.os }}" = "Linux" ]; then
+            STAGE_ABS="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"\$ORIGIN/${STAGE}" -o _c11_smoke
-            LD_LIBRARY_PATH="$PWD/${STAGE}" ./_c11_smoke
-            STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+            LD_LIBRARY_PATH="${STAGE_ABS}" ./_c11_smoke
+            STRATOS_LIB="${STAGE_ABS}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+            CARGO_TARGET_DIR="$PWD/_cargo_rel" cargo test --manifest-path "${STAGE_ABS}/rust/Cargo.toml"
+            (cd "${STAGE_ABS}/go" && CGO_LDFLAGS="-L${STAGE_ABS} -Wl,-rpath,${STAGE_ABS}" go test -v ./...)
           elif [ "${{ runner.os }}" = "macOS" ]; then
+            STAGE_ABS="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"@executable_path/${STAGE}" -o _c11_smoke
-            DYLD_LIBRARY_PATH="$PWD/${STAGE}" ./_c11_smoke
-            STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+            DYLD_LIBRARY_PATH="${STAGE_ABS}" ./_c11_smoke
+            STRATOS_LIB="${STAGE_ABS}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+            DYLD_LIBRARY_PATH="${STAGE_ABS}" CARGO_TARGET_DIR="$PWD/_cargo_rel" cargo test --manifest-path "${STAGE_ABS}/rust/Cargo.toml"
+            (cd "${STAGE_ABS}/go" && CGO_LDFLAGS="-L${STAGE_ABS} -Wl,-rpath,${STAGE_ABS}" DYLD_LIBRARY_PATH="${STAGE_ABS}" go test -v ./...)
           else
+            STAGE_WIN="$(pwd -W)/${STAGE}"
+            STAGE_POSIX="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/stratos.lib" -o _c11_smoke.exe
-            PATH="$PWD/${STAGE}:$PATH" ./_c11_smoke.exe
-            STRATOS_LIB="$(pwd -W)/${STAGE}/${{ matrix.lib }}" python tests/test_python_bindings.py
+            PATH="${STAGE_POSIX}:$PATH" ./_c11_smoke.exe
+            STRATOS_LIB="${STAGE_WIN}/${{ matrix.lib }}" python tests/test_python_bindings.py
+            PATH="${STAGE_POSIX}:$PATH" CARGO_TARGET_DIR="$(pwd -W)/_cargo_rel" cargo test --manifest-path "${STAGE_WIN}/rust/Cargo.toml"
+            (cd "${STAGE_POSIX}/go" && PATH="${STAGE_POSIX}:$PATH" CGO_LDFLAGS="-L${STAGE_WIN}" go test -v ./...)
           fi
-          rm -rf _c11_smoke _c11_smoke.exe _c11_smoke_inc
+          rm -rf _c11_smoke _c11_smoke.exe _c11_smoke_inc _cargo_rel "${STAGE}/rust/Cargo.lock"
           "${STAGE}/${{ matrix.bin }}" compress README.md rel_test.s5 --profile fast --seek
           "${STAGE}/${{ matrix.bin }}" verify rel_test.s5
           "${STAGE}/${{ matrix.bin }}" decompress rel_test.s5 rel_out.md
@@ -177,20 +191,22 @@ jobs:
           cat > release_notes.md <<'EOF'
           ## STRATOS — Official Release
 
-          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency Python 3 bindings — **19 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM/Arrow/Protobuf/MessagePack/CBOR/FITS codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
+          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency **Rust, Go, and Python 3** bindings — **19 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM/Arrow/Protobuf/MessagePack/CBOR/FITS codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
 
           ### Included in Every Archive
           - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `verify`, `train-dict`, `inspect`, `seek`, `bench`)
           - `libstratos.so` / `libstratos.dylib` / `stratos.dll` (+ `stratos.lib` on Windows) — Drop-in C11 shared library
           - `stratos.h` — Generated C11 ABI v1.2 header (**20 zero-`unsafe` exports**: one-shot buffers, 64-byte stack-owned `stratos_StreamStateC` incremental streaming, bounded-RAM `stratos_compress_file` / `stratos_decompress_file`, `stratos_inspect_frame`, `stratos_seek_read_buf`, `stratos_dict_train`, `stratos_select_params`, `stratos_rs_wide_encode`, `stratos_rs_wide_reconstruct`)
           - `StratosConfig.cmake` & `stratos.pc` — Relocatable CMake (`find_package(Stratos)` -> `Stratos::stratos`) and `pkg-config` integration
+          - `rust/` — **NEW `v1.27.0`** Safe, zero-dependency Rust crate (`Cargo.toml`, `build.rs`, `src/lib.rs`, `src/io.rs`, `tests/integration.rs`) with `std::io::Read`/`Write` (`StratosReader`/`StratosWriter`), zero-alloc `compress_into`/`decompress_into`, and all 20 ABI v1.2 exports!
+          - `go/` — **NEW `v1.27.0`** Zero-dependency Go `cgo` package (`go.mod`, `stratos.go`, `io.go`, `stratos_test.go`) with standard `io.WriteCloser`/`io.Reader` (`NewWriter`/`NewReader`) and all 20 ABI v1.2 exports!
           - `python/stratos.py` — Zero-dependency Python 3 `ctypes` binding covering all 20 C11 ABI v1.2 exports with `blood_last_trap_code()`/`StratosTrapError` diagnostics
 
-          ### Highlights (`v1.26.0`)
-          - **NEW 19th Pure-Blood Module — Zero-Schema MessagePack & RFC 8949 CBOR AST (`MSGPACK_AST`, `src/msgpack.blood`, `DC_TF_MSGPACK = 22` / `ARCH_TF_MSGPACK = 19`):** Auto-detects concatenated MessagePack maps, MessagePack arrays of maps, RFC 8742 CBOR map sequences, and CBOR definite/indefinite (`0x9F ... 0xFF`) arrays of maps (`~1 ns` ASCII reject), using single-pass `O(1)` positional-slot parsing, strict canonical shortest-encoding verification, 1-level nested map flattening (zero recursion on decode), raw wire key preservation (string & integer keys), consecutive-window SIGMOD-2024 `ALP-F64`/`F32`, `sql_encode_i64_col`, and L1-hot `STR_DICT` — **`fluentd_logs.msgpack` hits `98.27%` (`57.75×`) @ `2.64 / 6.11 GB/s`** (`5.40×` smaller than `Zstd -19` at `64.9×` C, `4.51×` smaller than `libbsc -b4`!) and **`iot_telemetry.cbor` hits `98.44%` (`64.03×`) @ `2.55 / 5.68 GB/s`** (`4.82×` smaller than `Zstd -19` at `73.4×` C, `3.09×` smaller than `libbsc -b4`!).
-          - **Zero-Schema Astronomical NASA FITS 4.0 & PGM P5 16-Bit (`MED16_HDR` + `u8x64` SIMD `xor80` Unbiasing):** Auto-detects FITS `SIMPLE=T`/`BITPIX=16`/`NAXIS∈{2,3}`/`END` (`2880 × k` ASCII headers + zero-pad tails) and PGM P5 16-bit across files, `STPK`, and unknown-length `stdin|stdout` pipes, applying `u8x64` SIMD `^ 0x80` high-byte unbiasing across signed (`BZERO=0`) & unsigned (`BZERO=32768`) pixels — **`jwst_ccd_16b.fits` (33.56 MB 4K CCD) hits `arch-max 63.42%` (`2.73×`) @ `733 / 758 MB/s` and `fast 61.33%` (`2.59×`) @ `4.90 / 4.96 GB/s`** (`+23.24 pp > Zstd -19` & `+34.64 pp > Zstd -3` while compressing `1.40×` FASTER!).
-          - **Record/Row-Aligned Bounded-RAM Unix Pipes (`CStream`) & Consecutive-Window ALP Picker:** Unified `FileHints` and record/row boundary snapping in `CStream` deliver exact one-shot ratios over live `<4 MiB`-RAM `stdin|stdout` pipes (`otlp_spans.pb` `93.70%`, `fluentd_logs.msgpack` `98.27%`, `iot_telemetry.cbor` `98.44%`, `jwst_ccd_16b.fits` `61.33%`!), while `32 × 4` consecutive-window ALP scale sampling eliminates periodic strided aliasing; added `@inline(never)` LTO isolation to `rs_wide_*` for AArch64 Full-LTO safety.
-          - **Verified Quality Gates:** **36/36** release unit tests + 547-case / 2,943-edge VM fuzz + strict C11 header + compiled 20-export C11 smoke test + 8/8 Python bindings tests + 4/4 live CLI pipes + official `msgpack`/`cbor2` readback + `STPK` `85.49%` (`1.02 GB/s` pack / `20.7 ms` `--only`) + `0` `unsafe` + `0` C deps + `0` lint warnings!
+          ### Highlights (`v1.27.0`)
+          - **Native Zero-Dependency Rust Crate (`bindings/rust/`):** Safe idiomatic Rust wrapper over all 20 C11 ABI v1.2 exports with zero crate dependencies, automatic library discovery (`build.rs`), compile-time `#[repr(C)]` layout assertions, `blood_last_trap_code()` -> `StratosError::Trap` checks, zero-allocation `compress_into`/`decompress_into`, and bounded-RAM `std::io::Write` (`StratosWriter`) + fail-closed `std::io::Read` (`StratosReader`) — verified by 9/9 integration tests across Linux `x86_64`, macOS `arm64`, and Windows `x86_64`!
+          - **Native Zero-Dependency Go Package (`bindings/go/`):** Self-contained `cgo` package over all 20 C11 ABI v1.2 exports with zero Go module dependencies, compile-time `_Static_assert` layout checks, `blood_last_trap_code()` -> `*TrapError` diagnostics, and drop-in `io.WriteCloser` (`NewWriter`) + fail-closed `io.Reader` (`NewReader` compatible with `io.Copy`) — verified by 8/8 `go test` checks across all 3 OSes!
+          - **3-OS Full-LTO `macos-arm64` Verified Green:** `@inline(never)` LTO isolation on `rs_wide_*` confirmed 100% green across `linux-x86_64`, `macos-arm64`, and `windows-x86_64` official Full-LTO release builds; tightened `NeedMoreInput` vs genuine `pledged_size` `Truncated` check on `EOS` across Python, Rust, and Go stream decoders!
+          - **Verified Quality Gates:** **36/36** release unit tests + VM fuzz + strict C11 header + compiled 20-export C11 smoke test + **9/9 Rust tests** + **8/8 Go tests** + **8/8 Python tests** + `0` `unsafe` + `0` C deps + `0` lint warnings!
           - **Verify checksums:** `sha256sum -c SHA256SUMS.txt`
           EOF
 

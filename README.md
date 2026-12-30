@@ -315,9 +315,37 @@ int64_t fcsz = stratos_compress_file("huge.log", "huge.str5", NULL, 0, 3, 0, 7, 
 int64_t fdsz = stratos_decompress_file("huge.str5", "restored.log", NULL, 0, &peak_ram);
 ```
 
-### 5. Python 3 (`ctypes`), CMake (`Stratos::stratos`), and `pkg-config` (NEW in `v1.23.0`!)
+### 5. Rust, Go, Python 3, CMake (`Stratos::stratos`), and `pkg-config` (Expanded in `v1.27.0`!)
 
-Every release archive bundles zero-dependency Python 3 bindings (`bindings/python/stratos.py` — covering all 20 C11 ABI v1.2 exports, verified in 3-OS CI by [`tests/test_python_bindings.py`](tests/test_python_bindings.py)), a relocatable CMake config ([`packaging/StratosConfig.cmake`](packaging/StratosConfig.cmake)), and a `pkg-config` file ([`packaging/stratos.pc.in`](packaging/stratos.pc.in)):
+Every release archive bundles **zero-dependency** native bindings for **Rust** ([`bindings/rust/`](bindings/rust/)), **Go** ([`bindings/go/`](bindings/go/)), and **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py)) — all covering the full **20-export zero-`unsafe` C11 ABI v1.2** with trap diagnostics, plus standard `std::io::Read`/`Write` (Rust) and `io.Reader`/`io.WriteCloser` (Go) streaming adapters, a relocatable CMake config ([`packaging/StratosConfig.cmake`](packaging/StratosConfig.cmake)), and `pkg-config` ([`packaging/stratos.pc.in`](packaging/stratos.pc.in)), all verified in 3-OS CI (`Linux`, `macOS arm64`, `Windows`):
+
+```rust
+// Rust (bindings/rust — zero crate dependencies; build.rs auto-discovers libstratos)
+use std::io::{Cursor, Read, Write};
+use stratos::{compress, decompress, Flags, Profile, StratosReader, StratosWriter};
+
+let wire = compress(payload, Profile::Fast, Flags::DEFAULT_STORAGE)?;
+let restored = decompress(&wire)?;
+
+// Bounded-RAM std::io::Write / std::io::Read streaming (fail-closed on truncation):
+let mut w = StratosWriter::new(Vec::new(), Profile::Fast, Flags::FRAME_CHECK_32 | Flags::STREAM_DIGEST, 65_536, None)?;
+w.write_all(payload)?;
+let stream = w.finish()?;
+let mut out = Vec::new();
+StratosReader::new(Cursor::new(stream), None).read_to_end(&mut out)?;
+```
+
+```go
+// Go (bindings/go — zero module dependencies; drop-in io.WriteCloser / io.Reader)
+wire, err := stratos.Compress(payload, stratos.ProfileFast, stratos.FlagDefaultStorage)
+restored, err := stratos.Decompress(wire)
+
+var buf bytes.Buffer
+w, _ := stratos.NewWriter(&buf, stratos.ProfileFast, stratos.FlagFrameCheck32|stratos.FlagStreamDigest, 65536, nil)
+_, _ = w.Write(payload)
+_ = w.Close()
+out, _ := io.ReadAll(stratos.NewReader(&buf, nil))
+```
 
 ```python
 import stratos  # from bindings/python/stratos.py (auto-discovers stratos.dll / libstratos.so / .dylib)
