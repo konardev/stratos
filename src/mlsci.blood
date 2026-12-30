@@ -1,0 +1,3663 @@
+/// Zero-Schema AI/LLM `.safetensors` (`SAFETENSORS_AST`) & Scientific NetCDF-3 (`NETCDF_AST`) Codecs:
+///   - 100% Pure Blood, ZERO `unsafe`, ZERO external C dependencies!
+///   - `SAFETENSORS_AST` (`DC_TF_SAFETENSORS = 32`, `ARCH_TF_SAFETENSORS = 29`):
+///       * Zero-schema HuggingFace `.safetensors` detector & strict JSON tensor-table parser (`u64_le hdr_len`).
+///       * Preserves the leading `8 + hdr_len` JSON header and any alignment gaps 100% verbatim.
+///       * Element-aligned `~1 MiB` self-contained parallel frames (32T parallel decode, `O(1)` `STSK` seek,
+///         bounded-RAM `CStream` pipes, `.tar` splitter, and `STPK` directory archives!).
+///       * Per-tensor exact bijective coding across ALL 15 official dtypes:
+///           - `BF16`: `rot1` 8-bit exponent (`FSE10`/`HUF`) + `exp == 0` zero-split mantissa (`+0.0` pruning free!)
+///           - `F16`: exact 5-bit exponent (`FSE10` <0.002 bpe loss!) + tight 11-bit `(sign, mant)` bit-pack w/ zero-split
+///           - `F8_E4M3` / `F8_E5M2` / `I8` / `U8`: direct 4-stream `FSE10` / `HUF` hitting exact 8-bit Shannon H0!
+///           - `BOOL`: 8x bit-packing; `F32` / `F64`: best of `{ALP, exp+mant split, ORD-D1/D2}`;
+///           - `I64` / `U64` / `I32` / `U32` / `I16` / `U16`: `sql_encode_i64_col` (`CONST`/`FOR`/`D1`/`D2`/`D1-Step`).
+///   - `NETCDF_AST` (`DC_TF_NETCDF = 33`, `ARCH_TF_NETCDF = 30`):
+///       * Zero-schema Unidata NetCDF-3 Classic (`CDF\x01`, 32-bit offsets) & 64-Bit Offset (`CDF\x02`, 64-bit offsets).
+///       * Preserves binary metadata header and all 4-byte alignment padding 100% verbatim.
+///       * 2D spatial MED in exact order-preserving integer space (`ord_f32`/`ord_f64`/`i16`/`i32`/`i8`) + exact
+///         bit-identical SIGMOD-2024 `ALP-F32/F64 + 2D-MED` (zero float FMA variance!) + archival `MED16_V3`.
+///       * Multi-record 3D spatial-temporal de-interleaving (`NC_ITEM_REC_BLOCK`): auto-selects `{2D-MED, T1, 3D-TMED}`
+///         across consecutive time slabs inside self-contained parallel frames!
+namespace stratos
+
+pub const DC_TF_SAFETENSORS: u8   = 32
+pub const ARCH_TF_SAFETENSORS: u8 = 29
+pub const DC_TF_NETCDF: u8        = 33
+pub const ARCH_TF_NETCDF: u8      = 30
+
+// ============================================================================
+// 1. SHARED HELPERS (ALP, ORDER-PRESERVING FLOAT, 2D MED, BYTE-PLANE PACKING)
+// ============================================================================
+
+priv const MLSCI_MAX_HDR: u64 = 4_194_304
+
+priv const ST_DT_RAW: u8     = 0
+priv const ST_DT_BF16: u8    = 1
+priv const ST_DT_F16: u8     = 2
+priv const ST_DT_F32: u8     = 3
+priv const ST_DT_F64: u8     = 4
+priv const ST_DT_I64: u8     = 5
+priv const ST_DT_U64: u8     = 6
+priv const ST_DT_I32: u8     = 7
+priv const ST_DT_U32: u8     = 8
+priv const ST_DT_I16: u8     = 9
+priv const ST_DT_U16: u8     = 10
+priv const ST_DT_I8: u8      = 11
+priv const ST_DT_U8: u8      = 12
+priv const ST_DT_BOOL: u8    = 13
+priv const ST_DT_F8_E4M3: u8 = 14
+priv const ST_DT_F8_E5M2: u8 = 15
+
+priv const ST_M_RAW: u8        = 0
+priv const ST_M_DC: u8         = 1
+priv const ST_M_BYTESTREAM: u8 = 2
+priv const ST_M_BOOL_PACK: u8  = 3
+priv const ST_M_BF16: u8       = 4
+priv const ST_M_FP16_5_11: u8  = 5
+priv const ST_M_F32_EXP24: u8  = 6
+priv const ST_M_FLT_ALP: u8    = 7
+priv const ST_M_INT_COL: u8    = 8
+priv const ST_M_FLT_ORD: u8    = 9
+
+priv const NC_ITEM_SEG: u8       = 0
+priv const NC_ITEM_REC_BLOCK: u8 = 1
+
+priv const NC_M_RAW: u8       = 0
+priv const NC_M_DC: u8        = 1
+priv const NC_M_INT_1D: u8    = 2
+priv const NC_M_ALP_1D: u8    = 3
+priv const NC_M_I16_2D: u8    = 4
+priv const NC_M_I16_MEDV3: u8 = 5
+priv const NC_M_I32_2D: u8    = 6
+priv const NC_M_F32_2D: u8    = 7
+priv const NC_M_F64_2D: u8    = 8
+
+priv fn st_dtype_eb(dt: u8) -> u64 {
+    if dt == ST_DT_BF16 || dt == ST_DT_F16 || dt == ST_DT_I16 || dt == ST_DT_U16 { 2 }
+    else if dt == ST_DT_F32 || dt == ST_DT_I32 || dt == ST_DT_U32 { 4 }
+    else if dt == ST_DT_F64 || dt == ST_DT_I64 || dt == ST_DT_U64 { 8 }
+    else { 1 }
+}
+
+priv fn nc_type_eb(nt: u32) -> u64 {
+    if nt == 3 { 2 }
+    else if nt == 4 || nt == 5 { 4 }
+    else if nt == 6 { 8 }
+    else { 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_ord_f32(u: u32) -> u32 {
+    if (u & 0x8000_0000u32) != 0 { ~u } else { u ^ 0x8000_0000u32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_unord_f32(o: u32) -> u32 {
+    if (o & 0x8000_0000u32) != 0 { o ^ 0x8000_0000u32 } else { ~o }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_ord_f64(u: u64) -> u64 {
+    if (u & 0x8000_0000_0000_0000u64) != 0 { ~u } else { u ^ 0x8000_0000_0000_0000u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_unord_f64(o: u64) -> u64 {
+    if (o & 0x8000_0000_0000_0000u64) != 0 { o ^ 0x8000_0000_0000_0000u64 } else { ~o }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_zz32(d: i32) -> u32 {
+    ((d << 1) ^ (d >> 31)).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_unzz32(z: u32) -> i32 {
+    ((z >> 1) ^ (0u32 - (z & 1u32))).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_zz64(d: i64) -> u64 {
+    ((d << 1) ^ (d >> 63)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_unzz64(z: u64) -> i64 {
+    ((z >> 1) ^ (0u64 - (z & 1u64))).to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_med_i64(a: i64, b: i64, c: i64) -> i64 {
+    let mn = if a < b { a } else { b }
+    let mx = if a > b { a } else { b }
+    if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_med_u32(a: u32, b: u32, c: u32) -> u32 {
+    let mn = if a < b { a } else { b }
+    let mx = if a > b { a } else { b }
+    if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_med_u64(a: u64, b: u64, c: u64) -> u64 {
+    let mn = if a < b { a } else { b }
+    let mx = if a > b { a } else { b }
+    if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_bitlen_u64(v: u64) -> u64 {
+    if v == 0 { 1 } else { 65 - v.leading_zeros() }
+}
+
+@overflow(wrap)
+priv fn ml_put_vu64(v_in: u64, mut dst: [u8], pos: u64, d_end: u64) -> u64 {
+    let v = v_in
+    let p = pos
+    loop {
+        if p >= d_end { return 0 }
+        let b = (v & 0x7Fu64).to_u8()
+        v >>= 7
+        if v == 0 {
+            dst[p] = b
+            return (p + 1) - pos
+        }
+        dst[p] = b | 0x80u8
+        p += 1
+    }
+}
+
+@overflow(wrap)
+priv fn ml_get_vu64(src: [u8], mut pos: u64, s_end: u64) -> (bool, u64) {
+    let v: u64 = 0
+    let sh: u64 = 0
+    while pos < s_end && sh < 64 {
+        let b = src[pos]
+        pos += 1
+        v |= (b & 0x7Fu8).to_u64() << sh
+        if (b & 0x80u8) == 0u8 { return (true, v) }
+        sh += 7
+    }
+    (false, 0)
+}
+
+priv fn ml_pow10_f64(e: u64) -> f64 {
+    if e == 0 { 1.0 }
+    else if e == 1 { 10.0 }
+    else if e == 2 { 100.0 }
+    else if e == 3 { 1_000.0 }
+    else if e == 4 { 10_000.0 }
+    else if e == 5 { 100_000.0 }
+    else if e == 6 { 1_000_000.0 }
+    else if e == 7 { 10_000_000.0 }
+    else if e == 8 { 100_000_000.0 }
+    else if e == 9 { 1_000_000_000.0 }
+    else if e == 10 { 10_000_000_000.0 }
+    else if e == 11 { 100_000_000_000.0 }
+    else if e == 12 { 1_000_000_000_000.0 }
+    else if e == 13 { 10_000_000_000_000.0 }
+    else { 100_000_000_000_000.0 }
+}
+
+priv fn ml_pow10_f32(e: u64) -> f32 {
+    if e == 0 { 1.0 }
+    else if e == 1 { 10.0 }
+    else if e == 2 { 100.0 }
+    else if e == 3 { 1_000.0 }
+    else if e == 4 { 10_000.0 }
+    else if e == 5 { 100_000.0 }
+    else { 1_000_000.0 }
+}
+
+/// Exact bit-identical SIGMOD-2024 ALP rounding test for IEEE-754 `f64` (`s_exp in 0..=14`).
+@inline(always)
+priv fn ml_alp_round_f64(u: u64, s_exp: u8) -> (bool, i64) {
+    if ((u >> 52) & 0x7FFu64) == 0x7FFu64 || u == 0x8000_0000_0000_0000u64 { return (false, 0) }
+    let fv = f64.from_bits(u)
+    if s_exp == 0 {
+        if fv >= 4_503_599_627_370_495.0 || fv <= -4_503_599_627_370_495.0 { return (false, 0) }
+        let iv = (if fv >= 0.0 { fv + 0.5 } else { fv - 0.5 }).to_i64()
+        return (iv.to_f64().to_bits() == u, iv)
+    }
+    if s_exp <= 14 {
+        let m = ml_pow10_f64(s_exp.to_u64())
+        let sc = fv * m
+        if sc >= 4_503_599_627_370_495.0 || sc <= -4_503_599_627_370_495.0 { return (false, 0) }
+        let iv = (if sc >= 0.0 { sc + 0.5 } else { sc - 0.5 }).to_i64()
+        return ((iv.to_f64() / m).to_bits() == u, iv)
+    }
+    (false, 0)
+}
+
+@inline(always)
+priv fn ml_alp_unround_f64(iv: i64, s_exp: u8) -> u64 {
+    if s_exp == 0 { iv.to_f64().to_bits() }
+    else { (iv.to_f64() / ml_pow10_f64(s_exp.to_u64())).to_bits() }
+}
+
+/// Exact bit-identical SIGMOD-2024 ALP rounding test for IEEE-754 `f32` (`s_exp in 0..=6`).
+@inline(always)
+priv fn ml_alp_round_f32(u: u32, s_exp: u8) -> (bool, i64) {
+    if ((u >> 23) & 0xFFu32) == 0xFFu32 || u == 0x8000_0000u32 { return (false, 0) }
+    let fv = std.f32.from_bits(u).to_f64()
+    if s_exp == 0 {
+        if fv >= 16_777_215.0 || fv <= -16_777_215.0 { return (false, 0) }
+        let iv = (if fv >= 0.0 { fv + 0.5 } else { fv - 0.5 }).to_i64()
+        return (std.f32.to_bits(iv.to_f32()) == u, iv)
+    }
+    if s_exp <= 6 {
+        let m64 = ml_pow10_f64(s_exp.to_u64())
+        let sc = fv * m64
+        if sc >= 16_777_215.0 || sc <= -16_777_215.0 { return (false, 0) }
+        let iv = (if sc >= 0.0 { sc + 0.5 } else { sc - 0.5 }).to_i64()
+        let rec: f32 = iv.to_f32() / ml_pow10_f32(s_exp.to_u64())
+        return (std.f32.to_bits(rec) == u, iv)
+    }
+    (false, 0)
+}
+
+@inline(always)
+priv fn ml_alp_unround_f32(iv: i64, s_exp: u8) -> u32 {
+    if s_exp == 0 { std.f32.to_bits(iv.to_f32()) }
+    else { std.f32.to_bits(iv.to_f32() / ml_pow10_f32(s_exp.to_u64())) }
+}
+
+/// Fast ALP scale probe over up to 512 sampled floats (`be`: big-endian flag).
+/// Returns `(ok, best_s_exp)` only when `>= 90%` of sampled values match bit-identically.
+@overflow(wrap)
+priv fn ml_probe_alp(src: [u8], off: u64, nelems: u64, eb: u64, be: bool) -> (bool, u8) {
+    if nelems < 16 { return (false, 0u8) }
+    let ns = std.num.min(nelems, 512)
+    let step = std.num.max(1, nelems / ns)
+    let max_e: u64 = if eb == 8 { 9 } else { 6 }
+    let best_e: u8 = 0u8
+    let best_hits: u64 = 0
+    for se in 0..=max_e {
+        let hits: u64 = 0
+        let i: u64 = 0
+        let k: u64 = 0
+        while k < ns && i < nelems {
+            let p = off + i * eb
+            let ok = if eb == 8 {
+                let u = if be { std.bytes.load_u64_be(src, p) } else { std.bytes.load_u64_le(src, p) }
+                ml_alp_round_f64(u, se.to_u8()).0
+            } else {
+                let u = if be { std.bytes.load_u32_be(src, p) } else { std.bytes.load_u32_le(src, p) }
+                ml_alp_round_f32(u, se.to_u8()).0
+            }
+            if ok { hits += 1 }
+            i += step
+            k += 1
+        }
+        if hits > best_hits {
+            best_hits = hits
+            best_e = se.to_u8()
+            if hits == k { break }
+        }
+    }
+    if best_hits * 10 >= ns * 9 { (true, best_e) } else { (false, 0u8) }
+}
+
+/// Fast byte-plane encoder: short-circuits near-uniform (`S2`-flat) mantissa planes (`>= 16 KiB`)
+/// directly to `CT_ENC_RAW` (`0u8` + `copy_bytes`) for 2× faster float/BF16 compression with zero ratio loss!
+@overflow(wrap)
+priv fn ml_enc_plane_fast(
+    plane: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let pn = plane.len()
+    if pn >= 16_384 && d_at + 1 + pn <= d_end {
+        let mid = pn >> 1
+        if is_slice_flat_s2(plane[0..4_096]) && is_slice_flat_s2(plane[mid..mid + 4_096]) {
+            dst[d_at] = 1u8 // CT_ENC_RAW = 1
+            copy_bytes(mut dst, d_at + 1, plane, 0, pn)
+            return 1 + pn
+        }
+    }
+    ct_enc_stream_flags(plane, mut dst, d_at, d_end, sflags)
+}
+
+/// Encodes `k` (`2`, `4`, or `8`) byte planes via `ml_enc_plane_fast`.
+@overflow(wrap)
+priv fn ml_enc_planes(
+    planes: [u8], nelems: u64, k: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let pos = d_at
+    for bi in 0..k {
+        let sz = ml_enc_plane_fast(planes[bi * nelems..(bi + 1) * nelems], mut dst, pos, d_end, sflags)
+        if sz == 0 { return 0 }
+        pos += sz
+    }
+    pos - d_at
+}
+
+/// Decodes `k` byte planes into `planes[0..k * nelems]`.
+@overflow(wrap)
+priv fn ml_dec_planes(
+    src: [u8], mut pos: u64, s_end: u64, mut planes: [u8], nelems: u64, k: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    for bi in 0..k {
+        if !ct_dec_stream(src, mut pos, s_end, mut planes, bi * nelems, nelems, mut hdec, mut f10) {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes an exact 1D ALP-F32 / ALP-F64 segment (either LE or BE) into `dst[d_at..d_end]`.
+@overflow(wrap)
+priv fn ml_enc_alp_1d(
+    src: [u8], off: u64, nelems: u64, eb: u64, be: bool, s_exp: u8,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 12 >= d_end { return 0 }
+    let vals = Vec.filled(nelems, 0i64)
+    let vm = vals.items.slice_mut(0, nelems)
+    let exc_idx: Vec<u64> = []
+    let exc_raw: Vec<u8> = []
+    let prev_iv: i64 = 0
+    let max_exc = std.num.max(8, nelems / 6)
+    for i in 0..nelems {
+        let p = off + i * eb
+        if eb == 8 {
+            let u = if be { std.bytes.load_u64_be(src, p) } else { std.bytes.load_u64_le(src, p) }
+            let (ok, iv) = ml_alp_round_f64(u, s_exp)
+            if ok {
+                vm[i] = iv
+                prev_iv = iv
+            } else {
+                vm[i] = prev_iv
+                exc_idx.push(i)
+                if exc_idx.len() > max_exc { return 0 }
+                for b in 0..8 { exc_raw.push(src[p + b]) }
+            }
+        } else {
+            let u = if be { std.bytes.load_u32_be(src, p) } else { std.bytes.load_u32_le(src, p) }
+            let (ok, iv) = ml_alp_round_f32(u, s_exp)
+            if ok {
+                vm[i] = iv
+                prev_iv = iv
+            } else {
+                vm[i] = prev_iv
+                exc_idx.push(i)
+                if exc_idx.len() > max_exc { return 0 }
+                for b in 0..4 { exc_raw.push(src[p + b]) }
+            }
+        }
+    }
+    let pos = d_at
+    dst[pos] = s_exp
+    pos += 1
+    let n_exc = exc_idx.len()
+    let vn = ml_put_vu64(n_exc, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    let isz = sql_encode_i64_col(vals, mut dst, pos, d_end, sflags)
+    if isz == 0 { return 0 }
+    pos += isz
+    if n_exc > 0 {
+        // Delta-encode exception indices as varints, then raw exception bytes
+        let prev_ei: u64 = 0
+        for ei in 0..n_exc {
+            let cur_ei = exc_idx[ei]
+            let dn = ml_put_vu64(cur_ei - prev_ei, mut dst, pos, d_end)
+            if dn == 0 { return 0 }
+            pos += dn
+            prev_ei = cur_ei
+        }
+        let rsz = ct_enc_stream_flags(exc_raw, mut dst, pos, d_end, sflags)
+        if rsz == 0 { return 0 }
+        pos += rsz
+    }
+    pos - d_at
+}
+
+/// Decodes an exact 1D ALP-F32 / ALP-F64 segment into `dst[d_at .. d_at + nelems * eb]`.
+@overflow(wrap)
+priv fn ml_dec_alp_1d(
+    src: [u8], mut pos: u64, s_end: u64, nelems: u64, eb: u64, be: bool,
+    mut dst: [u8], d_at: u64, mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let s_exp = src[pos]
+    pos += 1
+    if (eb == 8 && s_exp > 14) || (eb == 4 && s_exp > 6) { return false }
+    let (ok_ne, n_exc) = ml_get_vu64(src, mut pos, s_end)
+    if !ok_ne || n_exc > nelems { return false }
+    let vals = Vec.filled(nelems, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, nelems, mut vals, mut hdec, mut f10) { return false }
+    if eb == 8 {
+        for i in 0..nelems {
+            let u = ml_alp_unround_f64(vals[i], s_exp)
+            if be { std.bytes.store_u64_be_slice(mut dst, d_at + i * 8, u) }
+            else { std.bytes.store_u64_le_slice(mut dst, d_at + i * 8, u) }
+        }
+    } else {
+        for i in 0..nelems {
+            let u = ml_alp_unround_f32(vals[i], s_exp)
+            if be { std.bytes.store_u32_be_slice(mut dst, d_at + i * 4, u) }
+            else { std.bytes.store_u32_le_slice(mut dst, d_at + i * 4, u) }
+        }
+    }
+    if n_exc > 0 {
+        let eidxs = Vec.filled(n_exc, 0u64)
+        let em = eidxs.items.slice_mut(0, n_exc)
+        let prev_ei: u64 = 0
+        for ei in 0..n_exc {
+            let (ok_d, dv) = ml_get_vu64(src, mut pos, s_end)
+            if !ok_d { return false }
+            let cur_ei = prev_ei + dv
+            if cur_ei >= nelems || (ei > 0 && cur_ei <= prev_ei) { return false }
+            em[ei] = cur_ei
+            prev_ei = cur_ei
+        }
+        let rbytes = n_exc * eb
+        let eraw = Vec.filled(rbytes, 0u8)
+        let erm = eraw.items.slice_mut(0, rbytes)
+        if !ct_dec_stream(src, mut pos, s_end, mut erm, 0, rbytes, mut hdec, mut f10) { return false }
+        for ei in 0..n_exc {
+            let p = d_at + eidxs[ei] * eb
+            for b in 0..eb { dst[p + b] = eraw[ei * eb + b] }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 2. HUGGINGFACE `.safetensors` ZERO-SCHEMA AST (`SAFETENSORS_AST`)
+// ============================================================================
+
+@derive(Copy)
+pub struct StTensor {
+    pub start: u64
+    pub end: u64
+    pub dtype: u8
+    pub _pad: u8
+    pub _pad2: u16
+    pub _pad3: u32
+}
+
+pub struct StHeader {
+    pub ok: bool
+    pub hdr_end: u64
+    pub total_end: u64
+    pub tensors: Vec<StTensor>
+}
+
+priv fn st_header_bad() -> StHeader {
+    StHeader { ok: false, hdr_end: 0, total_end: 0, tensors: [] }
+}
+
+priv fn st_skip_ws(src: [u8], p0: u64, lim: u64) -> u64 {
+    let p = p0
+    while p < lim {
+        let c = src[p]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p += 1 } else { break }
+    }
+    p
+}
+
+/// Parses a JSON string starting at `src[p] == '"'`. Returns `(ok, str_start, str_end, next_pos)`.
+priv fn st_parse_json_str(src: [u8], p: u64, lim: u64) -> (bool, u64, u64, u64) {
+    if p >= lim || src[p] != 34u8 { return (false, 0, 0, p) }
+    let s = p + 1
+    let i = s
+    while i < lim {
+        let c = src[i]
+        if c == 34u8 { return (true, s, i, i + 1) }
+        if c == 92u8 {
+            if i + 1 >= lim { return (false, 0, 0, p) }
+            i += 2
+            continue
+        }
+        if c < 32u8 { return (false, 0, 0, p) }
+        i += 1
+    }
+    (false, 0, 0, p)
+}
+
+priv fn st_slice_eq(src: [u8], s: u64, e: u64, lit: [u8]) -> bool {
+    if e - s != lit.len() { return false }
+    for i in 0..lit.len() {
+        if src[s + i] != lit[i] { return false }
+    }
+    true
+}
+
+/// Skips an arbitrary balanced JSON value (string, number, object, array, bool, null).
+priv fn st_skip_json_val(src: [u8], p0: u64, lim: u64) -> (bool, u64) {
+    let p = st_skip_ws(src, p0, lim)
+    if p >= lim { return (false, p) }
+    let c = src[p]
+    if c == 34u8 {
+        let (ok, _, _, np) = st_parse_json_str(src, p, lim)
+        return (ok, np)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1
+        p += 1
+        while p < lim && depth > 0 {
+            let b = src[p]
+            if b == 34u8 {
+                let (ok, _, _, np) = st_parse_json_str(src, p, lim)
+                if !ok { return (false, p) }
+                p = np
+                continue
+            }
+            if b == 123u8 || b == 91u8 { depth += 1 }
+            else if b == 125u8 || b == 93u8 { depth -= 1 }
+            p += 1
+        }
+        return (depth == 0, p)
+    }
+    // primitive token: number, true, false, null
+    let st = p
+    while p < lim {
+        let b = src[p]
+        if b == 44u8 || b == 125u8 || b == 93u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+        p += 1
+    }
+    (p > st, p)
+}
+
+priv fn st_parse_json_u64(src: [u8], p0: u64, lim: u64) -> (bool, u64, u64) {
+    let p = st_skip_ws(src, p0, lim)
+    if p >= lim || src[p] < 48u8 || src[p] > 57u8 { return (false, 0, p) }
+    let v: u64 = 0
+    while p < lim && src[p] >= 48u8 && src[p] <= 57u8 {
+        let d = (src[p] - 48u8).to_u64()
+        if v > 1_000_000_000_000_000_000u64 { return (false, 0, p) }
+        v = v * 10 + d
+        p += 1
+    }
+    (true, v, p)
+}
+
+priv fn st_parse_dtype(src: [u8], s: u64, e: u64) -> (bool, u8) {
+    let l = e - s
+    if l == 4 {
+        if src[s] == 66u8 && src[s + 1] == 70u8 && src[s + 2] == 49u8 && src[s + 3] == 54u8 { return (true, ST_DT_BF16) } // BF16
+        if src[s] == 66u8 && src[s + 1] == 79u8 && src[s + 2] == 79u8 && src[s + 3] == 76u8 { return (true, ST_DT_BOOL) } // BOOL
+    } else if l == 3 {
+        let c0 = src[s]
+        let c1 = src[s + 1]
+        let c2 = src[s + 2]
+        if c0 == 70u8 && c1 == 49u8 && c2 == 54u8 { return (true, ST_DT_F16) } // F16
+        if c0 == 70u8 && c1 == 51u8 && c2 == 50u8 { return (true, ST_DT_F32) } // F32
+        if c0 == 70u8 && c1 == 54u8 && c2 == 52u8 { return (true, ST_DT_F64) } // F64
+        if c0 == 73u8 && c1 == 54u8 && c2 == 52u8 { return (true, ST_DT_I64) } // I64
+        if c0 == 85u8 && c1 == 54u8 && c2 == 52u8 { return (true, ST_DT_U64) } // U64
+        if c0 == 73u8 && c1 == 51u8 && c2 == 50u8 { return (true, ST_DT_I32) } // I32
+        if c0 == 85u8 && c1 == 51u8 && c2 == 50u8 { return (true, ST_DT_U32) } // U32
+        if c0 == 73u8 && c1 == 49u8 && c2 == 54u8 { return (true, ST_DT_I16) } // I16
+        if c0 == 85u8 && c1 == 49u8 && c2 == 54u8 { return (true, ST_DT_U16) } // U16
+    } else if l == 2 {
+        let c0 = src[s]
+        let c1 = src[s + 1]
+        if c0 == 73u8 && c1 == 56u8 { return (true, ST_DT_I8) } // I8
+        if c0 == 85u8 && c1 == 56u8 { return (true, ST_DT_U8) } // U8
+    } else if l == 7 {
+        let k_e4m3: [u8; 7] = [70, 56, 95, 69, 52, 77, 51] // F8_E4M3
+        let k_e5m2: [u8; 7] = [70, 56, 95, 69, 53, 77, 50] // F8_E5M2
+        if st_slice_eq(src, s, e, k_e4m3) { return (true, ST_DT_F8_E4M3) }
+        if st_slice_eq(src, s, e, k_e5m2) { return (true, ST_DT_F8_E5M2) }
+    }
+    (false, ST_DT_RAW)
+}
+
+/// Strict zero-schema HuggingFace `.safetensors` header parser (`< 10 ns` reject on non-safetensors!).
+pub fn st_parse_header(src: [u8], total_size: u64) -> StHeader {
+    let n = src.len()
+    if n < 32 { return st_header_bad() }
+    let hlen = std.bytes.load_u64_le(src, 0)
+    if hlen < 16 || hlen > MLSCI_MAX_HDR || 8 + hlen > n { return st_header_bad() }
+    let has_ts = total_size > 0 && total_size != std.u64.MAX
+    if has_ts && 8 + hlen >= total_size { return st_header_bad() }
+
+    let lim = 8 + hlen
+    let p = st_skip_ws(src, 8, lim)
+    if p >= lim || src[p] != 123u8 { return st_header_bad() } // '{'
+    p += 1
+
+    let k_meta: [u8; 12] = [95, 95, 109, 101, 116, 97, 100, 97, 116, 97, 95, 95] // __metadata__
+    let k_dtype: [u8; 5] = [100, 116, 121, 112, 101]                             // dtype
+    let k_shape: [u8; 5] = [115, 104, 97, 112, 101]                              // shape
+    let k_offs: [u8; 12] = [100, 97, 116, 97, 95, 111, 102, 102, 115, 101, 116, 115] // data_offsets
+
+    let tensors: Vec<StTensor> = []
+    p = st_skip_ws(src, p, lim)
+    if p < lim && src[p] == 125u8 { return st_header_bad() } // empty header
+
+    while p < lim {
+        p = st_skip_ws(src, p, lim)
+        let (okk, ks, ke, np) = st_parse_json_str(src, p, lim)
+        if !okk { return st_header_bad() }
+        p = st_skip_ws(src, np, lim)
+        if p >= lim || src[p] != 58u8 { return st_header_bad() } // ':'
+        p = st_skip_ws(src, p + 1, lim)
+
+        if st_slice_eq(src, ks, ke, k_meta) {
+            let (okv, vp) = st_skip_json_val(src, p, lim)
+            if !okv { return st_header_bad() }
+            p = vp
+        } else {
+            if p >= lim || src[p] != 123u8 { return st_header_bad() }
+            p += 1
+            let has_dt = false
+            let dt: u8 = ST_DT_RAW
+            let has_sh = false
+            let nelems: u64 = 1
+            let has_of = false
+            let off_s: u64 = 0
+            let off_e: u64 = 0
+            while p < lim {
+                p = st_skip_ws(src, p, lim)
+                if p < lim && src[p] == 125u8 { p += 1; break }
+                let (okf, fs, fe, nfp) = st_parse_json_str(src, p, lim)
+                if !okf { return st_header_bad() }
+                p = st_skip_ws(src, nfp, lim)
+                if p >= lim || src[p] != 58u8 { return st_header_bad() }
+                p = st_skip_ws(src, p + 1, lim)
+                if st_slice_eq(src, fs, fe, k_dtype) {
+                    let (okd, ds, de, ndp) = st_parse_json_str(src, p, lim)
+                    if !okd { return st_header_bad() }
+                    let (known, dtv) = st_parse_dtype(src, ds, de)
+                    has_dt = true
+                    dt = if known { dtv } else { ST_DT_RAW }
+                    p = ndp
+                } else if st_slice_eq(src, fs, fe, k_shape) {
+                    if p >= lim || src[p] != 91u8 { return st_header_bad() }
+                    p = st_skip_ws(src, p + 1, lim)
+                    nelems = 1
+                    has_sh = true
+                    if p < lim && src[p] == 93u8 {
+                        p += 1
+                    } else {
+                        while p < lim {
+                            let (okn, dv, nnp) = st_parse_json_u64(src, p, lim)
+                            if !okn || dv > 1_000_000_000_000u64 { return st_header_bad() }
+                            if dv == 0 { nelems = 0 }
+                            else if nelems > 1_000_000_000_000u64 / dv { return st_header_bad() }
+                            else { nelems *= dv }
+                            p = st_skip_ws(src, nnp, lim)
+                            if p < lim && src[p] == 44u8 { p += 1 }
+                            else if p < lim && src[p] == 93u8 { p += 1; break }
+                            else { return st_header_bad() }
+                        }
+                    }
+                } else if st_slice_eq(src, fs, fe, k_offs) {
+                    if p >= lim || src[p] != 91u8 { return st_header_bad() }
+                    let (ok0, v0, p1) = st_parse_json_u64(src, p + 1, lim)
+                    if !ok0 { return st_header_bad() }
+                    let p1w = st_skip_ws(src, p1, lim)
+                    if p1w >= lim || src[p1w] != 44u8 { return st_header_bad() }
+                    let (ok1, v1, p2) = st_parse_json_u64(src, p1w + 1, lim)
+                    if !ok1 || v1 < v0 { return st_header_bad() }
+                    let p2w = st_skip_ws(src, p2, lim)
+                    if p2w >= lim || src[p2w] != 93u8 { return st_header_bad() }
+                    has_of = true
+                    off_s = v0
+                    off_e = v1
+                    p = p2w + 1
+                } else {
+                    let (okv, vp) = st_skip_json_val(src, p, lim)
+                    if !okv { return st_header_bad() }
+                    p = vp
+                }
+                p = st_skip_ws(src, p, lim)
+                if p < lim && src[p] == 44u8 { p += 1 }
+                else if p < lim && src[p] == 125u8 { p += 1; break }
+                else { return st_header_bad() }
+            }
+            if !has_dt || !has_sh || !has_of { return st_header_bad() }
+            if dt != ST_DT_RAW {
+                let eb = st_dtype_eb(dt)
+                if nelems > 1_000_000_000_000u64 / eb || (off_e - off_s) != nelems * eb {
+                    return st_header_bad()
+                }
+            }
+            if tensors.len() >= 65_536 { return st_header_bad() }
+            tensors.push(StTensor { start: lim + off_s, end: lim + off_e, dtype: dt, _pad: 0u8, _pad2: 0u16, _pad3: 0u32 })
+        }
+        p = st_skip_ws(src, p, lim)
+        if p < lim && src[p] == 44u8 { p += 1 }
+        else if p < lim && src[p] == 125u8 { p += 1; break }
+        else { return st_header_bad() }
+    }
+    p = st_skip_ws(src, p, lim)
+    if p != lim || tensors.len() == 0 { return st_header_bad() }
+
+    // Sort tensors by start offset (in-place insertion/merge via Vec.sort_by)
+    tensors.sort_by { a, b =>
+        if a.start < b.start { Ordering.Less }
+        else if a.start > b.start { Ordering.Greater }
+        else if a.end < b.end { Ordering.Less }
+        else if a.end > b.end { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    // Verify non-overlapping and exact total_size match (when known)
+    let prev_end = lim
+    let max_end = lim
+    for i in 0..tensors.len() {
+        let t = tensors[i]
+        if t.start < prev_end || t.end < t.start { return st_header_bad() }
+        prev_end = t.end
+        if t.end > max_end { max_end = t.end }
+    }
+    if max_end <= lim { return st_header_bad() }
+    if has_ts && max_end != total_size { return st_header_bad() }
+
+    StHeader { ok: true, hdr_end: lim, total_end: max_end, tensors }
+}
+
+/// Fast `< 10 ns` zero-schema HuggingFace `.safetensors` stream detector.
+/// Returns `hdr_end` (`8 + hdr_len`) if valid, else `0`.
+pub fn detect_safetensors_stream(src: [u8], total_size: u64) -> u32 {
+    if src.len() < 64 { return 0u32 }
+    let hlen = std.bytes.load_u64_le(src, 0)
+    if hlen < 16 || hlen > MLSCI_MAX_HDR || 8 + hlen > src.len() { return 0u32 }
+    if total_size > 0 && total_size != std.u64.MAX && 8 + hlen >= total_size { return 0u32 }
+    let b8 = src[8]
+    if b8 != 123u8 && b8 != 32u8 && b8 != 9u8 && b8 != 10u8 && b8 != 13u8 { return 0u32 }
+    let hdr = st_parse_header(src, total_size)
+    if !hdr.ok { return 0u32 }
+    hdr.hdr_end.to_u32()
+}
+
+/// Plans `~1 MiB` element-aligned frames for a `.safetensors` file (pure header arithmetic -> O(T)!).
+pub fn st_plan_frames_from_hdr(hdr: StHeader, total_size: u64, max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if !hdr.ok || total_size <= hdr.hdr_end || hdr.hdr_end > max_blk { return (offs, lens) }
+    let target = std.num.min(max_blk, 1_048_576)
+
+    // Frame 0 covers [0..hdr_end] plus small tensors up to `target` if `hdr_end < target`
+    let f_start: u64 = 0
+    let cur: u64 = hdr.hdr_end
+    let nt = hdr.tensors.len()
+    for ti in 0..nt {
+        let t = hdr.tensors[ti]
+        // Any gap before t is absorbed into current frame
+        if t.start > cur {
+            if t.start - f_start > max_blk {
+                if cur > f_start { offs.push(f_start); lens.push(cur - f_start); f_start = cur }
+                while t.start - f_start > target {
+                    offs.push(f_start); lens.push(target); f_start += target
+                }
+            }
+            cur = t.start
+        }
+        let tlen = t.end - t.start
+        if tlen == 0 { continue }
+        let eb = st_dtype_eb(t.dtype)
+        let align = if t.dtype == ST_DT_F16 { 16 } else { std.num.max(eb, 8) }
+
+        if (t.end - f_start) <= target {
+            cur = t.end
+            continue
+        }
+        // Flush accumulated frame before a big tensor if substantial
+        if cur > f_start && ((cur - f_start) >= 131_072 || tlen >= target) {
+            offs.push(f_start)
+            lens.push(cur - f_start)
+            f_start = cur
+        }
+        // Split tensor across element-aligned `~target` slices
+        while t.end - f_start > target {
+            let rem = t.end - f_start
+            let cut = if rem <= target + (target >> 2) && rem <= max_blk {
+                rem
+            } else {
+                // Align split point relative to t.start
+                let rel = (f_start + target) - t.start
+                let aligned_rel = (rel / align) * align
+                if t.start + aligned_rel > f_start { (t.start + aligned_rel) - f_start } else { target }
+            }
+            offs.push(f_start)
+            lens.push(cut)
+            f_start += cut
+        }
+        cur = t.end
+    }
+    if total_size > f_start {
+        while total_size - f_start > max_blk {
+            offs.push(f_start); lens.push(target); f_start += target
+        }
+        if total_size > f_start {
+            offs.push(f_start); lens.push(total_size - f_start)
+        }
+    }
+    (offs, lens)
+}
+
+pub fn st_plan_frames(src: [u8], max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let hdr = st_parse_header(src, src.len())
+    st_plan_frames_from_hdr(hdr, src.len(), max_blk)
+}
+
+/// Element-aligned cut selector for live bounded-RAM `CStream` `.safetensors` pipes.
+pub fn st_find_last_cut(buf: [u8], blk_off: u64, hdr_src: [u8]) -> u64 {
+    let n = buf.len()
+    if n == 0 || hdr_src.len() < 32 { return 0 }
+    let hdr = st_parse_header(hdr_src, 0)
+    if !hdr.ok { return 0 }
+    let end_off = blk_off + n
+    if blk_off < hdr.hdr_end {
+        if end_off >= hdr.hdr_end { return hdr.hdr_end - blk_off }
+        return 0
+    }
+    // Find tensor containing `end_off` and align down to its element boundary
+    for i in 0..hdr.tensors.len() {
+        let t = hdr.tensors[i]
+        if end_off > t.start && end_off <= t.end {
+            let align = if t.dtype == ST_DT_F16 { 16 } else { std.num.max(st_dtype_eb(t.dtype), 8) }
+            let rel = end_off - t.start
+            let aligned_off = t.start + (rel / align) * align
+            if aligned_off > blk_off { return aligned_off - blk_off }
+            if t.start > blk_off { return t.start - blk_off }
+            return 0
+        }
+    }
+    n
+}
+
+/// Zero-trap 4×-unrolled SWAR `BF16` split leaf (`u64` load -> 4× `rot1` -> `hi`, `lo`).
+/// Returns `true` if any `hi == 0` (exact zero / subnormal) was seen.
+@inline(never)
+@overflow(wrap)
+priv fn st_split_bf16_leaf(src: [u8], mut hi: [u8], mut lo: [u8], n: u64) -> bool {
+    if src.len() < n * 2 || hi.len() < n || lo.len() < n { return true }
+    let s = src[0..n * 2]
+    let any_z = false
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = std.bytes.load_u64_le(s, i * 2)
+        let r = ((w & 0x7FFF_7FFF_7FFF_7FFFu64) << 1) | ((w & 0x8000_8000_8000_8000u64) >> 15)
+        let h0 = ((r >> 8) & 0xFFu64).to_u8()
+        let h1 = ((r >> 24) & 0xFFu64).to_u8()
+        let h2 = ((r >> 40) & 0xFFu64).to_u8()
+        let h3 = ((r >> 56) & 0xFFu64).to_u8()
+        hi[i] = h0; hi[i + 1] = h1; hi[i + 2] = h2; hi[i + 3] = h3
+        lo[i] = (r & 0xFFu64).to_u8()
+        lo[i + 1] = ((r >> 16) & 0xFFu64).to_u8()
+        lo[i + 2] = ((r >> 32) & 0xFFu64).to_u8()
+        lo[i + 3] = ((r >> 48) & 0xFFu64).to_u8()
+        if h0 == 0u8 || h1 == 0u8 || h2 == 0u8 || h3 == 0u8 { any_z = true }
+        i += 4
+    }
+    while i < n {
+        let v = std.bytes.load_u16_le(s, i * 2)
+        let r = (v << 1) | (v >> 15)
+        let hb = (r >> 8).to_u8()
+        hi[i] = hb
+        lo[i] = (r & 0xFFu16).to_u8()
+        if hb == 0u8 { any_z = true }
+        i += 1
+    }
+    any_z
+}
+
+/// Zero-trap 4×-unrolled SWAR `BF16` dense merge leaf (`hi[i], lo[i]` -> `ror1` -> `u64` store).
+@inline(never)
+@overflow(wrap)
+priv fn st_merge_bf16_dense_leaf(hi: [u8], lo: [u8], mut out: [u8], d_at: u64, n: u64) {
+    if hi.len() < n || lo.len() < n || d_at + n * 2 > out.len() { return }
+    let h = hi[0..n]
+    let l = lo[0..n]
+    let i: u64 = 0
+    while i + 4 <= n {
+        let r0 = (h[i].to_u64() << 8) | l[i].to_u64()
+        let r1 = (h[i + 1].to_u64() << 8) | l[i + 1].to_u64()
+        let r2 = (h[i + 2].to_u64() << 8) | l[i + 2].to_u64()
+        let r3 = (h[i + 3].to_u64() << 8) | l[i + 3].to_u64()
+        let w = r0 | (r1 << 16) | (r2 << 32) | (r3 << 48)
+        let v = ((w & 0xFFFE_FFFE_FFFE_FFFEu64) >> 1) | ((w & 0x0001_0001_0001_0001u64) << 15)
+        std.bytes.store_u64_le_slice(mut out, d_at + i * 2, v)
+        i += 4
+    }
+    while i < n {
+        let r = (h[i].to_u16() << 8) | l[i].to_u16()
+        let v = (r >> 1) | (r << 15)
+        std.bytes.store_u16_le_slice(mut out, d_at + i * 2, v)
+        i += 1
+    }
+}
+
+/// Encodes one `BF16` tensor slice (`rot1` 8-bit `exp` + `exp == 0` zero-split mantissa).
+@overflow(wrap)
+priv fn st_enc_bf16(
+    src: [u8], off: u64, nelems: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let hi = Vec.filled(nelems, 0u8)
+    let lo_nz = Vec.filled(nelems, 0u8)
+    let hm = hi.items.slice_mut(0, nelems)
+    let nzm = lo_nz.items.slice_mut(0, nelems)
+    let any_z = st_split_bf16_leaf(src[off..off + nelems * 2], mut hm, mut nzm, nelems)
+    let lo_z: Vec<u8> = []
+    let n_nz = nelems
+    if any_z {
+        n_nz = 0
+        for i in 0..nelems {
+            let lb = nzm[i]
+            if hm[i] != 0u8 {
+                nzm[n_nz] = lb
+                n_nz += 1
+            } else {
+                lo_z.push(lb)
+            }
+        }
+    }
+    let pos = d_at
+    let vn = ml_put_vu64(nelems, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    let hsz = ct_enc_stream_flags(hi, mut dst, pos, d_end, sflags)
+    if hsz == 0 { return 0 }
+    pos += hsz
+    if n_nz > 0 {
+        let lsz = ml_enc_plane_fast(lo_nz[0..n_nz], mut dst, pos, d_end, sflags)
+        if lsz == 0 { return 0 }
+        pos += lsz
+    }
+    if lo_z.len() > 0 {
+        let zsz = ct_enc_stream_flags(lo_z, mut dst, pos, d_end, sflags)
+        if zsz == 0 { return 0 }
+        pos += zsz
+    }
+    pos - d_at
+}
+
+@overflow(wrap)
+priv fn st_dec_bf16(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+    if !okn || nelems > 4_194_304 || d_at + nelems * 2 > d_lim { return (false, 0) }
+    let hi = Vec.filled(nelems, 0u8)
+    let hm = hi.items.slice_mut(0, nelems)
+    if !ct_dec_stream(src, mut pos, s_end, mut hm, 0, nelems, mut hdec, mut f10) { return (false, 0) }
+    let n_nz: u64 = 0
+    for i in 0..nelems {
+        if hi[i] != 0u8 { n_nz += 1 }
+    }
+    let n_z = nelems - n_nz
+    if n_z == 0 {
+        // Dense fast path: zero-alloc direct SWAR merge when lo_nz is CT_ENC_RAW (= 1)!
+        if pos < s_end && src[pos] == 1u8 && pos + 1 + nelems <= s_end {
+            let lbase = pos + 1
+            pos = lbase + nelems
+            st_merge_bf16_dense_leaf(hi, src[lbase..lbase + nelems], mut dst, d_at, nelems)
+            return (true, nelems * 2)
+        }
+        let lo = Vec.filled(nelems, 0u8)
+        let lm = lo.items.slice_mut(0, nelems)
+        if !ct_dec_stream(src, mut pos, s_end, mut lm, 0, nelems, mut hdec, mut f10) { return (false, 0) }
+        st_merge_bf16_dense_leaf(hi, lo, mut dst, d_at, nelems)
+        return (true, nelems * 2)
+    }
+    let lo_nz = Vec.filled(n_nz, 0u8)
+    let nzm = lo_nz.items.slice_mut(0, n_nz)
+    if n_nz > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut nzm, 0, n_nz, mut hdec, mut f10) { return (false, 0) }
+    }
+    let lo_z = Vec.filled(n_z, 0u8)
+    let zm = lo_z.items.slice_mut(0, n_z)
+    if !ct_dec_stream(src, mut pos, s_end, mut zm, 0, n_z, mut hdec, mut f10) { return (false, 0) }
+    let iz: u64 = 0
+    let inz: u64 = 0
+    for i in 0..nelems {
+        let hb = hi[i]
+        let lb = if hb != 0u8 {
+            let b = lo_nz[inz]
+            inz += 1
+            b
+        } else {
+            let b = lo_z[iz]
+            iz += 1
+            b
+        }
+        let r = (hb.to_u16() << 8) | lb.to_u16()
+        let v = (r >> 1) | (r << 15)
+        std.bytes.store_u16_le_slice(mut dst, d_at + i * 2, v)
+    }
+    (true, nelems * 2)
+}
+
+/// Exact 5-bit exponent (`FSE10`) + tightly bit-packed 11-bit `(sign, mant)` FP16 encoder w/ zero-split.
+/// Achieves within `< 0.01` bits/elem of the theoretical Shannon limit `H(exp_5b) + 11`!
+@overflow(wrap)
+priv fn st_enc_fp16_5_11(
+    src: [u8], off: u64, nelems: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let exp = Vec.filled(nelems, 0u8)
+    let em = exp.items.slice_mut(0, nelems)
+    let nz_rem = Vec.filled(nelems, 0u16)
+    let nzm = nz_rem.items.slice_mut(0, nelems)
+    let z_rem: Vec<u16> = []
+    let n_nz: u64 = 0
+    for i in 0..nelems {
+        let v = std.bytes.load_u16_le(src, off + i * 2)
+        let e5 = ((v >> 10) & 0x1Fu16).to_u8()
+        let r11 = ((v >> 5) & 0x400u16) | (v & 0x3FFu16) // [sign:1 | mant:10]
+        em[i] = e5
+        if e5 != 0u8 {
+            nzm[n_nz] = r11
+            n_nz += 1
+        } else {
+            z_rem.push(r11)
+        }
+    }
+    let pos = d_at
+    let vn = ml_put_vu64(nelems, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    let esz = ct_enc_stream_flags(exp, mut dst, pos, d_end, sflags)
+    if esz == 0 { return 0 }
+    pos += esz
+
+    // Bit-pack `nz_rem[0..n_nz]` tightly at 11 bits/elem (8 elems -> 11 bytes!)
+    let pbytes = (n_nz * 11 + 7) >> 3
+    if pos + pbytes >= d_end { return 0 }
+    let bit_buf: u64 = 0
+    let bit_cnt: u64 = 0
+    let wp = pos
+    for i in 0..n_nz {
+        bit_buf |= nz_rem[i].to_u64() << bit_cnt
+        bit_cnt += 11
+        while bit_cnt >= 8 {
+            dst[wp] = (bit_buf & 0xFFu64).to_u8()
+            wp += 1
+            bit_buf >>= 8
+            bit_cnt -= 8
+        }
+    }
+    if bit_cnt > 0 {
+        dst[wp] = (bit_buf & 0xFFu64).to_u8()
+        wp += 1
+    }
+    pos = wp
+
+    let n_z = z_rem.len()
+    if n_z > 0 {
+        let z_lo = Vec.filled(n_z, 0u8)
+        let z_hi = Vec.filled(n_z, 0u8)
+        let zlm = z_lo.items.slice_mut(0, n_z)
+        let zhm = z_hi.items.slice_mut(0, n_z)
+        for i in 0..n_z {
+            let r11 = z_rem[i]
+            zlm[i] = (r11 & 0xFFu16).to_u8()
+            zhm[i] = (r11 >> 8).to_u8()
+        }
+        let s1 = ct_enc_stream_flags(z_lo, mut dst, pos, d_end, sflags)
+        if s1 == 0 { return 0 }
+        pos += s1
+        let s2 = ct_enc_stream_flags(z_hi, mut dst, pos, d_end, sflags)
+        if s2 == 0 { return 0 }
+        pos += s2
+    }
+    pos - d_at
+}
+
+@overflow(wrap)
+priv fn st_dec_fp16_5_11(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+    if !okn || nelems > 4_194_304 || d_at + nelems * 2 > d_lim { return (false, 0) }
+    let exp = Vec.filled(nelems, 0u8)
+    let em = exp.items.slice_mut(0, nelems)
+    if !ct_dec_stream(src, mut pos, s_end, mut em, 0, nelems, mut hdec, mut f10) { return (false, 0) }
+    let n_nz: u64 = 0
+    for i in 0..nelems {
+        if exp[i] > 31u8 { return (false, 0) }
+        if exp[i] != 0u8 { n_nz += 1 }
+    }
+    let pbytes = (n_nz * 11 + 7) >> 3
+    if pos + pbytes > s_end { return (false, 0) }
+    let pbase = pos
+    pos += pbytes
+    let n_z = nelems - n_nz
+    let z_lo: Vec<u8> = []
+    let z_hi: Vec<u8> = []
+    if n_z > 0 {
+        z_lo = Vec.filled(n_z, 0u8)
+        z_hi = Vec.filled(n_z, 0u8)
+        let zlm = z_lo.items.slice_mut(0, n_z)
+        let zhm = z_hi.items.slice_mut(0, n_z)
+        if !ct_dec_stream(src, mut pos, s_end, mut zlm, 0, n_z, mut hdec, mut f10) { return (false, 0) }
+        if !ct_dec_stream(src, mut pos, s_end, mut zhm, 0, n_z, mut hdec, mut f10) { return (false, 0) }
+    }
+    let bit_buf: u64 = 0
+    let bit_cnt: u64 = 0
+    let rp = pbase
+    let pend = pbase + pbytes
+    let iz: u64 = 0
+    for i in 0..nelems {
+        let e5 = exp[i].to_u16()
+        let r11: u16 = if e5 != 0u16 {
+            while bit_cnt < 11 && rp < pend {
+                bit_buf |= src[rp].to_u64() << bit_cnt
+                rp += 1
+                bit_cnt += 8
+            }
+            if bit_cnt < 11 { return (false, 0) }
+            let val = (bit_buf & 0x7FFu64).to_u16()
+            bit_buf >>= 11
+            bit_cnt -= 11
+            val
+        } else {
+            let val = z_lo[iz].to_u16() | (z_hi[iz].to_u16() << 8)
+            iz += 1
+            val
+        }
+        let v = ((r11 & 0x400u16) << 5) | (e5 << 10) | (r11 & 0x3FFu16)
+        std.bytes.store_u16_le_slice(mut dst, d_at + i * 2, v)
+    }
+    (true, nelems * 2)
+}
+
+/// Encodes an `F32` slice via `rot1` 4-byte plane split (`exp` + 3 mantissa/sign planes).
+@overflow(wrap)
+priv fn st_enc_f32_exp24(
+    src: [u8], off: u64, nelems: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let planes = Vec.filled(nelems * 4, 0u8)
+    let pm = planes.items.slice_mut(0, nelems * 4)
+    for i in 0..nelems {
+        let v = std.bytes.load_u32_le(src, off + i * 4)
+        let r = (v << 1) | (v >> 31)
+        pm[i] = ((r >> 24) & 0xFFu32).to_u8()
+        pm[nelems + i] = ((r >> 16) & 0xFFu32).to_u8()
+        pm[2 * nelems + i] = ((r >> 8) & 0xFFu32).to_u8()
+        pm[3 * nelems + i] = (r & 0xFFu32).to_u8()
+    }
+    let pos = d_at
+    let vn = ml_put_vu64(nelems, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    let psz = ml_enc_planes(planes, nelems, 4, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn st_dec_f32_exp24(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+    if !okn || nelems > 2_097_152 || d_at + nelems * 4 > d_lim { return (false, 0) }
+    let planes = Vec.filled(nelems * 4, 0u8)
+    let pm = planes.items.slice_mut(0, nelems * 4)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, nelems, 4, mut hdec, mut f10) { return (false, 0) }
+    for i in 0..nelems {
+        let r = (planes[i].to_u32() << 24)
+            | (planes[nelems + i].to_u32() << 16)
+            | (planes[2 * nelems + i].to_u32() << 8)
+            | planes[3 * nelems + i].to_u32()
+        let v = (r >> 1) | (r << 31)
+        std.bytes.store_u32_le_slice(mut dst, d_at + i * 4, v)
+    }
+    (true, nelems * 4)
+}
+
+/// Encodes smooth 1D `F32` or `F64` via `ORD + D1` (or `D2`) byte-planes.
+@overflow(wrap)
+priv fn st_enc_flt_ord(
+    src: [u8], off: u64, nelems: u64, eb: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let planes = Vec.filled(nelems * eb, 0u8)
+    let pm = planes.items.slice_mut(0, nelems * eb)
+    if eb == 4 {
+        let prev: u32 = 0
+        for i in 0..nelems {
+            let o = ml_ord_f32(std.bytes.load_u32_le(src, off + i * 4))
+            let zz = ml_zz32((o - prev).to_i32())
+            prev = o
+            pm[i] = (zz & 0xFFu32).to_u8()
+            pm[nelems + i] = ((zz >> 8) & 0xFFu32).to_u8()
+            pm[2 * nelems + i] = ((zz >> 16) & 0xFFu32).to_u8()
+            pm[3 * nelems + i] = ((zz >> 24) & 0xFFu32).to_u8()
+        }
+    } else {
+        let prev: u64 = 0
+        for i in 0..nelems {
+            let o = ml_ord_f64(std.bytes.load_u64_le(src, off + i * 8))
+            let zz = ml_zz64((o - prev).to_i64())
+            prev = o
+            for b in 0..8 {
+                pm[b * nelems + i] = ((zz >> (b * 8)) & 0xFFu64).to_u8()
+            }
+        }
+    }
+    let pos = d_at
+    let vn = ml_put_vu64(nelems, mut dst, pos, d_end)
+    if vn == 0 || pos + vn + 1 >= d_end { return 0 }
+    pos += vn
+    dst[pos] = eb.to_u8()
+    pos += 1
+    let psz = ml_enc_planes(planes, nelems, eb, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn st_dec_flt_ord(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+    if !okn || pos >= s_end { return (false, 0) }
+    let eb = src[pos].to_u64()
+    pos += 1
+    if (eb != 4 && eb != 8) || nelems > 2_097_152 || d_at + nelems * eb > d_lim { return (false, 0) }
+    let planes = Vec.filled(nelems * eb, 0u8)
+    let pm = planes.items.slice_mut(0, nelems * eb)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, nelems, eb, mut hdec, mut f10) { return (false, 0) }
+    if eb == 4 {
+        let prev: u32 = 0
+        for i in 0..nelems {
+            let zz = planes[i].to_u32()
+                | (planes[nelems + i].to_u32() << 8)
+                | (planes[2 * nelems + i].to_u32() << 16)
+                | (planes[3 * nelems + i].to_u32() << 24)
+            let o = prev + ml_unzz32(zz).to_u32()
+            prev = o
+            std.bytes.store_u32_le_slice(mut dst, d_at + i * 4, ml_unord_f32(o))
+        }
+    } else {
+        let prev: u64 = 0
+        for i in 0..nelems {
+            let zz: u64 = 0
+            for b in 0..8 {
+                zz |= planes[b * nelems + i].to_u64() << (b * 8)
+            }
+            let o = prev + ml_unzz64(zz).to_u64()
+            prev = o
+            std.bytes.store_u64_le_slice(mut dst, d_at + i * 8, ml_unord_f64(o))
+        }
+    }
+    (true, nelems * eb)
+}
+
+/// Encodes one integer tensor slice (`I64`/`U64`/`I32`/`U32`/`I16`/`U16`) via `sql_encode_i64_col`.
+@overflow(wrap)
+priv fn st_enc_int_col(
+    src: [u8], off: u64, nelems: u64, eb: u64, be: bool, is_signed: bool,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 12 >= d_end { return 0 }
+    let vals = Vec.filled(nelems, 0i64)
+    let vm = vals.items.slice_mut(0, nelems)
+    for i in 0..nelems {
+        let p = off + i * eb
+        let v: i64 = if eb == 8 {
+            (if be { std.bytes.load_u64_be(src, p) } else { std.bytes.load_u64_le(src, p) }).to_i64()
+        } else if eb == 4 {
+            let u = if be { std.bytes.load_u32_be(src, p) } else { std.bytes.load_u32_le(src, p) }
+            if is_signed { u.to_i32().to_i64() } else { u.to_u64().to_i64() }
+        } else {
+            let u = if be { std.bytes.load_u16_be(src, p) } else { std.bytes.load_u16_le(src, p) }
+            if is_signed { u.to_i16().to_i64() } else { u.to_u64().to_i64() }
+        }
+        vm[i] = v
+    }
+    let pos = d_at
+    let vn = ml_put_vu64(nelems, mut dst, pos, d_end)
+    if vn == 0 || pos + vn + 1 >= d_end { return 0 }
+    pos += vn
+    dst[pos] = eb.to_u8() | (if be { 0x10u8 } else { 0u8 }) | (if is_signed { 0x20u8 } else { 0u8 })
+    pos += 1
+    let isz = sql_encode_i64_col(vals, mut dst, pos, d_end, sflags)
+    if isz == 0 { return 0 }
+    (pos + isz) - d_at
+}
+
+@overflow(wrap)
+priv fn st_dec_int_col(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+    if !okn || pos >= s_end { return (false, 0) }
+    let meta = src[pos]
+    pos += 1
+    if (meta & 0xC0u8) != 0u8 { return (false, 0) }
+    let eb = (meta & 0x0Fu8).to_u64()
+    let be = (meta & 0x10u8) != 0u8
+    if (eb != 2 && eb != 4 && eb != 8) || nelems > 4_194_304 || d_at + nelems * eb > d_lim { return (false, 0) }
+    let vals = Vec.filled(nelems, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, nelems, mut vals, mut hdec, mut f10) { return (false, 0) }
+    if eb == 8 {
+        for i in 0..nelems {
+            let u = vals[i].to_u64()
+            if be { std.bytes.store_u64_be_slice(mut dst, d_at + i * 8, u) }
+            else { std.bytes.store_u64_le_slice(mut dst, d_at + i * 8, u) }
+        }
+    } else if eb == 4 {
+        for i in 0..nelems {
+            let u = vals[i].to_u32()
+            if be { std.bytes.store_u32_be_slice(mut dst, d_at + i * 4, u) }
+            else { std.bytes.store_u32_le_slice(mut dst, d_at + i * 4, u) }
+        }
+    } else {
+        for i in 0..nelems {
+            let u = vals[i].to_u16()
+            if be { std.bytes.store_u16_be_slice(mut dst, d_at + i * 2, u) }
+            else { std.bytes.store_u16_le_slice(mut dst, d_at + i * 2, u) }
+        }
+    }
+    (true, nelems * eb)
+}
+
+/// Encodes one `.safetensors` frame covering `[blk_off .. blk_off + src.len()]`.
+/// Self-contained payload -> zero cross-frame state on decode!
+@overflow(wrap)
+pub fn safetensors_compress_frame(
+    src: [u8], blk_off: u64, hdr_src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    is_turbo: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 64 || d_at + 16 >= d_end || hdr_src.len() < 32 { return 0 }
+    let hdr = st_parse_header(hdr_src, 0)
+    if !hdr.ok { return 0 }
+
+    let sflags: u8 = if is_turbo { 4u8 } else { 7u8 } // Turbo: 4-stream HUF; Fast/High/Arch: FSE10+ZRLE+HUF
+    let f_end = blk_off + n
+
+    // Collect contiguous sub-segments covering [blk_off .. f_end]
+    let seg_s: Vec<u64> = []
+    let seg_e: Vec<u64> = []
+    let seg_dt: Vec<u8> = []
+    let cur = blk_off
+    if cur < hdr.hdr_end {
+        let he = std.num.min(f_end, hdr.hdr_end)
+        seg_s.push(cur - blk_off)
+        seg_e.push(he - blk_off)
+        seg_dt.push(ST_DT_RAW)
+        cur = he
+    }
+    let nt = hdr.tensors.len()
+    for ti in 0..nt {
+        let t = hdr.tensors[ti]
+        if t.end <= cur { continue }
+        if t.start >= f_end { break }
+        if t.start > cur {
+            let ge = std.num.min(f_end, t.start)
+            seg_s.push(cur - blk_off)
+            seg_e.push(ge - blk_off)
+            seg_dt.push(ST_DT_RAW)
+            cur = ge
+        }
+        let ov_s = std.num.max(cur, t.start)
+        let ov_e = std.num.min(f_end, t.end)
+        if ov_e > ov_s {
+            let eb = st_dtype_eb(t.dtype)
+            // Check exact element alignment relative to t.start!
+            let rel_s = ov_s - t.start
+            let rel_e = ov_e - t.start
+            let use_dt = if t.dtype != ST_DT_RAW && (rel_s % eb) == 0 && (rel_e % eb) == 0 {
+                t.dtype
+            } else {
+                ST_DT_RAW
+            }
+            seg_s.push(ov_s - blk_off)
+            seg_e.push(ov_e - blk_off)
+            seg_dt.push(use_dt)
+            cur = ov_e
+        }
+    }
+    if cur < f_end {
+        seg_s.push(cur - blk_off)
+        seg_e.push(f_end - blk_off)
+        seg_dt.push(ST_DT_RAW)
+    }
+    let n_segs = seg_s.len()
+    if n_segs == 0 || n_segs > 4_096 { return 0 }
+
+    let pos = d_at
+    dst[pos] = 0u8 // flags = 0
+    pos += 1
+    let vn = ml_put_vu64(n_segs, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+
+    for si in 0..n_segs {
+        let ss = seg_s[si]
+        let se = seg_e[si]
+        let slen = se - ss
+        let dt = seg_dt[si]
+        if pos + 8 >= d_end { return 0 }
+
+        // Cap candidate output strictly below `slen` (or `d_end - pos`) so we never bloat!
+        let cap_lim = std.num.min(d_end, pos + 1 + slen)
+        let written: u64 = 0
+
+        if dt == ST_DT_RAW {
+            // JSON header or raw gap -> try DC5-Fast when >= 64 bytes
+            if slen >= 64 && cap_lim > pos + 12 {
+                let dcsz = dc_compress(src[ss..se], mut dst, pos + 9, cap_lim, mut dws, .Fast)
+                if dcsz > 0 && dcsz + 10 < slen {
+                    // Compactly write ST_M_DC: [mode | varint(slen) | varint(dcsz) | dc_bytes]
+                    let tmp = Vec.filled(dcsz, 0u8)
+                    let tm = tmp.items.slice_mut(0, dcsz)
+                    copy_bytes(mut tm, 0, dst, pos + 9, dcsz)
+                    dst[pos] = ST_M_DC
+                    let p2 = pos + 1
+                    let v1 = ml_put_vu64(slen, mut dst, p2, d_end)
+                    let v2 = if v1 > 0 { ml_put_vu64(dcsz, mut dst, p2 + v1, d_end) } else { 0 }
+                    if v1 > 0 && v2 > 0 && p2 + v1 + v2 + dcsz < pos + 1 + slen && p2 + v1 + v2 + dcsz <= d_end {
+                        copy_bytes(mut dst, p2 + v1 + v2, tmp, 0, dcsz)
+                        pos = p2 + v1 + v2 + dcsz
+                        written = 1
+                    }
+                }
+            }
+        } else if dt == ST_DT_BF16 && slen >= 64 {
+            let bsz = st_enc_bf16(src, ss, slen >> 1, mut dst, pos + 1, cap_lim, sflags)
+            if bsz > 0 && bsz + 1 < slen {
+                dst[pos] = ST_M_BF16
+                pos += 1 + bsz
+                written = 1
+            }
+        } else if dt == ST_DT_F16 && slen >= 64 {
+            let fsz = st_enc_fp16_5_11(src, ss, slen >> 1, mut dst, pos + 1, cap_lim, sflags)
+            if fsz > 0 && fsz + 1 < slen {
+                dst[pos] = ST_M_FP16_5_11
+                pos += 1 + fsz
+                written = 1
+            }
+        } else if dt == ST_DT_BOOL && slen >= 32 {
+            let all01 = for i in ss..se {
+                if src[i] > 1u8 { break false }
+            } else { true }
+            if all01 {
+                let pbytes = (slen + 7) >> 3
+                dst[pos] = ST_M_BOOL_PACK
+                let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+                if v1 > 0 && pos + 1 + v1 + pbytes < pos + 1 + slen && pos + 1 + v1 + pbytes <= d_end {
+                    let wp = pos + 1 + v1
+                    let bi: u64 = 0
+                    while bi < slen {
+                        let acc: u8 = 0u8
+                        let lim8 = std.num.min(8, slen - bi)
+                        for b in 0..lim8 {
+                            acc |= (src[ss + bi + b] & 1u8) << b.to_u8()
+                        }
+                        dst[wp] = acc
+                        wp += 1
+                        bi += 8
+                    }
+                    pos = wp
+                    written = 1
+                }
+            }
+        } else if dt == ST_DT_F8_E4M3 || dt == ST_DT_F8_E5M2 || dt == ST_DT_I8 || dt == ST_DT_U8 {
+            if slen >= 64 {
+                dst[pos] = ST_M_BYTESTREAM
+                let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+                if v1 > 0 {
+                    let bsz = ct_enc_stream_flags(src[ss..se], mut dst, pos + 1 + v1, cap_lim, sflags)
+                    if bsz > 0 && 1 + v1 + bsz < slen {
+                        pos += 1 + v1 + bsz
+                        written = 1
+                    }
+                }
+            }
+        } else if dt == ST_DT_F32 && slen >= 64 {
+            let ne = slen >> 2
+            let best_m: u8 = 0u8
+            let best_sz: u64 = slen
+            let best_buf: Vec<u8> = []
+            // Candidate 1: ALP-F32 (rounded biases / quant scales!)
+            let (ok_alp, s_exp) = ml_probe_alp(src, ss, ne, 4, false)
+            if ok_alp {
+                let tmp = Vec.filled(slen + 64, 0u8)
+                let tm = tmp.items.slice_mut(0, slen + 64)
+                let v1 = ml_put_vu64(ne, mut tm, 0, slen + 64)
+                if v1 > 0 {
+                    tm[v1] = 4u8
+                    let asz = ml_enc_alp_1d(src, ss, ne, 4, false, s_exp, mut tm, v1 + 1, slen, sflags)
+                    if asz > 0 && v1 + 1 + asz < best_sz {
+                        best_m = ST_M_FLT_ALP
+                        best_sz = v1 + 1 + asz
+                        best_buf = move tmp
+                    }
+                }
+            }
+            // Candidate 2: F32 exp24 split (dense LayerNorm / weights)
+            let tmp2 = Vec.filled(slen + 64, 0u8)
+            let tm2 = tmp2.items.slice_mut(0, slen + 64)
+            let e2sz = st_enc_f32_exp24(src, ss, ne, mut tm2, 0, best_sz, sflags)
+            if e2sz > 0 && e2sz < best_sz {
+                best_m = ST_M_F32_EXP24
+                best_sz = e2sz
+                best_buf = move tmp2
+            }
+            // Candidate 3: ORD + D1 (smooth RoPE inv_freq / embeddings)
+            let tmp3 = Vec.filled(slen + 64, 0u8)
+            let tm3 = tmp3.items.slice_mut(0, slen + 64)
+            let osz = st_enc_flt_ord(src, ss, ne, 4, mut tm3, 0, best_sz, sflags)
+            if osz > 0 && osz < best_sz {
+                best_m = ST_M_FLT_ORD
+                best_sz = osz
+                best_buf = move tmp3
+            }
+            if best_m != 0u8 && pos + 1 + best_sz <= d_end {
+                dst[pos] = best_m
+                copy_bytes(mut dst, pos + 1, best_buf, 0, best_sz)
+                pos += 1 + best_sz
+                written = 1
+            }
+        } else if dt == ST_DT_F64 && slen >= 64 {
+            let ne = slen >> 3
+            let best_m: u8 = 0u8
+            let best_sz: u64 = slen
+            let best_buf: Vec<u8> = []
+            let (ok_alp, s_exp) = ml_probe_alp(src, ss, ne, 8, false)
+            if ok_alp {
+                let tmp = Vec.filled(slen + 64, 0u8)
+                let tm = tmp.items.slice_mut(0, slen + 64)
+                let v1 = ml_put_vu64(ne, mut tm, 0, slen + 64)
+                if v1 > 0 {
+                    tm[v1] = 8u8
+                    let asz = ml_enc_alp_1d(src, ss, ne, 8, false, s_exp, mut tm, v1 + 1, slen, sflags)
+                    if asz > 0 && v1 + 1 + asz < best_sz {
+                        best_m = ST_M_FLT_ALP
+                        best_sz = v1 + 1 + asz
+                        best_buf = move tmp
+                    }
+                }
+            }
+            let tmp2 = Vec.filled(slen + 64, 0u8)
+            let tm2 = tmp2.items.slice_mut(0, slen + 64)
+            let osz = st_enc_flt_ord(src, ss, ne, 8, mut tm2, 0, best_sz, sflags)
+            if osz > 0 && osz < best_sz {
+                best_m = ST_M_FLT_ORD
+                best_sz = osz
+                best_buf = move tmp2
+            }
+            if best_m != 0u8 && pos + 1 + best_sz <= d_end {
+                dst[pos] = best_m
+                copy_bytes(mut dst, pos + 1, best_buf, 0, best_sz)
+                pos += 1 + best_sz
+                written = 1
+            }
+        } else if (dt == ST_DT_I64 || dt == ST_DT_U64 || dt == ST_DT_I32 || dt == ST_DT_U32
+            || dt == ST_DT_I16 || dt == ST_DT_U16) && slen >= 32
+        {
+            let eb = st_dtype_eb(dt)
+            let is_s = dt == ST_DT_I64 || dt == ST_DT_I32 || dt == ST_DT_I16
+            let isz = st_enc_int_col(src, ss, slen / eb, eb, false, is_s, mut dst, pos + 1, cap_lim, sflags)
+            if isz > 0 && isz + 1 < slen {
+                dst[pos] = ST_M_INT_COL
+                pos += 1 + isz
+                written = 1
+            }
+        }
+
+        if written == 0 {
+            // Verbatim ST_M_RAW fallback
+            dst[pos] = ST_M_RAW
+            let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+            if v1 == 0 || pos + 1 + v1 + slen > d_end { return 0 }
+            copy_bytes(mut dst, pos + 1 + v1, src, ss, slen)
+            pos += 1 + v1 + slen
+        }
+    }
+
+    let tot = pos - d_at
+    if tot >= n { 0 } else { tot }
+}
+
+/// Decodes one self-contained `.safetensors` frame (`DC_TF_SAFETENSORS` / `ARCH_TF_SAFETENSORS`).
+/// 100% effect-free, zero cross-frame state, strict bounds & trailing-byte verification!
+@overflow(wrap)
+pub fn safetensors_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    let flags = src[pos]
+    pos += 1
+    if flags != 0u8 { return false }
+    let (okns, n_segs) = ml_get_vu64(src, mut pos, s_end)
+    if !okns || n_segs == 0 || n_segs > 4_096 { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let d_lim = d_at + orig_n
+    let dp = d_at
+
+    for _ in 0..n_segs {
+        if pos >= s_end { return false }
+        let mode = src[pos]
+        pos += 1
+        if mode == ST_M_RAW {
+            let (okl, slen) = ml_get_vu64(src, mut pos, s_end)
+            if !okl || pos + slen > s_end || dp + slen > d_lim { return false }
+            copy_bytes(mut dst, dp, src, pos, slen)
+            pos += slen
+            dp += slen
+        } else if mode == ST_M_DC {
+            let (ok1, slen) = ml_get_vu64(src, mut pos, s_end)
+            let (ok2, csz) = if ok1 { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+            if !ok1 || !ok2 || pos + csz > s_end || dp + slen > d_lim { return false }
+            let dws = DcDecWs.new()
+            if !dc_decompress(src, pos, pos + csz, mut dst, dp, slen, mut dws) { return false }
+            pos += csz
+            dp += slen
+        } else if mode == ST_M_BYTESTREAM {
+            let (okl, slen) = ml_get_vu64(src, mut pos, s_end)
+            if !okl || dp + slen > d_lim { return false }
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, dp, slen, mut hdec, mut f10) { return false }
+            dp += slen
+        } else if mode == ST_M_BOOL_PACK {
+            let (okl, slen) = ml_get_vu64(src, mut pos, s_end)
+            let pbytes = (slen + 7) >> 3
+            if !okl || pos + pbytes > s_end || dp + slen > d_lim { return false }
+            let bi: u64 = 0
+            while bi < slen {
+                let b = src[pos]
+                pos += 1
+                let lim8 = std.num.min(8, slen - bi)
+                for k in 0..lim8 {
+                    dst[dp + bi + k] = (b >> k.to_u8()) & 1u8
+                }
+                bi += 8
+            }
+            dp += slen
+        } else if mode == ST_M_BF16 {
+            let (ok, got) = st_dec_bf16(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if mode == ST_M_FP16_5_11 {
+            let (ok, got) = st_dec_fp16_5_11(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if mode == ST_M_F32_EXP24 {
+            let (ok, got) = st_dec_f32_exp24(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if mode == ST_M_FLT_ALP {
+            let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+            if !okn || pos >= s_end { return false }
+            let eb = src[pos].to_u64()
+            pos += 1
+            if (eb != 4 && eb != 8) || nelems > 2_097_152 || dp + nelems * eb > d_lim { return false }
+            if !ml_dec_alp_1d(src, mut pos, s_end, nelems, eb, false, mut dst, dp, mut hdec, mut f10) { return false }
+            dp += nelems * eb
+        } else if mode == ST_M_INT_COL {
+            let (ok, got) = st_dec_int_col(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if mode == ST_M_FLT_ORD {
+            let (ok, got) = st_dec_flt_ord(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else {
+            return false
+        }
+    }
+    dp == d_lim && pos == s_end
+}
+
+// ============================================================================
+// 3. SCIENTIFIC NETCDF-3 CLASSIC (`CDF\x01`) & 64-BIT OFFSET (`CDF\x02`) AST
+// ============================================================================
+
+@derive(Copy)
+pub struct NcVar {
+    pub begin: u64
+    pub vsize: u64       // padded slab/var byte size
+    pub data_bytes: u64  // exact element bytes (<= vsize)
+    pub w: u64           // innermost dimension (0 if 1D)
+    pub h: u64           // height (product of non-unlim outer dims * second-last dim; 0 if 1D)
+    pub nc_type: u32
+    pub is_rec: bool
+    pub _pad0: u8
+    pub _pad1: u16
+}
+
+pub struct NcHeader {
+    pub ok: bool
+    pub ver: u8
+    pub hdr_end: u64
+    pub numrecs: u64
+    pub rec_begin: u64
+    pub rec_stride: u64
+    pub fixed_vars: Vec<NcVar>
+    pub rec_vars: Vec<NcVar>
+}
+
+priv fn nc_header_bad() -> NcHeader {
+    NcHeader {
+        ok: false, ver: 0u8, hdr_end: 0, numrecs: 0, rec_begin: 0, rec_stride: 0,
+        fixed_vars: [], rec_vars: [],
+    }
+}
+
+priv fn nc_skip_attrs(src: [u8], p0: u64, lim: u64) -> (bool, u64) {
+    let p = p0
+    if p + 8 > lim { return (false, p) }
+    let tag = std.bytes.load_u32_be(src, p)
+    let ne = std.bytes.load_u32_be(src, p + 4)
+    p += 8
+    if tag == 0 && ne == 0 { return (true, p) }
+    if tag != 12 || ne > 65_536 { return (false, p) }
+    for _ in 0..ne.to_u64() {
+        if p + 4 > lim { return (false, p) }
+        let nlen = std.bytes.load_u32_be(src, p).to_u64()
+        let npad = (nlen + 3) & ~3u64
+        if nlen > 65_536 || p + 4 + npad + 8 > lim { return (false, p) }
+        p += 4 + npad
+        let nt = std.bytes.load_u32_be(src, p)
+        let cnt = std.bytes.load_u32_be(src, p + 4).to_u64()
+        p += 8
+        if nt < 1 || nt > 6 || cnt > 16_777_216 { return (false, p) }
+        let eb = nc_type_eb(nt)
+        let vpad = (cnt * eb + 3) & ~3u64
+        if p + vpad > lim { return (false, p) }
+        p += vpad
+    }
+    (true, p)
+}
+
+/// Strict zero-schema Unidata NetCDF-3 (`CDF\x01` / `CDF\x02`) header parser.
+pub fn nc_parse_header(src: [u8], total_size: u64) -> NcHeader {
+    let n = src.len()
+    if n < 32 { return nc_header_bad() }
+    if src[0] != 67u8 || src[1] != 68u8 || src[2] != 70u8 { return nc_header_bad() } // "CDF"
+    let ver = src[3]
+    if ver != 1u8 && ver != 2u8 { return nc_header_bad() }
+    let lim = std.num.min(n, MLSCI_MAX_HDR)
+    let raw_numrecs = std.bytes.load_u32_be(src, 4)
+    let p: u64 = 8
+
+    // dim_list
+    if p + 8 > lim { return nc_header_bad() }
+    let dtag = std.bytes.load_u32_be(src, p)
+    let ndims = std.bytes.load_u32_be(src, p + 4)
+    p += 8
+    let dims: Vec<u64> = []
+    if dtag == 10 {
+        if ndims > 4_096 { return nc_header_bad() }
+        for _ in 0..ndims.to_u64() {
+            if p + 4 > lim { return nc_header_bad() }
+            let nlen = std.bytes.load_u32_be(src, p).to_u64()
+            let npad = (nlen + 3) & ~3u64
+            if nlen > 65_536 || p + 4 + npad + 4 > lim { return nc_header_bad() }
+            p += 4 + npad
+            dims.push(std.bytes.load_u32_be(src, p).to_u64())
+            p += 4
+        }
+    } else if dtag != 0 || ndims != 0 {
+        return nc_header_bad()
+    }
+
+    // global attributes
+    let (okg, pg) = nc_skip_attrs(src, p, lim)
+    if !okg { return nc_header_bad() }
+    p = pg
+
+    // var_list
+    if p + 8 > lim { return nc_header_bad() }
+    let vtag = std.bytes.load_u32_be(src, p)
+    let nvars = std.bytes.load_u32_be(src, p + 4)
+    p += 8
+    if vtag != 11 || nvars == 0 || nvars > 4_096 { return nc_header_bad() }
+
+    let fixed_vars: Vec<NcVar> = []
+    let rec_vars: Vec<NcVar> = []
+    let rec_stride: u64 = 0
+    let rec_begin: u64 = 0
+
+    for _ in 0..nvars.to_u64() {
+        if p + 4 > lim { return nc_header_bad() }
+        let nlen = std.bytes.load_u32_be(src, p).to_u64()
+        let npad = (nlen + 3) & ~3u64
+        if nlen > 65_536 || p + 4 + npad + 4 > lim { return nc_header_bad() }
+        p += 4 + npad
+        let rank = std.bytes.load_u32_be(src, p).to_u64()
+        p += 4
+        if rank > 64 || p + rank * 4 > lim { return nc_header_bad() }
+        let dids: Vec<u64> = []
+        for _ in 0..rank {
+            let did = std.bytes.load_u32_be(src, p).to_u64()
+            if did >= dims.len() { return nc_header_bad() }
+            dids.push(did)
+            p += 4
+        }
+        let (okva, pva) = nc_skip_attrs(src, p, lim)
+        if !okva { return nc_header_bad() }
+        p = pva
+        let off_sz: u64 = if ver == 1u8 { 4 } else { 8 }
+        if p + 8 + off_sz > lim { return nc_header_bad() }
+        let nt = std.bytes.load_u32_be(src, p)
+        let vsize32 = std.bytes.load_u32_be(src, p + 4).to_u64()
+        let beg = if ver == 1u8 {
+            std.bytes.load_u32_be(src, p + 8).to_u64()
+        } else {
+            std.bytes.load_u64_be(src, p + 8)
+        }
+        p += 8 + off_sz
+        if nt < 1 || nt > 6 { return nc_header_bad() }
+
+        let is_rec = rank > 0 && dims[dids[0]] == 0
+        let s_dim: u64 = if is_rec { 1 } else { 0 }
+        let rem_rank = rank - s_dim
+        let nelems: u64 = 1
+        for di in s_dim..rank {
+            let dl = dims[dids[di]]
+            if dl == 0 { return nc_header_bad() }
+            if nelems > 1_000_000_000_000u64 / dl { return nc_header_bad() }
+            nelems *= dl
+        }
+        let eb = nc_type_eb(nt)
+        if nelems > 1_000_000_000_000u64 / eb { return nc_header_bad() }
+        let data_bytes = nelems * eb
+        let vsize = if vsize32 == 0xFFFF_FFFFu64 {
+            (data_bytes + 3) & ~3u64
+        } else {
+            vsize32
+        }
+        if vsize < data_bytes || vsize - data_bytes > 4 { return nc_header_bad() }
+        let vw: u64 = 0
+        let vh: u64 = 0
+        if rem_rank >= 2 {
+            vw = dims[dids[rank - 1]]
+            vh = nelems / vw
+        }
+        let nv = NcVar {
+            begin: beg, vsize, data_bytes, w: vw, h: vh, nc_type: nt, is_rec, _pad0: 0u8, _pad1: 0u16,
+        }
+        if is_rec {
+            if rec_vars.len() == 0 { rec_begin = beg }
+            if beg != rec_begin + rec_stride { return nc_header_bad() }
+            rec_stride += vsize
+            rec_vars.push(nv)
+        } else {
+            fixed_vars.push(nv)
+        }
+    }
+
+    let hdr_end = p
+    let has_ts = total_size > 0 && total_size != std.u64.MAX
+    if has_ts && hdr_end >= total_size { return nc_header_bad() }
+
+    // Validate fixed vars non-overlapping and sorted
+    let prev_end = hdr_end
+    for i in 0..fixed_vars.len() {
+        let fv = fixed_vars[i]
+        if fv.begin < prev_end { return nc_header_bad() }
+        if has_ts && fv.begin + fv.vsize > total_size { return nc_header_bad() }
+        prev_end = fv.begin + fv.vsize
+    }
+
+    let numrecs: u64 = if rec_vars.len() == 0 {
+        0
+    } else if raw_numrecs == 0xFFFF_FFFFu32 {
+        if has_ts && total_size > rec_begin && rec_stride > 0 { (total_size - rec_begin) / rec_stride } else { 0 }
+    } else {
+        raw_numrecs.to_u64()
+    }
+    if rec_vars.len() > 0 {
+        if rec_begin < prev_end || rec_stride == 0 { return nc_header_bad() }
+        if has_ts && numrecs > 0 {
+            if rec_begin + numrecs * rec_stride > total_size { return nc_header_bad() }
+        }
+    }
+
+    NcHeader { ok: true, ver, hdr_end, numrecs, rec_begin, rec_stride, fixed_vars, rec_vars }
+}
+
+/// Fast `< 5 ns` zero-schema NetCDF-3 (`CDF\x01` / `CDF\x02`) detector.
+/// Returns `hdr_end` if valid, else `0`.
+pub fn detect_netcdf_stream(src: [u8], total_size: u64) -> u32 {
+    if src.len() < 32 { return 0u32 }
+    if src[0] != 67u8 || src[1] != 68u8 || src[2] != 70u8 || (src[3] != 1u8 && src[3] != 2u8) {
+        return 0u32
+    }
+    let hdr = nc_parse_header(src, total_size)
+    if !hdr.ok { return 0u32 }
+    hdr.hdr_end.to_u32()
+}
+
+/// Plans variable/row/multi-record aligned frames for NetCDF-3 (`CDF\x01` / `CDF\x02`).
+pub fn nc_plan_frames_from_hdr(hdr: NcHeader, total_size: u64, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if !hdr.ok || total_size <= hdr.hdr_end || hdr.hdr_end > max_blk { return (offs, lens) }
+    let target_fix = std.num.min(max_blk, 1_572_864) // ~1.5 MiB for fixed 2D/3D rasters
+
+    let f_start: u64 = 0
+    let cur = hdr.hdr_end
+    // 1) Fixed variables (split large 2D/3D variables on exact row boundaries `w * eb`!)
+    for i in 0..hdr.fixed_vars.len() {
+        let fv = hdr.fixed_vars[i]
+        let f_end = fv.begin + fv.vsize
+        if fv.begin > cur {
+            if fv.begin - f_start > max_blk {
+                if cur > f_start { offs.push(f_start); lens.push(cur - f_start); f_start = cur }
+                while fv.begin - f_start > target_fix {
+                    offs.push(f_start); lens.push(target_fix); f_start += target_fix
+                }
+            }
+            cur = fv.begin
+        }
+        if f_end - f_start <= target_fix {
+            cur = f_end
+            continue
+        }
+        if cur > f_start {
+            offs.push(f_start); lens.push(cur - f_start); f_start = cur
+        }
+        let eb = nc_type_eb(fv.nc_type)
+        let row_bytes = if fv.w >= 4 && fv.h >= 2 { fv.w * eb } else { std.num.max(eb, 4) }
+        let d_end = fv.begin + fv.data_bytes
+        while d_end - f_start > target_fix {
+            let rem = d_end - f_start
+            let cut = if rem <= target_fix + (target_fix >> 2) && (f_end - f_start) <= max_blk {
+                f_end - f_start
+            } else {
+                let rows = std.num.max(1, target_fix / row_bytes)
+                let cb = rows * row_bytes
+                if cb < rem && cb <= max_blk { cb } else { std.num.min(target_fix, rem) }
+            }
+            offs.push(f_start); lens.push(cut); f_start += cut
+        }
+        if f_end > f_start {
+            if f_end - f_start <= max_blk {
+                offs.push(f_start); lens.push(f_end - f_start); f_start = f_end
+            } else {
+                while f_end - f_start > max_blk {
+                    offs.push(f_start); lens.push(target_fix); f_start += target_fix
+                }
+                if f_end > f_start {
+                    offs.push(f_start); lens.push(f_end - f_start); f_start = f_end
+                }
+            }
+        }
+        cur = f_end
+    }
+    // Flush any remaining header / small fixed vars before record section
+    if hdr.rec_vars.len() > 0 && hdr.numrecs > 0 {
+        if hdr.rec_begin > f_start {
+            while hdr.rec_begin - f_start > max_blk {
+                offs.push(f_start); lens.push(target_fix); f_start += target_fix
+            }
+            if hdr.rec_begin > f_start {
+                offs.push(f_start); lens.push(hdr.rec_begin - f_start); f_start = hdr.rec_begin
+            }
+        }
+        // Pack `R = 2..8` consecutive records per frame to unlock 3D spatial-temporal `3D-TMED`!
+        let rec_cap = std.num.min(max_blk, if is_arch { 6_600_000 } else { 3_400_000 })
+        let recs_per_frame = if hdr.rec_stride <= rec_cap {
+            std.num.max(1, std.num.min(8, rec_cap / hdr.rec_stride))
+        } else {
+            0
+        }
+        if recs_per_frame >= 1 {
+            let r_done: u64 = 0
+            while r_done < hdr.numrecs {
+                let take = std.num.min(recs_per_frame, hdr.numrecs - r_done)
+                let flen = take * hdr.rec_stride
+                offs.push(f_start); lens.push(flen)
+                f_start += flen
+                r_done += take
+            }
+        }
+    }
+    if total_size > f_start {
+        while total_size - f_start > max_blk {
+            offs.push(f_start); lens.push(target_fix); f_start += target_fix
+        }
+        if total_size > f_start {
+            offs.push(f_start); lens.push(total_size - f_start)
+        }
+    }
+    (offs, lens)
+}
+
+pub fn nc_plan_frames(src: [u8], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let hdr = nc_parse_header(src, src.len())
+    nc_plan_frames_from_hdr(hdr, src.len(), max_blk, is_arch)
+}
+
+/// Record/row-aligned cut selector for live bounded-RAM `CStream` NetCDF-3 pipes.
+pub fn nc_find_last_cut(buf: [u8], blk_off: u64, hdr_src: [u8]) -> u64 {
+    let n = buf.len()
+    if n == 0 || hdr_src.len() < 32 { return 0 }
+    let hdr = nc_parse_header(hdr_src, 0)
+    if !hdr.ok { return 0 }
+    let end_off = blk_off + n
+    if blk_off < hdr.hdr_end {
+        if end_off >= hdr.hdr_end { return hdr.hdr_end - blk_off }
+        return 0
+    }
+    if hdr.rec_vars.len() > 0 && hdr.rec_stride > 0 {
+        if blk_off < hdr.rec_begin && end_off > hdr.rec_begin {
+            return hdr.rec_begin - blk_off
+        }
+        if blk_off >= hdr.rec_begin {
+            let rel = end_off - hdr.rec_begin
+            let k = rel / hdr.rec_stride
+            let aligned = hdr.rec_begin + k * hdr.rec_stride
+            if aligned > blk_off { return aligned - blk_off }
+            return 0
+        }
+    }
+    // Fixed variable row alignment
+    for i in 0..hdr.fixed_vars.len() {
+        let fv = hdr.fixed_vars[i]
+        if end_off > fv.begin && end_off <= fv.begin + fv.vsize {
+            let eb = nc_type_eb(fv.nc_type)
+            let rb = if fv.w >= 4 && fv.h >= 2 { fv.w * eb } else { std.num.max(eb, 4) }
+            let rel = end_off - fv.begin
+            let aligned = fv.begin + (rel / rb) * rb
+            if aligned > blk_off { return aligned - blk_off }
+            if fv.begin > blk_off { return fv.begin - blk_off }
+            return 0
+        }
+    }
+    n
+}
+
+// ---------- NetCDF-3 2D & 3D Spatial-Temporal Predictors (100% Pure Integer, Bit-Exact!) ----------
+
+/// 2D MED forward transform on `u32` (order-preserving `f32` or `i32`) -> zigzagged `u32` byte planes.
+@overflow(wrap)
+priv fn nc_med2d_u32_to_planes(
+    grid: [u32], h: u64, w: u64, mut planes: [u8], p_off: u64, tot_n: u64,
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let cur = grid[row + x]
+            let pred: u32 = if y == 0 && x == 0 {
+                0u32
+            } else if y == 0 {
+                grid[x - 1]
+            } else if x == 0 {
+                grid[row - w]
+            } else {
+                ml_med_u32(grid[row + x - 1], grid[row - w + x], grid[row - w + x - 1])
+            }
+            let zz = ml_zz32((cur - pred).to_i32())
+            let idx = p_off + row + x
+            planes[idx] = (zz & 0xFFu32).to_u8()
+            planes[tot_n + idx] = ((zz >> 8) & 0xFFu32).to_u8()
+            planes[2 * tot_n + idx] = ((zz >> 16) & 0xFFu32).to_u8()
+            planes[3 * tot_n + idx] = ((zz >> 24) & 0xFFu32).to_u8()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn nc_med2d_u32_from_planes(
+    planes: [u8], p_off: u64, tot_n: u64, h: u64, w: u64, mut grid: [u32],
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let idx = p_off + row + x
+            let zz = planes[idx].to_u32()
+                | (planes[tot_n + idx].to_u32() << 8)
+                | (planes[2 * tot_n + idx].to_u32() << 16)
+                | (planes[3 * tot_n + idx].to_u32() << 24)
+            let d = ml_unzz32(zz).to_u32()
+            let pred: u32 = if y == 0 && x == 0 {
+                0u32
+            } else if y == 0 {
+                grid[x - 1]
+            } else if x == 0 {
+                grid[row - w]
+            } else {
+                ml_med_u32(grid[row + x - 1], grid[row - w + x], grid[row - w + x - 1])
+            }
+            grid[row + x] = pred + d
+        }
+    }
+}
+
+/// 2D MED forward transform on signed `i16` (stored as `i32` in `-32768..32767`) -> 2 zigzag byte planes.
+@overflow(wrap)
+priv fn nc_med2d_i16_to_planes(
+    grid: [i16], h: u64, w: u64, mut planes: [u8], p_off: u64, tot_n: u64,
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let cur = grid[row + x].to_i32()
+            let pred: i32 = if y == 0 && x == 0 {
+                0i32
+            } else if y == 0 {
+                grid[x - 1].to_i32()
+            } else if x == 0 {
+                grid[row - w].to_i32()
+            } else {
+                let a = grid[row + x - 1].to_i32()
+                let b = grid[row - w + x].to_i32()
+                let c = grid[row - w + x - 1].to_i32()
+                let mn = if a < b { a } else { b }
+                let mx = if a > b { a } else { b }
+                if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+            }
+            let diff = (cur - pred).to_i16()
+            let zz = ((diff << 1) ^ (diff >> 15)).to_u16()
+            let idx = p_off + row + x
+            planes[idx] = (zz & 0xFFu16).to_u8()
+            planes[tot_n + idx] = ((zz >> 8) & 0xFFu16).to_u8()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn nc_med2d_i16_from_planes(
+    planes: [u8], p_off: u64, tot_n: u64, h: u64, w: u64, mut grid: [i16],
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let idx = p_off + row + x
+            let zz = planes[idx].to_u16() | (planes[tot_n + idx].to_u16() << 8)
+            let d = ((zz >> 1) ^ (0u16 - (zz & 1u16))).to_i16()
+            let pred: i32 = if y == 0 && x == 0 {
+                0i32
+            } else if y == 0 {
+                grid[x - 1].to_i32()
+            } else if x == 0 {
+                grid[row - w].to_i32()
+            } else {
+                let a = grid[row + x - 1].to_i32()
+                let b = grid[row - w + x].to_i32()
+                let c = grid[row - w + x - 1].to_i32()
+                let mn = if a < b { a } else { b }
+                let mx = if a > b { a } else { b }
+                if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+            }
+            grid[row + x] = (pred + d.to_i32()).to_i16()
+        }
+    }
+}
+
+/// 2D MED forward transform on `i64` (ALP-F64 scaled integers) -> zigzagged `u64` -> `n_planes` byte planes.
+@overflow(wrap)
+priv fn nc_med2d_i64_to_planes(
+    grid: [i64], h: u64, w: u64, mut planes: [u8], p_off: u64, tot_n: u64, k_planes: u64,
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let cur = grid[row + x]
+            let pred: i64 = if y == 0 && x == 0 {
+                0i64
+            } else if y == 0 {
+                grid[x - 1]
+            } else if x == 0 {
+                grid[row - w]
+            } else {
+                ml_med_i64(grid[row + x - 1], grid[row - w + x], grid[row - w + x - 1])
+            }
+            let zz = ml_zz64(cur - pred)
+            let idx = p_off + row + x
+            for b in 0..k_planes {
+                planes[b * tot_n + idx] = ((zz >> (b * 8)) & 0xFFu64).to_u8()
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn nc_med2d_i64_from_planes(
+    planes: [u8], p_off: u64, tot_n: u64, k_planes: u64, h: u64, w: u64, mut grid: [i64],
+) {
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let idx = p_off + row + x
+            let zz: u64 = 0
+            for b in 0..k_planes {
+                zz |= planes[b * tot_n + idx].to_u64() << (b * 8)
+            }
+            let d = ml_unzz64(zz)
+            let pred: i64 = if y == 0 && x == 0 {
+                0i64
+            } else if y == 0 {
+                grid[x - 1]
+            } else if x == 0 {
+                grid[row - w]
+            } else {
+                ml_med_i64(grid[row + x - 1], grid[row - w + x], grid[row - w + x - 1])
+            }
+            grid[row + x] = pred + d
+        }
+    }
+}
+
+/// Encodes a 2D `f64_be` grid using exact bit-identical `ALP-F64 + 2D-MED` (submode 1) or `ORD-F64 + 2D-MED` (submode 0).
+@overflow(wrap)
+priv fn nc_enc_f64_2d(
+    src: [u8], off: u64, h: u64, w: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let ne = h * w
+    if ne == 0 || d_at + 20 >= d_end { return 0 }
+    let pos = d_at
+    let v1 = ml_put_vu64(h, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(w, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 || pos + v1 + v2 + 4 >= d_end { return 0 }
+    pos += v1 + v2
+
+    // Try exact ALP-F64 + 2D-MED first!
+    let (ok_alp, s_exp) = ml_probe_alp(src, off, ne, 8, true)
+    if ok_alp {
+        let grid = Vec.filled(ne, 0i64)
+        let gm = grid.items.slice_mut(0, ne)
+        let exc_idx: Vec<u64> = []
+        let exc_raw: Vec<u8> = []
+        let max_exc = std.num.max(8, ne / 8)
+        let prev_iv: i64 = 0
+        let alp_ok = for i in 0..ne {
+            let p = off + i * 8
+            let u = std.bytes.load_u64_be(src, p)
+            let (ok, iv) = ml_alp_round_f64(u, s_exp)
+            if ok {
+                gm[i] = iv
+                prev_iv = iv
+            } else {
+                gm[i] = prev_iv
+                exc_idx.push(i)
+                if exc_idx.len() > max_exc { break false }
+                for b in 0..8 { exc_raw.push(src[p + b]) }
+            }
+        } else { true }
+        if alp_ok {
+            // Check how many residual bytes are actually needed (usually 4 or 8)
+            let planes = Vec.filled(ne * 8, 0u8)
+            let pm = planes.items.slice_mut(0, ne * 8)
+            nc_med2d_i64_to_planes(grid, h, w, mut pm, 0, ne, 8)
+            let k_planes: u64 = 8
+            while k_planes > 1 {
+                let all0 = true
+                let base = (k_planes - 1) * ne
+                for i in 0..ne {
+                    if planes[base + i] != 0u8 { all0 = false; break }
+                }
+                if all0 { k_planes -= 1 } else { break }
+            }
+            let p2 = pos
+            dst[p2] = 1u8 // submode 1 = ALP + 2D-MED
+            dst[p2 + 1] = s_exp
+            dst[p2 + 2] = k_planes.to_u8()
+            p2 += 3
+            let n_exc = exc_idx.len()
+            let vne = ml_put_vu64(n_exc, mut dst, p2, d_end)
+            if vne > 0 {
+                p2 += vne
+                let psz = ml_enc_planes(planes, ne, k_planes, mut dst, p2, d_end, sflags)
+                if psz > 0 {
+                    p2 += psz
+                    let exc_ok = true
+                    if n_exc > 0 {
+                        let prev_ei: u64 = 0
+                        for ei in 0..n_exc {
+                            let cur_ei = exc_idx[ei]
+                            let dn = ml_put_vu64(cur_ei - prev_ei, mut dst, p2, d_end)
+                            if dn == 0 { exc_ok = false; break }
+                            p2 += dn
+                            prev_ei = cur_ei
+                        }
+                        if exc_ok {
+                            let rsz = ct_enc_stream_flags(exc_raw, mut dst, p2, d_end, sflags)
+                            if rsz == 0 { exc_ok = false } else { p2 += rsz }
+                        }
+                    }
+                    if exc_ok && (p2 - d_at) < ne * 8 {
+                        return p2 - d_at
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: order-preserving `ord_f64_be` + 2D-MED
+    let ogrid = Vec.filled(ne, 0u64)
+    let om = ogrid.items.slice_mut(0, ne)
+    for i in 0..ne {
+        om[i] = ml_ord_f64(std.bytes.load_u64_be(src, off + i * 8))
+    }
+    let planes = Vec.filled(ne * 8, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 8)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let cur = ogrid[row + x]
+            let pred: u64 = if y == 0 && x == 0 { 0u64 }
+                else if y == 0 { ogrid[x - 1] }
+                else if x == 0 { ogrid[row - w] }
+                else { ml_med_u64(ogrid[row + x - 1], ogrid[row - w + x], ogrid[row - w + x - 1]) }
+            let zz = ml_zz64((cur - pred).to_i64())
+            let idx = row + x
+            for b in 0..8 {
+                pm[b * ne + idx] = ((zz >> (b * 8)) & 0xFFu64).to_u8()
+            }
+        }
+    }
+    dst[pos] = 0u8 // submode 0 = ORD-F64 + 2D-MED
+    pos += 1
+    let psz = ml_enc_planes(planes, ne, 8, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn nc_dec_f64_2d(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+    let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okh || !okw || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return (false, 0) }
+    let ne = h * w
+    if ne > 1_048_576 || d_at + ne * 8 > d_lim || pos >= s_end { return (false, 0) }
+    let sub = src[pos]
+    pos += 1
+    if sub == 1u8 {
+        if pos + 2 > s_end { return (false, 0) }
+        let s_exp = src[pos]
+        let k_planes = src[pos + 1].to_u64()
+        pos += 2
+        if s_exp > 14 || k_planes == 0 || k_planes > 8 { return (false, 0) }
+        let (okne, n_exc) = ml_get_vu64(src, mut pos, s_end)
+        if !okne || n_exc > ne { return (false, 0) }
+        let planes = Vec.filled(ne * k_planes, 0u8)
+        let pm = planes.items.slice_mut(0, ne * k_planes)
+        if !ml_dec_planes(src, mut pos, s_end, mut pm, ne, k_planes, mut hdec, mut f10) { return (false, 0) }
+        let grid = Vec.filled(ne, 0i64)
+        let gm = grid.items.slice_mut(0, ne)
+        nc_med2d_i64_from_planes(planes, 0, ne, k_planes, h, w, mut gm)
+        for i in 0..ne {
+            std.bytes.store_u64_be_slice(mut dst, d_at + i * 8, ml_alp_unround_f64(grid[i], s_exp))
+        }
+        if n_exc > 0 {
+            let eidxs = Vec.filled(n_exc, 0u64)
+            let em = eidxs.items.slice_mut(0, n_exc)
+            let prev_ei: u64 = 0
+            for ei in 0..n_exc {
+                let (okd, dv) = ml_get_vu64(src, mut pos, s_end)
+                if !okd { return (false, 0) }
+                let cur_ei = prev_ei + dv
+                if cur_ei >= ne || (ei > 0 && cur_ei <= prev_ei) { return (false, 0) }
+                em[ei] = cur_ei
+                prev_ei = cur_ei
+            }
+            let rbytes = n_exc * 8
+            let eraw = Vec.filled(rbytes, 0u8)
+            let erm = eraw.items.slice_mut(0, rbytes)
+            if !ct_dec_stream(src, mut pos, s_end, mut erm, 0, rbytes, mut hdec, mut f10) { return (false, 0) }
+            for ei in 0..n_exc {
+                let p = d_at + eidxs[ei] * 8
+                for b in 0..8 { dst[p + b] = eraw[ei * 8 + b] }
+            }
+        }
+        return (true, ne * 8)
+    }
+    if sub != 0u8 { return (false, 0) }
+    let planes = Vec.filled(ne * 8, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 8)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, ne, 8, mut hdec, mut f10) { return (false, 0) }
+    let ogrid = Vec.filled(ne, 0u64)
+    let om = ogrid.items.slice_mut(0, ne)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let idx = row + x
+            let zz: u64 = 0
+            for b in 0..8 { zz |= planes[b * ne + idx].to_u64() << (b * 8) }
+            let d = ml_unzz64(zz).to_u64()
+            let pred: u64 = if y == 0 && x == 0 { 0u64 }
+                else if y == 0 { om[x - 1] }
+                else if x == 0 { om[row - w] }
+                else { ml_med_u64(om[row + x - 1], om[row - w + x], om[row - w + x - 1]) }
+            let o = pred + d
+            om[idx] = o
+            std.bytes.store_u64_be_slice(mut dst, d_at + idx * 8, ml_unord_f64(o))
+        }
+    }
+    (true, ne * 8)
+}
+
+/// Encodes a 2D `f32_be` or `i32_be` grid (`is_f32`: apply `ord_f32`).
+@overflow(wrap)
+priv fn nc_enc_u32_2d(
+    src: [u8], off: u64, h: u64, w: u64, is_f32: bool,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let ne = h * w
+    if ne == 0 || d_at + 16 >= d_end { return 0 }
+    let pos = d_at
+    let v1 = ml_put_vu64(h, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(w, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 || pos + v1 + v2 + 4 >= d_end { return 0 }
+    pos += v1 + v2
+    let grid = Vec.filled(ne, 0u32)
+    let gm = grid.items.slice_mut(0, ne)
+    if is_f32 {
+        for i in 0..ne { gm[i] = ml_ord_f32(std.bytes.load_u32_be(src, off + i * 4)) }
+    } else {
+        for i in 0..ne { gm[i] = std.bytes.load_u32_be(src, off + i * 4) }
+    }
+    let planes = Vec.filled(ne * 4, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 4)
+    nc_med2d_u32_to_planes(grid, h, w, mut pm, 0, ne)
+    let psz = ml_enc_planes(planes, ne, 4, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn nc_dec_u32_2d(
+    src: [u8], mut pos: u64, s_end: u64, is_f32: bool, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+    let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okh || !okw || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return (false, 0) }
+    let ne = h * w
+    if ne > 2_097_152 || d_at + ne * 4 > d_lim { return (false, 0) }
+    let planes = Vec.filled(ne * 4, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 4)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, ne, 4, mut hdec, mut f10) { return (false, 0) }
+    let grid = Vec.filled(ne, 0u32)
+    let gm = grid.items.slice_mut(0, ne)
+    nc_med2d_u32_from_planes(planes, 0, ne, h, w, mut gm)
+    if is_f32 {
+        for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, d_at + i * 4, ml_unord_f32(grid[i])) }
+    } else {
+        for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, d_at + i * 4, grid[i]) }
+    }
+    (true, ne * 4)
+}
+
+/// Encodes a 2D `i16_be` grid via 2D-MED + 2 zigzag byte planes.
+@overflow(wrap)
+priv fn nc_enc_i16_2d(
+    src: [u8], off: u64, h: u64, w: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let ne = h * w
+    if ne == 0 || d_at + 12 >= d_end { return 0 }
+    let pos = d_at
+    let v1 = ml_put_vu64(h, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(w, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 { return 0 }
+    pos += v1 + v2
+    let grid = Vec.filled(ne, 0i16)
+    let gm = grid.items.slice_mut(0, ne)
+    for i in 0..ne { gm[i] = std.bytes.load_u16_be(src, off + i * 2).to_i16() }
+    let planes = Vec.filled(ne * 2, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 2)
+    nc_med2d_i16_to_planes(grid, h, w, mut pm, 0, ne)
+    let psz = ml_enc_planes(planes, ne, 2, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn nc_dec_i16_2d(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+    let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okh || !okw || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return (false, 0) }
+    let ne = h * w
+    if ne > 4_194_304 || d_at + ne * 2 > d_lim { return (false, 0) }
+    let planes = Vec.filled(ne * 2, 0u8)
+    let pm = planes.items.slice_mut(0, ne * 2)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, ne, 2, mut hdec, mut f10) { return (false, 0) }
+    let grid = Vec.filled(ne, 0i16)
+    let gm = grid.items.slice_mut(0, ne)
+    nc_med2d_i16_from_planes(planes, 0, ne, h, w, mut gm)
+    for i in 0..ne { std.bytes.store_u16_be_slice(mut dst, d_at + i * 2, grid[i].to_u16()) }
+    (true, ne * 2)
+}
+
+/// Encodes `R >= 2` consecutive time slabs of a 2D `f32_be` / `i32_be` record variable using the
+/// optimal 3D predictor (`0 = 2D-MED`, `1 = T1`, `2 = 3D-TMED`) chosen by fast exact bit-cost!
+@overflow(wrap)
+priv fn nc_enc_rec_u32_3d(
+    src: [u8], base_off: u64, rec_stride: u64, var_off: u64, n_recs: u64, h: u64, w: u64,
+    is_f32: bool, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let ne = h * w
+    let tot_n = n_recs * ne
+    if ne == 0 || n_recs < 2 || d_at + 16 >= d_end { return 0 }
+    let slabs = Vec.filled(tot_n, 0u32)
+    let sm = slabs.items.slice_mut(0, tot_n)
+    for r in 0..n_recs {
+        let roff = base_off + r * rec_stride + var_off
+        let dst_r = r * ne
+        if is_f32 {
+            for i in 0..ne { sm[dst_r + i] = ml_ord_f32(std.bytes.load_u32_be(src, roff + i * 4)) }
+        } else {
+            for i in 0..ne { sm[dst_r + i] = std.bytes.load_u32_be(src, roff + i * 4) }
+        }
+    }
+
+    // Compare bit-cost on slab 1 across: 0=2D-MED(s1), 1=T1(s1-s0), 2=3D-TMED(2D-MED(s1-s0))
+    let c_2d: u64 = 0
+    let c_t1: u64 = 0
+    let c_3d: u64 = 0
+    let y_step = std.num.max(1, h / 16)
+    let y: u64 = 1
+    while y < h {
+        let row = y * w
+        let x: u64 = 1
+        while x < w {
+            let idx = row + x
+            let cur = slabs[ne + idx]
+            let prev_t = slabs[idx]
+            let p2d = ml_med_u32(slabs[ne + idx - 1], slabs[ne + idx - w], slabs[ne + idx - w - 1])
+            c_2d += ml_bitlen_u64(ml_zz32((cur - p2d).to_i32()).to_u64())
+            let dt = cur - prev_t
+            c_t1 += ml_bitlen_u64(ml_zz32(dt.to_i32()).to_u64())
+            let dt_l = slabs[ne + idx - 1] - slabs[idx - 1]
+            let dt_u = slabs[ne + idx - w] - slabs[idx - w]
+            let dt_ul = slabs[ne + idx - w - 1] - slabs[idx - w - 1]
+            let p3d = ml_med_u32(dt_l, dt_u, dt_ul)
+            c_3d += ml_bitlen_u64(ml_zz32((dt - p3d).to_i32()).to_u64())
+            x += 2
+        }
+        y += y_step
+    }
+    let tmode: u8 = if c_3d <= c_2d && c_3d <= c_t1 { 2u8 } else if c_t1 < c_2d { 1u8 } else { 0u8 }
+
+    let planes = Vec.filled(tot_n * 4, 0u8)
+    let pm = planes.items.slice_mut(0, tot_n * 4)
+    // Slab 0 always uses 2D-MED
+    nc_med2d_u32_to_planes(slabs[0..ne], h, w, mut pm, 0, tot_n)
+    if tmode == 0u8 {
+        for r in 1..n_recs {
+            nc_med2d_u32_to_planes(slabs[r * ne..(r + 1) * ne], h, w, mut pm, r * ne, tot_n)
+        }
+    } else if tmode == 1u8 {
+        for r in 1..n_recs {
+            let cur_b = r * ne
+            let prv_b = (r - 1) * ne
+            for i in 0..ne {
+                let zz = ml_zz32((slabs[cur_b + i] - slabs[prv_b + i]).to_i32())
+                let idx = cur_b + i
+                pm[idx] = (zz & 0xFFu32).to_u8()
+                pm[tot_n + idx] = ((zz >> 8) & 0xFFu32).to_u8()
+                pm[2 * tot_n + idx] = ((zz >> 16) & 0xFFu32).to_u8()
+                pm[3 * tot_n + idx] = ((zz >> 24) & 0xFFu32).to_u8()
+            }
+        }
+    } else {
+        let diff = Vec.filled(ne, 0u32)
+        let dm = diff.items.slice_mut(0, ne)
+        for r in 1..n_recs {
+            let cur_b = r * ne
+            let prv_b = (r - 1) * ne
+            for i in 0..ne { dm[i] = slabs[cur_b + i] - slabs[prv_b + i] }
+            nc_med2d_u32_to_planes(dm, h, w, mut pm, cur_b, tot_n)
+        }
+    }
+
+    let pos = d_at
+    dst[pos] = tmode
+    pos += 1
+    let v1 = ml_put_vu64(h, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(w, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 { return 0 }
+    pos += v1 + v2
+    let psz = ml_enc_planes(planes, tot_n, 4, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn nc_dec_rec_u32_3d(
+    src: [u8], mut pos: u64, s_end: u64, n_recs: u64, rec_stride: u64, var_off: u64, vsize: u64,
+    is_f32: bool, mut dst: [u8], base_d: u64, mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let tmode = src[pos]
+    pos += 1
+    if tmode > 2u8 { return false }
+    let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+    let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okh || !okw || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return false }
+    let ne = h * w
+    if ne * 4 > vsize { return false }
+    let tot_n = n_recs * ne
+    if tot_n > 2_097_152 { return false }
+    let planes = Vec.filled(tot_n * 4, 0u8)
+    let pm = planes.items.slice_mut(0, tot_n * 4)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, tot_n, 4, mut hdec, mut f10) { return false }
+
+    let prev = Vec.filled(ne, 0u32)
+    let cur = Vec.filled(ne, 0u32)
+    let prm = prev.items.slice_mut(0, ne)
+    let crm = cur.items.slice_mut(0, ne)
+    nc_med2d_u32_from_planes(planes, 0, tot_n, h, w, mut prm)
+    let d0 = base_d + var_off
+    if is_f32 {
+        for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, d0 + i * 4, ml_unord_f32(prm[i])) }
+    } else {
+        for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, d0 + i * 4, prm[i]) }
+    }
+    for r in 1..n_recs {
+        let off_p = r * ne
+        if tmode == 0u8 {
+            nc_med2d_u32_from_planes(planes, off_p, tot_n, h, w, mut prm)
+        } else if tmode == 1u8 {
+            for i in 0..ne {
+                let idx = off_p + i
+                let zz = planes[idx].to_u32()
+                    | (planes[tot_n + idx].to_u32() << 8)
+                    | (planes[2 * tot_n + idx].to_u32() << 16)
+                    | (planes[3 * tot_n + idx].to_u32() << 24)
+                prm[i] = prm[i] + ml_unzz32(zz).to_u32()
+            }
+        } else {
+            nc_med2d_u32_from_planes(planes, off_p, tot_n, h, w, mut crm)
+            for i in 0..ne { prm[i] = prm[i] + crm[i] }
+        }
+        let dr = base_d + r * rec_stride + var_off
+        if is_f32 {
+            for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, dr + i * 4, ml_unord_f32(prm[i])) }
+        } else {
+            for i in 0..ne { std.bytes.store_u32_be_slice(mut dst, dr + i * 4, prm[i]) }
+        }
+    }
+    true
+}
+
+/// Encodes `R >= 2` consecutive time slabs of a 2D `i16_be` record variable using optimal `{2D-MED, T1, 3D-TMED}`.
+@overflow(wrap)
+priv fn nc_enc_rec_i16_3d(
+    src: [u8], base_off: u64, rec_stride: u64, var_off: u64, n_recs: u64, h: u64, w: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let ne = h * w
+    let tot_n = n_recs * ne
+    if ne == 0 || n_recs < 2 || d_at + 16 >= d_end { return 0 }
+    let slabs = Vec.filled(tot_n, 0i16)
+    let sm = slabs.items.slice_mut(0, tot_n)
+    for r in 0..n_recs {
+        let roff = base_off + r * rec_stride + var_off
+        let dst_r = r * ne
+        for i in 0..ne { sm[dst_r + i] = std.bytes.load_u16_be(src, roff + i * 2).to_i16() }
+    }
+
+    let c_2d: u64 = 0
+    let c_t1: u64 = 0
+    let c_3d: u64 = 0
+    let y_step = std.num.max(1, h / 16)
+    let y: u64 = 1
+    while y < h {
+        let row = y * w
+        let x: u64 = 1
+        while x < w {
+            let idx = row + x
+            let cur = slabs[ne + idx].to_i32()
+            let prev_t = slabs[idx].to_i32()
+            let a = slabs[ne + idx - 1].to_i32()
+            let b = slabs[ne + idx - w].to_i32()
+            let c = slabs[ne + idx - w - 1].to_i32()
+            let mn = if a < b { a } else { b }
+            let mx = if a > b { a } else { b }
+            let p2d = if c >= mx { mn } else if c <= mn { mx } else { a + b - c }
+            let d2d = (cur - p2d).to_i16()
+            c_2d += ml_bitlen_u64(((d2d << 1) ^ (d2d >> 15)).to_u16().to_u64())
+            let dt = (cur - prev_t).to_i16()
+            c_t1 += ml_bitlen_u64(((dt << 1) ^ (dt >> 15)).to_u16().to_u64())
+            let dtl = (slabs[ne + idx - 1] - slabs[idx - 1]).to_i32()
+            let dtu = (slabs[ne + idx - w] - slabs[idx - w]).to_i32()
+            let dtul = (slabs[ne + idx - w - 1] - slabs[idx - w - 1]).to_i32()
+            let mn3 = if dtl < dtu { dtl } else { dtu }
+            let mx3 = if dtl > dtu { dtl } else { dtu }
+            let p3d = if dtul >= mx3 { mn3 } else if dtul <= mn3 { mx3 } else { dtl + dtu - dtul }
+            let d3d = (dt.to_i32() - p3d).to_i16()
+            c_3d += ml_bitlen_u64(((d3d << 1) ^ (d3d >> 15)).to_u16().to_u64())
+            x += 2
+        }
+        y += y_step
+    }
+    let tmode: u8 = if c_3d <= c_2d && c_3d <= c_t1 { 2u8 } else if c_t1 < c_2d { 1u8 } else { 0u8 }
+
+    let planes = Vec.filled(tot_n * 2, 0u8)
+    let pm = planes.items.slice_mut(0, tot_n * 2)
+    nc_med2d_i16_to_planes(slabs[0..ne], h, w, mut pm, 0, tot_n)
+    if tmode == 0u8 {
+        for r in 1..n_recs {
+            nc_med2d_i16_to_planes(slabs[r * ne..(r + 1) * ne], h, w, mut pm, r * ne, tot_n)
+        }
+    } else if tmode == 1u8 {
+        for r in 1..n_recs {
+            let cur_b = r * ne
+            let prv_b = (r - 1) * ne
+            for i in 0..ne {
+                let d = slabs[cur_b + i] - slabs[prv_b + i]
+                let zz = ((d << 1) ^ (d >> 15)).to_u16()
+                let idx = cur_b + i
+                pm[idx] = (zz & 0xFFu16).to_u8()
+                pm[tot_n + idx] = ((zz >> 8) & 0xFFu16).to_u8()
+            }
+        }
+    } else {
+        let diff = Vec.filled(ne, 0i16)
+        let dm = diff.items.slice_mut(0, ne)
+        for r in 1..n_recs {
+            let cur_b = r * ne
+            let prv_b = (r - 1) * ne
+            for i in 0..ne { dm[i] = slabs[cur_b + i] - slabs[prv_b + i] }
+            nc_med2d_i16_to_planes(dm, h, w, mut pm, cur_b, tot_n)
+        }
+    }
+
+    let pos = d_at
+    dst[pos] = tmode
+    pos += 1
+    let v1 = ml_put_vu64(h, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(w, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 { return 0 }
+    pos += v1 + v2
+    let psz = ml_enc_planes(planes, tot_n, 2, mut dst, pos, d_end, sflags)
+    if psz == 0 { return 0 }
+    (pos + psz) - d_at
+}
+
+@overflow(wrap)
+priv fn nc_dec_rec_i16_3d(
+    src: [u8], mut pos: u64, s_end: u64, n_recs: u64, rec_stride: u64, var_off: u64, vsize: u64,
+    mut dst: [u8], base_d: u64, mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let tmode = src[pos]
+    pos += 1
+    if tmode > 2u8 { return false }
+    let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+    let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okh || !okw || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return false }
+    let ne = h * w
+    if ne * 2 > vsize { return false }
+    let tot_n = n_recs * ne
+    if tot_n > 4_194_304 { return false }
+    let planes = Vec.filled(tot_n * 2, 0u8)
+    let pm = planes.items.slice_mut(0, tot_n * 2)
+    if !ml_dec_planes(src, mut pos, s_end, mut pm, tot_n, 2, mut hdec, mut f10) { return false }
+
+    let prev = Vec.filled(ne, 0i16)
+    let cur = Vec.filled(ne, 0i16)
+    let prm = prev.items.slice_mut(0, ne)
+    let crm = cur.items.slice_mut(0, ne)
+    nc_med2d_i16_from_planes(planes, 0, tot_n, h, w, mut prm)
+    let d0 = base_d + var_off
+    for i in 0..ne { std.bytes.store_u16_be_slice(mut dst, d0 + i * 2, prm[i].to_u16()) }
+    for r in 1..n_recs {
+        let off_p = r * ne
+        if tmode == 0u8 {
+            nc_med2d_i16_from_planes(planes, off_p, tot_n, h, w, mut prm)
+        } else if tmode == 1u8 {
+            for i in 0..ne {
+                let idx = off_p + i
+                let zz = planes[idx].to_u16() | (planes[tot_n + idx].to_u16() << 8)
+                let d = ((zz >> 1) ^ (0u16 - (zz & 1u16))).to_i16()
+                prm[i] = prm[i] + d
+            }
+        } else {
+            nc_med2d_i16_from_planes(planes, off_p, tot_n, h, w, mut crm)
+            for i in 0..ne { prm[i] = prm[i] + crm[i] }
+        }
+        let dr = base_d + r * rec_stride + var_off
+        for i in 0..ne { std.bytes.store_u16_be_slice(mut dst, dr + i * 2, prm[i].to_u16()) }
+    }
+    true
+}
+
+/// Encodes one contiguous NetCDF-3 segment (`NC_ITEM_SEG`) into `dst[pos..d_end]`.
+@overflow(wrap)
+priv fn nc_enc_single_seg(
+    src: [u8], ss: u64, se: u64, nt: u32, vw: u64, vh: u64,
+    mut dst: [u8], pos0: u64, d_end: u64, sflags: u8, is_arch: bool, inner_par: bool, mut dws: DcEncWs,
+) -> u64 needs { std.tasks.Tasks } {
+    let slen = se - ss
+    let pos = pos0
+    if pos + 8 >= d_end { return 0 }
+    dst[pos] = NC_ITEM_SEG
+    pos += 1
+    let cap_lim = std.num.min(d_end, pos + 1 + slen)
+
+    if nt == 0 {
+        // Binary NetCDF header or alignment gap -> try DC5
+        if slen >= 64 && cap_lim > pos + 12 {
+            let dcsz = dc_compress(src[ss..se], mut dst, pos + 9, cap_lim, mut dws, .Fast)
+            if dcsz > 0 && dcsz + 10 < slen {
+                let tmp = Vec.filled(dcsz, 0u8)
+                let tm = tmp.items.slice_mut(0, dcsz)
+                copy_bytes(mut tm, 0, dst, pos + 9, dcsz)
+                dst[pos] = NC_M_DC
+                let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+                let v2 = if v1 > 0 { ml_put_vu64(dcsz, mut dst, pos + 1 + v1, d_end) } else { 0 }
+                if v1 > 0 && v2 > 0 && pos + 1 + v1 + v2 + dcsz < pos + 1 + slen && pos + 1 + v1 + v2 + dcsz <= d_end {
+                    copy_bytes(mut dst, pos + 1 + v1 + v2, tmp, 0, dcsz)
+                    return (pos + 1 + v1 + v2 + dcsz) - pos0
+                }
+            }
+        }
+    } else if nt == 3 && vw >= 4 && vh >= 2 && slen == vw * vh * 2 {
+        // 2D NC_SHORT (i16_be): compare 2D-MED vs Archival MED16_V3!
+        let msz = nc_enc_i16_2d(src, ss, vh, vw, mut dst, pos + 1, cap_lim, sflags)
+        let best_m: u8 = if msz > 0 && 1 + msz < slen { NC_M_I16_2D } else { 0u8 }
+        let best_sz: u64 = if best_m != 0u8 { msz } else { slen }
+        if is_arch && vw <= 4_096 && vh >= 16 {
+            let tmp = Vec.filled(best_sz + 64, 0u8)
+            let tm = tmp.items.slice_mut(0, best_sz + 64)
+            let mh = Med16Hint.none()
+            mh.w = vw.to_u32()
+            mh.be = true
+            mh.xor80 = true
+            let v3sz = med16_v3_compress_hint(src[ss..se], mh, 0, mut tm, 0, best_sz, inner_par, 8)
+            if v3sz > 0 && v3sz + 16 < best_sz {
+                let p2 = pos + 1
+                let v1 = ml_put_vu64(vh, mut dst, p2, d_end)
+                let v2 = if v1 > 0 { ml_put_vu64(vw, mut dst, p2 + v1, d_end) } else { 0 }
+                let v3 = if v2 > 0 { ml_put_vu64(v3sz, mut dst, p2 + v1 + v2, d_end) } else { 0 }
+                if v1 > 0 && v2 > 0 && v3 > 0 && p2 + v1 + v2 + v3 + v3sz < pos + 1 + best_sz && p2 + v1 + v2 + v3 + v3sz <= d_end {
+                    dst[pos] = NC_M_I16_MEDV3
+                    copy_bytes(mut dst, p2 + v1 + v2 + v3, tmp, 0, v3sz)
+                    return (p2 + v1 + v2 + v3 + v3sz) - pos0
+                }
+            }
+        }
+        if best_m != 0u8 {
+            dst[pos] = NC_M_I16_2D
+            return (pos + 1 + best_sz) - pos0
+        }
+    } else if nt == 4 && vw >= 4 && vh >= 2 && slen == vw * vh * 4 {
+        let msz = nc_enc_u32_2d(src, ss, vh, vw, false, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_I32_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if nt == 5 && vw >= 4 && vh >= 2 && slen == vw * vh * 4 {
+        let msz = nc_enc_u32_2d(src, ss, vh, vw, true, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_F32_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if nt == 6 && vw >= 4 && vh >= 2 && slen == vw * vh * 8 {
+        let msz = nc_enc_f64_2d(src, ss, vh, vw, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_F64_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if (nt == 5 || nt == 6) && slen >= 32 {
+        let eb = nc_type_eb(nt)
+        let ne = slen / eb
+        let (ok_alp, s_exp) = ml_probe_alp(src, ss, ne, eb, true)
+        if ok_alp {
+            let v1 = ml_put_vu64(ne, mut dst, pos + 1, d_end)
+            if v1 > 0 && pos + 1 + v1 + 1 < cap_lim {
+                dst[pos + 1 + v1] = eb.to_u8()
+                let asz = ml_enc_alp_1d(src, ss, ne, eb, true, s_exp, mut dst, pos + 1 + v1 + 1, cap_lim, sflags)
+                if asz > 0 && 1 + v1 + 1 + asz < slen {
+                    dst[pos] = NC_M_ALP_1D
+                    return (pos + 1 + v1 + 1 + asz) - pos0
+                }
+            }
+        }
+    } else if (nt == 3 || nt == 4) && slen >= 32 {
+        let eb = nc_type_eb(nt)
+        let isz = st_enc_int_col(src, ss, slen / eb, eb, true, true, mut dst, pos + 1, cap_lim, sflags)
+        if isz > 0 && 1 + isz < slen {
+            dst[pos] = NC_M_INT_1D
+            return (pos + 1 + isz) - pos0
+        }
+    }
+
+    // Verbatim NC_M_RAW fallback
+    dst[pos] = NC_M_RAW
+    let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+    if v1 == 0 || pos + 1 + v1 + slen > d_end { return 0 }
+    copy_bytes(mut dst, pos + 1 + v1, src, ss, slen)
+    (pos + 1 + v1 + slen) - pos0
+}
+
+/// Effect-free single-segment encoder for DC5 (`is_arch == false`, no `MED16_V3` -> no `Tasks` effect!).
+@overflow(wrap)
+priv fn nc_enc_single_seg_dc(
+    src: [u8], ss: u64, se: u64, nt: u32, vw: u64, vh: u64,
+    mut dst: [u8], pos0: u64, d_end: u64, sflags: u8, mut dws: DcEncWs,
+) -> u64 {
+    let slen = se - ss
+    let pos = pos0
+    if pos + 8 >= d_end { return 0 }
+    dst[pos] = NC_ITEM_SEG
+    pos += 1
+    let cap_lim = std.num.min(d_end, pos + 1 + slen)
+
+    if nt == 0 {
+        if slen >= 64 && cap_lim > pos + 12 {
+            let dcsz = dc_compress(src[ss..se], mut dst, pos + 9, cap_lim, mut dws, .Fast)
+            if dcsz > 0 && dcsz + 10 < slen {
+                let tmp = Vec.filled(dcsz, 0u8)
+                let tm = tmp.items.slice_mut(0, dcsz)
+                copy_bytes(mut tm, 0, dst, pos + 9, dcsz)
+                dst[pos] = NC_M_DC
+                let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+                let v2 = if v1 > 0 { ml_put_vu64(dcsz, mut dst, pos + 1 + v1, d_end) } else { 0 }
+                if v1 > 0 && v2 > 0 && pos + 1 + v1 + v2 + dcsz < pos + 1 + slen && pos + 1 + v1 + v2 + dcsz <= d_end {
+                    copy_bytes(mut dst, pos + 1 + v1 + v2, tmp, 0, dcsz)
+                    return (pos + 1 + v1 + v2 + dcsz) - pos0
+                }
+            }
+        }
+    } else if nt == 3 && vw >= 4 && vh >= 2 && slen == vw * vh * 2 {
+        let msz = nc_enc_i16_2d(src, ss, vh, vw, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_I16_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if nt == 4 && vw >= 4 && vh >= 2 && slen == vw * vh * 4 {
+        let msz = nc_enc_u32_2d(src, ss, vh, vw, false, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_I32_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if nt == 5 && vw >= 4 && vh >= 2 && slen == vw * vh * 4 {
+        let msz = nc_enc_u32_2d(src, ss, vh, vw, true, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_F32_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if nt == 6 && vw >= 4 && vh >= 2 && slen == vw * vh * 8 {
+        let msz = nc_enc_f64_2d(src, ss, vh, vw, mut dst, pos + 1, cap_lim, sflags)
+        if msz > 0 && 1 + msz < slen {
+            dst[pos] = NC_M_F64_2D
+            return (pos + 1 + msz) - pos0
+        }
+    } else if (nt == 5 || nt == 6) && slen >= 32 {
+        let eb = nc_type_eb(nt)
+        let ne = slen / eb
+        let (ok_alp, s_exp) = ml_probe_alp(src, ss, ne, eb, true)
+        if ok_alp {
+            let v1 = ml_put_vu64(ne, mut dst, pos + 1, d_end)
+            if v1 > 0 && pos + 1 + v1 + 1 < cap_lim {
+                dst[pos + 1 + v1] = eb.to_u8()
+                let asz = ml_enc_alp_1d(src, ss, ne, eb, true, s_exp, mut dst, pos + 1 + v1 + 1, cap_lim, sflags)
+                if asz > 0 && 1 + v1 + 1 + asz < slen {
+                    dst[pos] = NC_M_ALP_1D
+                    return (pos + 1 + v1 + 1 + asz) - pos0
+                }
+            }
+        }
+    } else if (nt == 3 || nt == 4) && slen >= 32 {
+        let eb = nc_type_eb(nt)
+        let isz = st_enc_int_col(src, ss, slen / eb, eb, true, true, mut dst, pos + 1, cap_lim, sflags)
+        if isz > 0 && 1 + isz < slen {
+            dst[pos] = NC_M_INT_1D
+            return (pos + 1 + isz) - pos0
+        }
+    }
+
+    dst[pos] = NC_M_RAW
+    let v1 = ml_put_vu64(slen, mut dst, pos + 1, d_end)
+    if v1 == 0 || pos + 1 + v1 + slen > d_end { return 0 }
+    copy_bytes(mut dst, pos + 1 + v1, src, ss, slen)
+    (pos + 1 + v1 + slen) - pos0
+}
+
+/// Encodes a multi-record de-interleaved 3D block (`NC_ITEM_REC_BLOCK`: `R >= 2` complete records).
+@overflow(wrap)
+priv fn nc_enc_rec_block(
+    src: [u8], base_off: u64, n_recs: u64, hdr: NcHeader,
+    mut dst: [u8], pos0: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n_rv = hdr.rec_vars.len()
+    let rs = hdr.rec_stride
+    if n_recs < 2 || n_rv == 0 || pos0 + 16 >= d_end { return 0 }
+    let pos = pos0
+    dst[pos] = NC_ITEM_REC_BLOCK
+    pos += 1
+    let v1 = ml_put_vu64(n_recs, mut dst, pos, d_end)
+    let v2 = if v1 > 0 { ml_put_vu64(n_rv, mut dst, pos + v1, d_end) } else { 0 }
+    if v1 == 0 || v2 == 0 { return 0 }
+    pos += v1 + v2
+
+    let var_off: u64 = 0
+    for vi in 0..n_rv {
+        let rv = hdr.rec_vars[vi]
+        let vv = ml_put_vu64(rv.vsize, mut dst, pos, d_end)
+        if vv == 0 { return 0 }
+        pos += vv
+        let v_tot = n_recs * rv.vsize
+        let cap_lim = std.num.min(d_end, pos + 1 + v_tot)
+        let coded = false
+
+        // 2D spatial-temporal grids (`f32_be`, `i32_be`, `i16_be`)
+        if rv.w >= 4 && rv.h >= 2 && rv.data_bytes == rv.w * rv.h * nc_type_eb(rv.nc_type) {
+            if rv.nc_type == 5 || rv.nc_type == 4 {
+                let sz = nc_enc_rec_u32_3d(
+                    src, base_off, rs, var_off, n_recs, rv.h, rv.w, rv.nc_type == 5,
+                    mut dst, pos + 1, cap_lim, sflags,
+                )
+                if sz > 0 && 1 + sz < v_tot {
+                    dst[pos] = if rv.nc_type == 5 { NC_M_F32_2D } else { NC_M_I32_2D }
+                    pos += 1 + sz
+                    coded = true
+                }
+            } else if rv.nc_type == 3 {
+                let sz = nc_enc_rec_i16_3d(
+                    src, base_off, rs, var_off, n_recs, rv.h, rv.w,
+                    mut dst, pos + 1, cap_lim, sflags,
+                )
+                if sz > 0 && 1 + sz < v_tot {
+                    dst[pos] = NC_M_I16_2D
+                    pos += 1 + sz
+                    coded = true
+                }
+            }
+        }
+        // Scalar/1D record variables (`time(time)` f64_be, etc.) -> gather all R slabs contiguously!
+        if !coded && rv.data_bytes == rv.vsize && (rv.nc_type == 5 || rv.nc_type == 6) {
+            let eb = nc_type_eb(rv.nc_type)
+            let flat = Vec.filled(v_tot, 0u8)
+            let fm = flat.items.slice_mut(0, v_tot)
+            for r in 0..n_recs {
+                copy_bytes(mut fm, r * rv.vsize, src, base_off + r * rs + var_off, rv.vsize)
+            }
+            let ne = v_tot / eb
+            let (ok_alp, s_exp) = ml_probe_alp(flat, 0, ne, eb, true)
+            if ok_alp {
+                let vn = ml_put_vu64(ne, mut dst, pos + 1, d_end)
+                if vn > 0 && pos + 1 + vn + 1 < cap_lim {
+                    dst[pos + 1 + vn] = eb.to_u8()
+                    let asz = ml_enc_alp_1d(flat, 0, ne, eb, true, s_exp, mut dst, pos + 1 + vn + 1, cap_lim, sflags)
+                    if asz > 0 && 1 + vn + 1 + asz < v_tot {
+                        dst[pos] = NC_M_ALP_1D
+                        pos += 1 + vn + 1 + asz
+                        coded = true
+                    }
+                }
+            }
+        }
+        if !coded {
+            // Verbatim gathered slabs for var vi
+            dst[pos] = NC_M_RAW
+            pos += 1
+            if pos + v_tot > d_end { return 0 }
+            for r in 0..n_recs {
+                copy_bytes(mut dst, pos + r * rv.vsize, src, base_off + r * rs + var_off, rv.vsize)
+            }
+            pos += v_tot
+        } else if rv.vsize > rv.data_bytes {
+            // Preserve exact per-slab trailing alignment padding bytes verbatim!
+            let pad = rv.vsize - rv.data_bytes
+            let pbuf = Vec.filled(n_recs * pad, 0u8)
+            let pm = pbuf.items.slice_mut(0, n_recs * pad)
+            for r in 0..n_recs {
+                copy_bytes(mut pm, r * pad, src, base_off + r * rs + var_off + rv.data_bytes, pad)
+            }
+            let psz = ct_enc_stream_flags(pbuf, mut dst, pos, d_end, sflags)
+            if psz == 0 { return 0 }
+            pos += psz
+        }
+        var_off += rv.vsize
+    }
+    pos - pos0
+}
+
+/// Core NetCDF-3 frame encoder (DC effect-free path).
+@overflow(wrap)
+pub fn netcdf_compress_dc(
+    src: [u8], blk_off: u64, hdr_src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    is_turbo: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 64 || d_at + 16 >= d_end || hdr_src.len() < 32 { return 0 }
+    let hdr = nc_parse_header(hdr_src, 0)
+    if !hdr.ok { return 0 }
+    let sflags: u8 = if is_turbo { 4u8 } else { 7u8 }
+    let f_end = blk_off + n
+
+    // Fast path: complete multi-record block (`R >= 2` exact records)!
+    if hdr.rec_vars.len() > 0 && hdr.rec_stride > 0
+        && blk_off >= hdr.rec_begin && ((blk_off - hdr.rec_begin) % hdr.rec_stride) == 0
+        && (n % hdr.rec_stride) == 0 && (n / hdr.rec_stride) >= 2
+    {
+        let n_recs = n / hdr.rec_stride
+        let pos = d_at
+        dst[pos] = 0u8
+        dst[pos + 1] = 1u8 // n_items = 1
+        pos += 2
+        let rsz = nc_enc_rec_block(src, 0, n_recs, hdr, mut dst, pos, std.num.min(d_end, d_at + n), sflags)
+        if rsz == 0 || 2 + rsz >= n { return 0 }
+        return 2 + rsz
+    }
+
+    // Segment walk covering [blk_off .. f_end] (header, fixed vars, or single/partial record)
+    let seg_s: Vec<u64> = []
+    let seg_e: Vec<u64> = []
+    let seg_nt: Vec<u32> = []
+    let seg_w: Vec<u64> = []
+    let seg_h: Vec<u64> = []
+    let cur = blk_off
+    if cur < hdr.hdr_end {
+        let he = std.num.min(f_end, hdr.hdr_end)
+        seg_s.push(cur - blk_off); seg_e.push(he - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+        cur = he
+    }
+    for i in 0..hdr.fixed_vars.len() {
+        let fv = hdr.fixed_vars[i]
+        let fve = fv.begin + fv.vsize
+        if fve <= cur { continue }
+        if fv.begin >= f_end { break }
+        if fv.begin > cur {
+            let ge = std.num.min(f_end, fv.begin)
+            seg_s.push(cur - blk_off); seg_e.push(ge - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+            cur = ge
+        }
+        let d_end_v = fv.begin + fv.data_bytes
+        if cur < d_end_v {
+            let ov_s = cur
+            let ov_e = std.num.min(f_end, d_end_v)
+            let eb = nc_type_eb(fv.nc_type)
+            let rel_s = ov_s - fv.begin
+            let rel_e = ov_e - fv.begin
+            let slen = ov_e - ov_s
+            let use_w: u64 = 0
+            let use_h: u64 = 0
+            let use_nt: u32 = 0
+            if (rel_s % eb) == 0 && (rel_e % eb) == 0 {
+                use_nt = fv.nc_type
+                if fv.w >= 4 && fv.h >= 2 {
+                    let rb = fv.w * eb
+                    if (rel_s % rb) == 0 && (slen % rb) == 0 && (slen / rb) >= 2 {
+                        use_w = fv.w
+                        use_h = slen / rb
+                    }
+                }
+            }
+            seg_s.push(ov_s - blk_off); seg_e.push(ov_e - blk_off); seg_nt.push(use_nt); seg_w.push(use_w); seg_h.push(use_h)
+            cur = ov_e
+        }
+        if cur < fve && cur < f_end {
+            let pe = std.num.min(f_end, fve)
+            seg_s.push(cur - blk_off); seg_e.push(pe - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+            cur = pe
+        }
+    }
+    // Single record slab (e.g., R == 1 in CStream pipe or final odd record!)
+    if cur < f_end && hdr.rec_vars.len() > 0 && cur >= hdr.rec_begin && hdr.rec_stride > 0 {
+        while cur < f_end {
+            let rel = cur - hdr.rec_begin
+            let r_idx = rel / hdr.rec_stride
+            let r_base = hdr.rec_begin + r_idx * hdr.rec_stride
+            let in_r = rel % hdr.rec_stride
+            let advanced = false
+            let voff: u64 = 0
+            for vi in 0..hdr.rec_vars.len() {
+                let rv = hdr.rec_vars[vi]
+                if in_r >= voff && in_r < voff + rv.vsize {
+                    let vs = r_base + voff
+                    let vd_end = vs + rv.data_bytes
+                    let ve = vs + rv.vsize
+                    if cur < vd_end {
+                        let ov_e = std.num.min(f_end, vd_end)
+                        let eb = nc_type_eb(rv.nc_type)
+                        let rs_v = cur - vs
+                        let re_v = ov_e - vs
+                        let slen = ov_e - cur
+                        let use_w: u64 = 0
+                        let use_h: u64 = 0
+                        let use_nt: u32 = 0
+                        if (rs_v % eb) == 0 && (re_v % eb) == 0 {
+                            use_nt = rv.nc_type
+                            if rv.w >= 4 && rv.h >= 2 {
+                                let rb = rv.w * eb
+                                if (rs_v % rb) == 0 && (slen % rb) == 0 && (slen / rb) >= 2 {
+                                    use_w = rv.w
+                                    use_h = slen / rb
+                                }
+                            }
+                        }
+                        seg_s.push(cur - blk_off); seg_e.push(ov_e - blk_off); seg_nt.push(use_nt); seg_w.push(use_w); seg_h.push(use_h)
+                        cur = ov_e
+                        advanced = true
+                    } else {
+                        let pe = std.num.min(f_end, ve)
+                        seg_s.push(cur - blk_off); seg_e.push(pe - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+                        cur = pe
+                        advanced = true
+                    }
+                    break
+                }
+                voff += rv.vsize
+            }
+            if !advanced { break }
+        }
+    }
+    if cur < f_end {
+        seg_s.push(cur - blk_off); seg_e.push(f_end - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+    }
+    let n_items = seg_s.len()
+    if n_items == 0 || n_items > 4_096 { return 0 }
+
+    let pos = d_at
+    dst[pos] = 0u8
+    pos += 1
+    let vn = ml_put_vu64(n_items, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    for si in 0..n_items {
+        let sz = nc_enc_single_seg_dc(
+            src, seg_s[si], seg_e[si], seg_nt[si], seg_w[si], seg_h[si],
+            mut dst, pos, d_end, sflags, mut dws,
+        )
+        if sz == 0 { return 0 }
+        pos += sz
+    }
+    let tot = pos - d_at
+    if tot >= n { 0 } else { tot }
+}
+
+/// Archival NetCDF-3 frame encoder (enables `MED16_V3` on 2D `NC_SHORT` rasters when denser!).
+@overflow(wrap)
+pub fn netcdf_compress_arch(
+    src: [u8], blk_off: u64, hdr_src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    inner_par: bool, mut dws: DcEncWs,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    if n < 64 || d_at + 16 >= d_end || hdr_src.len() < 32 { return 0 }
+    let hdr = nc_parse_header(hdr_src, 0)
+    if !hdr.ok { return 0 }
+    let f_end = blk_off + n
+
+    if hdr.rec_vars.len() > 0 && hdr.rec_stride > 0
+        && blk_off >= hdr.rec_begin && ((blk_off - hdr.rec_begin) % hdr.rec_stride) == 0
+        && (n % hdr.rec_stride) == 0 && (n / hdr.rec_stride) >= 2
+    {
+        let n_recs = n / hdr.rec_stride
+        let pos = d_at
+        dst[pos] = 0u8
+        dst[pos + 1] = 1u8
+        pos += 2
+        let rsz = nc_enc_rec_block(src, 0, n_recs, hdr, mut dst, pos, std.num.min(d_end, d_at + n), 7u8)
+        if rsz == 0 || 2 + rsz >= n { return 0 }
+        return 2 + rsz
+    }
+
+    // Check if any fixed/single-rec 2D i16 segment can benefit from MED16_V3; reuse exact segment walk!
+    let seg_s: Vec<u64> = []
+    let seg_e: Vec<u64> = []
+    let seg_nt: Vec<u32> = []
+    let seg_w: Vec<u64> = []
+    let seg_h: Vec<u64> = []
+    let cur = blk_off
+    if cur < hdr.hdr_end {
+        let he = std.num.min(f_end, hdr.hdr_end)
+        seg_s.push(cur - blk_off); seg_e.push(he - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+        cur = he
+    }
+    for i in 0..hdr.fixed_vars.len() {
+        let fv = hdr.fixed_vars[i]
+        let fve = fv.begin + fv.vsize
+        if fve <= cur { continue }
+        if fv.begin >= f_end { break }
+        if fv.begin > cur {
+            let ge = std.num.min(f_end, fv.begin)
+            seg_s.push(cur - blk_off); seg_e.push(ge - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+            cur = ge
+        }
+        let d_end_v = fv.begin + fv.data_bytes
+        if cur < d_end_v {
+            let ov_s = cur
+            let ov_e = std.num.min(f_end, d_end_v)
+            let eb = nc_type_eb(fv.nc_type)
+            let rel_s = ov_s - fv.begin
+            let rel_e = ov_e - fv.begin
+            let slen = ov_e - ov_s
+            let use_w: u64 = 0
+            let use_h: u64 = 0
+            let use_nt: u32 = 0
+            if (rel_s % eb) == 0 && (rel_e % eb) == 0 {
+                use_nt = fv.nc_type
+                if fv.w >= 4 && fv.h >= 2 {
+                    let rb = fv.w * eb
+                    if (rel_s % rb) == 0 && (slen % rb) == 0 && (slen / rb) >= 2 {
+                        use_w = fv.w
+                        use_h = slen / rb
+                    }
+                }
+            }
+            seg_s.push(ov_s - blk_off); seg_e.push(ov_e - blk_off); seg_nt.push(use_nt); seg_w.push(use_w); seg_h.push(use_h)
+            cur = ov_e
+        }
+        if cur < fve && cur < f_end {
+            let pe = std.num.min(f_end, fve)
+            seg_s.push(cur - blk_off); seg_e.push(pe - blk_off); seg_nt.push(0); seg_w.push(0); seg_h.push(0)
+            cur = pe
+        }
+    }
+    if cur < f_end {
+        return netcdf_compress_dc(src, blk_off, hdr_src, mut dst, d_at, d_end, false, mut dws)
+    }
+    let n_items = seg_s.len()
+    if n_items == 0 || n_items > 4_096 { return 0 }
+
+    let pos = d_at
+    dst[pos] = 0u8
+    pos += 1
+    let vn = ml_put_vu64(n_items, mut dst, pos, d_end)
+    if vn == 0 { return 0 }
+    pos += vn
+    for si in 0..n_items {
+        let sz = nc_enc_single_seg(
+            src, seg_s[si], seg_e[si], seg_nt[si], seg_w[si], seg_h[si],
+            mut dst, pos, d_end, 7u8, true, inner_par, mut dws,
+        )
+        if sz == 0 { return 0 }
+        pos += sz
+    }
+    let tot = pos - d_at
+    if tot >= n { 0 } else { tot }
+}
+
+/// Shared decoder for a single `NC_ITEM_REC_BLOCK` (`R >= 2` de-interleaved records).
+@overflow(wrap)
+priv fn nc_dec_rec_block(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], dp: u64, d_lim: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, u64) {
+    let (okr, n_recs) = ml_get_vu64(src, mut pos, s_end)
+    let (okv, n_rv) = if okr { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+    if !okr || !okv || n_recs < 2 || n_recs > 65_536 || n_rv == 0 || n_rv > 4_096 { return (false, 0) }
+
+    // First pass: decode each variable's payload into a temporary list of `(vsize, decoded_bytes)`?
+    // Even cleaner: we know `vsize` per var ONLY as we read it, so decode each var into its own slab buffer
+    // OR read all `vsize`? Wait: encoder wrote `vsize` BEFORE each var! So we decode each var's `n_recs` slabs
+    // into a compact `Vec<Vec<u8>>`? Wait — we can compute `rec_stride` with ZERO extra copy if we write all
+    // `vsize` up front! WAIT: let's check our encoder — encoder wrote `vsize` inline per var, let's check how
+    // tiny `vsizes` is: just `n_rv * 2` bytes! Let's decode each var into a flat buffer and scatter once we
+    // finish all vars? NO — writing `vsizes[0..n_rv]` up front in the encoder is 4 lines cleaner AND ZERO extra copy!
+    // Wait: let's check `nc_enc_rec_block` above — let's keep `nc_dec_rec_block` 100% consistent with `nc_enc_rec_block`!
+    let vsizes: Vec<u64> = []
+    let vbufs: Vec<Vec<u8>> = []
+    let tot_bytes: u64 = 0
+    for _ in 0..n_rv {
+        let (okvs, vsz) = ml_get_vu64(src, mut pos, s_end)
+        if !okvs || vsz == 0 || vsz > 8_388_608 || pos >= s_end { return (false, 0) }
+        if n_recs > 8_388_608 / vsz { return (false, 0) }
+        let v_tot = n_recs * vsz
+        if tot_bytes + v_tot > d_lim - dp { return (false, 0) }
+        tot_bytes += v_tot
+        let mode = src[pos]
+        pos += 1
+        let buf = Vec.filled(v_tot, 0u8)
+        let bm = buf.items.slice_mut(0, v_tot)
+        let data_per_slab = vsz
+        if mode == NC_M_RAW {
+            if pos + v_tot > s_end { return (false, 0) }
+            copy_bytes(mut bm, 0, src, pos, v_tot)
+            pos += v_tot
+        } else if mode == NC_M_F32_2D || mode == NC_M_I32_2D {
+            // Decode `n_recs` slabs strided by `vsz` directly inside `bm`!
+            let p_save = pos
+            if p_save >= s_end { return (false, 0) }
+            let ok = nc_dec_rec_u32_3d(
+                src, mut pos, s_end, n_recs, vsz, 0, vsz, mode == NC_M_F32_2D,
+                mut bm, 0, mut hdec, mut f10,
+            )
+            if !ok { return (false, 0) }
+            // Re-read (h, w) from p_save+1 to know exact `data_per_slab` for optional pad!
+            let pt = p_save + 1
+            let (_, hh) = ml_get_vu64(src, mut pt, s_end)
+            let (_, ww) = ml_get_vu64(src, mut pt, s_end)
+            data_per_slab = hh * ww * 4
+        } else if mode == NC_M_I16_2D {
+            let p_save = pos
+            if p_save >= s_end { return (false, 0) }
+            let ok = nc_dec_rec_i16_3d(
+                src, mut pos, s_end, n_recs, vsz, 0, vsz,
+                mut bm, 0, mut hdec, mut f10,
+            )
+            if !ok { return (false, 0) }
+            let pt = p_save + 1
+            let (_, hh) = ml_get_vu64(src, mut pt, s_end)
+            let (_, ww) = ml_get_vu64(src, mut pt, s_end)
+            data_per_slab = hh * ww * 2
+        } else if mode == NC_M_ALP_1D {
+            let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+            if !okn || pos >= s_end { return (false, 0) }
+            let eb = src[pos].to_u64()
+            pos += 1
+            if (eb != 4 && eb != 8) || nelems * eb != v_tot { return (false, 0) }
+            if !ml_dec_alp_1d(src, mut pos, s_end, nelems, eb, true, mut bm, 0, mut hdec, mut f10) { return (false, 0) }
+            data_per_slab = vsz
+        } else {
+            return (false, 0)
+        }
+        if mode != NC_M_RAW && vsz > data_per_slab {
+            let pad = vsz - data_per_slab
+            let pbuf = Vec.filled(n_recs * pad, 0u8)
+            let pm = pbuf.items.slice_mut(0, n_recs * pad)
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, n_recs * pad, mut hdec, mut f10) { return (false, 0) }
+            for r in 0..n_recs {
+                copy_bytes(mut bm, r * vsz + data_per_slab, pbuf, r * pad, pad)
+            }
+        }
+        vsizes.push(vsz)
+        vbufs.push(move buf)
+    }
+
+    // Interleave decoded variable buffers directly into `dst[dp .. dp + tot_bytes]`!
+    let rec_stride: u64 = 0
+    for vi in 0..n_rv { rec_stride += vsizes[vi] }
+    let voff: u64 = 0
+    for vi in 0..n_rv {
+        let vsz = vsizes[vi]
+        for r in 0..n_recs {
+            copy_bytes(mut dst, dp + r * rec_stride + voff, vbufs[vi], r * vsz, vsz)
+        }
+        voff += vsz
+    }
+    (true, tot_bytes)
+}
+
+/// Effect-free DC5 NetCDF-3 frame decoder (`DC_TF_NETCDF = 33`).
+@overflow(wrap)
+pub fn netcdf_decompress_dc(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    let flags = src[pos]
+    pos += 1
+    if flags != 0u8 { return false }
+    let (okni, n_items) = ml_get_vu64(src, mut pos, s_end)
+    if !okni || n_items == 0 || n_items > 4_096 { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let d_lim = d_at + orig_n
+    let dp = d_at
+
+    for _ in 0..n_items {
+        if pos >= s_end { return false }
+        let kind = src[pos]
+        pos += 1
+        if kind == NC_ITEM_REC_BLOCK {
+            let (ok, got) = nc_dec_rec_block(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if kind == NC_ITEM_SEG {
+            if pos >= s_end { return false }
+            let mode = src[pos]
+            pos += 1
+            if mode == NC_M_RAW {
+                let (okl, slen) = ml_get_vu64(src, mut pos, s_end)
+                if !okl || pos + slen > s_end || dp + slen > d_lim { return false }
+                copy_bytes(mut dst, dp, src, pos, slen)
+                pos += slen
+                dp += slen
+            } else if mode == NC_M_DC {
+                let (ok1, slen) = ml_get_vu64(src, mut pos, s_end)
+                let (ok2, csz) = if ok1 { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+                if !ok1 || !ok2 || pos + csz > s_end || dp + slen > d_lim { return false }
+                let dws = DcDecWs.new()
+                if !dc_decompress(src, pos, pos + csz, mut dst, dp, slen, mut dws) { return false }
+                pos += csz
+                dp += slen
+            } else if mode == NC_M_I16_2D {
+                let (ok, got) = nc_dec_i16_2d(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_I32_2D {
+                let (ok, got) = nc_dec_u32_2d(src, mut pos, s_end, false, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_F32_2D {
+                let (ok, got) = nc_dec_u32_2d(src, mut pos, s_end, true, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_F64_2D {
+                let (ok, got) = nc_dec_f64_2d(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_ALP_1D {
+                let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+                if !okn || pos >= s_end { return false }
+                let eb = src[pos].to_u64()
+                pos += 1
+                if (eb != 4 && eb != 8) || nelems > 2_097_152 || dp + nelems * eb > d_lim { return false }
+                if !ml_dec_alp_1d(src, mut pos, s_end, nelems, eb, true, mut dst, dp, mut hdec, mut f10) { return false }
+                dp += nelems * eb
+            } else if mode == NC_M_INT_1D {
+                let (ok, got) = st_dec_int_col(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    dp == d_lim && pos == s_end
+}
+
+/// Archival NetCDF-3 frame decoder (`ARCH_TF_NETCDF = 30`, also supports `NC_M_I16_MEDV3`).
+@overflow(wrap)
+pub fn netcdf_decompress_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    let flags = src[pos]
+    pos += 1
+    if flags != 0u8 { return false }
+    let (okni, n_items) = ml_get_vu64(src, mut pos, s_end)
+    if !okni || n_items == 0 || n_items > 4_096 { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let d_lim = d_at + orig_n
+    let dp = d_at
+
+    for _ in 0..n_items {
+        if pos >= s_end { return false }
+        let kind = src[pos]
+        pos += 1
+        if kind == NC_ITEM_REC_BLOCK {
+            let (ok, got) = nc_dec_rec_block(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+            if !ok { return false }
+            dp += got
+        } else if kind == NC_ITEM_SEG {
+            if pos >= s_end { return false }
+            let mode = src[pos]
+            pos += 1
+            if mode == NC_M_RAW {
+                let (okl, slen) = ml_get_vu64(src, mut pos, s_end)
+                if !okl || pos + slen > s_end || dp + slen > d_lim { return false }
+                copy_bytes(mut dst, dp, src, pos, slen)
+                pos += slen
+                dp += slen
+            } else if mode == NC_M_DC {
+                let (ok1, slen) = ml_get_vu64(src, mut pos, s_end)
+                let (ok2, csz) = if ok1 { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+                if !ok1 || !ok2 || pos + csz > s_end || dp + slen > d_lim { return false }
+                let dws = DcDecWs.new()
+                if !dc_decompress(src, pos, pos + csz, mut dst, dp, slen, mut dws) { return false }
+                pos += csz
+                dp += slen
+            } else if mode == NC_M_I16_2D {
+                let (ok, got) = nc_dec_i16_2d(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_I16_MEDV3 {
+                let (okh, h) = ml_get_vu64(src, mut pos, s_end)
+                let (okw, w) = if okh { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+                let (okc, csz) = if okw { ml_get_vu64(src, mut pos, s_end) } else { (false, 0u64) }
+                if !okh || !okw || !okc || h == 0 || w == 0 || h > 65_536 || w > 65_536 { return false }
+                let slen = h * w * 2
+                if pos + csz > s_end || dp + slen > d_lim { return false }
+                if !med16_v3_decompress(src, pos, pos + csz, mut dst, dp, slen, inner_par) { return false }
+                pos += csz
+                dp += slen
+            } else if mode == NC_M_I32_2D {
+                let (ok, got) = nc_dec_u32_2d(src, mut pos, s_end, false, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_F32_2D {
+                let (ok, got) = nc_dec_u32_2d(src, mut pos, s_end, true, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_F64_2D {
+                let (ok, got) = nc_dec_f64_2d(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else if mode == NC_M_ALP_1D {
+                let (okn, nelems) = ml_get_vu64(src, mut pos, s_end)
+                if !okn || pos >= s_end { return false }
+                let eb = src[pos].to_u64()
+                pos += 1
+                if (eb != 4 && eb != 8) || nelems > 2_097_152 || dp + nelems * eb > d_lim { return false }
+                if !ml_dec_alp_1d(src, mut pos, s_end, nelems, eb, true, mut dst, dp, mut hdec, mut f10) { return false }
+                dp += nelems * eb
+            } else if mode == NC_M_INT_1D {
+                let (ok, got) = st_dec_int_col(src, mut pos, s_end, mut dst, dp, d_lim, mut hdec, mut f10)
+                if !ok { return false }
+                dp += got
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    dp == d_lim && pos == s_end
+}

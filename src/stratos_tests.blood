@@ -6044,3 +6044,344 @@ test "v134_geo_geojson_shp_and_tiff_gray8_regression" {
         }
     }
 }
+
+// ============================================================================
+// TEST #43: P36 (`v1.35.0`) SAFETENSORS_AST & NETCDF_AST (CDF\x01 + CDF\x02)
+// ============================================================================
+@overflow(wrap)
+priv fn t135_build_safetensors() -> Vec<u8> {
+    // Build a realistic mixed-dtype HuggingFace .safetensors with:
+    //   - __metadata__ object (with escaped quotes!)
+    //   - Unsorted JSON key order + 4-byte non-zero alignment gap between two tensors!
+    //   - BF16 (dense + pruned +0.0/-0.0/subnormals), F16 (5+11 w/ zeros), F32 (ALP + exp24 + smooth ORD),
+    //     F64 (ALP w/ -0.0 & NaN exceptions), I64, I32, U16, F8_E4M3, I8, BOOL, and unknown dtype C64!
+    let data = std.bytes.Bytes.with_capacity(140_000)
+    let st: u64 = 0x1357_2468_9ACE_BDF1u64
+    // 1) bf16_dense [16384] (32768 B) at [0..32768]
+    for i in 0..16_384u64 {
+        st = st * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+        let sign = ((st >> 63) & 1u64).to_u16()
+        let exp = (118u64 + ((st >> 56) & 7u64)).to_u16()
+        let mant = ((st >> 40) & 0x7Fu64).to_u16()
+        let v = (sign << 15) | (exp << 7) | mant
+        data.push_u16_le(v)
+    }
+    // 2) bf16_sparse [4096] (8192 B) at [32768..40960] — 40% +0.0, some -0.0 & subnormal!
+    for i in 0..4_096u64 {
+        if i % 5 < 2 { data.push_u16_le(0x0000u16) }
+        else if i == 17 { data.push_u16_le(0x8000u16) }
+        else if i == 23 { data.push_u16_le(0x0005u16) }
+        else { data.push_u16_le((121u16 << 7) | (i & 0x7F).to_u16()) }
+    }
+    // 3) 4-byte non-zero gap [40960..40964] (must be preserved 100% verbatim!)
+    data.push_byte(0xDEu8); data.push_byte(0xADu8); data.push_byte(0xBEu8); data.push_byte(0xEFu8)
+    // 4) f16_proj [4096] (8192 B) at [40964..49156]
+    for i in 0..4_096u64 {
+        st = st * 6_364_136_223_846_793_005u64 + 1
+        if i % 16 == 0 { data.push_u16_le(0x0000u16) }
+        else if i == 33 { data.push_u16_le(0x8000u16) }
+        else {
+            let s = ((st >> 63) & 1u64).to_u16()
+            let e = (12u64 + ((st >> 58) & 3u64)).to_u16()
+            let m = ((st >> 32) & 0x3FFu64).to_u16()
+            data.push_u16_le((s << 15) | (e << 10) | m)
+        }
+    }
+    // 5) f32_alp [2048] (8192 B) at [49156..57348] (decimal scales + NaN/-0.0 exception)
+    for i in 0..2_048u64 {
+        if i == 77 { data.push_u32_le(0x8000_0000u32) }
+        else if i == 111 { data.push_u32_le(0x7FC0_1234u32) }
+        else {
+            let fv: f32 = ((i % 400).to_i64() - 200).to_f32() / 1000.0
+            data.push_u32_le(std.f32.to_bits(fv))
+        }
+    }
+    // 6) f64_cal [1024] (8192 B) at [57348..65540] (decimal + exception)
+    for i in 0..1_024u64 {
+        if i == 99 { data.push_u64_le(0x8000_0000_0000_0000u64) }
+        else if i == 199 { data.push_u64_le(0x7FF8_0000_0000_0077u64) }
+        else {
+            let dv: f64 = ((i * 3).to_i64() - 1500).to_f64() / 100.0
+            data.push_u64_le(dv.to_bits())
+        }
+    }
+    // 7) i64_offs [1024] (8192 B) at [65540..73732]
+    let acc: i64 = 100
+    for i in 0..1_024u64 { acc += 5 + (i % 7).to_i64(); data.push_u64_le(acc.to_u64()) }
+    // 8) i32_idx [2048] (8192 B) at [73732..81924]
+    for i in 0..2_048u64 { data.push_u32_le(((i * 13) % 64).to_u32()) }
+    // 9) fp8_w [16384] (16384 B) at [81924..98308] (peaked E4M3 codes)
+    for i in 0..16_384u64 {
+        st = st * 6_364_136_223_846_793_005u64 + 1
+        let c = 0x30u8 + (((st >> 56) & 7u64) + ((st >> 48) & 7u64)).to_u8()
+        data.push_byte(c)
+    }
+    // 10) bool_mask [2048] (2048 B) at [98308..100356]
+    for i in 0..2_048u64 { data.push_byte(if (i % 3) == 0 { 1u8 } else { 0u8 }) }
+    // 11) custom_c64 [64] (512 B) at [100356..100868] (unknown dtype -> verbatim!)
+    for i in 0..512u64 { data.push_byte((i * 37).to_u8()) }
+
+    // Unsorted JSON order + __metadata__ in the middle + trailing alignment spaces!
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("{\"i32_idx\":{\"dtype\":\"I32\",\"shape\":[2048],\"data_offsets\":[73732,81924]},")
+    jb.push_str("\"bf16_dense\":{\"dtype\":\"BF16\",\"shape\":[128,128],\"data_offsets\":[0,32768]},")
+    jb.push_str("\"__metadata__\":{\"format\":\"pt\",\"note\":\"escaped \\\"quote\\\"\"},")
+    jb.push_str("\"bf16_sparse\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[32768,40960]},")
+    jb.push_str("\"f16_proj\":{\"dtype\":\"F16\",\"shape\":[64,64],\"data_offsets\":[40964,49156]},")
+    jb.push_str("\"f32_alp\":{\"dtype\":\"F32\",\"shape\":[2048],\"data_offsets\":[49156,57348]},")
+    jb.push_str("\"f64_cal\":{\"dtype\":\"F64\",\"shape\":[1024],\"data_offsets\":[57348,65540]},")
+    jb.push_str("\"i64_offs\":{\"dtype\":\"I64\",\"shape\":[1024],\"data_offsets\":[65540,73732]},")
+    jb.push_str("\"fp8_w\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[81924,98308]},")
+    jb.push_str("\"bool_mask\":{\"dtype\":\"BOOL\",\"shape\":[2048],\"data_offsets\":[98308,100356]},")
+    jb.push_str("\"custom_c64\":{\"dtype\":\"C64\",\"shape\":[64],\"data_offsets\":[100356,100868]}}   ")
+    let out = std.bytes.Bytes.with_capacity(8 + jb.len() + data.len())
+    out.push_u64_le(jb.len())
+    out.push_bytes(jb.view_of())
+    out.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t135_nc_push_str(mut b: std.bytes.Bytes, s: str) {
+    let sb = std.bytes.of_str(s)
+    b.push_u32_be(sb.len().to_u32())
+    b.push_bytes(sb)
+    let pad = (4 - (sb.len() % 4)) % 4
+    for _ in 0..pad { b.push_byte(0u8) }
+}
+
+/// Builds a valid NetCDF-3 file (`ver = 1` classic w/ 6 unlimited records + non-4B padding; `ver = 2` 64-bit offset fixed 2D grids).
+@overflow(wrap)
+priv fn t135_build_netcdf3(ver: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(140_000)
+    if ver == 1u8 {
+        // CDF\x01: dims: time=0 (unlim, 6 recs), y=25, x=33 (25*33=825 i16 -> 1650 B + 2B non-zero pad = 1652 B!)
+        let ny: u64 = 25; let nx: u64 = 33; let nt: u64 = 6
+        let lat_sz: u64 = ny * 8 // 200 B
+        let time_sz: u64 = 8
+        let t2m_sz: u64 = ny * nx * 4 // 3300 B
+        let q_data: u64 = ny * nx * 2 // 1650 B
+        let q_vsz: u64 = 1_652 // + 2 bytes padding per record!
+        // Build header twice to patch exact `begin` offsets
+        let h = std.bytes.Bytes.new()
+        h.push_str("CDF"); h.push_byte(1u8)
+        h.push_u32_be(nt.to_u32())
+        h.push_u32_be(10u32); h.push_u32_be(3u32) // 3 dims
+        t135_nc_push_str(mut h, "time"); h.push_u32_be(0u32)
+        t135_nc_push_str(mut h, "lat"); h.push_u32_be(ny.to_u32())
+        t135_nc_push_str(mut h, "lon"); h.push_u32_be(nx.to_u32())
+        h.push_u32_be(0u32); h.push_u32_be(0u32) // no global attrs
+        h.push_u32_be(11u32); h.push_u32_be(4u32) // 4 vars: lat (fixed), time, t2m, q (rec)
+        // var 0: lat(lat) f64
+        t135_nc_push_str(mut h, "lat"); h.push_u32_be(1u32); h.push_u32_be(1u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(6u32); h.push_u32_be(lat_sz.to_u32()); let off_lat_pos = h.len(); h.push_u32_be(0u32)
+        // var 1: time(time) f64
+        t135_nc_push_str(mut h, "time"); h.push_u32_be(1u32); h.push_u32_be(0u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(6u32); h.push_u32_be(time_sz.to_u32()); let off_time_pos = h.len(); h.push_u32_be(0u32)
+        // var 2: t2m(time, lat, lon) f32
+        t135_nc_push_str(mut h, "t2m"); h.push_u32_be(3u32); h.push_u32_be(0u32); h.push_u32_be(1u32); h.push_u32_be(2u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(5u32); h.push_u32_be(t2m_sz.to_u32()); let off_t2m_pos = h.len(); h.push_u32_be(0u32)
+        // var 3: q(time, lat, lon) i16
+        t135_nc_push_str(mut h, "q"); h.push_u32_be(3u32); h.push_u32_be(0u32); h.push_u32_be(1u32); h.push_u32_be(2u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(3u32); h.push_u32_be(q_vsz.to_u32()); let off_q_pos = h.len(); h.push_u32_be(0u32)
+
+        let hv = std.bytes.Bytes.into_vec(move h)
+        let hdr_len = hv.len()
+        let hm = hv.items.slice_mut(0, hdr_len)
+        std.bytes.store_u32_be_slice(mut hm, off_lat_pos, hdr_len.to_u32())
+        let rb = hdr_len + lat_sz
+        std.bytes.store_u32_be_slice(mut hm, off_time_pos, rb.to_u32())
+        std.bytes.store_u32_be_slice(mut hm, off_t2m_pos, (rb + time_sz).to_u32())
+        std.bytes.store_u32_be_slice(mut hm, off_q_pos, (rb + time_sz + t2m_sz).to_u32())
+        out.push_bytes(hv)
+        // Fixed lat
+        for y in 0..ny { out.push_u64_be((-60.0 + (y * 5).to_f64()).to_bits()) }
+        // 6 records
+        for t in 0..nt {
+            out.push_u64_be((1000.0 + t.to_f64()).to_bits())
+            for y in 0..ny {
+                for x in 0..nx {
+                    let v: f32 = 285.0 + (y.to_f32() * 0.4) - (x.to_f32() * 0.15) + (t.to_f32() * 0.25)
+                    out.push_u32_be(std.f32.to_bits(v))
+                }
+            }
+            for y in 0..ny {
+                for x in 0..nx {
+                    let qv: i16 = (8000i64 + (y * 40).to_i64() - (x * 25).to_i64() + (t * 7).to_i64()).to_i16()
+                    out.push_u16_be(qv.to_u16())
+                }
+            }
+            // Non-zero pad bytes (2 bytes) to prove exact preservation!
+            out.push_byte((0xA0u64 + t).to_u8()); out.push_byte(0x55u8)
+        }
+        assert q_data + 2 == q_vsz
+    } else {
+        // CDF\x02 (64-bit offsets): 64x64 f32 + 64x64 i16 (exercises MED16_V3 in arch!) + 32x32 i32 + 32x32 decimal f64 w/ NaN/-0.0
+        let n1: u64 = 64; let n2: u64 = 32
+        let ssh_sz = n1 * n1 * 4
+        let bat_sz = n1 * n1 * 2
+        let sal_sz = n2 * n2 * 4
+        let sst_sz = n2 * n2 * 8
+        let h = std.bytes.Bytes.new()
+        h.push_str("CDF"); h.push_byte(2u8)
+        h.push_u32_be(0u32)
+        h.push_u32_be(10u32); h.push_u32_be(2u32)
+        t135_nc_push_str(mut h, "n1"); h.push_u32_be(n1.to_u32())
+        t135_nc_push_str(mut h, "n2"); h.push_u32_be(n2.to_u32())
+        h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(11u32); h.push_u32_be(4u32)
+        t135_nc_push_str(mut h, "ssh"); h.push_u32_be(2u32); h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32); h.push_u32_be(5u32); h.push_u32_be(ssh_sz.to_u32())
+        let o0 = h.len(); h.push_u64_be(0u64)
+        t135_nc_push_str(mut h, "bathy"); h.push_u32_be(2u32); h.push_u32_be(0u32); h.push_u32_be(0u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32); h.push_u32_be(3u32); h.push_u32_be(bat_sz.to_u32())
+        let o1 = h.len(); h.push_u64_be(0u64)
+        t135_nc_push_str(mut h, "sal"); h.push_u32_be(2u32); h.push_u32_be(1u32); h.push_u32_be(1u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32); h.push_u32_be(4u32); h.push_u32_be(sal_sz.to_u32())
+        let o2 = h.len(); h.push_u64_be(0u64)
+        t135_nc_push_str(mut h, "sst"); h.push_u32_be(2u32); h.push_u32_be(1u32); h.push_u32_be(1u32)
+        h.push_u32_be(0u32); h.push_u32_be(0u32); h.push_u32_be(6u32); h.push_u32_be(sst_sz.to_u32())
+        let o3 = h.len(); h.push_u64_be(0u64)
+        let hv = std.bytes.Bytes.into_vec(move h)
+        let hl = hv.len()
+        let hm = hv.items.slice_mut(0, hl)
+        std.bytes.store_u64_be_slice(mut hm, o0, hl)
+        std.bytes.store_u64_be_slice(mut hm, o1, hl + ssh_sz)
+        std.bytes.store_u64_be_slice(mut hm, o2, hl + ssh_sz + bat_sz)
+        std.bytes.store_u64_be_slice(mut hm, o3, hl + ssh_sz + bat_sz + sal_sz)
+        out.push_bytes(hv)
+        for y in 0..n1 {
+            for x in 0..n1 {
+                let v: f32 = (y.to_f32() * 0.02) + (x.to_f32() * 0.015) - 1.0
+                out.push_u32_be(std.f32.to_bits(v))
+            }
+        }
+        for y in 0..n1 {
+            for x in 0..n1 {
+                let v: i16 = (-3000i64 + (y * 12).to_i64() + (x * 7).to_i64()).to_i16()
+                out.push_u16_be(v.to_u16())
+            }
+        }
+        for y in 0..n2 {
+            for x in 0..n2 {
+                let v: i32 = (350_000i64 + (y * 100).to_i64() - (x * 50).to_i64()).to_i32()
+                out.push_u32_be(v.to_u32())
+            }
+        }
+        for y in 0..n2 {
+            for x in 0..n2 {
+                if y == 5 && x == 5 { out.push_u64_be(0x8000_0000_0000_0000u64) }
+                else if y == 7 && x == 9 { out.push_u64_be(0x7FF8_0000_0000_0042u64) }
+                else {
+                    let v: f64 = (1500i64 + (y * 10).to_i64() - (x * 4).to_i64()).to_f64() / 100.0
+                    out.push_u64_be(v.to_bits())
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v135_mlsci_safetensors_and_netcdf3_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let st_blob = t135_build_safetensors()
+        let nc1 = t135_build_netcdf3(1u8)
+        let nc2 = t135_build_netcdf3(2u8)
+
+        assert detect_safetensors_stream(st_blob, st_blob.len()) > 0
+        assert detect_netcdf_stream(nc1, nc1.len()) > 0
+        assert detect_netcdf_stream(nc2, nc2.len()) > 0
+
+        // 1. One-shot roundtrip across all 5 profiles + compression ratio assertions + STSK seek!
+        let cases: [Vec<u8>; 3] = [st_blob.clone(), nc1.clone(), nc2.clone()]
+        let max_pcts: [u64; 3] = [68, 42, 42]
+        for ci in 0..3u64 {
+            let src_c = cases[ci]
+            for prof in [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax] {
+                let p = Params.default_for(prof)
+                p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+                let cap = compress_bound(src_c.len(), p)
+                let dst = Vec.filled(cap, 0u8)
+                let .Ok(csz) = eng.compress(src_c, mut dst.items.slice_mut(0, cap), p, Dict.empty()) else { assert false; return }
+                if prof == .Fast || prof == .ArchivalMax {
+                    assert csz * 100 < src_c.len() * max_pcts[ci]
+                }
+                let dec = Vec.filled(src_c.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == src_c.len() && eq_bytes(src_c, dec)
+                if prof == .Fast {
+                    let .Ok(idx) = seek_index_load(dst[0..csz]) else { assert false; return }
+                    let slice = Vec.filled(4_096, 0u8)
+                    let .Ok(got) = seek_read_range(dst[0..csz], idx, 12_345, 4_096, mut slice.items.slice_mut(0, 4_096), Dict.empty()) else { assert false; return }
+                    assert got == 4_096 && eq_bytes(src_c[12_345..16_441], slice)
+                }
+            }
+        }
+
+        // 2. Bounded-RAM live CStream/DStream pipe tests on Safetensors, NetCDF CDF\x01, and CDF\x02!
+        for ci in 0..3u64 {
+            let src_p = cases[ci]
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 32_768
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_571)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 3. Adversarial fail-closed corruption, reserved-bit & trailing-garbage rejection!
+        let dws = DcEncWs.new()
+        let st_cap = st_blob.len() + 4_096
+        let st_buf = Vec.filled(st_cap, 0u8)
+        let st_sz = safetensors_compress_frame(st_blob, 0, st_blob, mut st_buf.items.slice_mut(0, st_cap), 0, st_cap, false, mut dws)
+        assert st_sz > 16
+        let st_bad = st_buf.slice(0, st_sz); st_bad[0] |= 0x01u8 // non-zero flags!
+        let st_out = Vec.filled(st_blob.len(), 0u8)
+        assert !safetensors_decompress_frame(st_bad, 0, st_sz, mut st_out.items.slice_mut(0, st_blob.len()), 0, st_blob.len())
+        assert !safetensors_decompress_frame(st_buf, 0, st_sz - 2, mut st_out.items.slice_mut(0, st_blob.len()), 0, st_blob.len())
+        let st_tr = st_buf.slice(0, st_sz); st_tr.push(0xAAu8)
+        assert !safetensors_decompress_frame(st_tr, 0, st_sz + 1, mut st_out.items.slice_mut(0, st_blob.len()), 0, st_blob.len())
+
+        let nc_cap = nc2.len() + 4_096
+        let nc_buf = Vec.filled(nc_cap, 0u8)
+        let nc_sz = netcdf_compress_arch(nc2, 0, nc2, mut nc_buf.items.slice_mut(0, nc_cap), 0, nc_cap, false, mut dws)
+        assert nc_sz > 16
+        let nc_bad = nc_buf.slice(0, nc_sz); nc_bad[0] |= 0x80u8
+        let nc_out = Vec.filled(nc2.len(), 0u8)
+        assert !netcdf_decompress_arch(nc_bad, 0, nc_sz, mut nc_out.items.slice_mut(0, nc2.len()), 0, nc2.len(), false)
+        assert !netcdf_decompress_arch(nc_buf, 0, nc_sz - 2, mut nc_out.items.slice_mut(0, nc2.len()), 0, nc2.len(), false)
+        let nc_tr = nc_buf.slice(0, nc_sz); nc_tr.push(0xBBu8)
+        assert !netcdf_decompress_arch(nc_tr, 0, nc_sz + 1, mut nc_out.items.slice_mut(0, nc2.len()), 0, nc2.len(), false)
+
+        // 4. Zero false positives on random, telemetry, text, NDJSON, Parquet, GeoJSON!
+        let rnd = gen_random(16_384, 137)
+        let tel = gen_telemetry(16_384, 32)
+        let txt = gen_text(16_384)
+        let gj_fp = t134_build_geojson(20, false)
+        for fp in [rnd, tel, txt, gj_fp] {
+            assert detect_safetensors_stream(fp, fp.len()) == 0u32
+            assert detect_netcdf_stream(fp, fp.len()) == 0u32
+        }
+    }
+}

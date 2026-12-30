@@ -954,6 +954,8 @@ pub struct FileHints {
     pub stl_mode: u8
     pub bio_mode: u8        // 1 = VCF_AST, 2 = SAM_AST
     pub geo_mode: u8        // 1 = GEOJSON_AST, 2 = SHP_AST
+    pub mlsci_mode: u8      // 1 = SAFETENSORS_AST, 2 = NETCDF_AST
+    pub mlsci_hdr_end: u32
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -975,6 +977,8 @@ pub fn FileHints.none() -> FileHints {
         stl_mode: 0u8,
         bio_mode: 0u8,
         geo_mode: 0u8,
+        mlsci_mode: 0u8,
+        mlsci_hdr_end: 0u32,
     }
 }
 
@@ -983,6 +987,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
         || h.arrow.n_cols > 0 || h.med16.w > 0 || h.proto_mode > 0 || h.mp_mode > 0
         || h.bson_mode > 0 || h.stride > 0 || h.avro_hdr_end > 0 || h.pcap_mode > 0
         || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0 || h.geo_mode > 0
+        || h.mlsci_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1020,6 +1025,10 @@ priv fn detect_file_hints(
         if detect_sam_stream(src, total_size) { h.bio_mode = 2u8; return h }
         if detect_geojson_stream(src, total_size) { h.geo_mode = 1u8; return h }
         if detect_shp_stream(src, total_size) { h.geo_mode = 2u8; return h }
+        let sth = detect_safetensors_stream(src, total_size)
+        if sth > 0 { h.mlsci_mode = 1u8; h.mlsci_hdr_end = sth; return h }
+        let nch = detect_netcdf_stream(src, total_size)
+        if nch > 0 { h.mlsci_mode = 2u8; h.mlsci_hdr_end = nch; return h }
         let mpm = detect_msgpack_cbor_stream(src)
         if mpm > 0 { h.mp_mode = mpm; return h }
         if detect_bson_stream(src) { h.bson_mode = 1u8; return h }
@@ -1211,6 +1220,23 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + gsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.mlsci_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let hdr_src: [u8] = if file_hdr.len() >= hints.mlsci_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+            if hdr_src.len() >= 32 {
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let dws_a = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcEncWs.new() }
+                let msz = if hints.mlsci_mode == 1u8 {
+                    safetensors_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, false, mut dws_a)
+                } else {
+                    netcdf_compress_arch(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, inner_par, mut dws_a)
+                }
+                w.dc = .Some(move dws_a)
+                if msz > 0 && 1 + msz < n {
+                    dst[d_at] = if hints.mlsci_mode == 1u8 { ARCH_TF_SAFETENSORS } else { ARCH_TF_NETCDF }
+                    return (1 + msz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+                }
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1374,6 +1400,22 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = if hints.geo_mode == 1u8 { DC_TF_GEOJSON } else { DC_TF_SHP }
             w.dc = .Some(move dws)
             return (1 + gsz, CODEC_DC_AST)
+        }
+    }
+    if hints.mlsci_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let hdr_src: [u8] = if file_hdr.len() >= hints.mlsci_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+        if hdr_src.len() >= 32 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let msz = if hints.mlsci_mode == 1u8 {
+                safetensors_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, prof == .Turbo, mut dws)
+            } else {
+                netcdf_compress_dc(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, prof == .Turbo, mut dws)
+            }
+            if msz > 0 && 1 + msz < n {
+                dst[d_at] = if hints.mlsci_mode == 1u8 { DC_TF_SAFETENSORS } else { DC_TF_NETCDF }
+                w.dc = .Some(move dws)
+                return (1 + msz, CODEC_DC_AST)
+            }
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2284,6 +2326,8 @@ priv fn plan_var_frames(
     if hints.bio_mode > 0 { return bio_plan_line_frames(src, span_max_blk, if hints.bio_mode == 1u8 { 35u8 } else { 64u8 }) }
     if hints.geo_mode == 1u8 { return geo_plan_geojson_frames(src, span_max_blk, is_arch) }
     if hints.geo_mode == 2u8 { return geo_plan_shp_frames(src, span_max_blk, is_arch) }
+    if hints.mlsci_mode == 1u8 { return st_plan_frames(src, span_max_blk) }
+    if hints.mlsci_mode == 2u8 { return nc_plan_frames(src, span_max_blk, is_arch) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2445,7 +2489,7 @@ priv fn tar_plan_frames(
         let var_done = false
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
             || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0 || fh.geo_mode > 0
-            || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
+            || fh.mlsci_mode > 0 || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
             if so.len() > 0 {
@@ -2523,7 +2567,7 @@ pub fn Engine.compress(
     let (arr_offs, arr_lens) = if params.block_size == 0
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
             || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0 || fhints.geo_mode > 0
-            || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
+            || fhints.mlsci_mode > 0 || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
     } else {
@@ -2536,6 +2580,7 @@ pub fn Engine.compress(
     if fhints.stl_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.stl_mode = 0 }
     if fhints.bio_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bio_mode = 0 }
     if fhints.geo_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.geo_mode = 0 }
+    if fhints.mlsci_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mlsci_mode = 0; fhints.mlsci_hdr_end = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
     if fhints.bson_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bson_mode = 0 }
     if fhints.proto_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.proto_mode = 0 }
@@ -2791,8 +2836,9 @@ pub fn Engine.compress(
                         if d0.hint_stride == 0 { d0.hint_stride = sh_pre }
                         wm[0].dc = .Some(move d0)
                     }
-                    let fhdr_v: [u8] = if fh_i.avro_hdr_end > 0 && off >= ro_i && (off - ro_i) + fh_i.avro_hdr_end.to_u64() <= n {
-                        src[off - ro_i..(off - ro_i) + fh_i.avro_hdr_end.to_u64()]
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
+                        src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
                     let (c1, t1) = compress_one_frame_payload_ex(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, did_incomp, fh_i, ro_i, fhdr_v)
                     if !has_tar && wm[0].dc is .Some(_) {
@@ -2938,8 +2984,9 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let fhdr_v: [u8] = if fh_i.avro_hdr_end > 0 && off >= ro_i && (off - ro_i) + fh_i.avro_hdr_end.to_u64() <= n {
-                        src[off - ro_i..(off - ro_i) + fh_i.avro_hdr_end.to_u64()]
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
+                        src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
                     let (csz, ctf) = compress_one_frame_payload_ex(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !fh_i.any() && !force_st && !is_rpc_profile(prof), fh_i, ro_i, fhdr_v)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
@@ -2977,8 +3024,9 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let fhdr_v: [u8] = if fh_i.avro_hdr_end > 0 && off >= ro_i && (off - ro_i) + fh_i.avro_hdr_end.to_u64() <= n {
-                        src[off - ro_i..(off - ro_i) + fh_i.avro_hdr_end.to_u64()]
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
+                        src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
                     let (csz, ctf) = compress_one_frame_payload_ex(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !fh_i.any() && !force_st && !is_rpc_profile(prof), fh_i, ro_i, fhdr_v)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
@@ -3168,6 +3216,7 @@ priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
             || tf0 == ARCH_TF_AVRO || tf0 == ARCH_TF_PCAP || tf0 == ARCH_TF_PARQUET || tf0 == ARCH_TF_STL
             || tf0 == ARCH_TF_VCF || tf0 == ARCH_TF_SAM
             || tf0 == ARCH_TF_GEOJSON || tf0 == ARCH_TF_SHP
+            || tf0 == ARCH_TF_SAFETENSORS || tf0 == ARCH_TF_NETCDF
         {
             return true
         }
@@ -3213,6 +3262,8 @@ priv fn decode_arch_bwt_free_into(
     if tf0 == ARCH_TF_SAM { return sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_GEOJSON { return geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_SHP { return shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_SAFETENSORS { return safetensors_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_NETCDF { return netcdf_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p) }
     wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p)
 }
 
@@ -3719,6 +3770,10 @@ pub fn Engine.decompress(
                                 geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else if tf0 == ARCH_TF_SHP {
                                 shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_SAFETENSORS {
+                                safetensors_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_NETCDF {
+                                netcdf_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -3802,6 +3857,10 @@ pub fn Engine.decompress(
                             geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else if tf0 == ARCH_TF_SHP {
                             shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_SAFETENSORS {
+                            safetensors_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_NETCDF {
+                            netcdf_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -4320,6 +4379,12 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
     } else if cs.hints.geo_mode == 2u8 {
         let c = geo_find_last_shp_cut(bv, blk_off == 0)
         if c > 0 && c < max_cut { return c }
+    } else if cs.hints.mlsci_mode == 1u8 {
+        let c = st_find_last_cut(bv, blk_off, cs.avro_hdr.view_of())
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.mlsci_mode == 2u8 {
+        let c = nc_find_last_cut(bv, blk_off, cs.avro_hdr.view_of())
+        if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2
         let hdr = if blk_off == 0 { cs.hints.med16.hdr_len.to_u64() } else { 0 }
@@ -4348,6 +4413,16 @@ priv fn CStream.probe_file_hints_pipe(mut cs: CStream, probe_len: u64, tot_sz: u
             cs.avro_sync = avs.sync
         } else {
             cs.hints.avro_hdr_end = 0
+        }
+    } else if cs.hints.mlsci_mode > 0 && cs.hints.mlsci_hdr_end > 0 {
+        let hl = cs.hints.mlsci_hdr_end.to_u64()
+        if hl <= probe_len {
+            cs.avro_hdr = Vec.filled(hl, 0u8)
+            let ahm = cs.avro_hdr.items.slice_mut(0, hl)
+            copy_bytes(mut ahm, 0, bv, 0, hl)
+        } else {
+            cs.hints.mlsci_mode = 0
+            cs.hints.mlsci_hdr_end = 0
         }
     }
     if !cs.hints.any() && probe_len >= 16_384 && !is_block_incompressible(bv) {

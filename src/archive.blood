@@ -260,16 +260,17 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" || ext == "shp" {
         return (4, fsize >= 8_192)
     }
-    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs, Arrow/Parquet, Protobuf, MsgPack/CBOR/BSON/Avro/PCAP & WASM
+    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs, Arrow/Parquet, Protobuf, MsgPack/CBOR/BSON/Avro/PCAP, Safetensors/NetCDF & WASM
     if ext == "sqlite" || ext == "sqlite3" || ext == "db" || ext == "gpkg" || ext == "wasm"
         || ext == "arrow" || ext == "arrows" || ext == "feather" || ext == "parquet"
         || ext == "pb" || ext == "proto" || ext == "protobuf" || ext == "binpb"
         || ext == "msgpack" || ext == "mp" || ext == "cbor" || ext == "bson"
         || ext == "avro" || ext == "pcap" || ext == "pcapng" || ext == "cap"
+        || ext == "safetensors" || ext == "nc" || ext == "nc3" || ext == "cdf"
     {
         return (5, fsize >= 4_096)
     }
-    if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
+    if ext == "bin" || ext == "npy" || ext == "pt" || ext == "gguf"
         || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
         || ext == "dylib" || ext == "o" || ext == "a"
     {
@@ -1427,6 +1428,66 @@ priv fn stpk_plan_med16_fd(
 
 /// Streams exact frame boundaries for GeoJSON (`\n`-aligned) or ESRI Shapefile (record-aligned) in bounded RAM!
 @overflow(wrap)
+priv fn stpk_plan_mlsci_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, u32, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 64 || max_blk < 65_536 { return (0u8, 0u32, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+    }
+    // Check NetCDF-3 ("CDF\x01" / "CDF\x02")
+    if head[0] == 67u8 && head[1] == 68u8 && head[2] == 70u8 && (head[3] == 1u8 || head[3] == 2u8) {
+        let hdr = nc_parse_header(head, file_size)
+        if !hdr.ok && file_size > head_len {
+            let big_len = std.num.min(file_size, 4_194_304)
+            if (try std.sys.Fs.read_exact_at(fd, 0, big_len)) is .Ok(bh) {
+                let hdr2 = nc_parse_header(bh, file_size)
+                if hdr2.ok {
+                    let (_, lens) = nc_plan_frames_from_hdr(hdr2, file_size, max_blk, is_arch)
+                    if lens.len() > 0 {
+                        let hl = hdr2.hdr_end
+                        return (2u8, hl.to_u32(), bh.slice(0, hl), lens)
+                    }
+                }
+            }
+            return (0u8, 0u32, empty_h, empty_l)
+        }
+        if hdr.ok {
+            let (_, lens) = nc_plan_frames_from_hdr(hdr, file_size, max_blk, is_arch)
+            if lens.len() > 0 {
+                let hl = hdr.hdr_end
+                return (2u8, hl.to_u32(), head.slice(0, hl), lens)
+            }
+        }
+        return (0u8, 0u32, empty_h, empty_l)
+    }
+    // Check HuggingFace .safetensors
+    let st_hlen = std.bytes.load_u64_le(head, 0)
+    if st_hlen >= 16 && st_hlen <= 4_194_304 && 8 + st_hlen < file_size {
+        let need = 8 + st_hlen
+        let hbuf = if need <= head_len {
+            head
+        } else {
+            match try std.sys.Fs.read_exact_at(fd, 0, need) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+            }
+        }
+        let hdr = st_parse_header(hbuf, file_size)
+        if hdr.ok {
+            let (_, lens) = st_plan_frames_from_hdr(hdr, file_size, max_blk)
+            if lens.len() > 0 {
+                return (1u8, need.to_u32(), hbuf.slice(0, need), lens)
+            }
+        }
+    }
+    (0u8, 0u32, empty_h, empty_l)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -1733,6 +1794,9 @@ pub fn stpk_pack(
                 } else if it.ext == "geojson" || it.ext == "geojsonl" || it.ext == "shp" {
                     let (gm, gl) = stpk_plan_geo_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if gm > 0 && gl.len() > 0 { plan_h.geo_mode = gm; plan_lens = move gl }
+                } else if it.ext == "safetensors" || it.ext == "nc" || it.ext == "nc3" || it.ext == "cdf" {
+                    let (mm, mhe, mhdr, ml) = stpk_plan_mlsci_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if mm > 0 && ml.len() > 0 { plan_h.mlsci_mode = mm; plan_h.mlsci_hdr_end = mhe; plan_avro_hdr = move mhdr; plan_lens = move ml }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
