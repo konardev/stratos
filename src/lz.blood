@@ -3605,7 +3605,7 @@ priv fn dc_compress_window(
         }
         let sub_end_cap = std.num.min(d_end, out_pos + 4 + sb_len + 1)
         let fse_ll_log: u32 = if lvl == .Fast { 8 } else { 9 }
-        let fse_of_log: u32 = if lvl == .Fast { 7 } else if lvl == .High { 9 } else { 8 }
+        let fse_of_log: u32 = if lvl == .Fast { 7 } else if lvl == .Balanced { 8 } else { 9 }
         let sub_csz = emit_dc_subblock(
             src[sb_start..sb_end], lits, nlit, seqs, ntok,
             mut dst, out_pos + 4, sub_end_cap, mut seq_bits,
@@ -4149,9 +4149,9 @@ priv struct SeqFastOut {
 }
 
 /// Unified zero-ejection, full 32-bit-offset (`<= 4 MiB` DC5 + RPC T1) FSE sequence decode leaf!
-///   - Packs `(r0|r1)` and `(r2|rem_in)` into 2 `u64`s -> zero extra args, zero stack spills, full 4 MiB window!
-///   - `u8x16` primary match copy (`off >= 16`) halves 64B cache-line splits & STLF stalls on short matches,
-///     escalating to `u8x32` when `ml > 16 && off >= 32`!
+///   - Fuses `(bp, bc)` into a single monotonically decreasing bit-cursor `u = (bp << 3) + (7 - bc)`!
+///   - Parallel left-aligned `a0`/`a1` extraction with 32-bit `addl` bounds proofs -> ZERO traps (`Calls=0`)!
+///   - Packs `(r0|r1)` and `(r2|rem_in)` into 2 `u64`s -> minimal spills, full 4 MiB window!
 @inline(never)
 @overflow(wrap)
 priv fn dc_decode_seq_fast_leaf(
@@ -4185,66 +4185,60 @@ priv fn dc_decode_seq_fast_leaf(
         let op_lim = dlen - DECODE_SLACK
         let slen_m8 = slen - 8
         if bp >= 24 && bp <= slen_m8 {
-            bp -= (bc >> 3) & 7
+            bp -= bc >> 3
             bc &= 7
-            acc = std.bytes.load_u64_le(src, bp)
         }
-        while rem > 0 && bp >= 24 && bp <= slen_m8 && op < op_lim && lp <= nlit {
+        let u = (bp << 3) + (7 - bc)
+        let u_max = (slen_m8 << 3) + 7
+        while rem > 0 && u >= 192 && u <= u_max && op < op_lim && lp <= nlit {
             let e_of = dt[1024 + (s_of & 511)]
             let e_ml = dt[512 + (s_ml & 511)]
             let e_ll = dt[s_ll & 511]
-
-            let b_of = (e_of >> 32) & 31
-            let b_ml = (e_ml >> 32) & 31
-            let b_ll = (e_ll >> 32) & 31
-            let n_ll = (e_ll >> 40) & 15
-            let n_ml = (e_ml >> 40) & 15
-            let n_of = (e_of >> 40) & 15
+            let a0 = std.bytes.load_u64_le(src, u >> 3) << ((u ^ 7) & 7)
 
             let off_raw: u64 = 0
             let ml: u64 = 0
             let ll: u64 = 0
             if ((e_ll | e_ml | e_of).to_i64()) >= 0 {
+                let b_of = (e_of >> 32) & 31
+                let b_ml = (e_ml >> 32) & 31
+                let b_ll = (e_ll >> 32) & 31
                 let b_om = b_of + b_ml
-                let b_ln = b_ll + n_ll
-                let n_mo = n_ml + n_of
-                let bc1 = bc + b_of
-                let bc2 = bc + b_om
-                let bc3 = bc2 + b_ll
-                let sb1 = bc2 + b_ln
-                let sb2 = sb1 + n_ml
-                let sb3 = sb1 + n_mo
+                let b_tot = b_om + b_ll
+                let a1 = a0 << b_tot
+                u -= b_tot
 
-                // Asymmetric parallel scalar extractions (3-cycle depth, zero XMM SLP vectorization!):
-                off_raw = (e_of & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc1) & 63)) & ((1u64 << b_of) - 1))
-                ml = (e_ml.to_u32() + (((acc >> ((0u64 - bc2) & 63)).to_u32()) & ((1u32 << b_ml.to_u32()) - 1))).to_u64()
-                ll = (e_ll & 0xFFFF_FFFF) + (((acc << (bc2 & 63)) >> 1) >> (b_ll ^ 63))
+                off_raw = (e_of.to_u32() + (((a0 >> 1) >> (b_of ^ 63)).to_u32())).to_u64()
+                ml = (e_ml.to_u32() + ((((a0 << b_of) >> 1) >> (b_ml ^ 63)).to_u32())).to_u64()
+                ll = (e_ll.to_u32() + ((((a0 << b_om) >> 1) >> (b_ll ^ 63)).to_u32())).to_u64()
 
-                s_ll = (e_ll >> 48) + (((acc << (bc3 & 63)) >> 1) >> (n_ll ^ 63))
-                s_ml = ((e_ml >> 48).to_u32() + (((acc >> ((0u64 - sb2) & 63)).to_u32()) & ((1u32 << n_ml.to_u32()) - 1))).to_u64()
-                s_of = (e_of >> 48) + ((acc >> ((0u64 - sb3) & 63)) & ((1u64 << n_of) - 1))
-                bp -= (sb3 >> 3) & 7
-                bc = sb3 & 7
-                acc = std.bytes.load_u64_le(src, bp)
+                let n_ll = (e_ll >> 40) & 15
+                let n_ml = (e_ml >> 40) & 15
+                let n_of = (e_of >> 40) & 15
+                let n_lm = n_ll + n_ml
+                s_ll = ((e_ll >> 48).to_u32() + (((a1 >> 1) >> (n_ll ^ 63)).to_u32())).to_u64()
+                s_ml = ((e_ml >> 48).to_u32() + ((((a1 << n_ll) >> 1) >> (n_ml ^ 63)).to_u32())).to_u64()
+                s_of = ((e_of >> 48).to_u32() + ((((a1 << n_lm) >> 1) >> (n_of ^ 63)).to_u32())).to_u64()
+                u -= n_lm + n_of
             } else {
-                let bc1 = bc + b_of
-                let bc2 = bc1 + b_ml
-                let bc3 = bc2 + b_ll
-                off_raw = (e_of & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc1) & 63)) & ((1u64 << b_of) - 1))
-                ml = (e_ml & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc2) & 63)) & ((1u64 << b_ml) - 1))
-                ll = (e_ll & 0xFFFF_FFFF) + ((acc >> ((0u64 - bc3) & 63)) & ((1u64 << b_ll) - 1))
-                bp -= (bc3 >> 3) & 7
-                bc = bc3 & 7
-                acc = std.bytes.load_u64_le(src, bp)
-                let sb1 = bc + n_ll
-                let sb2 = sb1 + n_ml
-                let sb3 = sb2 + n_of
-                s_ll = ((e_ll >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb1) & 63)) & ((1u64 << n_ll) - 1))
-                s_ml = ((e_ml >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb2) & 63)) & ((1u64 << n_ml) - 1))
-                s_of = ((e_of >> 48) & 0x7FFF) + ((acc >> ((0u64 - sb3) & 63)) & ((1u64 << n_of) - 1))
-                bp -= (sb3 >> 3) & 7
-                bc = sb3 & 7
-                acc = std.bytes.load_u64_le(src, bp)
+                let b_of = (e_of >> 32) & 31
+                let b_ml = (e_ml >> 32) & 31
+                let b_ll = (e_ll >> 32) & 31
+                let b_om = b_of + b_ml
+                let b_tot = b_om + b_ll
+                off_raw = (e_of.to_u32() + (((a0 >> 1) >> (b_of ^ 63)).to_u32())).to_u64()
+                ml = (e_ml.to_u32() + ((((a0 << b_of) >> 1) >> (b_ml ^ 63)).to_u32())).to_u64()
+                ll = (e_ll.to_u32() + ((((a0 << b_om) >> 1) >> (b_ll ^ 63)).to_u32())).to_u64()
+                u -= b_tot
+                let a1 = std.bytes.load_u64_le(src, u >> 3) << ((u ^ 7) & 7)
+                let n_ll = (e_ll >> 40) & 15
+                let n_ml = (e_ml >> 40) & 15
+                let n_of = (e_of >> 40) & 15
+                let n_lm = n_ll + n_ml
+                s_ll = (((e_ll >> 48) & 0x7FFF).to_u32() + (((a1 >> 1) >> (n_ll ^ 63)).to_u32())).to_u64()
+                s_ml = (((e_ml >> 48) & 0x7FFF).to_u32() + ((((a1 << n_ll) >> 1) >> (n_ml ^ 63)).to_u32())).to_u64()
+                s_of = (((e_of >> 48) & 0x7FFF).to_u32() + ((((a1 << n_lm) >> 1) >> (n_of ^ 63)).to_u32())).to_u64()
+                u -= n_lm + n_of
             }
 
             let rc = off_raw + (if ll == 0 { 1 } else { 0 })
@@ -4261,7 +4255,7 @@ priv fn dc_decode_seq_fast_leaf(
                 break
             }
 
-            // Fast 16-byte SIMD literal copy (avoids 32B STLF stalls on short matches!)
+            // Fast 16-byte SIMD literal copy (unconditional avoids branch mispredicts!)
             // + descending `u8x16` wildcopy for `ll > 32` (zero `callq memcpy` inside hot loop!).
             std.simd.u8x16.store(std.simd.u8x16.load(lits, lp), mut dst, op)
             if ll > 16 {
@@ -4321,6 +4315,11 @@ priv fn dc_decode_seq_fast_leaf(
             op += ml
             rem -= 1
         }
+        bp = u >> 3
+        bc = (u ^ 7) & 7
+        if bp <= slen_m8 {
+            acc = std.bytes.load_u64_le(src, bp)
+        }
     }
     let st = (s_ll & 511) | ((s_ml & 511) << 16) | ((s_of & 511) << 32)
     let r0_r1 = (r0 & 0xFFFF_FFFF) | ((r1 & 0xFFFF_FFFF) << 32)
@@ -4352,9 +4351,9 @@ priv fn build_predef_seq_128(norm_in: [u16], max_sym: u64, kind: u8) -> [u64; 12
         let nb = tlog - (31 - ns.leading_zeros())
         let new_state = ((ns << nb) - 128).to_u16()
         out[u] = if kind == 0 {
-            pack_seq_entry(LL_BASE[s], LL_BITS[s], nb.to_u8(), new_state, 12)
+            pack_seq_entry(LL_BASE[s], LL_BITS[s], nb.to_u8(), new_state, 13)
         } else {
-            pack_seq_entry(ML_BASE[s], ML_BITS[s], nb.to_u8(), new_state, 12)
+            pack_seq_entry(ML_BASE[s], ML_BITS[s], nb.to_u8(), new_state, 13)
         }
     }
     out
@@ -4385,9 +4384,9 @@ priv fn build_predef_seq_of64(norm_in: [u16]) -> [u64; 64] {
         let new_state = ((ns << nb) - 64).to_u16()
         out[u] = if s >= 3 {
             let ob = (s - 3).to_u8()
-            pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb.to_u8(), new_state, 32)
+            pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb.to_u8(), new_state, 30)
         } else {
-            pack_seq_entry(s.to_u32(), 0, nb.to_u8(), new_state, 32)
+            pack_seq_entry(s.to_u32(), 0, nb.to_u8(), new_state, 30)
         }
     }
     out
@@ -4574,14 +4573,14 @@ priv fn fse_read_table_seq(
     if is_rle {
         let su = rle_sym.to_u64()
         seq_dt[dst_off] = if kind == 0 {
-            pack_seq_entry(LL_BASE[su], LL_BITS[su], 0, 0, 12)
+            pack_seq_entry(LL_BASE[su], LL_BITS[su], 0, 0, 13)
         } else if kind == 1 {
-            pack_seq_entry(ML_BASE[su], ML_BITS[su], 0, 0, 12)
+            pack_seq_entry(ML_BASE[su], ML_BITS[su], 0, 0, 13)
         } else if rle_sym >= 3 {
             let ob = rle_sym - 3
-            pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, 0, 0, 32)
+            pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, 0, 0, 30)
         } else {
-            pack_seq_entry(rle_sym.to_u32(), 0, 0, 0, 32)
+            pack_seq_entry(rle_sym.to_u32(), 0, 0, 0, 30)
         }
         return .Some(cons)
     }
@@ -4608,7 +4607,7 @@ priv fn fse_read_table_seq(
             sym_next[s] = (ns + 1).to_u16()
             let nb = tlog - (31 - ns.leading_zeros())
             let new_state = ((ns << nb) - tsz32).to_u16()
-            seq_dt[dst_off + (u & 511)] = pack_seq_entry(LL_BASE[s], LL_BITS[s], nb.to_u8(), new_state, 12)
+            seq_dt[dst_off + (u & 511)] = pack_seq_entry(LL_BASE[s], LL_BITS[s], nb.to_u8(), new_state, 13)
         }
     } else if kind == 1 {
         for u in 0..tsz {
@@ -4617,7 +4616,7 @@ priv fn fse_read_table_seq(
             sym_next[s] = (ns + 1).to_u16()
             let nb = tlog - (31 - ns.leading_zeros())
             let new_state = ((ns << nb) - tsz32).to_u16()
-            seq_dt[dst_off + (u & 511)] = pack_seq_entry(ML_BASE[s], ML_BITS[s], nb.to_u8(), new_state, 12)
+            seq_dt[dst_off + (u & 511)] = pack_seq_entry(ML_BASE[s], ML_BITS[s], nb.to_u8(), new_state, 13)
         }
     } else {
         for u in 0..tsz {
@@ -4628,9 +4627,9 @@ priv fn fse_read_table_seq(
             let new_state = ((ns << nb) - tsz32).to_u16()
             seq_dt[dst_off + (u & 511)] = if s >= 3 {
                 let ob = (s - 3).to_u8()
-                pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb.to_u8(), new_state, 32)
+                pack_seq_entry((1u32 << ob.to_u32()) + 3, ob, nb.to_u8(), new_state, 30)
             } else {
-                pack_seq_entry(s.to_u32(), 0, nb.to_u8(), new_state, 32)
+                pack_seq_entry(s.to_u32(), 0, nb.to_u8(), new_state, 30)
             }
         }
     }

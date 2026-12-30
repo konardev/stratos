@@ -89,12 +89,25 @@ jobs:
       - name: Build optimized release artifacts (Full LTO)
         shell: bash
         run: |
-          mkdir -p "dist/stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
-          STAGE="dist/stratos-${{ steps.meta.outputs.tag }}-${{ matrix.target }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${TAG#v}"
+          STAGE="dist/stratos-${TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/python"
           blood build stratos.main --release --opt 3 --lto full -o "${STAGE}/${{ matrix.bin }}"
           blood build stratos --release --opt 3 --lto full --emit cdylib --emit-header "${STAGE}/stratos.h" -o "${STAGE}/${{ matrix.lib }}"
-          cp README.md LICENSE "${STAGE}/"
+          cp README.md LICENSE packaging/StratosConfig.cmake "${STAGE}/"
+          cp bindings/python/stratos.py "${STAGE}/python/stratos.py"
+          sed -e "s|@PREFIX@|/usr/local|g" -e "s|@VERSION@|${VER}|g" packaging/stratos.pc.in > "${STAGE}/stratos.pc"
+          clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only "${STAGE}/stratos.h"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
+          else
+            STRATOS_LIB="$(pwd -W)/${STAGE}/${{ matrix.lib }}" python tests/test_python_bindings.py
+          fi
           "${STAGE}/${{ matrix.bin }}" compress README.md rel_test.s5 --profile fast --seek
+          "${STAGE}/${{ matrix.bin }}" verify rel_test.s5
           "${STAGE}/${{ matrix.bin }}" decompress rel_test.s5 rel_out.md
           cmp -s README.md rel_out.md
           rm -f rel_test.s5 rel_out.md
@@ -155,23 +168,24 @@ jobs:
           cat > release_notes.md <<'EOF'
           ## STRATOS — Official Release
 
-          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI and C11 shared library — **zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema telemetry/imaging, 8 MiB Binary-Tree optimal DP, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
+          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency Python 3 bindings — **17 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
 
           ### Included in Every Archive
-          - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`compress`, `decompress`, `verify`, `train-dict`, `inspect`, `seek`, `bench`)
-          - `libstratos.so` / `libstratos.dylib` / `stratos.dll` — Drop-in C11 shared library
+          - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `verify`, `train-dict`, `inspect`, `seek`, `bench`)
+          - `libstratos.so` / `libstratos.dylib` / `stratos.dll` (+ `stratos.lib` on Windows) — Drop-in C11 shared library
           - `stratos.h` — Generated C11 ABI v1.2 header (**20 zero-`unsafe` exports**: one-shot buffers, 64-byte stack-owned `stratos_StreamStateC` incremental streaming, bounded-RAM `stratos_compress_file` / `stratos_decompress_file`, `stratos_inspect_frame`, `stratos_seek_read_buf`, `stratos_dict_train`, `stratos_select_params`, `stratos_rs_wide_encode`, `stratos_rs_wide_reconstruct`)
+          - `StratosConfig.cmake` & `stratos.pc` — Relocatable CMake (`find_package(Stratos)` -> `Stratos::stratos`) and `pkg-config` integration
+          - `python/stratos.py` — Zero-dependency Python 3 `ctypes` binding covering all 20 C11 ABI v1.2 exports
 
-          ### Highlights (`v1.18.0`)
-          - **Zero-`unsafe` C11 ABI v1.2 (`20` Exports — Stack-Owned Incremental Streaming & Bounded-RAM Multi-GB File Streaming):**
-            - **64-Byte Single-Cache-Line `stratos_StreamStateC` Incremental Streaming (`stratos_stream_enc_init/block/finish`, `stratos_stream_dec_init/frame`):** Zero heap handles, zero `free()`, zero `unsafe`, 100% reentrant & async/socket/HTTP2-safe, with full `Img8Hint` propagation across streamed frames, per-frame `frame_hash32`, order-independent 64-bit `stream_hash`, `pledged_size` validation, and fail-closed `dict_id` enforcement!
-            - **Bounded-RAM File-to-File Streaming (`stratos_compress_file`, `stratos_decompress_file`):** Streams arbitrary multi-GB files on disk in constant `<4 MiB` DC / `<256 KiB` RPC+FEC RAM directly from C/C++/Python/Go/Rust, reporting exact `out_peak_mem` and supporting `STR5` (with `STSK` seek & dict), `S5PK` `RS(K, M)` FEC, and `S5RP`!
-            - All 20 exports verified end-to-end by compiled C11 `tests/c11_blood_abi_smoke.c` in 3-OS CI (`-std=c11 -Wall -Wextra -Werror`)!
-          - **`STR5-BALANCED` Completes 100% 3-Way Sweep Over Native C `Zstd -12`:**
-            - L2-hot `512 KiB` default framing pushes `STR5-BALANCED` Silesia to **`71.18%` (`+0.18 pp > Zstd -12` `71.00%`) @ `2,772.2 MB/s` C (`3.27×`!) / `28,607.5 MB/s` D (`+376 MB/s` faster than raw `Zstd -12` `28.23 GB/s` even checked!)**, Source D to **`28.76 GB/s`**, and NDJSON D to **`40.19 GB/s`**, while `STR5-HIGH` `FSE10` gating preserves 100% ratio (`74.10% / 69.48% / 83.70% / 92.07%`)!
-          - **New Production CLI Commands (`train-dict`, `verify`, `--block-size`):**
-            - `stratos train-dict <out.dict> <samples...>` trains FASTCOVER prefix dictionaries from one or many files (auto-chunking single files!), and `stratos verify <archive|-> [--dict file]` streams through archives in constant bounded RAM (zero disk output) verifying every frame, CRC, stream digest, and `STSK` index!
-          - **All Regimes & Verification Gates Green:** `IMG8_V3` (`81.89%` 4K photo / `90.90%` UI RGBA > `WebP-LL`), `DNA_AST` (`88.42%` FASTQ / `76.05%` FASTA > `libbsc`), `COL_TEXT_AST` (`92.16%–92.66%` JSON / `84.82%` CSV), `FLT_AST` & `PCM_AST` (> `FLAC -8`), **18/18** `ARCH-MAX` sweep over `libbsc`, **29/29** release tests + 166-case / 2,727-edge VM fuzz + `0` `unsafe` + `0` C deps + `0` lint warnings!
+          ### Highlights (`v1.23.0`)
+          - **Zero-Trap `u`-Fused Sequence Decode Leaf (`src/lz.blood`):** Fused `(bp, bc)` into a single monotonically decreasing bit-cursor `u` with `.to_u32().to_u64()` bounds proofs (`0` `__blood_trap_bounds_check` calls, `75` spills vs `90`) and wider `(13, 13, 30)` packed sequence entries — accelerating `STR5-FAST`, `STR5-BALANCED`, and `STR5-HIGH` decode across Silesia (`28.4–28.8 GB/s`), Wikipedia (`28.1–29.5 GB/s`), Source Code (`29.1–31.6 GB/s`), and JSON Logs (`40.8–43.2 GB/s`) with zero ratio regression!
+          - **Drop-In Developer Ecosystem:** Official zero-dependency Python 3 `ctypes` binding (`bindings/python/stratos.py`, verified across all 20 ABI exports in 3-OS CI), relocatable CMake `Stratos::stratos` config (`packaging/StratosConfig.cmake`), and `pkg-config` (`packaging/stratos.pc.in`) bundled in every release archive!
+          - **Full Zero-Schema Domain & Archive Suite (17 Pure-Blood Modules):**
+            - `SQLITE_AST` w/ SIGMOD-2024 exact bit-identical `ALP-F64` (`91.74%` / `12.1×` Orders DB, `90.83%` / `10.9×` IoT DB @ `2.0–4.3 GB/s`) & 9-stream `WASM_AST` (`79.09%` > `Zstd -19` & `libbsc`)
+            - `STPK` v1 seekable multi-file directory archiver (`pack`/`list`/`unpack --only`/`verify`: `67.30%` on 250 MB 9-modality project, `+17.5 pp > tar|Zstd-19`, `0.31 ms` list, `1.20 ms` single-file `pread`!)
+            - `SPATIAL_AST` (LAS LiDAR `79.12%`, KITTI `XYZI` `43.05%`, Binary PLY `62.77%`, 12-lead ECG `66.40%`, 3-comp Seismic `75.35%` @ `13–31 GB/s` D!)
+            - `COL_TEXT_AST` v2 (`92.56%` NDJSON @ `41–43 GB/s` D, `92.83%` 4-schema K8s JSON, `87.66%` CRLF CSV), `IMG8_V3` (`81.89%` 4K photo & `90.90%` RGBA UI > Google `WebP-LL`!), `DNA_AST` (`88.42%` FASTQ / `76.05%` FASTA > `libbsc`), `FLT_AST` (`BF16`/`FP16`/`f32`/`f64`), `PCM_AST` (16/24-bit WAV > `FLAC -8`), `MED16_V3` (`80.5%` MRI / `58.0%` X-Ray), RVC-safe `RISC-V`/`x86`/`ARM64`/`Alpha` BCJ, and **18/18** `ARCH-MAX` sweep over `libbsc`!
+          - **Verified Quality Gates:** **33/33** release unit tests + shrinking VM fuzz + strict C11 header + compiled 20-export C11 smoke test + 8/8 Python bindings tests + `0` `unsafe` + `0` C deps + `0` lint warnings!
           - **Verify checksums:** `sha256sum -c SHA256SUMS.txt`
           EOF
 

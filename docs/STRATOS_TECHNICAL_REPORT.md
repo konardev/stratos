@@ -1,9 +1,9 @@
-# STRATOS Technical Report (v1.22.0 — Pure Blood Architecture)
+# STRATOS Technical Report (v1.23.0 — Pure Blood Architecture)
 
-**Status:** Release `v1.22.0` (MIT License)  
-**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 17 modules, 45,084 LOC, **0 `unsafe` blocks**, **0 external C dependencies**)  
+**Status:** Release `v1.23.0` (MIT License)  
+**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 17 modules, 47,322 LOC, **0 `unsafe` blocks**, **0 external C dependencies**, plus zero-dep Python 3 `ctypes`, CMake `Stratos::stratos`, and `pkg-config`)  
 **Reference Benchmark Platform:** AMD Ryzen 9 9950X3D (16C/32T), DDR5, Blood `--release --opt 3 --lto full`, Med-5 every-run byte-exact verified  
-**Primary Raw Logs:** [`docs/results_blood/44_blood_v1_22_all.txt`](results_blood/44_blood_v1_22_all.txt), [`docs/results_blood/45_blood_v1_22_roofline.txt`](results_blood/45_blood_v1_22_roofline.txt), [`docs/results_blood/43_blood_v1_21_stpk_bench.txt`](results_blood/43_blood_v1_21_stpk_bench.txt), [`docs/results_v5/03_native_competitors_with_zstd19.txt`](results_v5/03_native_competitors_with_zstd19.txt), [`docs/results_v5/08_domain_sota_matrix_v51.txt`](results_v5/08_domain_sota_matrix_v51.txt), [`docs/results_v4/12_blosc2_native.txt`](results_v4/12_blosc2_native.txt)
+**Primary Raw Logs:** [`docs/results_blood/46_blood_v1_23_all.txt`](results_blood/46_blood_v1_23_all.txt), [`docs/results_blood/47_blood_v1_23_roofline.txt`](results_blood/47_blood_v1_23_roofline.txt), [`docs/results_blood/44_blood_v1_22_all.txt`](results_blood/44_blood_v1_22_all.txt), [`docs/results_blood/43_blood_v1_21_stpk_bench.txt`](results_blood/43_blood_v1_21_stpk_bench.txt), [`docs/results_v5/03_native_competitors_with_zstd19.txt`](results_v5/03_native_competitors_with_zstd19.txt), [`docs/results_v5/08_domain_sota_matrix_v51.txt`](results_v5/08_domain_sota_matrix_v51.txt), [`docs/results_v4/12_blosc2_native.txt`](results_v4/12_blosc2_native.txt)
 
 ---
 
@@ -87,7 +87,7 @@ STRATOS is structured as a single self-contained Blood package (`package.blood`)
 | [`src/cli.blood`](../src/cli.blood) | 709 | 31,393 | CLI front-end (`pack`, `list`, `unpack --only`, `compress` incl. `--profile turbo`, `--block-size`, `--fec-k`, `--fec-m`, `--dict`, bounded-RAM `-` stdin/stdout streaming pipes, `decompress`, `STPK`-aware `verify` & `inspect`, `train-dict`, `seek`, `bench`) |
 | [`src/bench.blood`](../src/bench.blood) | 1,052 | 57,689 | Reproducible 4-regime, `STR5-TURBO`, FASTCOVER Dict, `RS(8,2)` & wide-stripe `RS(K,M)`, 18-domain, Suite 7 Floats & PCM Audio, Suite 8 Columnar Text, Suite 9 8-Bit Images & Genomics, Suite 10 RISC-V `RV64GC` ELF binaries, Suite 11 3D LiDAR/PLY & Clinical/Seismic Sensors, DDR5 roofline & Shannon ($H_0$, $H_1$) benchmark harness |
 | [`src/stratos_tests.blood`](../src/stratos_tests.blood) | 3,728 | 198,600 | **33 unit/adversarial regression tests** (incl. `v122_sqlite_alp_and_wasm_ast_regression`, `v121_stpk_multifile_seekable_archive_regression`, `v120_spatial_lidar_ply_sensor_regression`, `v119_coltext_v2_and_riscv_bcj_regression`, `v118_c11_streaming_and_file_io_regression`, `v117_img8_and_dna_ast_regression`), `@budget(max_heap_allocs: 0)`, and VM-shrinking fuzz test |
-| **Total** | **45,084** | **2,045,000** | **0 `unsafe` lines · 0 C dependencies · 0 lint warnings** |
+| **Total** | **47,322** | **2,043,254** | **0 `unsafe` lines · 0 C dependencies · 0 lint warnings · 33 release tests + 20-export C11 & 8-test Python 3 bindings** |
 
 ### 2.2 Memory Safety & Compiler Guarantees
 
