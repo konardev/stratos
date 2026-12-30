@@ -2860,3 +2860,210 @@ test "v118_c11_streaming_and_file_io_regression" {
         let _ = try td.close()
     }
 }
+
+@overflow(wrap)
+priv fn v119_lcg(x: u64) -> u64 {
+    x * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+}
+
+@overflow(wrap)
+priv fn v119_rv_fill(mut rvm: [u8], rv_len: u64) {
+    let targets: [u32; 8] = [0x100, 0x420, 0x1200, 0x2400, 0x3800, 0x4400, 0x5A00, 0x6C00]
+    let pos: u64 = 0
+    let step_i: u64 = 0
+    while pos + 16 <= rv_len {
+        let tgt = targets[step_i & 7]
+        if (step_i & 3) == 0 {
+            std.bytes.store_u16_le_slice(mut rvm, pos, 0x0505u16)
+            pos += 2
+        } else if (step_i & 3) == 1 {
+            let rel20 = ((tgt - pos.to_u32()) >> 1) & 0xF_FFFF
+            let j_imm = ((rel20 >> 19) << 31)
+                | ((rel20 & 0x3FF) << 21)
+                | (((rel20 >> 10) & 1) << 20)
+                | (((rel20 >> 11) & 0xFF) << 12)
+            std.bytes.store_u32_le_slice(mut rvm, pos, j_imm | (1u32 << 7) | 0x6Fu32)
+            pos += 4
+        } else {
+            let rel32 = (tgt + 0x900) - pos.to_u32()
+            let lo12_u = rel32 & 0xFFF
+            let lo12_s = ((lo12_u << 20).to_i32() >> 20).to_u32()
+            let hi20 = rel32 - lo12_s
+            let w0 = hi20 | (6u32 << 7) | 0x17u32
+            let op1: u32 = if (step_i & 4) == 0 { 0x67u32 } else if (step_i & 8) == 0 { 0x13u32 } else { 0x03u32 }
+            let w1 = (lo12_u << 20) | (6u32 << 15) | (1u32 << 7) | op1
+            std.bytes.store_u32_le_slice(mut rvm, pos, w0)
+            std.bytes.store_u32_le_slice(mut rvm, pos + 4, w1)
+            pos += 8
+        }
+        step_i += 1
+    }
+}
+
+test "v119_coltext_v2_and_riscv_bcj_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Rich CSV exercising ALL 4 new COL_TEXT_AST v2 codecs:
+        //    ISO_TS (leap day 2024-02-29 + midnight rollover + ms), DECIMAL (trailing zeros + negative + 6dp),
+        //    IPV4 (bare + ip- dashed + :port suffix), PFX_INT (SKU- + zero-padded pod-0042 + suffix ms), UUID (lo & hi)!
+        let csv = std.bytes.Bytes.new()
+        csv.push_str("ts_utc,ts_off,price,temp,lat,ip_bare,host,sock,sku,pod,dur,uuid_lo,uuid_hi\n")
+        let days = ["2024-02-28", "2024-02-29", "2024-03-01", "2000-02-29"]
+        let hex_lo = "0123456789abcdef"
+        let hex_hi = "0123456789ABCDEF"
+        let st: u64 = 0x1234_5678_9ABC_DEF0u64
+        for r in 0..600u64 {
+            st = v119_lcg(st)
+            // ISO-8601 UTC ms crossing 2024-02-28 -> 2024-02-29 -> 2024-03-01 midnight!
+            let total_ms = 86_395_000 + r * 3_127 + ((st >> 40) & 255)
+            let day_i = total_ms / 86_400_000
+            let rem_ms = total_ms - day_i * 86_400_000
+            let hr = rem_ms / 3_600_000
+            let mi = (rem_ms / 60_000) % 60
+            let sc = (rem_ms / 1_000) % 60
+            let ms = rem_ms % 1_000
+            csv.push_str(days[day_i & 3]); csv.push_byte(84u8)
+            csv.push_byte((48 + hr / 10).to_u8()); csv.push_byte((48 + hr % 10).to_u8()); csv.push_byte(58u8)
+            csv.push_byte((48 + mi / 10).to_u8()); csv.push_byte((48 + mi % 10).to_u8()); csv.push_byte(58u8)
+            csv.push_byte((48 + sc / 10).to_u8()); csv.push_byte((48 + sc % 10).to_u8()); csv.push_byte(46u8)
+            csv.push_byte((48 + ms / 100).to_u8()); csv.push_byte((48 + (ms / 10) % 10).to_u8()); csv.push_byte((48 + ms % 10).to_u8())
+            csv.push_str("Z,")
+
+            // Space-separated microsecond ISO timestamp with -05:00 offset
+            let us = (r * 713 + 9) % 1_000_000
+            csv.push_str("2026-12-30 14:22:")
+            csv.push_byte((48 + (r % 60) / 10).to_u8()); csv.push_byte((48 + (r % 60) % 10).to_u8()); csv.push_byte(46u8)
+            csv.push_byte((48 + (us / 100_000) % 10).to_u8())
+            csv.push_byte((48 + (us / 10_000) % 10).to_u8())
+            csv.push_byte((48 + (us / 1_000) % 10).to_u8())
+            csv.push_byte((48 + (us / 100) % 10).to_u8())
+            csv.push_byte((48 + (us / 10) % 10).to_u8())
+            csv.push_byte((48 + us % 10).to_u8())
+            csv.push_str("-05:00,")
+
+            // 2-decimal positive price (incl. trailing .80 and .00!)
+            let cents = ((st >> 24) % 50_000)
+            let p_i = cents / 100; let p_f = cents % 100
+            csv.push_u64(p_i); csv.push_byte(46u8)
+            csv.push_byte((48 + p_f / 10).to_u8()); csv.push_byte((48 + p_f % 10).to_u8()); csv.push_byte(44u8)
+
+            // Signed 1-decimal temp (-25.0 .. +45.0)
+            let t10 = ((r * 37) % 700).to_i64() - 250
+            if t10 < 0 { csv.push_byte(45u8) }
+            let ta = if t10 < 0 { (0i64 - t10).to_u64() } else { t10.to_u64() }
+            csv.push_u64(ta / 10); csv.push_byte(46u8); csv.push_byte((48 + ta % 10).to_u8()); csv.push_byte(44u8)
+
+            // 6-decimal GPS latitude (smooth delta)
+            let lat_u = 37_770_000 + r * 17
+            csv.push_u64(lat_u / 1_000_000); csv.push_byte(46u8)
+            let lf = lat_u % 1_000_000
+            csv.push_byte((48 + (lf / 100_000) % 10).to_u8())
+            csv.push_byte((48 + (lf / 10_000) % 10).to_u8())
+            csv.push_byte((48 + (lf / 1_000) % 10).to_u8())
+            csv.push_byte((48 + (lf / 100) % 10).to_u8())
+            csv.push_byte((48 + (lf / 10) % 10).to_u8())
+            csv.push_byte((48 + lf % 10).to_u8())
+            csv.push_byte(44u8)
+
+            // Bare dotted IPv4, AWS ip- dashed IPv4, prefixed+suffixed socket
+            let o1 = (st >> 16) & 255; let o2 = (st >> 8) & 255; let o3 = (r * 13) & 255
+            csv.push_str("10."); csv.push_u64(o1); csv.push_byte(46u8); csv.push_u64(o2); csv.push_byte(46u8); csv.push_u64(o3); csv.push_byte(44u8)
+            csv.push_str("ip-10-"); csv.push_u64(o1); csv.push_byte(45u8); csv.push_u64(o2); csv.push_byte(45u8); csv.push_u64(o3); csv.push_byte(44u8)
+            csv.push_str("http://192.168."); csv.push_u64(o2); csv.push_byte(46u8); csv.push_u64(o3); csv.push_str(":8080,")
+
+            // PFX_INT: canonical SKU-1000..1999, zero-padded pod-0000..0599, suffixed dur 10..999ms
+            csv.push_str("SKU-"); csv.push_u64(1000 + ((st >> 32) % 900)); csv.push_byte(44u8)
+            csv.push_str("pod-")
+            csv.push_byte((48 + (r / 1000) % 10).to_u8())
+            csv.push_byte((48 + (r / 100) % 10).to_u8())
+            csv.push_byte((48 + (r / 10) % 10).to_u8())
+            csv.push_byte((48 + r % 10).to_u8())
+            csv.push_byte(44u8)
+            csv.push_u64(10 + ((st >> 48) % 990)); csv.push_str("ms,")
+
+            // Canonical lowercase UUIDv4 and uppercase UUIDv7
+            let u_s = st
+            for k in 0..36u64 {
+                if k == 8 || k == 13 || k == 18 || k == 23 { csv.push_byte(45u8) }
+                else if k == 14 { csv.push_byte(52u8) }
+                else if k == 19 { csv.push_byte(56u8) }
+                else { u_s = v119_lcg(u_s); csv.push_byte(hex_lo.byte((u_s >> 56) & 15)) }
+            }
+            csv.push_byte(44u8)
+            for k in 0..36u64 {
+                if k == 8 || k == 13 || k == 18 || k == 23 { csv.push_byte(45u8) }
+                else if k == 14 { csv.push_byte(55u8) }
+                else if k == 19 { csv.push_byte(65u8) }
+                else { u_s = v119_lcg(u_s); csv.push_byte(hex_hi.byte((u_s >> 56) & 15)) }
+            }
+            csv.push_byte(10u8)
+        }
+        let csv_d = csv.view_of()
+        assert detect_coltext(csv_d) == 2
+        let profs = [Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for pi in 0..4u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(csv_d.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let cm = cb.items.slice_mut(0, cap)
+            let .Ok(csz) = eng.compress(csv_d, mut cm, pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < csv_d.len() * 35
+            let db = Vec.filled(csv_d.len(), 0u8)
+            let dm = db.items.slice_mut(0, csv_d.len())
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+            assert dsz == csv_d.len() && eq_bytes(csv_d, db)
+        }
+
+        // 2. Edge cases: "-0.00", impossible date "2026-02-30", leading-zero IPv4 "10.01.2.3" must ALL roundtrip bit-exact!
+        let edge = std.bytes.Bytes.new()
+        edge.push_str("d,t,ip\n")
+        for r in 0..32u64 {
+            if r == 7 { edge.push_str("-0.00,2026-02-30T00:00:00Z,10.01.2.3\n") }
+            else { edge.push_str("12.30,2026-02-28T12:00:00Z,10.1.2.3\n") }
+        }
+        let ed = edge.view_of()
+        let ecb = Vec.filled(compress_bound(ed.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(ecsz) = eng.compress(ed, mut ecb.items.slice_mut(0, ecb.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let edb = Vec.filled(ed.len(), 0u8)
+        let .Ok(edsz) = eng.decompress(ecb[0..ecsz], mut edb.items.slice_mut(0, ed.len()), Dict.empty(), 0) else { assert false; return }
+        assert edsz == ed.len() && eq_bytes(ed, edb)
+
+        // 3. RISC-V RV64GC (JAL + AUIPC/JALR/ADDI/LD + 16-bit RVC) BCJ bijectivity, detection & full roundtrip!
+        // 3a. Unconditional bijectivity on 64 KiB of arbitrary random bytes (tests ALL opcode/alignment edge cases!)
+        let rnd = gen_random(65_536, 99)
+        let rnd_t = rnd.clone()
+        risc_bcj_encode_inplace_at(mut rnd_t.items.slice_mut(0, 65_536), 0, 65_536, 0x10000, 3)
+        risc_bcj_decode_inplace_at(mut rnd_t.items.slice_mut(0, 65_536), 0, 65_536, 0x10000, 3)
+        assert eq_bytes(rnd, rnd_t)
+
+        // 3b. Synthetic realistic RV64GC code mixing 16-bit RVC + 32-bit JAL + 8-byte AUIPC/JALR/ADDI/LD pairs
+        let rv_len: u64 = 32_768
+        let rv = Vec.filled(rv_len, 0u8)
+        v119_rv_fill(mut rv.items.slice_mut(0, rv_len), rv_len)
+        let (rk0, ph0) = detect_risc_bcj_phase(rv)
+        assert rk0 == 3 && ph0 == 0
+        // 1-byte shifted RV64GC -> phase 1 detected!
+        let rv_sh = Vec.filled(rv_len + 1, 0xABu8)
+        copy_bytes(mut rv_sh.items.slice_mut(0, rv_len + 1), 1, rv, 0, rv_len)
+        let (rk1, ph1) = detect_risc_bcj_phase(rv_sh)
+        assert rk1 == 3 && ph1 == 1
+
+        // Full Engine compress/decompress across Fast, High, ArchivalFast, ArchivalMax!
+        for pi in 0..4u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(rv.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let cm = cb.items.slice_mut(0, cap)
+            let .Ok(csz) = eng.compress(rv, mut cm, pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < rv.len() * 15
+            let db = Vec.filled(rv.len(), 0u8)
+            let dm = db.items.slice_mut(0, rv.len())
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+            assert dsz == rv.len() && eq_bytes(rv, db)
+        }
+        // Zero false positives on random & telemetry
+        assert detect_risc_bcj_phase(rnd).0 == 0
+        assert detect_risc_bcj_phase(gen_telemetry(32_768, 32)).0 == 0
+    }
+}
