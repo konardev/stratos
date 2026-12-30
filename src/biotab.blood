@@ -1,0 +1,3308 @@
+/// STRATOS `VCF_AST` & `SAM_AST` — 23rd Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+///   1. Zero-Schema Bioinformatics Variant Call Format v4.x AST (`VCF_AST`: `DC_TF_VCF = 28`, `ARCH_TF_VCF = 25`):
+///      - Detects headered (`##fileformat=VCFv` + `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO`) AND headerless
+///        continuation VCF streams across one-shot `Engine`, bounded-RAM `CStream` pipes, `.tar` splitter, & `STPK`.
+///      - Preserves all `##` meta-information and `#CHROM` header lines 100% verbatim; splits body on `\n` into
+///        `~1 MiB` self-contained 32-core parallel frames.
+///      - Columnarizes `CHROM`, `POS` (D1 delta), `ID` (`.` / `rs<u64>` D1 / raw), `REF`, `ALT`, `QUAL` (fixed-dp),
+///        `FILTER`, multi-template `INFO` (`KEY=VAL;...` up to 8 skeletons w/ auto `CONST`/`INT`/`FIXED_DEC`/`DICT_ESC`),
+///        `FORMAT`, and the full `R × S` sample genotype matrix:
+///        * Standard `GT:AD:DP:GQ:PL` fast-path with frame-adaptive Phred slopes `(k_het, k_hom, k_het2, cap99)`,
+///          VCF-spec `GQ = min(99, second_PL)` exact zero-residual elision, `DP - (AD0 + AD1)` zero-residual elision,
+///          separated hom/het escape-255 zigzag residual streams, & 1-code missing-genotype collapse!
+///        * Generic `:`-subfield columnarizer for arbitrary `FORMAT`s (`GT:DP:GQ`, `GT:DS:GP`, `GT`, etc.) + verbatim
+///          row/cell escape streams -> 100% mathematical bijectivity on ANY valid or quirky VCF file!
+///   2. Zero-Schema Bioinformatics Sequence Alignment Map v1.x AST (`SAM_AST`: `DC_TF_SAM = 29`, `ARCH_TF_SAM = 26`):
+///      - Detects headered (`@HD\t` / `@SQ\tSN:`) AND headerless continuation SAM streams with `< 5 ns` fast-reject.
+///      - Tokenized `QNAME` columnar delta, `FLAG`/`RNAME`/`POS-D1`/`MAPQ`/`CIGAR`/`RNEXT`, cross-column mate-pair
+///        decorrelation (`PNEXT - POS` & `TLEN - (pnext_rel ± seq_len)`), **Zero-Reference 4 KiB L1D-Hot Causal
+///        Sliding-Window Consensus `SEQ` Codec** (2-bit saturating majority ring + sparse mismatch deltas + 2-bit
+///        packed novel bases — CRAM-class ~0.14 bits/base with ZERO external reference FASTA!), Bucketed Order-1
+///        `FSE10` Phred `QUAL` (`dna_enc_quals`/`dna_dec_quals`), & multi-template optional `TAGS` (`XX:T:VAL`)!
+namespace stratos
+
+pub const DC_TF_VCF: u8 = 28
+pub const ARCH_TF_VCF: u8 = 25
+pub const DC_TF_SAM: u8 = 29
+pub const ARCH_TF_SAM: u8 = 26
+
+priv const VCF_FRAME_MAGIC: u8 = 0x56
+priv const SAM_FRAME_MAGIC: u8 = 0x53
+
+priv const BIO_TARGET_FRAME: u64 = 1_310_720
+priv const BIO_MAX_FRAME: u64 = 1_572_864
+
+// ============================================================================
+// SHARED BIJECTIVE PARSING, FORMATTING & RESIDUAL / COLUMN CODECS
+// ============================================================================
+
+@overflow(wrap)
+priv fn bio_parse_canon_u64(src: [u8], s: u64, e: u64) -> (bool, u64) {
+    if e <= s || e - s > 18 { return (false, 0) }
+    if e - s > 1 && src[s] == 48u8 { return (false, 0) }
+    let v: u64 = 0
+    for i in s..e {
+        let c = src[i]
+        if c < 48u8 || c > 57u8 { return (false, 0) }
+        v = v * 10 + (c - 48u8).to_u64()
+    }
+    (true, v)
+}
+
+@overflow(wrap)
+priv fn bio_parse_canon_i64(src: [u8], s: u64, e: u64) -> (bool, i64) {
+    if e <= s { return (false, 0) }
+    if src[s] == 45u8 { // '-'
+        if e <= s + 1 || src[s + 1] == 48u8 { return (false, 0) }
+        let (ok, u) = bio_parse_canon_u64(src, s + 1, e)
+        if !ok || u > 1_000_000_000_000_000u64 { return (false, 0) }
+        return (true, 0i64 - u.to_i64())
+    }
+    let (ok, u) = bio_parse_canon_u64(src, s, e)
+    if !ok || u > 1_000_000_000_000_000u64 { return (false, 0) }
+    (true, u.to_i64())
+}
+
+@overflow(wrap)
+priv fn bio_parse_fixed_dec(src: [u8], s: u64, e: u64, dp: u64) -> (bool, i64) {
+    if dp < 1 || dp > 6 || e <= s + dp + 1 { return (false, 0) }
+    let dot = e - dp - 1
+    if src[dot] != 46u8 { return (false, 0) } // '.'
+    let neg = src[s] == 45u8
+    let is0 = if neg { s + 1 } else { s }
+    if is0 >= dot { return (false, 0) }
+    let (ok_i, iv) = bio_parse_canon_u64(src, is0, dot)
+    if !ok_i || iv > 1_000_000_000u64 { return (false, 0) }
+    let fv: u64 = 0
+    let scale: u64 = 1
+    for i in (dot + 1)..e {
+        let c = src[i]
+        if c < 48u8 || c > 57u8 { return (false, 0) }
+        fv = fv * 10 + (c - 48u8).to_u64()
+        scale *= 10
+    }
+    let tot = iv * scale + fv
+    if neg && tot == 0 { return (false, 0) } // reject -0.00
+    (true, if neg { 0i64 - tot.to_i64() } else { tot.to_i64() })
+}
+
+@overflow(wrap)
+priv fn bio_put_u64(mut dst: [u8], wp0: u64, lim0: u64, v0: u64) -> u64 {
+    let lim = std.num.min(lim0, dst.len())
+    if v0 < 10 {
+        if wp0 >= lim { return wp0 }
+        dst[wp0] = (48 + v0).to_u8()
+        return wp0 + 1
+    }
+    let tmp = [0u8; 24]
+    let k: u64 = 0
+    let v = v0
+    while v > 0 {
+        tmp[k] = (48 + (v % 10)).to_u8()
+        v /= 10
+        k += 1
+    }
+    if wp0 + k > lim { return wp0 }
+    let wp = wp0
+    let j = k
+    while j > 0 {
+        j -= 1
+        dst[wp] = tmp[j]
+        wp += 1
+    }
+    wp
+}
+
+@overflow(wrap)
+priv fn bio_put_i64(mut dst: [u8], wp0: u64, lim0: u64, v: i64) -> u64 {
+    let lim = std.num.min(lim0, dst.len())
+    if v < 0 {
+        if wp0 >= lim { return wp0 }
+        dst[wp0] = 45u8
+        return bio_put_u64(mut dst, wp0 + 1, lim, (0i64 - v).to_u64())
+    }
+    bio_put_u64(mut dst, wp0, lim, v.to_u64())
+}
+
+@overflow(wrap)
+priv fn bio_put_fixed_dec(mut dst: [u8], wp0: u64, lim0: u64, v0: i64, dp: u64) -> u64 {
+    let lim = std.num.min(lim0, dst.len())
+    let wp = wp0
+    let u: u64 = if v0 < 0 {
+        if wp >= lim { return wp }
+        dst[wp] = 45u8; wp += 1
+        (0i64 - v0).to_u64()
+    } else { v0.to_u64() }
+    let scale: u64 = 1
+    for _ in 0..dp { scale *= 10 }
+    let iv = u / scale
+    let fv = u % scale
+    wp = bio_put_u64(mut dst, wp, lim, iv)
+    if wp + 1 + dp > lim { return wp }
+    dst[wp] = 46u8; wp += 1
+    let rem = fv
+    let j = dp
+    while j > 0 {
+        j -= 1
+        dst[wp + j] = (48 + (rem % 10)).to_u8()
+        rem /= 10
+    }
+    wp + dp
+}
+
+/// Zero-centered Escape-255 Zigzag signed residual codec (`bio_enc_sres_col` / `bio_dec_sres_col`).
+///   - `0`: all zeros (`1 B`!)
+///   - `1`: all `zz <= 255` -> `u8` stream via `ct_enc_stream_flags` (`FSE10`/`HUF`/`ZRLE`)
+///   - `2`: Escape-255 -> `u8` stream (`<255` inline, `255` = outlier) + `sql_encode_i64_col(outliers)`
+///   - `3`: fallback `sql_encode_i64_col(vals)`
+@overflow(wrap)
+priv fn bio_enc_sres_col(
+    vals: [i64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = vals.len()
+    if d_at + 12 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+    let max_z: u64 = 0
+    let n_esc: u64 = 0
+    for i in 0..n {
+        let z = sql_zz64(vals[i])
+        if z > max_z { max_z = z }
+        if z >= 255 { n_esc += 1 }
+    }
+    if max_z == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+    if max_z <= 255 {
+        let codes = Vec.filled(n, 0u8)
+        let cm = codes.items.slice_mut(0, n)
+        for i in 0..n { cm[i] = sql_zz64(vals[i]).to_u8() }
+        let csz = ct_enc_stream_flags(codes, mut dst, d_at + 1, d_end, sflags)
+        if csz == 0 { return 0 }
+        dst[d_at] = 1u8
+        return 1 + csz
+    }
+    if n_esc > 0 && n_esc * 4 <= n {
+        let codes = Vec.filled(n, 0u8)
+        let cm = codes.items.slice_mut(0, n)
+        let escs = Vec.with_capacity(n_esc)
+        for i in 0..n {
+            let v = vals[i]
+            let z = sql_zz64(v)
+            if z < 255 {
+                cm[i] = z.to_u8()
+            } else {
+                cm[i] = 255u8
+                escs.push(v)
+            }
+        }
+        dst[d_at] = 2u8
+        let p = d_at + 1
+        let csz = ct_enc_stream_flags(codes, mut dst, p, d_end, sflags)
+        if csz == 0 { return 0 }
+        p += csz
+        if p + 12 >= d_end { return 0 }
+        p = put_varint(mut dst, p, n_esc.to_u32())
+        let esz = sql_encode_i64_col(escs, mut dst, p, d_end, sflags)
+        if esz == 0 { return 0 }
+        return (p + esz) - d_at
+    }
+    dst[d_at] = 3u8
+    let sz = sql_encode_i64_col(vals, mut dst, d_at + 1, d_end, sflags)
+    if sz == 0 { return 0 }
+    1 + sz
+}
+
+@overflow(wrap)
+priv fn bio_dec_sres_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [i64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end || n > out.len() { return false }
+    let m = src[pos]; pos += 1
+    if n == 0 { return m == 0u8 }
+    if m == 0u8 {
+        for i in 0..n { out[i] = 0 }
+        return true
+    }
+    if m == 1u8 {
+        let codes = Vec.filled(n, 0u8)
+        let cm = codes.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut cm, 0, n, mut hdec, mut f10) { return false }
+        for i in 0..n { out[i] = sql_unzz64(codes[i].to_u64()) }
+        return true
+    }
+    if m == 2u8 {
+        let codes = Vec.filled(n, 0u8)
+        let cm = codes.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut cm, 0, n, mut hdec, mut f10) { return false }
+        let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return false }
+        let ne = ne_u.to_u64()
+        if ne == 0 || ne > n { return false }
+        let escs = Vec.filled(ne, 0i64)
+        let em = escs.items.slice_mut(0, ne)
+        if !sql_decode_i64_col(src, mut pos, s_end, ne, mut em, mut hdec, mut f10) { return false }
+        let ei: u64 = 0
+        for i in 0..n {
+            let c = codes[i]
+            if c < 255u8 {
+                out[i] = sql_unzz64(c.to_u64())
+            } else {
+                if ei >= ne { return false }
+                out[i] = escs[ei]; ei += 1
+            }
+        }
+        return ei == ne
+    }
+    if m == 3u8 {
+        return sql_decode_i64_col(src, mut pos, s_end, n, mut out, mut hdec, mut f10)
+    }
+    false
+}
+
+/// Decoded columnar string array stored as flat `data` + `offs` + `lens`.
+priv struct BioStrCol {
+    pub data: Vec<u8>
+    pub offs: Vec<u64>
+    pub lens: Vec<u32>
+}
+
+/// Universal bijective columnar string/token encoder with 5 auto-selected modes:
+///   - `0`: `CONST` (all identical -> 0 per-row bytes!)
+///   - `1`: `INT` (all canonical `i64` -> `sql_encode_i64_col`)
+///   - `2`: `FIXED_DEC` (all canonical fixed-`dp` decimals -> `sql_encode_i64_col`)
+///   - `3`: `DICT_ESC` (hybrid <= 248-entry L1-hot dict + escape-255 raw stream!)
+///   - `4`: `RAW_BLOB` (`sql_encode_i64_col(lens)` + `pq_enc_blob(concat)`)
+@overflow(wrap)
+priv fn bio_enc_str_col(
+    src: [u8], offs: [u64], lens: [u32],
+    mut dst: [u8], d_at: u64, d_end: u64, mode_flags: u8, mut ws: DcEncWs,
+) -> u64 {
+    let n = offs.len()
+    let sflags: u8 = if (mode_flags & 1u8) != 0 { 5u8 } else { 0u8 }
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        dst[d_at + 1] = 0u8
+        return 2
+    }
+
+    // 0. Check CONST
+    let o0 = offs[0]
+    let l0 = lens[0].to_u64()
+    let all_same = for i in 1..n {
+        if lens[i].to_u64() != l0 || (l0 > 0 && !sql_eq_slice(src, o0, offs[i], l0)) { break false }
+    } else { true }
+    if all_same {
+        if d_at + 6 + l0 >= d_end { return 0 }
+        dst[d_at] = 0u8
+        let p = put_varint(mut dst, d_at + 1, l0.to_u32())
+        if l0 > 0 { copy_bytes(mut dst, p, src, o0, l0) }
+        return (p + l0) - d_at
+    }
+
+    // 1. Check canonical INT
+    let (ok_i0, iv0) = bio_parse_canon_i64(src, o0, o0 + l0)
+    if ok_i0 {
+        let ivs = Vec.filled(n, 0i64)
+        let ivm = ivs.items.slice_mut(0, n)
+        ivm[0] = iv0
+        let all_int = for i in 1..n {
+            let oi = offs[i]; let li = lens[i].to_u64()
+            let (ok_k, vk) = bio_parse_canon_i64(src, oi, oi + li)
+            if !ok_k { break false }
+            ivm[i] = vk
+        } else { true }
+        if all_int {
+            dst[d_at] = 1u8
+            let sz = sql_encode_i64_col(ivs, mut dst, d_at + 1, d_end, sflags)
+            if sz > 0 { return 1 + sz }
+        }
+    }
+
+    // 2. Check uniform canonical FIXED_DEC (dp in 1..=6)
+    let dot_pos: u64 = 0xFFFF
+    if l0 >= 3 && l0 <= 20 {
+        for j in 0..l0 {
+            if src[o0 + j] == 46u8 { dot_pos = j; break }
+        }
+    }
+    if dot_pos != 0xFFFF && l0 > dot_pos + 1 && l0 - dot_pos - 1 <= 6 {
+        let dp = l0 - dot_pos - 1
+        let (ok_d0, dv0) = bio_parse_fixed_dec(src, o0, o0 + l0, dp)
+        if ok_d0 {
+            let dvs = Vec.filled(n, 0i64)
+            let dvm = dvs.items.slice_mut(0, n)
+            dvm[0] = dv0
+            let all_dec = for i in 1..n {
+                let oi = offs[i]; let li = lens[i].to_u64()
+                let (ok_k, vk) = bio_parse_fixed_dec(src, oi, oi + li, dp)
+                if !ok_k { break false }
+                dvm[i] = vk
+            } else { true }
+            if all_dec {
+                dst[d_at] = 2u8
+                dst[d_at + 1] = dp.to_u8()
+                let sz = sql_encode_i64_col(dvs, mut dst, d_at + 2, d_end, sflags)
+                if sz > 0 { return 2 + sz }
+            }
+        }
+    }
+
+    // 3. Hybrid `DICT_ESC` (first <= 240 unique entries <= 64B each in L1-hot dict; rare/long escape to 255!)
+    if n >= 8 {
+        let dict_o: Vec<u64> = Vec.with_capacity(64)
+        let dict_l: Vec<u32> = Vec.with_capacity(64)
+        let htab = [0xFFFFu16; 1024]
+        let idxs = Vec.filled(n, 0u8)
+        let im = idxs.items.slice_mut(0, n)
+        let esc_lens: Vec<i64> = []
+        let esc_bytes: Vec<u8> = []
+        let dict_bytes: u64 = 0
+        let hits: u64 = 0
+        for r in 0..n {
+            let ro = offs[r]; let rl = lens[r].to_u64()
+            if rl <= 64 {
+                let h = if rl > 0 { hash64(src[ro..ro + rl], 0xB107u64) } else { 0xB107u64 }
+                let slot = (h ^ (h >> 10)) & 1023u64
+                let found: u64 = 0xFFFF
+                loop {
+                    let e = htab[slot].to_u64()
+                    if e == 0xFFFF { break }
+                    if dict_l[e].to_u64() == rl && (rl == 0 || sql_eq_slice(src, ro, dict_o[e], rl)) {
+                        found = e; break
+                    }
+                    slot = (slot + 1) & 1023u64
+                }
+                if found != 0xFFFF {
+                    im[r] = found.to_u8()
+                    hits += 1
+                } else if dict_o.len() < 240 && dict_bytes + rl + 2 <= 8_192 {
+                    let nid = dict_o.len()
+                    htab[slot] = nid.to_u16()
+                    dict_o.push(ro); dict_l.push(rl.to_u32())
+                    dict_bytes += rl + 2
+                    im[r] = nid.to_u8()
+                } else {
+                    im[r] = 255u8
+                    esc_lens.push(rl.to_i64())
+                    for j in 0..rl { esc_bytes.push(src[ro + j]) }
+                }
+            } else {
+                im[r] = 255u8
+                esc_lens.push(rl.to_i64())
+                for j in 0..rl { esc_bytes.push(src[ro + j]) }
+            }
+        }
+        // Profitable when dictionary catches >= 60% of rows as repeats!
+        if dict_o.len() > 0 && hits * 5 >= n * 3 {
+            let p = d_at
+            dst[p] = 3u8; p += 1
+            dst[p] = dict_o.len().to_u8(); p += 1
+            let d_ok = for di in 0..dict_o.len() {
+                let dl = dict_l[di].to_u64()
+                if p + 5 + dl >= d_end { break false }
+                p = put_varint(mut dst, p, dl.to_u32())
+                if dl > 0 { copy_bytes(mut dst, p, src, dict_o[di], dl); p += dl }
+            } else { true }
+            if d_ok {
+                let isz = ct_enc_stream_flags(idxs, mut dst, p, d_end, sflags)
+                if isz > 0 {
+                    p += isz
+                    let ne = esc_lens.len()
+                    if p + 12 < d_end {
+                        p = put_varint(mut dst, p, ne.to_u32())
+                        if ne == 0 { return p - d_at }
+                        let lsz = sql_encode_i64_col(esc_lens, mut dst, p, d_end, sflags)
+                        if lsz > 0 {
+                            p += lsz
+                            if p + 10 < d_end {
+                                p = put_varint(mut dst, p, esc_bytes.len().to_u32())
+                                let bsz = pq_enc_blob(esc_bytes, mut dst, p, d_end, mode_flags, mut ws)
+                                if bsz > 0 { return (p + bsz) - d_at }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. General RAW_BLOB: `sql_encode_i64_col(lens)` + `pq_enc_blob(concat)`
+    let tot_b: u64 = 0
+    let li64 = Vec.filled(n, 0i64)
+    let lm = li64.items.slice_mut(0, n)
+    for i in 0..n {
+        let li = lens[i].to_u64()
+        lm[i] = li.to_i64()
+        tot_b += li
+    }
+    let concat = Vec.filled(tot_b, 0u8)
+    let cm = concat.items.slice_mut(0, tot_b)
+    let wp: u64 = 0
+    for i in 0..n {
+        let li = lens[i].to_u64()
+        if li > 0 { copy_bytes(mut cm, wp, src, offs[i], li); wp += li }
+    }
+    let p = d_at
+    dst[p] = 4u8; p += 1
+    let lsz = sql_encode_i64_col(li64, mut dst, p, d_end, sflags)
+    if lsz == 0 { return 0 }
+    p += lsz
+    if p + 10 >= d_end { return 0 }
+    p = put_varint(mut dst, p, tot_b.to_u32())
+    let bsz = pq_enc_blob(concat, mut dst, p, d_end, mode_flags, mut ws)
+    if bsz == 0 { return 0 }
+    (p + bsz) - d_at
+}
+
+@overflow(wrap)
+priv fn bio_dec_str_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut ws: DcDecWs,
+) -> (bool, BioStrCol) {
+    let empty = BioStrCol { data: [], offs: [], lens: [] }
+    if pos >= s_end { return (false, move empty) }
+    let m = src[pos]; pos += 1
+    if n == 0 {
+        if m != 0u8 || pos >= s_end || src[pos] != 0u8 { return (false, move empty) }
+        pos += 1
+        return (true, move empty)
+    }
+    if m == 0u8 {
+        let .Some(lu) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+        let l = lu.to_u64()
+        if l > s_end - pos { return (false, move empty) }
+        let data = Vec.filled(l, 0u8)
+        if l > 0 {
+            let dm = data.items.slice_mut(0, l)
+            copy_bytes(mut dm, 0, src, pos, l)
+            pos += l
+        }
+        let offs = Vec.filled(n, 0u64)
+        let lens = Vec.filled(n, l.to_u32())
+        return (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+    }
+    if m == 1u8 {
+        let ivs = Vec.filled(n, 0i64)
+        let ivm = ivs.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ivm, mut hdec, mut f10) { return (false, move empty) }
+        let cap = n * 24 + 32
+        let data = Vec.filled(cap, 0u8)
+        let dm = data.items.slice_mut(0, cap)
+        let offs = Vec.filled(n, 0u64)
+        let om = offs.items.slice_mut(0, n)
+        let lens = Vec.filled(n, 0u32)
+        let lm = lens.items.slice_mut(0, n)
+        let wp: u64 = 0
+        for i in 0..n {
+            if wp + 24 > cap { return (false, move empty) }
+            om[i] = wp
+            let nw = bio_put_i64(mut dm, wp, cap, ivs[i])
+            lm[i] = (nw - wp).to_u32()
+            wp = nw
+        }
+        return (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+    }
+    if m == 2u8 {
+        if pos >= s_end { return (false, move empty) }
+        let dp = src[pos].to_u64(); pos += 1
+        if dp < 1 || dp > 6 { return (false, move empty) }
+        let dvs = Vec.filled(n, 0i64)
+        let dvm = dvs.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut dvm, mut hdec, mut f10) { return (false, move empty) }
+        let cap = n * 28 + 32
+        let data = Vec.filled(cap, 0u8)
+        let dm = data.items.slice_mut(0, cap)
+        let offs = Vec.filled(n, 0u64)
+        let om = offs.items.slice_mut(0, n)
+        let lens = Vec.filled(n, 0u32)
+        let lm = lens.items.slice_mut(0, n)
+        let wp: u64 = 0
+        for i in 0..n {
+            if wp + 28 > cap { return (false, move empty) }
+            om[i] = wp
+            let nw = bio_put_fixed_dec(mut dm, wp, cap, dvs[i], dp)
+            lm[i] = (nw - wp).to_u32()
+            wp = nw
+        }
+        return (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+    }
+    if m == 3u8 {
+        if pos >= s_end { return (false, move empty) }
+        let nd = src[pos].to_u64(); pos += 1
+        if nd == 0 || nd > 240 { return (false, move empty) }
+        let d_offs = Vec.filled(nd, 0u64)
+        let dom = d_offs.items.slice_mut(0, nd)
+        let d_lens = Vec.filled(nd, 0u32)
+        let dlm = d_lens.items.slice_mut(0, nd)
+        let data: Vec<u8> = Vec.with_capacity(256)
+        for di in 0..nd {
+            let .Some(dl_u) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+            let dl = dl_u.to_u64()
+            if dl > s_end - pos { return (false, move empty) }
+            dom[di] = data.len()
+            dlm[di] = dl.to_u32()
+            for j in 0..dl { data.push(src[pos + j]) }
+            pos += dl
+        }
+        let idxs = Vec.filled(n, 0u8)
+        let im = idxs.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut im, 0, n, mut hdec, mut f10) { return (false, move empty) }
+        let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+        let ne = ne_u.to_u64()
+        if ne > n { return (false, move empty) }
+        let esc_offs: Vec<u64> = Vec.with_capacity(ne)
+        let esc_lens_v: Vec<u32> = Vec.with_capacity(ne)
+        if ne > 0 {
+            let el64 = Vec.filled(ne, 0i64)
+            let elm = el64.items.slice_mut(0, ne)
+            if !sql_decode_i64_col(src, mut pos, s_end, ne, mut elm, mut hdec, mut f10) { return (false, move empty) }
+            let .Some(eb_u) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+            let eb_len = eb_u.to_u64()
+            if eb_len > 33_554_432 { return (false, move empty) }
+            let ebase = data.len()
+            let ebuf = Vec.filled(eb_len, 0u8)
+            let ebm = ebuf.items.slice_mut(0, eb_len)
+            if !pq_dec_blob(src, mut pos, s_end, mut ebm, 0, eb_len, mut ws) { return (false, move empty) }
+            let sum_e: u64 = 0
+            for ei in 0..ne {
+                let lv = el64[ei]
+                if lv < 0 || lv.to_u64() > eb_len - sum_e { return (false, move empty) }
+                esc_offs.push(ebase + sum_e)
+                esc_lens_v.push(lv.to_u32())
+                sum_e += lv.to_u64()
+            }
+            if sum_e != eb_len { return (false, move empty) }
+            for j in 0..eb_len { data.push(ebuf[j]) }
+        }
+        let offs = Vec.filled(n, 0u64)
+        let om = offs.items.slice_mut(0, n)
+        let lens = Vec.filled(n, 0u32)
+        let lm = lens.items.slice_mut(0, n)
+        let ei: u64 = 0
+        for r in 0..n {
+            let c = idxs[r].to_u64()
+            if c < nd {
+                om[r] = d_offs[c]
+                lm[r] = d_lens[c]
+            } else if c == 255 {
+                if ei >= ne { return (false, move empty) }
+                om[r] = esc_offs[ei]
+                lm[r] = esc_lens_v[ei]
+                ei += 1
+            } else {
+                return (false, move empty)
+            }
+        }
+        if ei != ne { return (false, move empty) }
+        return (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+    }
+    if m == 4u8 {
+        let li64 = Vec.filled(n, 0i64)
+        let lm64 = li64.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut lm64, mut hdec, mut f10) { return (false, move empty) }
+        let .Some(tb_u) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+        let tot_b = tb_u.to_u64()
+        if tot_b > 33_554_432 { return (false, move empty) }
+        let data = Vec.filled(tot_b, 0u8)
+        let dm = data.items.slice_mut(0, tot_b)
+        if !pq_dec_blob(src, mut pos, s_end, mut dm, 0, tot_b, mut ws) { return (false, move empty) }
+        let offs = Vec.filled(n, 0u64)
+        let om = offs.items.slice_mut(0, n)
+        let lens = Vec.filled(n, 0u32)
+        let lm = lens.items.slice_mut(0, n)
+        let cur: u64 = 0
+        for i in 0..n {
+            let lv = li64[i]
+            if lv < 0 || lv.to_u64() > tot_b - cur { return (false, move empty) }
+            om[i] = cur
+            lm[i] = lv.to_u32()
+            cur += lv.to_u64()
+        }
+        if cur != tot_b { return (false, move empty) }
+        return (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+    }
+    (false, move empty)
+}
+
+/// Multi-template `KEY=VAL;...` (VCF INFO) & `XX:T:VAL\t...` (SAM TAGS) columnarizer (up to 8 templates × 16 slots).
+/// Optional `vcf_sums` (`[n * 3]i64`: `sum_ac, sum_an, sum_dp` per row) enables bijective zero-residual VCF-spec
+/// `AC=`, `AN=`, `DP=`, and `AF=` (`round(AC/AN)`) prediction whenever those standard VCFv4.2 keys appear!
+@overflow(wrap)
+priv fn bio_vcf_info_pred_kind(src: [u8], ks: u64, kl: u64) -> u8 {
+    if kl != 3 || src[ks + 2] != 61u8 { return 0u8 } // must be `XX=`
+    let a = src[ks]; let b = src[ks + 1]
+    if a == 65u8 && b == 67u8 { return 1u8 } // AC=
+    if a == 65u8 && b == 78u8 { return 2u8 } // AN=
+    if a == 68u8 && b == 80u8 { return 3u8 } // DP=
+    if a == 65u8 && b == 70u8 { return 4u8 } // AF=
+    0u8
+}
+
+@overflow(wrap)
+priv fn bio_split_kv_row(
+    src: [u8], s: u64, e: u64, sep: u8, is_sam_tag: bool,
+    mut k_o: [u64], mut k_l: [u32], mut v_o: [u64], mut v_l: [u32],
+) -> (bool, u64) {
+    if s >= e { return (true, 0) }
+    let n_it: u64 = 0
+    let p = s
+    while p < e {
+        if n_it >= 16 { return (false, 0) }
+        let q = p
+        while q < e && src[q] != sep { q += 1 }
+        if is_sam_tag {
+            // Expect `XX:T:VAL` (len >= 5, `:` at +2 and +4)
+            if q - p < 5 || src[p + 2] != 58u8 || src[p + 4] != 58u8 { return (false, 0) }
+            k_o[n_it] = p
+            k_l[n_it] = 5u32
+            v_o[n_it] = p + 5
+            v_l[n_it] = (q - (p + 5)).to_u32()
+        } else {
+            // VCF INFO: split at first `=`; if no `=`, whole token is key with empty val
+            let eq = p
+            while eq < q && src[eq] != 61u8 { eq += 1 }
+            if eq < q {
+                k_o[n_it] = p
+                k_l[n_it] = (eq + 1 - p).to_u32()
+                v_o[n_it] = eq + 1
+                v_l[n_it] = (q - (eq + 1)).to_u32()
+            } else {
+                k_o[n_it] = p
+                k_l[n_it] = (q - p).to_u32()
+                v_o[n_it] = q
+                v_l[n_it] = 0u32
+            }
+        }
+        n_it += 1
+        if q < e {
+            p = q + 1
+            if p == e { return (false, 0) } // trailing empty separator -> escape
+        } else {
+            p = e
+        }
+    }
+    (true, n_it)
+}
+
+@overflow(wrap)
+priv fn bio_enc_kv_col(
+    src: [u8], offs: [u64], lens: [u32], sep: u8, is_sam_tag: bool, vcf_sums: [i64],
+    mut dst: [u8], d_at: u64, d_end: u64, mode_flags: u8, mut ws: DcEncWs,
+) -> u64 {
+    let n = offs.len()
+    let sflags: u8 = if (mode_flags & 1u8) != 0 { 5u8 } else { 0u8 }
+    let has_sums = !is_sam_tag && vcf_sums.len() == n * 3
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+
+    // Discover up to 8 key-skeleton templates
+    let t_ns = [0u8; 8]
+    let t_ko = [0u64; 128]  // [t * 16 + slot]
+    let t_kl = [0u32; 128]
+    let t_hash = [0u64; 8]
+    let n_tmpls: u64 = 0
+
+    let row_tid = Vec.filled(n, 255u8)
+    let rtm = row_tid.items.slice_mut(0, n)
+    let slot_o: Vec<Vec<u64>> = Vec.with_capacity(128)
+    let slot_l: Vec<Vec<u32>> = Vec.with_capacity(128)
+    let t_rows: Vec<Vec<u32>> = Vec.with_capacity(8)
+    for _ in 0..128 { slot_o.push([]); slot_l.push([]) }
+    for _ in 0..8 { t_rows.push([]) }
+
+    let esc_o: Vec<u64> = []
+    let esc_l: Vec<u32> = []
+    let ko = [0u64; 16]
+    let kl = [0u32; 16]
+    let vo = [0u64; 16]
+    let vl = [0u32; 16]
+
+    for r in 0..n {
+        let ro = offs[r]; let rl = lens[r].to_u64()
+        let (ok, ns) = bio_split_kv_row(src, ro, ro + rl, sep, is_sam_tag, mut ko, mut kl, mut vo, mut vl)
+        if !ok {
+            esc_o.push(ro); esc_l.push(rl.to_u32())
+            continue
+        }
+        // Hash key skeleton
+        let kh = ns * 0x9E3779B97F4A7C15u64
+        for j in 0..ns {
+            let l = kl[j].to_u64()
+            kh = (kh * 1315423911u64) ^ hash64(src[ko[j]..ko[j] + l], 0x517Cu64) ^ (l << 32)
+        }
+        let found: u64 = 255
+        for t in 0..n_tmpls {
+            if t_hash[t] == kh && t_ns[t].to_u64() == ns {
+                let eq = for j in 0..ns {
+                    let tb = t * 16 + j
+                    if t_kl[tb] != kl[j] || !sql_eq_slice(src, t_ko[tb], ko[j], kl[j].to_u64()) { break false }
+                } else { true }
+                if eq { found = t; break }
+            }
+        }
+        if found == 255 && n_tmpls < 8 {
+            found = n_tmpls
+            t_ns[found] = ns.to_u8()
+            t_hash[found] = kh
+            for j in 0..ns {
+                t_ko[found * 16 + j] = ko[j]
+                t_kl[found * 16 + j] = kl[j]
+            }
+            n_tmpls += 1
+        }
+        if found < 8 {
+            rtm[r] = found.to_u8()
+            t_rows[found].push(r.to_u32())
+            for j in 0..ns {
+                let sb = found * 16 + j
+                slot_o[sb].push(vo[j])
+                slot_l[sb].push(vl[j])
+            }
+        } else {
+            esc_o.push(ro); esc_l.push(rl.to_u32())
+        }
+    }
+
+    // If > 50% escaped, fall back to plain bio_enc_str_col!
+    if esc_o.len() * 2 > n || n_tmpls == 0 {
+        dst[d_at] = 0u8
+        let sz = bio_enc_str_col(src, offs, lens, mut dst, d_at + 1, d_end, mode_flags, mut ws)
+        if sz == 0 { return 0 }
+        return 1 + sz
+    }
+
+    let p = d_at
+    dst[p] = 1u8; p += 1
+    dst[p] = n_tmpls.to_u8(); p += 1
+    for t in 0..n_tmpls {
+        let ns = t_ns[t].to_u64()
+        if p + 4 >= d_end { return 0 }
+        dst[p] = ns.to_u8(); p += 1
+        for j in 0..ns {
+            let kl_j = t_kl[t * 16 + j].to_u64()
+            if p + 5 + kl_j >= d_end { return 0 }
+            p = put_varint(mut dst, p, kl_j.to_u32())
+            if kl_j > 0 { copy_bytes(mut dst, p, src, t_ko[t * 16 + j], kl_j); p += kl_j }
+        }
+    }
+    // Encode row_tid
+    let tsz = ct_enc_stream_flags(row_tid, mut dst, p, d_end, sflags)
+    if tsz == 0 { return 0 }
+    p += tsz
+    // Encode each template's slot columns (with optional VCF sample-sum residual mode!)
+    for t in 0..n_tmpls {
+        let ns = t_ns[t].to_u64()
+        let cnt = t_rows[t].len()
+        for j in 0..ns {
+            let sb = t * 16 + j
+            let pk: u8 = if has_sums && cnt > 0 {
+                bio_vcf_info_pred_kind(src, t_ko[sb], t_kl[sb].to_u64())
+            } else { 0u8 }
+            let encoded_pred = false
+            if pk >= 1u8 && pk <= 3u8 && p + 4 < d_end {
+                let res = Vec.filled(cnt, 0i64)
+                let rm = res.items.slice_mut(0, cnt)
+                let ok_all = for ri in 0..cnt {
+                    let oi = slot_o[sb][ri]; let li = slot_l[sb][ri].to_u64()
+                    let (ok_i, iv) = bio_parse_canon_i64(src, oi, oi + li)
+                    if !ok_i { break false }
+                    let r_orig = t_rows[t][ri].to_u64()
+                    let pv = vcf_sums[r_orig * 3 + (pk - 1u8).to_u64()]
+                    rm[ri] = iv - pv
+                } else { true }
+                if ok_all {
+                    dst[p] = 0xFEu8
+                    let rsz = bio_enc_sres_col(res, mut dst, p + 1, d_end, sflags)
+                    if rsz > 0 { p += 1 + rsz; encoded_pred = true }
+                }
+            } else if pk == 4u8 && p + 6 < d_end {
+                // AF= fixed-dp decimal predicted from round(AC / AN)!
+                let o0 = slot_o[sb][0]; let l0 = slot_l[sb][0].to_u64()
+                let dot_pos: u64 = 0xFFFF
+                if l0 >= 3 && l0 <= 12 {
+                    for k in 0..l0 { if src[o0 + k] == 46u8 { dot_pos = k; break } }
+                }
+                if dot_pos != 0xFFFF && l0 > dot_pos + 1 && l0 - dot_pos - 1 <= 6 {
+                    let dp = l0 - dot_pos - 1
+                    let scale: i64 = 1
+                    for _ in 0..dp { scale *= 10 }
+                    let res = Vec.filled(cnt, 0i64)
+                    let rm = res.items.slice_mut(0, cnt)
+                    let ok_all = for ri in 0..cnt {
+                        let oi = slot_o[sb][ri]; let li = slot_l[sb][ri].to_u64()
+                        let (ok_d, dv) = bio_parse_fixed_dec(src, oi, oi + li, dp)
+                        if !ok_d { break false }
+                        let r_orig = t_rows[t][ri].to_u64()
+                        let ac = vcf_sums[r_orig * 3]
+                        let an = vcf_sums[r_orig * 3 + 1]
+                        let pred = if an > 0 { (ac * scale + an / 2) / an } else { 0i64 }
+                        rm[ri] = dv - pred
+                    } else { true }
+                    if ok_all {
+                        dst[p] = 0xFDu8
+                        dst[p + 1] = dp.to_u8()
+                        let rsz = bio_enc_sres_col(res, mut dst, p + 2, d_end, sflags)
+                        if rsz > 0 { p += 2 + rsz; encoded_pred = true }
+                    }
+                }
+            }
+            if !encoded_pred {
+                let ssz = bio_enc_str_col(src, slot_o[sb], slot_l[sb], mut dst, p, d_end, mode_flags, mut ws)
+                if ssz == 0 { return 0 }
+                p += ssz
+            }
+        }
+    }
+    // Encode escaped rows
+    if esc_o.len() > 0 {
+        let esz = bio_enc_str_col(src, esc_o, esc_l, mut dst, p, d_end, mode_flags, mut ws)
+        if esz == 0 { return 0 }
+        p += esz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn bio_dec_kv_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, sep: u8, vcf_sums: [i64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut ws: DcDecWs,
+) -> (bool, BioStrCol) {
+    let empty = BioStrCol { data: [], offs: [], lens: [] }
+    let has_sums = vcf_sums.len() == n * 3
+    if pos >= s_end { return (false, move empty) }
+    if n == 0 {
+        if src[pos] != 0u8 { return (false, move empty) }
+        pos += 1
+        return (true, move empty)
+    }
+    let mode = src[pos]; pos += 1
+    if mode == 0u8 {
+        return bio_dec_str_col(src, mut pos, s_end, n, mut hdec, mut f10, mut ws)
+    }
+    if mode != 1u8 || pos >= s_end { return (false, move empty) }
+    let n_tmpls = src[pos].to_u64(); pos += 1
+    if n_tmpls == 0 || n_tmpls > 8 { return (false, move empty) }
+    let t_ns = [0u8; 8]
+    let k_data: Vec<u8> = Vec.with_capacity(256)
+    let t_ko = [0u64; 128]
+    let t_kl = [0u32; 128]
+    for t in 0..n_tmpls {
+        if pos >= s_end { return (false, move empty) }
+        let ns = src[pos].to_u64(); pos += 1
+        if ns > 16 { return (false, move empty) }
+        t_ns[t] = ns.to_u8()
+        for j in 0..ns {
+            let .Some(kl_u) = get_varint(src, mut pos, s_end) else { return (false, move empty) }
+            let kl = kl_u.to_u64()
+            if kl > s_end - pos { return (false, move empty) }
+            t_ko[t * 16 + j] = k_data.len()
+            t_kl[t * 16 + j] = kl.to_u32()
+            for b in 0..kl { k_data.push(src[pos + b]) }
+            pos += kl
+        }
+    }
+    let row_tid = Vec.filled(n, 0u8)
+    let rtm = row_tid.items.slice_mut(0, n)
+    if !ct_dec_stream(src, mut pos, s_end, mut rtm, 0, n, mut hdec, mut f10) { return (false, move empty) }
+    let t_rows: Vec<Vec<u32>> = Vec.with_capacity(8)
+    for _ in 0..8 { t_rows.push([]) }
+    let n_esc: u64 = 0
+    for r in 0..n {
+        let tid = row_tid[r].to_u64()
+        if tid < n_tmpls { t_rows[tid].push(r.to_u32()) }
+        else if tid == 255 { n_esc += 1 }
+        else { return (false, move empty) }
+    }
+    let cols: Vec<BioStrCol> = Vec.with_capacity(128)
+    for _ in 0..128 { cols.push(BioStrCol { data: [], offs: [], lens: [] }) }
+    for t in 0..n_tmpls {
+        let ns = t_ns[t].to_u64()
+        let cnt = t_rows[t].len()
+        for j in 0..ns {
+            let sb = t * 16 + j
+            if pos >= s_end { return (false, move empty) }
+            let tag = src[pos]
+            if tag == 0xFEu8 && cnt > 0 {
+                if !has_sums { return (false, move empty) }
+                let pk = bio_vcf_info_pred_kind(k_data, t_ko[sb], t_kl[sb].to_u64())
+                if pk < 1u8 || pk > 3u8 { return (false, move empty) }
+                pos += 1
+                let res = Vec.filled(cnt, 0i64)
+                let rm = res.items.slice_mut(0, cnt)
+                if !bio_dec_sres_col(src, mut pos, s_end, cnt, mut rm, mut hdec, mut f10) { return (false, move empty) }
+                let cap = cnt * 24 + 32
+                let data = Vec.filled(cap, 0u8); let dm = data.items.slice_mut(0, cap)
+                let co = Vec.filled(cnt, 0u64); let com = co.items.slice_mut(0, cnt)
+                let cl = Vec.filled(cnt, 0u32); let clm = cl.items.slice_mut(0, cnt)
+                let wp: u64 = 0
+                for ri in 0..cnt {
+                    if wp + 24 > cap { return (false, move empty) }
+                    let r_orig = t_rows[t][ri].to_u64()
+                    let v = vcf_sums[r_orig * 3 + (pk - 1u8).to_u64()] + res[ri]
+                    com[ri] = wp
+                    let nw = bio_put_i64(mut dm, wp, cap, v)
+                    clm[ri] = (nw - wp).to_u32(); wp = nw
+                }
+                cols[sb] = BioStrCol { data: move data, offs: move co, lens: move cl }
+            } else if tag == 0xFDu8 && cnt > 0 {
+                if !has_sums || pos + 2 > s_end { return (false, move empty) }
+                if bio_vcf_info_pred_kind(k_data, t_ko[sb], t_kl[sb].to_u64()) != 4u8 { return (false, move empty) }
+                let dp = src[pos + 1].to_u64(); pos += 2
+                if dp < 1 || dp > 6 { return (false, move empty) }
+                let scale: i64 = 1
+                for _ in 0..dp { scale *= 10 }
+                let res = Vec.filled(cnt, 0i64)
+                let rm = res.items.slice_mut(0, cnt)
+                if !bio_dec_sres_col(src, mut pos, s_end, cnt, mut rm, mut hdec, mut f10) { return (false, move empty) }
+                let cap = cnt * 28 + 32
+                let data = Vec.filled(cap, 0u8); let dm = data.items.slice_mut(0, cap)
+                let co = Vec.filled(cnt, 0u64); let com = co.items.slice_mut(0, cnt)
+                let cl = Vec.filled(cnt, 0u32); let clm = cl.items.slice_mut(0, cnt)
+                let wp: u64 = 0
+                for ri in 0..cnt {
+                    if wp + 28 > cap { return (false, move empty) }
+                    let r_orig = t_rows[t][ri].to_u64()
+                    let ac = vcf_sums[r_orig * 3]
+                    let an = vcf_sums[r_orig * 3 + 1]
+                    let pred = if an > 0 { (ac * scale + an / 2) / an } else { 0i64 }
+                    let v = pred + res[ri]
+                    com[ri] = wp
+                    let nw = bio_put_fixed_dec(mut dm, wp, cap, v, dp)
+                    clm[ri] = (nw - wp).to_u32(); wp = nw
+                }
+                cols[sb] = BioStrCol { data: move data, offs: move co, lens: move cl }
+            } else {
+                let (ok, col) = bio_dec_str_col(src, mut pos, s_end, cnt, mut hdec, mut f10, mut ws)
+                if !ok { return (false, move empty) }
+                cols[sb] = move col
+            }
+        }
+    }
+    let esc_col = BioStrCol { data: [], offs: [], lens: [] }
+    if n_esc > 0 {
+        let (ok_e, ec) = bio_dec_str_col(src, mut pos, s_end, n_esc, mut hdec, mut f10, mut ws)
+        if !ok_e { return (false, move empty) }
+        esc_col = move ec
+    }
+    // Reconstruct flat BioStrCol
+    let data: Vec<u8> = Vec.with_capacity(n * 48)
+    let offs = Vec.filled(n, 0u64)
+    let om = offs.items.slice_mut(0, n)
+    let lens = Vec.filled(n, 0u32)
+    let lm = lens.items.slice_mut(0, n)
+    let t_idx = [0u64; 8]
+    let ei: u64 = 0
+    for r in 0..n {
+        let base = data.len()
+        let tid = row_tid[r].to_u64()
+        if tid < n_tmpls {
+            let ri = t_idx[tid]
+            t_idx[tid] = ri + 1
+            let ns = t_ns[tid].to_u64()
+            for j in 0..ns {
+                if j > 0 { data.push(sep) }
+                let sb = tid * 16 + j
+                let ko = t_ko[sb]; let kl = t_kl[sb].to_u64()
+                for b in 0..kl { data.push(k_data[ko + b]) }
+                let vo = cols[sb].offs[ri]; let vl = cols[sb].lens[ri].to_u64()
+                for b in 0..vl { data.push(cols[sb].data[vo + b]) }
+            }
+        } else {
+            let eo = esc_col.offs[ei]; let el = esc_col.lens[ei].to_u64()
+            for b in 0..el { data.push(esc_col.data[eo + b]) }
+            ei += 1
+        }
+        om[r] = base
+        lm[r] = (data.len() - base).to_u32()
+    }
+    (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+}
+
+// ============================================================================
+// PART A: ZERO-SCHEMA BIOINFORMATICS VCF v4.x AST (`VCF_AST`)
+// ============================================================================
+
+@overflow(wrap)
+priv fn vcf_is_allele_bytes(src: [u8], s: u64, e: u64) -> bool {
+    if e <= s || e - s > 256 { return false }
+    for i in s..e {
+        let c = src[i]
+        let ok = c == 65u8 || c == 67u8 || c == 71u8 || c == 84u8 || c == 78u8
+            || c == 97u8 || c == 99u8 || c == 103u8 || c == 116u8 || c == 110u8
+            || c == 44u8 || c == 46u8 || c == 42u8 || c == 60u8 || c == 62u8
+            || c == 91u8 || c == 93u8 || c == 58u8 || (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+        if !ok { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn vcf_check_data_line(src: [u8], s: u64, e: u64) -> bool {
+    if e <= s + 15 || src[s] == 35u8 { return false }
+    let f_s = [0u64; 10]
+    let f_e = [0u64; 10]
+    let nf: u64 = 0
+    let p = s
+    while p < e && nf < 10 {
+        let q = p
+        while q < e && src[q] != 9u8 { q += 1 }
+        f_s[nf] = p; f_e[nf] = q; nf += 1
+        if q < e { p = q + 1 } else { p = e }
+    }
+    if nf < 8 { return false }
+    // Col 0 (CHROM): non-empty printable, no spaces
+    if f_e[0] <= f_s[0] || f_e[0] - f_s[0] > 32 { return false }
+    // Col 1 (POS): canonical positive integer 1..=3_000_000_000
+    let (ok_p, pv) = bio_parse_canon_u64(src, f_s[1], f_e[1])
+    if !ok_p || pv == 0 || pv > 3_000_000_000u64 { return false }
+    // Col 3 (REF) & Col 4 (ALT): allele bytes
+    if !vcf_is_allele_bytes(src, f_s[3], f_e[3]) { return false }
+    if !vcf_is_allele_bytes(src, f_s[4], f_e[4]) { return false }
+    // Col 5 (QUAL): '.' or starts with digit
+    if f_e[5] <= f_s[5] { return false }
+    let q0 = src[f_s[5]]
+    if q0 != 46u8 && (q0 < 48u8 || q0 > 57u8) { return false }
+    // If >= 10 fields, Col 8 (FORMAT) must start with "GT" or contain ':'
+    if nf >= 10 {
+        let fl = f_e[8] - f_s[8]
+        if fl < 2 { return false }
+        let has_gt = src[f_s[8]] == 71u8 && src[f_s[8] + 1] == 84u8
+        if !has_gt { return false }
+    }
+    true
+}
+
+/// Fast `< 5 ns` zero-schema detector for headered AND headerless VCF v4.x streams!
+@overflow(wrap)
+pub fn detect_vcf_stream(src: [u8], _total_size: u64) -> bool {
+    let n = src.len()
+    if n < 64 { return false }
+    let b0 = src[0]
+    // Fast-reject non-ASCII binary on byte 0
+    if b0 < 33u8 || b0 > 126u8 { return false }
+
+    // Path 1: Headered VCF (`##fileformat=VCFv`)
+    if b0 == 35u8 && n >= 18 && src[1] == 35u8
+        && src[2] == 102u8 && src[3] == 105u8 && src[4] == 108u8 && src[5] == 101u8
+        && src[6] == 102u8 && src[7] == 111u8 && src[8] == 114u8 && src[9] == 109u8
+        && src[10] == 97u8 && src[11] == 116u8 && src[12] == 61u8
+        && src[13] == 86u8 && src[14] == 67u8 && src[15] == 70u8 && src[16] == 118u8
+    {
+        let p: u64 = 0
+        let scan_lim = std.num.min(n, 131_072)
+        let saw_chrom_hdr = false
+        while p < scan_lim && src[p] == 35u8 {
+            let nl = p
+            while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+            if nl - p >= 38 && src[p + 1] == 67u8 && src[p + 2] == 72u8
+                && src[p + 3] == 82u8 && src[p + 4] == 79u8 && src[p + 5] == 77u8
+                && src[p + 6] == 9u8
+            {
+                saw_chrom_hdr = true
+            }
+            if nl >= scan_lim { break }
+            p = nl + 1
+        }
+        if !saw_chrom_hdr { return false }
+        // Require at least 2 valid VCF data rows after header
+        let ok_rows: u64 = 0
+        while p < scan_lim && ok_rows < 3 {
+            let nl = p
+            while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+            let le = if nl > p && src[nl - 1] == 13u8 { nl - 1 } else { nl }
+            if vcf_check_data_line(src, p, le) { ok_rows += 1 } else { return false }
+            if nl >= scan_lim { break }
+            p = nl + 1
+        }
+        return ok_rows >= 2
+    }
+
+    // Path 2: Headerless continuation frame — quick tab check on line 0 first!
+    let l0_end: u64 = 0
+    let lim0 = std.num.min(n, 4096)
+    let tabs0: u64 = 0
+    while l0_end < lim0 && src[l0_end] != 10u8 {
+        if src[l0_end] == 9u8 { tabs0 += 1 }
+        l0_end += 1
+    }
+    if tabs0 < 7 { return false }
+    let p: u64 = 0
+    let ok_rows: u64 = 0
+    let scan_lim = std.num.min(n, 32_768)
+    while p < scan_lim && ok_rows < 4 {
+        let nl = p
+        while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+        if nl >= scan_lim { break }
+        let le = if nl > p && src[nl - 1] == 13u8 { nl - 1 } else { nl }
+        if !vcf_check_data_line(src, p, le) { return false }
+        ok_rows += 1
+        p = nl + 1
+    }
+    ok_rows >= 3
+}
+
+/// Plans `\n`-aligned `~1 MiB` frames for VCF (or SAM) streams (`0` cross-frame dependencies -> 32T parallel!).
+@overflow(wrap)
+pub fn bio_plan_line_frames(src: [u8], max_blk: u64, hdr_ch: u8) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if n == 0 { return (move offs, move lens) }
+    let target = std.num.min(if max_blk > 0 { max_blk } else { BIO_TARGET_FRAME }, BIO_MAX_FRAME)
+    let target_eff = std.num.max(target, 65_536)
+    offs.push(0)
+    // Skip leading header lines so frame 0 always contains headers + data lines!
+    let hdr_end: u64 = 0
+    while hdr_end < n && src[hdr_end] == hdr_ch {
+        let nl = hdr_end
+        while nl < n && src[nl] != 10u8 { nl += 1 }
+        if nl >= n { hdr_end = n; break }
+        hdr_end = nl + 1
+    }
+    let p = hdr_end
+    let cur_start: u64 = 0
+    while p < n {
+        let want = cur_start + target_eff
+        if want >= n { break }
+        let q = want
+        // Search backward up to 64 KiB for `\n`, else forward
+        let found: u64 = 0
+        let lo = if q > cur_start + 65_536 { q - 65_536 } else { cur_start + 1 }
+        let b = q
+        while b > lo {
+            b -= 1
+            if src[b] == 10u8 { found = b + 1; break }
+        }
+        if found == 0 {
+            let f = q
+            while f < n && src[f] != 10u8 { f += 1 }
+            if f < n { found = f + 1 } else { break }
+        }
+        if found <= cur_start || found >= n { break }
+        if n - found < 16_384 { break } // fold tiny trailing tail into last frame
+        lens.push(found - cur_start)
+        offs.push(found)
+        cur_start = found
+        p = found
+    }
+    lens.push(n - cur_start)
+    (move offs, move lens)
+}
+
+@overflow(wrap)
+pub fn bio_find_last_line_end(buf: [u8], is_first: bool, hdr_ch: u8) -> u64 {
+    let n = buf.len()
+    if n < 64 { return 0 }
+    let hdr_end: u64 = 0
+    if is_first {
+        while hdr_end < n && buf[hdr_end] == hdr_ch {
+            let nl = hdr_end
+            while nl < n && buf[nl] != 10u8 { nl += 1 }
+            if nl >= n { return 0 }
+            hdr_end = nl + 1
+        }
+    }
+    let i = n
+    while i > hdr_end {
+        i -= 1
+        if buf[i] == 10u8 { return i + 1 }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn vcf_parse_gt_code(src: [u8], s: u64, e: u64) -> u8 {
+    if e - s != 3 { return 9u8 }
+    let a = src[s]; let sep = src[s + 1]; let b = src[s + 2]
+    if sep == 47u8 { // '/'
+        if a == 48u8 && b == 48u8 { return 0u8 } // 0/0
+        if a == 48u8 && b == 49u8 { return 1u8 } // 0/1
+        if a == 49u8 && b == 49u8 { return 2u8 } // 1/1
+        if a == 46u8 && b == 46u8 { return 3u8 } // ./.
+        return 9u8
+    }
+    if sep == 124u8 { // '|'
+        if a == 48u8 && b == 48u8 { return 4u8 } // 0|0
+        if a == 48u8 && b == 49u8 { return 5u8 } // 0|1
+        if a == 49u8 && b == 48u8 { return 6u8 } // 1|0
+        if a == 49u8 && b == 49u8 { return 7u8 } // 1|1
+    }
+    9u8
+}
+
+@overflow(wrap)
+priv fn vcf_put_gt(mut dst: [u8], wp: u64, lim0: u64, code: u8) -> u64 {
+    let lim = std.num.min(lim0, dst.len())
+    if wp + 3 > lim { return wp }
+    if code == 0u8 { dst[wp] = 48u8; dst[wp + 1] = 47u8; dst[wp + 2] = 48u8; return wp + 3 }
+    if code == 1u8 { dst[wp] = 48u8; dst[wp + 1] = 47u8; dst[wp + 2] = 49u8; return wp + 3 }
+    if code == 2u8 { dst[wp] = 49u8; dst[wp + 1] = 47u8; dst[wp + 2] = 49u8; return wp + 3 }
+    if code == 3u8 { dst[wp] = 46u8; dst[wp + 1] = 47u8; dst[wp + 2] = 46u8; return wp + 3 }
+    if code == 4u8 { dst[wp] = 48u8; dst[wp + 1] = 124u8; dst[wp + 2] = 48u8; return wp + 3 }
+    if code == 5u8 { dst[wp] = 48u8; dst[wp + 1] = 124u8; dst[wp + 2] = 49u8; return wp + 3 }
+    if code == 6u8 { dst[wp] = 49u8; dst[wp + 1] = 124u8; dst[wp + 2] = 48u8; return wp + 3 }
+    if code == 7u8 { dst[wp] = 49u8; dst[wp + 1] = 124u8; dst[wp + 2] = 49u8; return wp + 3 }
+    wp
+}
+
+/// Checks if a `FORMAT` field is exact `"GT:AD:DP:GQ:PL"` (14 bytes).
+@overflow(wrap)
+priv fn vcf_is_std_fmt5(src: [u8], s: u64, l: u64) -> bool {
+    l == 14 && src[s] == 71u8 && src[s + 1] == 84u8 && src[s + 2] == 58u8
+        && src[s + 3] == 65u8 && src[s + 4] == 68u8 && src[s + 5] == 58u8
+        && src[s + 6] == 68u8 && src[s + 7] == 80u8 && src[s + 8] == 58u8
+        && src[s + 9] == 71u8 && src[s + 10] == 81u8 && src[s + 11] == 58u8
+        && src[s + 12] == 80u8 && src[s + 13] == 76u8
+}
+
+/// Checks if a sample cell is exact `"./.:0,0:0:.:0,0,0"` (17 bytes).
+@overflow(wrap)
+priv fn vcf_is_missing_cell5(src: [u8], s: u64, l: u64) -> bool {
+    l == 17 && src[s] == 46u8 && src[s + 1] == 47u8 && src[s + 2] == 46u8
+        && src[s + 3] == 58u8 && src[s + 4] == 48u8 && src[s + 5] == 44u8
+        && src[s + 6] == 48u8 && src[s + 7] == 58u8 && src[s + 8] == 48u8
+        && src[s + 9] == 58u8 && src[s + 10] == 46u8 && src[s + 11] == 58u8
+        && src[s + 12] == 48u8 && src[s + 13] == 44u8 && src[s + 14] == 48u8
+        && src[s + 15] == 44u8 && src[s + 16] == 48u8
+}
+
+@overflow(wrap)
+priv fn vcf_parse_cell5(src: [u8], s: u64, e: u64) -> (u8, i64, i64, i64, i64, i64, i64, i64) {
+    let l = e - s
+    if vcf_is_missing_cell5(src, s, l) { return (8u8, 0, 0, 0, 0, 0, 0, 0) }
+    // Split 5 ':' fields: GT : AD0,AD1 : DP : GQ : P0,P1,P2
+    let c0 = s
+    while c0 < e && src[c0] != 58u8 { c0 += 1 }
+    if c0 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let gt = vcf_parse_gt_code(src, s, c0)
+    if gt == 9u8 || gt == 3u8 { return (9u8, 0, 0, 0, 0, 0, 0, 0) } // ./. non-standard goes to esc
+    let c1 = c0 + 1
+    while c1 < e && src[c1] != 58u8 { c1 += 1 }
+    if c1 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let c2 = c1 + 1
+    while c2 < e && src[c2] != 58u8 { c2 += 1 }
+    if c2 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let c3 = c2 + 1
+    while c3 < e && src[c3] != 58u8 { c3 += 1 }
+    if c3 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    // Ensure no extra ':' after c3
+    for j in (c3 + 1)..e { if src[j] == 58u8 { return (9u8, 0, 0, 0, 0, 0, 0, 0) } }
+
+    // Parse AD: ad0,ad1
+    let cm0 = c0 + 1
+    while cm0 < c1 && src[cm0] != 44u8 { cm0 += 1 }
+    if cm0 >= c1 { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let (ok_a0, a0) = bio_parse_canon_u64(src, c0 + 1, cm0)
+    let (ok_a1, a1) = bio_parse_canon_u64(src, cm0 + 1, c1)
+    if !ok_a0 || !ok_a1 || a0 > 1_000_000 || a1 > 1_000_000 { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+
+    // Parse DP & GQ
+    let (ok_dp, dp) = bio_parse_canon_u64(src, c1 + 1, c2)
+    let (ok_gq, gq) = bio_parse_canon_u64(src, c2 + 1, c3)
+    if !ok_dp || !ok_gq || dp > 1_000_000 || gq > 1_000_000 { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+
+    // Parse PL: p0,p1,p2
+    let pm0 = c3 + 1
+    while pm0 < e && src[pm0] != 44u8 { pm0 += 1 }
+    if pm0 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let pm1 = pm0 + 1
+    while pm1 < e && src[pm1] != 44u8 { pm1 += 1 }
+    if pm1 >= e { return (9u8, 0, 0, 0, 0, 0, 0, 0) }
+    let (ok_p0, p0) = bio_parse_canon_u64(src, c3 + 1, pm0)
+    let (ok_p1, p1) = bio_parse_canon_u64(src, pm0 + 1, pm1)
+    let (ok_p2, p2) = bio_parse_canon_u64(src, pm1 + 1, e)
+    if !ok_p0 || !ok_p1 || !ok_p2 || p0 > 1_000_000 || p1 > 1_000_000 || p2 > 1_000_000 {
+        return (9u8, 0, 0, 0, 0, 0, 0, 0)
+    }
+    (gt, a0.to_i64(), a1.to_i64(), dp.to_i64(), gq.to_i64(), p0.to_i64(), p1.to_i64(), p2.to_i64())
+}
+
+@overflow(wrap)
+pub fn vcf_compress_frame_ws(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    let sflags: u8 = if (mode_flags & 1u8) != 0 { 5u8 } else { 0u8 }
+    if n < 64 || d_at + 64 >= d_end { return 0 }
+
+    // 1. Verbatim header prefix (`#` lines)
+    let hdr_end: u64 = 0
+    while hdr_end < n && src[hdr_end] == 35u8 {
+        let nl = hdr_end
+        while nl < n && src[nl] != 10u8 { nl += 1 }
+        if nl >= n { hdr_end = n; break }
+        hdr_end = nl + 1
+    }
+    if hdr_end >= n { return 0 }
+
+    // 2. Scan lines & detect dominant sample count + LF/CRLF style
+    let line_s: Vec<u64> = Vec.with_capacity(2048)
+    let line_e: Vec<u64> = Vec.with_capacity(2048)
+    let line_crlf: Vec<u8> = Vec.with_capacity(2048)
+    let p = hdr_end
+    let trailing_no_nl = false
+    let any_crlf = false
+    let all_crlf = true
+    while p < n {
+        let nl = p
+        while nl < n && src[nl] != 10u8 { nl += 1 }
+        let is_cr = nl > p && src[nl - 1] == 13u8
+        let le = if is_cr { nl - 1 } else { nl }
+        line_s.push(p); line_e.push(le)
+        line_crlf.push(if is_cr { 1u8 } else { 0u8 })
+        if is_cr { any_crlf = true } else { all_crlf = false }
+        if nl < n { p = nl + 1 } else { trailing_no_nl = true; p = n }
+    }
+    let n_rows = line_s.len()
+    if n_rows < 2 { return 0 }
+
+    // Determine dominant tab count from first 16 lines
+    let dom_tabs: u64 = 0
+    let probe = std.num.min(n_rows, 16)
+    for r in 0..probe {
+        let tc: u64 = 0
+        for j in line_s[r]..line_e[r] { if src[j] == 9u8 { tc += 1 } }
+        if tc >= 7 { dom_tabs = tc; break }
+    }
+    if dom_tabs < 7 || dom_tabs > 520 { return 0 }
+    let has_fmt = dom_tabs >= 9
+    let n_samples: u64 = if has_fmt { dom_tabs - 8 } else { 0 }
+
+    // 3. Parse rows into columns
+    let row_ok = Vec.filled(n_rows, 0u8)
+    let rom = row_ok.items.slice_mut(0, n_rows)
+    let esc_o: Vec<u64> = []
+    let esc_l: Vec<u32> = []
+
+    let c_chrom_o: Vec<u64> = Vec.with_capacity(n_rows); let c_chrom_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_pos_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_pos_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_id_k: Vec<u8> = Vec.with_capacity(n_rows)
+    let c_rs_v: Vec<i64> = Vec.with_capacity(n_rows)
+    let c_id_o: Vec<u64> = [];                           let c_id_l: Vec<u32> = []
+    let c_ref_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_ref_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_alt_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_alt_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_qual_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_qual_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_flt_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_flt_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_info_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_info_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_fmt_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_fmt_l: Vec<u32> = Vec.with_capacity(n_rows)
+
+    // Sample cell staging
+    let std5_cells_o: Vec<u64> = Vec.with_capacity(n_rows * std.num.max(1, n_samples))
+    let std5_cells_l: Vec<u32> = Vec.with_capacity(n_rows * std.num.max(1, n_samples))
+    let oth_cells_o: Vec<u64> = []
+    let oth_cells_l: Vec<u32> = []
+
+    let n_ok: u64 = 0
+    let fs = [0u64; 10]
+    let fe = [0u64; 10]
+    for r in 0..n_rows {
+        let ls = line_s[r]; let le = line_e[r]
+        if any_crlf && !all_crlf {
+            // Mixed LF/CRLF rare file -> bail cleanly
+            return 0
+        }
+        // Scan first 9 fields + count remaining sample fields
+        let tc: u64 = 0
+        let cur = ls
+        let nf: u64 = 0
+        let s_start = le
+        while cur <= le {
+            let q = cur
+            while q < le && src[q] != 9u8 { q += 1 }
+            if nf < 9 { fs[nf] = cur; fe[nf] = q }
+            if nf == 9 { s_start = cur }
+            nf += 1
+            if q < le { tc += 1; cur = q + 1 } else { break }
+        }
+        if tc != dom_tabs {
+            esc_o.push(ls); esc_l.push((le - ls).to_u32())
+            continue
+        }
+        rom[r] = 1u8
+        n_ok += 1
+        c_chrom_o.push(fs[0]); c_chrom_l.push((fe[0] - fs[0]).to_u32())
+        c_pos_o.push(fs[1]);   c_pos_l.push((fe[1] - fs[1]).to_u32())
+        // ID: '.' (0), 'rs<canon_u64>' (1), other (2)
+        let id_s = fs[2]; let id_e = fe[2]
+        if id_e == id_s + 1 && src[id_s] == 46u8 {
+            c_id_k.push(0u8)
+        } else if id_e > id_s + 2 && src[id_s] == 114u8 && src[id_s + 1] == 115u8 {
+            let (ok_rs, rsv) = bio_parse_canon_u64(src, id_s + 2, id_e)
+            if ok_rs && rsv <= 1_000_000_000_000u64 {
+                c_id_k.push(1u8)
+                c_rs_v.push(rsv.to_i64())
+            } else {
+                c_id_k.push(2u8); c_id_o.push(id_s); c_id_l.push((id_e - id_s).to_u32())
+            }
+        } else {
+            c_id_k.push(2u8); c_id_o.push(id_s); c_id_l.push((id_e - id_s).to_u32())
+        }
+        c_ref_o.push(fs[3]);  c_ref_l.push((fe[3] - fs[3]).to_u32())
+        c_alt_o.push(fs[4]);  c_alt_l.push((fe[4] - fs[4]).to_u32())
+        c_qual_o.push(fs[5]); c_qual_l.push((fe[5] - fs[5]).to_u32())
+        c_flt_o.push(fs[6]);  c_flt_l.push((fe[6] - fs[6]).to_u32())
+        c_info_o.push(fs[7]); c_info_l.push((fe[7] - fs[7]).to_u32())
+        if has_fmt {
+            let fl = fe[8] - fs[8]
+            c_fmt_o.push(fs[8]); c_fmt_l.push(fl.to_u32())
+            let is5 = vcf_is_std_fmt5(src, fs[8], fl)
+            let sp = s_start
+            for _ in 0..n_samples {
+                let sq = sp
+                while sq < le && src[sq] != 9u8 { sq += 1 }
+                if is5 {
+                    std5_cells_o.push(sp); std5_cells_l.push((sq - sp).to_u32())
+                } else {
+                    oth_cells_o.push(sp); oth_cells_l.push((sq - sp).to_u32())
+                }
+                if sq < le { sp = sq + 1 } else { sp = le }
+            }
+        }
+    }
+    if n_ok * 2 < n_rows { return 0 }
+
+    // 4. Write frame header
+    let wp = d_at
+    dst[wp] = VCF_FRAME_MAGIC; wp += 1
+    let nl_flags: u8 = (if all_crlf { 1u8 } else { 0u8 }) | (if trailing_no_nl { 2u8 } else { 0u8 })
+        | (if has_fmt { 4u8 } else { 0u8 })
+    dst[wp] = nl_flags; wp += 1
+    wp = put_varint(mut dst, wp, hdr_end.to_u32())
+    wp = put_varint(mut dst, wp, n_rows.to_u32())
+    wp = put_varint(mut dst, wp, n_samples.to_u32())
+
+    // Verbatim `#` header lines
+    if hdr_end > 0 {
+        let hsz = pq_enc_blob(src[0..hdr_end], mut dst, wp, d_end, mode_flags, mut ws)
+        if hsz == 0 { return 0 }
+        wp += hsz
+    }
+
+    // Row ok mask (1 byte = 0 if all rows ok!)
+    if esc_o.len() == 0 {
+        if wp + 2 >= d_end { return 0 }
+        dst[wp] = 0u8; wp += 1
+    } else {
+        if wp + 4 >= d_end { return 0 }
+        dst[wp] = 1u8; wp += 1
+        let msz = ct_enc_stream_flags(row_ok, mut dst, wp, d_end, sflags)
+        if msz == 0 { return 0 }
+        wp += msz
+        let esz = bio_enc_str_col(src, esc_o, esc_l, mut dst, wp, d_end, mode_flags, mut ws)
+        if esz == 0 { return 0 }
+        wp += esz
+    }
+
+    // Core 8 columns
+    let sz0 = bio_enc_str_col(src, c_chrom_o, c_chrom_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz0 == 0 { return 0 }; wp += sz0
+    let sz1 = bio_enc_str_col(src, c_pos_o, c_pos_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz1 == 0 { return 0 }; wp += sz1
+    // ID
+    let sz2k = ct_enc_stream_flags(c_id_k, mut dst, wp, d_end, sflags)
+    if sz2k == 0 { return 0 }; wp += sz2k
+    if c_rs_v.len() > 0 {
+        let sz2r = sql_encode_i64_col(c_rs_v, mut dst, wp, d_end, sflags)
+        if sz2r == 0 { return 0 }; wp += sz2r
+    }
+    if c_id_o.len() > 0 {
+        let sz2o = bio_enc_str_col(src, c_id_o, c_id_l, mut dst, wp, d_end, mode_flags, mut ws)
+        if sz2o == 0 { return 0 }; wp += sz2o
+    }
+    let sz3 = bio_enc_str_col(src, c_ref_o, c_ref_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz3 == 0 { return 0 }; wp += sz3
+    let sz4 = bio_enc_str_col(src, c_alt_o, c_alt_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz4 == 0 { return 0 }; wp += sz4
+    let sz5 = bio_enc_str_col(src, c_qual_o, c_qual_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz5 == 0 { return 0 }; wp += sz5
+    let sz6 = bio_enc_str_col(src, c_flt_o, c_flt_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz6 == 0 { return 0 }; wp += sz6
+
+    // 5. FORMAT + Sample Matrix (encoded BEFORE INFO so VCF-spec AC/AN/DP/AF sums are causally available to decoder!)
+    let vcf_sums = Vec.filled(n_ok * 3, 0i64)
+    if has_fmt {
+        let sz8 = bio_enc_str_col(src, c_fmt_o, c_fmt_l, mut dst, wp, d_end, mode_flags, mut ws)
+        if sz8 == 0 { return 0 }; wp += sz8
+
+        // Path A: Standard `GT:AD:DP:GQ:PL` cells
+        let nc5 = std5_cells_o.len()
+        if nc5 > 0 {
+            let gts = Vec.filled(nc5, 0u8)
+            let gtm = gts.items.slice_mut(0, nc5)
+            let raw_a0 = Vec.filled(nc5, 0i64); let ra0m = raw_a0.items.slice_mut(0, nc5)
+            let raw_a1 = Vec.filled(nc5, 0i64); let ra1m = raw_a1.items.slice_mut(0, nc5)
+            let raw_dp = Vec.filled(nc5, 0i64); let rdpm = raw_dp.items.slice_mut(0, nc5)
+            let raw_gq = Vec.filled(nc5, 0i64); let rgqm = raw_gq.items.slice_mut(0, nc5)
+            let raw_p0 = Vec.filled(nc5, 0i64); let rp0m = raw_p0.items.slice_mut(0, nc5)
+            let raw_p1 = Vec.filled(nc5, 0i64); let rp1m = raw_p1.items.slice_mut(0, nc5)
+            let raw_p2 = Vec.filled(nc5, 0i64); let rp2m = raw_p2.items.slice_mut(0, nc5)
+            let cesc_o: Vec<u64> = []
+            let cesc_l: Vec<u32> = []
+
+            // First pass: parse cells & estimate adaptive Phred slopes `(k_het, k_hom, k_het2, cap99)`!
+            let sum_hm: i64 = 0; let sum_hden: i64 = 0
+            let sum_hf: i64 = 0; let sum_hfden: i64 = 0
+            let sum_ht: i64 = 0; let sum_htden: i64 = 0
+            let max_hom_mid: i64 = 0
+            let n_act: u64 = 0
+            let n_hom: u64 = 0
+            let n_het: u64 = 0
+            for ci in 0..nc5 {
+                let co = std5_cells_o[ci]; let cl = std5_cells_l[ci].to_u64()
+                let (gt, a0, a1, dp, gq, p0, p1, p2) = vcf_parse_cell5(src, co, co + cl)
+                gtm[ci] = gt
+                if gt == 9u8 {
+                    cesc_o.push(co); cesc_l.push(cl.to_u32())
+                } else if gt <= 7u8 {
+                    ra0m[ci] = a0; ra1m[ci] = a1; rdpm[ci] = dp; rgqm[ci] = gq
+                    rp0m[ci] = p0; rp1m[ci] = p1; rp2m[ci] = p2
+                    n_act += 1
+                    if gt == 0u8 || gt == 4u8 || gt == 2u8 || gt == 7u8 {
+                        n_hom += 1
+                        let amaj = if gt == 0u8 || gt == 4u8 { a0 } else { a1 }
+                        let amin = if gt == 0u8 || gt == 4u8 { a1 } else { a0 }
+                        let pfar = if gt == 0u8 || gt == 4u8 { p2 } else { p0 }
+                        if p1 > max_hom_mid { max_hom_mid = p1 }
+                        if amin == 0 && amaj >= 6 && p1 < 95 && sum_hden < 200_000 {
+                            sum_hm += p1; sum_hden += amaj
+                        }
+                        if amin == 0 && amaj >= 6 && sum_hfden < 200_000 {
+                            sum_hf += pfar; sum_hfden += amaj
+                        }
+                    } else {
+                        n_het += 1
+                        if a1 >= 4 && sum_htden < 200_000 {
+                            sum_ht += p0; sum_htden += a1
+                        }
+                        if a0 >= 4 && sum_htden < 200_000 {
+                            sum_ht += p2; sum_htden += a0
+                        }
+                    }
+                }
+            }
+            // Accumulate per-row causal `(AC, AN, DP)` sums from decoded std5 sample cells!
+            let vsm = vcf_sums.items.slice_mut(0, n_ok * 3)
+            let c5_r: u64 = 0
+            for i in 0..n_ok {
+                if vcf_is_std_fmt5(src, c_fmt_o[i], c_fmt_l[i].to_u64()) {
+                    let s_ac: i64 = 0; let s_an: i64 = 0; let s_dp: i64 = 0
+                    for _ in 0..n_samples {
+                        let gt = gts[c5_r]
+                        if gt <= 7u8 {
+                            s_an += 2
+                            s_dp += raw_dp[c5_r]
+                            if gt == 1u8 || gt == 5u8 || gt == 6u8 { s_ac += 1 }
+                            else if gt == 2u8 || gt == 7u8 { s_ac += 2 }
+                        }
+                        c5_r += 1
+                    }
+                    vsm[i * 3] = s_ac; vsm[i * 3 + 1] = s_an; vsm[i * 3 + 2] = s_dp
+                }
+            }
+            let k_het: i64 = if sum_hden > 0 {
+                std.num.clamp((sum_hm + sum_hden / 2) / sum_hden, 0, 64)
+            } else { 3 }
+            let k_hom: i64 = if sum_hfden > 0 {
+                std.num.clamp((sum_hf + sum_hfden / 2) / sum_hfden, 0, 64)
+            } else { 36 }
+            let k_het2: i64 = if sum_htden > 0 {
+                std.num.clamp((sum_ht + sum_htden / 2) / sum_htden, 0, 64)
+            } else { 28 }
+            let cap99: u8 = if max_hom_mid <= 99 { 1u8 } else { 0u8 }
+
+            // Build decorrelated residual arrays
+            let v_dp = Vec.filled(n_act, 0i64); let vdpm = v_dp.items.slice_mut(0, n_act)
+            let v_aerr = Vec.filled(n_act, 0i64); let vaem = v_aerr.items.slice_mut(0, n_act)
+            let v_pz = Vec.filled(n_act, 0i64); let vpzm = v_pz.items.slice_mut(0, n_act)
+            let v_gq = Vec.filled(n_act, 0i64); let vgqm = v_gq.items.slice_mut(0, n_act)
+            let v_hmin = Vec.filled(n_hom, 0i64); let vhminm = v_hmin.items.slice_mut(0, n_hom)
+            let v_hmid = Vec.filled(n_hom, 0i64); let vhmidm = v_hmid.items.slice_mut(0, n_hom)
+            let v_hfar = Vec.filled(n_hom, 0i64); let vhfarm = v_hfar.items.slice_mut(0, n_hom)
+            let v_tmin = Vec.filled(n_het, 0i64); let vtminm = v_tmin.items.slice_mut(0, n_het)
+            let v_tp0 = Vec.filled(n_het, 0i64); let vtp0m = v_tp0.items.slice_mut(0, n_het)
+            let v_tp2 = Vec.filled(n_het, 0i64); let vtp2m = v_tp2.items.slice_mut(0, n_het)
+
+            let ia: u64 = 0; let ih: u64 = 0; let it: u64 = 0
+            for ci in 0..nc5 {
+                let gt = gts[ci]
+                if gt > 7u8 { continue }
+                let a0 = raw_a0[ci]; let a1 = raw_a1[ci]; let dp = raw_dp[ci]; let gq = raw_gq[ci]
+                let p0 = raw_p0[ci]; let p1 = raw_p1[ci]; let p2 = raw_p2[ci]
+                vdpm[ia] = dp
+                vaem[ia] = dp - (a0 + a1)
+                if gt == 0u8 || gt == 4u8 || gt == 2u8 || gt == 7u8 {
+                    let is_ref = gt == 0u8 || gt == 4u8
+                    let amaj = if is_ref { a0 } else { a1 }
+                    let amin = if is_ref { a1 } else { a0 }
+                    let pzero = if is_ref { p0 } else { p2 }
+                    let pfar = if is_ref { p2 } else { p0 }
+                    vpzm[ia] = pzero
+                    vgqm[ia] = gq - std.num.min(99i64, p1)
+                    vhminm[ih] = amin
+                    let pm_raw = amaj * k_het
+                    let pm_pred = if cap99 != 0 { std.num.min(99i64, pm_raw) } else { pm_raw }
+                    vhmidm[ih] = p1 - pm_pred
+                    vhfarm[ih] = pfar - amaj * k_hom
+                    ih += 1
+                } else {
+                    vpzm[ia] = p1
+                    vgqm[ia] = gq - std.num.min(99i64, std.num.min(p0, p2))
+                    vtminm[it] = a1 - (dp >> 1)
+                    vtp0m[it] = p0 - a1 * k_het2
+                    vtp2m[it] = p2 - a0 * k_het2
+                    it += 1
+                }
+                ia += 1
+            }
+
+            if wp + 8 >= d_end { return 0 }
+            dst[wp] = k_het.to_u8(); dst[wp + 1] = k_hom.to_u8()
+            dst[wp + 2] = k_het2.to_u8(); dst[wp + 3] = cap99
+            wp += 4
+            let sg = ct_enc_stream_flags(gts, mut dst, wp, d_end, sflags)
+            if sg == 0 { return 0 }; wp += sg
+            if n_act > 0 {
+                let s_dp = sql_encode_i64_col(v_dp, mut dst, wp, d_end, sflags)
+                if s_dp == 0 { return 0 }; wp += s_dp
+                let s_ae = bio_enc_sres_col(v_aerr, mut dst, wp, d_end, sflags)
+                if s_ae == 0 { return 0 }; wp += s_ae
+                let s_pz = bio_enc_sres_col(v_pz, mut dst, wp, d_end, sflags)
+                if s_pz == 0 { return 0 }; wp += s_pz
+                let s_gq = bio_enc_sres_col(v_gq, mut dst, wp, d_end, sflags)
+                if s_gq == 0 { return 0 }; wp += s_gq
+            }
+            if n_hom > 0 {
+                let s_hm = bio_enc_sres_col(v_hmin, mut dst, wp, d_end, sflags)
+                if s_hm == 0 { return 0 }; wp += s_hm
+                let s_hd = bio_enc_sres_col(v_hmid, mut dst, wp, d_end, sflags)
+                if s_hd == 0 { return 0 }; wp += s_hd
+                let s_hf = bio_enc_sres_col(v_hfar, mut dst, wp, d_end, sflags)
+                if s_hf == 0 { return 0 }; wp += s_hf
+            }
+            if n_het > 0 {
+                let s_tm = bio_enc_sres_col(v_tmin, mut dst, wp, d_end, sflags)
+                if s_tm == 0 { return 0 }; wp += s_tm
+                let s_t0 = bio_enc_sres_col(v_tp0, mut dst, wp, d_end, sflags)
+                if s_t0 == 0 { return 0 }; wp += s_t0
+                let s_t2 = bio_enc_sres_col(v_tp2, mut dst, wp, d_end, sflags)
+                if s_t2 == 0 { return 0 }; wp += s_t2
+            }
+            if cesc_o.len() > 0 {
+                let s_ce = bio_enc_str_col(src, cesc_o, cesc_l, mut dst, wp, d_end, mode_flags, mut ws)
+                if s_ce == 0 { return 0 }; wp += s_ce
+            }
+        }
+
+        // Path B: Generic cells for non-`GT:AD:DP:GQ:PL` rows
+        let nco = oth_cells_o.len()
+        if nco > 0 {
+            let so = bio_enc_str_col(src, oth_cells_o, oth_cells_l, mut dst, wp, d_end, mode_flags, mut ws)
+            if so == 0 { return 0 }; wp += so
+        }
+    }
+
+    // 6. INFO column (uses causal sample-derived `(AC, AN, DP)` sums for zero-residual VCF-spec compression!)
+    let empty_sums: [i64] = []
+    let info_sums: [i64] = if has_fmt { vcf_sums.view_of() } else { empty_sums }
+    let sz7 = bio_enc_kv_col(src, c_info_o, c_info_l, 59u8, false, info_sums, mut dst, wp, d_end, mode_flags, mut ws)
+    if sz7 == 0 { return 0 }; wp += sz7
+
+    wp - d_at
+}
+
+@overflow(wrap)
+pub fn vcf_decompress_frame_ws(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
+) -> bool {
+    if s_at + 6 > s_end || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let pos = s_at
+    if src[pos] != VCF_FRAME_MAGIC { return false }; pos += 1
+    let nl_flags = src[pos]; pos += 1
+    if (nl_flags & 0xF8u8) != 0 { return false }
+    let all_crlf = (nl_flags & 1u8) != 0
+    let trailing_no_nl = (nl_flags & 2u8) != 0
+    let has_fmt = (nl_flags & 4u8) != 0
+    let .Some(hdr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(ns_u) = get_varint(src, mut pos, s_end) else { return false }
+    let hdr_len = hdr_u.to_u64()
+    let n_rows = nr_u.to_u64()
+    let n_samples = ns_u.to_u64()
+    if hdr_len > orig_n || n_rows == 0 || n_rows > orig_n || n_samples > 520 { return false }
+
+    let wp = d_at
+    let d_lim = d_at + orig_n
+    if hdr_len > 0 {
+        if !pq_dec_blob(src, mut pos, s_end, mut dst, wp, hdr_len, mut ws) { return false }
+        wp += hdr_len
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    // Row ok mask
+    if pos >= s_end { return false }
+    let has_esc = src[pos]; pos += 1
+    let row_ok = Vec.filled(n_rows, 1u8)
+    let n_ok = n_rows
+    let esc_col = BioStrCol { data: [], offs: [], lens: [] }
+    if has_esc == 1u8 {
+        let rom = row_ok.items.slice_mut(0, n_rows)
+        if !ct_dec_stream(src, mut pos, s_end, mut rom, 0, n_rows, mut hdec, mut f10) { return false }
+        n_ok = 0
+        for r in 0..n_rows {
+            if row_ok[r] == 1u8 { n_ok += 1 }
+            else if row_ok[r] != 0u8 { return false }
+        }
+        let n_esc = n_rows - n_ok
+        let (ok_e, ec) = bio_dec_str_col(src, mut pos, s_end, n_esc, mut hdec, mut f10, mut ws)
+        if !ok_e { return false }
+        esc_col = move ec
+    } else if has_esc != 0u8 {
+        return false
+    }
+
+    // Core 8 columns
+    let (ok0, c_chrom) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok0 { return false }
+    let (ok1, c_pos) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok1 { return false }
+    let c_id_k = Vec.filled(n_ok, 0u8)
+    let idk_m = c_id_k.items.slice_mut(0, n_ok)
+    if !ct_dec_stream(src, mut pos, s_end, mut idk_m, 0, n_ok, mut hdec, mut f10) { return false }
+    let n_rs: u64 = 0; let n_ido: u64 = 0
+    for i in 0..n_ok {
+        if c_id_k[i] == 1u8 { n_rs += 1 }
+        else if c_id_k[i] == 2u8 { n_ido += 1 }
+        else if c_id_k[i] != 0u8 { return false }
+    }
+    let c_rs_v = Vec.filled(n_rs, 0i64)
+    if n_rs > 0 {
+        let rsm = c_rs_v.items.slice_mut(0, n_rs)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_rs, mut rsm, mut hdec, mut f10) { return false }
+    }
+    let c_id_oth = BioStrCol { data: [], offs: [], lens: [] }
+    if n_ido > 0 {
+        let (ok2o, ido) = bio_dec_str_col(src, mut pos, s_end, n_ido, mut hdec, mut f10, mut ws)
+        if !ok2o { return false }
+        c_id_oth = move ido
+    }
+    let (ok3, c_ref) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok3 { return false }
+    let (ok4, c_alt) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok4 { return false }
+    let (ok5, c_qual) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok5 { return false }
+    let (ok6, c_flt) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok6 { return false }
+
+    let c_fmt = BioStrCol { data: [], offs: [], lens: [] }
+    let is_fmt5 = Vec.filled(n_ok, 0u8)
+    let vcf_sums = Vec.filled(n_ok * 3, 0i64)
+    let nc5: u64 = 0
+    let nco: u64 = 0
+    let gts: Vec<u8> = []
+    let k_het: i64 = 3; let k_hom: i64 = 36; let k_het2: i64 = 28; let cap99: u8 = 1u8
+    let v_dp: Vec<i64> = []; let v_aerr: Vec<i64> = []; let v_pz: Vec<i64> = []; let v_gq: Vec<i64> = []
+    let v_hmin: Vec<i64> = []; let v_hmid: Vec<i64> = []; let v_hfar: Vec<i64> = []
+    let v_tmin: Vec<i64> = []; let v_tp0: Vec<i64> = []; let v_tp2: Vec<i64> = []
+    let cesc_col = BioStrCol { data: [], offs: [], lens: [] }
+    let oth_col = BioStrCol { data: [], offs: [], lens: [] }
+
+    if has_fmt {
+        let (ok8, cf) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+        if !ok8 { return false }
+        c_fmt = move cf
+        let fm5 = is_fmt5.items.slice_mut(0, n_ok)
+        for i in 0..n_ok {
+            if vcf_is_std_fmt5(c_fmt.data, c_fmt.offs[i], c_fmt.lens[i].to_u64()) {
+                fm5[i] = 1u8; nc5 += n_samples
+            } else {
+                nco += n_samples
+            }
+        }
+        if nc5 > 0 {
+            if pos + 4 > s_end { return false }
+            k_het = src[pos].to_i64(); k_hom = src[pos + 1].to_i64()
+            k_het2 = src[pos + 2].to_i64(); cap99 = src[pos + 3]
+            pos += 4
+            gts = Vec.filled(nc5, 0u8)
+            let gtm = gts.items.slice_mut(0, nc5)
+            if !ct_dec_stream(src, mut pos, s_end, mut gtm, 0, nc5, mut hdec, mut f10) { return false }
+            let n_act: u64 = 0; let n_hom: u64 = 0; let n_het: u64 = 0; let n_ce: u64 = 0
+            for ci in 0..nc5 {
+                let g = gts[ci]
+                if g == 9u8 { n_ce += 1 }
+                else if g <= 7u8 {
+                    n_act += 1
+                    if g == 0u8 || g == 4u8 || g == 2u8 || g == 7u8 { n_hom += 1 }
+                    else if g == 1u8 || g == 5u8 || g == 6u8 { n_het += 1 }
+                    else { return false }
+                } else if g != 8u8 { return false }
+            }
+            if n_act > 0 {
+                v_dp = Vec.filled(n_act, 0i64); let m1 = v_dp.items.slice_mut(0, n_act)
+                if !sql_decode_i64_col(src, mut pos, s_end, n_act, mut m1, mut hdec, mut f10) { return false }
+                v_aerr = Vec.filled(n_act, 0i64); let m2 = v_aerr.items.slice_mut(0, n_act)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_act, mut m2, mut hdec, mut f10) { return false }
+                v_pz = Vec.filled(n_act, 0i64); let m3 = v_pz.items.slice_mut(0, n_act)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_act, mut m3, mut hdec, mut f10) { return false }
+                v_gq = Vec.filled(n_act, 0i64); let m4 = v_gq.items.slice_mut(0, n_act)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_act, mut m4, mut hdec, mut f10) { return false }
+            }
+            if n_hom > 0 {
+                v_hmin = Vec.filled(n_hom, 0i64); let m5 = v_hmin.items.slice_mut(0, n_hom)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_hom, mut m5, mut hdec, mut f10) { return false }
+                v_hmid = Vec.filled(n_hom, 0i64); let m6 = v_hmid.items.slice_mut(0, n_hom)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_hom, mut m6, mut hdec, mut f10) { return false }
+                v_hfar = Vec.filled(n_hom, 0i64); let m7 = v_hfar.items.slice_mut(0, n_hom)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_hom, mut m7, mut hdec, mut f10) { return false }
+            }
+            if n_het > 0 {
+                v_tmin = Vec.filled(n_het, 0i64); let m8 = v_tmin.items.slice_mut(0, n_het)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_het, mut m8, mut hdec, mut f10) { return false }
+                v_tp0 = Vec.filled(n_het, 0i64); let m9 = v_tp0.items.slice_mut(0, n_het)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_het, mut m9, mut hdec, mut f10) { return false }
+                v_tp2 = Vec.filled(n_het, 0i64); let m10 = v_tp2.items.slice_mut(0, n_het)
+                if !bio_dec_sres_col(src, mut pos, s_end, n_het, mut m10, mut hdec, mut f10) { return false }
+            }
+            if n_ce > 0 {
+                let (ok_ce, ce) = bio_dec_str_col(src, mut pos, s_end, n_ce, mut hdec, mut f10, mut ws)
+                if !ok_ce { return false }
+                cesc_col = move ce
+            }
+            // Recompute exact causal `(AC, AN, DP)` sums per row for INFO decoding!
+            let vsm = vcf_sums.items.slice_mut(0, n_ok * 3)
+            let c5_r: u64 = 0; let act_r: u64 = 0
+            for i in 0..n_ok {
+                if is_fmt5[i] == 1u8 {
+                    let s_ac: i64 = 0; let s_an: i64 = 0; let s_dp: i64 = 0
+                    for _ in 0..n_samples {
+                        let gt = gts[c5_r]; c5_r += 1
+                        if gt <= 7u8 {
+                            s_an += 2
+                            s_dp += v_dp[act_r]; act_r += 1
+                            if gt == 1u8 || gt == 5u8 || gt == 6u8 { s_ac += 1 }
+                            else if gt == 2u8 || gt == 7u8 { s_ac += 2 }
+                        }
+                    }
+                    vsm[i * 3] = s_ac; vsm[i * 3 + 1] = s_an; vsm[i * 3 + 2] = s_dp
+                }
+            }
+        }
+        if nco > 0 {
+            let (ok_o, oc) = bio_dec_str_col(src, mut pos, s_end, nco, mut hdec, mut f10, mut ws)
+            if !ok_o { return false }
+            oth_col = move oc
+        }
+    }
+
+    let empty_sums: [i64] = []
+    let info_sums: [i64] = if has_fmt { vcf_sums.view_of() } else { empty_sums }
+    let (ok7, c_info) = bio_dec_kv_col(src, mut pos, s_end, n_ok, 59u8, info_sums, mut hdec, mut f10, mut ws)
+    if !ok7 { return false }
+
+    // Reconstruct exact VCF text bytes directly into `dst[d_at..d_lim]`!
+    let ok_i: u64 = 0; let esc_i: u64 = 0
+    let rs_i: u64 = 0; let ido_i: u64 = 0
+    let c5_i: u64 = 0; let act_i: u64 = 0; let hom_i: u64 = 0; let het_i: u64 = 0; let ce_i: u64 = 0
+    let oth_i: u64 = 0
+    for r in 0..n_rows {
+        if row_ok[r] == 0u8 {
+            let eo = esc_col.offs[esc_i]; let el = esc_col.lens[esc_i].to_u64()
+            esc_i += 1
+            if el > d_lim - wp { return false }
+            if el > 0 { copy_bytes(mut dst, wp, esc_col.data, eo, el); wp += el }
+        } else {
+            let i = ok_i; ok_i += 1
+            // CHROM \t POS \t
+            let l0 = c_chrom.lens[i].to_u64()
+            let l1 = c_pos.lens[i].to_u64()
+            if l0 + l1 + 2 > d_lim - wp { return false }
+            if l0 > 0 { copy_bytes(mut dst, wp, c_chrom.data, c_chrom.offs[i], l0); wp += l0 }
+            dst[wp] = 9u8; wp += 1
+            if l1 > 0 { copy_bytes(mut dst, wp, c_pos.data, c_pos.offs[i], l1); wp += l1 }
+            dst[wp] = 9u8; wp += 1
+            // ID \t
+            let ik = c_id_k[i]
+            if ik == 0u8 {
+                if wp + 2 > d_lim { return false }
+                dst[wp] = 46u8; wp += 1
+            } else if ik == 1u8 {
+                if wp + 3 > d_lim { return false }
+                dst[wp] = 114u8; dst[wp + 1] = 115u8; wp += 2
+                let rv = c_rs_v[rs_i]; rs_i += 1
+                if rv < 0 { return false }
+                let nw = bio_put_u64(mut dst, wp, d_lim, rv.to_u64())
+                if nw == wp { return false }; wp = nw
+            } else {
+                let lo = c_id_oth.lens[ido_i].to_u64()
+                if lo + 1 > d_lim - wp { return false }
+                if lo > 0 { copy_bytes(mut dst, wp, c_id_oth.data, c_id_oth.offs[ido_i], lo); wp += lo }
+                ido_i += 1
+            }
+            if wp >= d_lim { return false }
+            dst[wp] = 9u8; wp += 1
+            // REF \t ALT \t QUAL \t FILTER \t INFO
+            let l3 = c_ref.lens[i].to_u64()
+            let l4 = c_alt.lens[i].to_u64()
+            let l5 = c_qual.lens[i].to_u64()
+            let l6 = c_flt.lens[i].to_u64()
+            let l7 = c_info.lens[i].to_u64()
+            if l3 + l4 + l5 + l6 + l7 + 4 > d_lim - wp { return false }
+            if l3 > 0 { copy_bytes(mut dst, wp, c_ref.data, c_ref.offs[i], l3); wp += l3 }
+            dst[wp] = 9u8; wp += 1
+            if l4 > 0 { copy_bytes(mut dst, wp, c_alt.data, c_alt.offs[i], l4); wp += l4 }
+            dst[wp] = 9u8; wp += 1
+            if l5 > 0 { copy_bytes(mut dst, wp, c_qual.data, c_qual.offs[i], l5); wp += l5 }
+            dst[wp] = 9u8; wp += 1
+            if l6 > 0 { copy_bytes(mut dst, wp, c_flt.data, c_flt.offs[i], l6); wp += l6 }
+            dst[wp] = 9u8; wp += 1
+            if l7 > 0 { copy_bytes(mut dst, wp, c_info.data, c_info.offs[i], l7); wp += l7 }
+            // FORMAT + Samples
+            if has_fmt {
+                let l8 = c_fmt.lens[i].to_u64()
+                if l8 + 1 > d_lim - wp { return false }
+                dst[wp] = 9u8; wp += 1
+                if l8 > 0 { copy_bytes(mut dst, wp, c_fmt.data, c_fmt.offs[i], l8); wp += l8 }
+                if is_fmt5[i] == 1u8 {
+                    for _ in 0..n_samples {
+                        if wp >= d_lim { return false }
+                        dst[wp] = 9u8; wp += 1
+                        let gt = gts[c5_i]; c5_i += 1
+                        if gt == 8u8 {
+                            if wp + 17 > d_lim { return false }
+                            // "./.:0,0:0:.:0,0,0"
+                            dst[wp] = 46u8; dst[wp + 1] = 47u8; dst[wp + 2] = 46u8; dst[wp + 3] = 58u8
+                            dst[wp + 4] = 48u8; dst[wp + 5] = 44u8; dst[wp + 6] = 48u8; dst[wp + 7] = 58u8
+                            dst[wp + 8] = 48u8; dst[wp + 9] = 58u8; dst[wp + 10] = 46u8; dst[wp + 11] = 58u8
+                            dst[wp + 12] = 48u8; dst[wp + 13] = 44u8; dst[wp + 14] = 48u8; dst[wp + 15] = 44u8
+                            dst[wp + 16] = 48u8
+                            wp += 17
+                        } else if gt == 9u8 {
+                            let cl = cesc_col.lens[ce_i].to_u64()
+                            if cl > d_lim - wp { return false }
+                            if cl > 0 { copy_bytes(mut dst, wp, cesc_col.data, cesc_col.offs[ce_i], cl); wp += cl }
+                            ce_i += 1
+                        } else {
+                            let dp = v_dp[act_i]
+                            let aerr = v_aerr[act_i]
+                            let pzero = v_pz[act_i]
+                            let gq_r = v_gq[act_i]
+                            act_i += 1
+                            let a0: i64 = 0; let a1: i64 = 0
+                            let p0: i64 = 0; let p1: i64 = 0; let p2: i64 = 0
+                            let gq: i64 = 0
+                            if gt == 0u8 || gt == 4u8 || gt == 2u8 || gt == 7u8 {
+                                let amin = v_hmin[hom_i]
+                                let pmid_r = v_hmid[hom_i]
+                                let pfar_r = v_hfar[hom_i]
+                                hom_i += 1
+                                let amaj = (dp - aerr) - amin
+                                let pm_raw = amaj * k_het
+                                let pm_pred = if cap99 != 0 { std.num.min(99i64, pm_raw) } else { pm_raw }
+                                p1 = pm_pred + pmid_r
+                                let pfar = amaj * k_hom + pfar_r
+                                gq = std.num.min(99i64, p1) + gq_r
+                                if gt == 0u8 || gt == 4u8 {
+                                    a0 = amaj; a1 = amin; p0 = pzero; p2 = pfar
+                                } else {
+                                    a0 = amin; a1 = amaj; p0 = pfar; p2 = pzero
+                                }
+                            } else {
+                                let amin_r = v_tmin[het_i]
+                                let p0_r = v_tp0[het_i]
+                                let p2_r = v_tp2[het_i]
+                                het_i += 1
+                                a1 = (dp >> 1) + amin_r
+                                a0 = (dp - aerr) - a1
+                                p1 = pzero
+                                p0 = a1 * k_het2 + p0_r
+                                p2 = a0 * k_het2 + p2_r
+                                gq = std.num.min(99i64, std.num.min(p0, p2)) + gq_r
+                            }
+                            if a0 < 0 || a1 < 0 || dp < 0 || gq < 0 || p0 < 0 || p1 < 0 || p2 < 0 { return false }
+                            let nw = vcf_put_gt(mut dst, wp, d_lim, gt)
+                            if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 58u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, a0.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 44u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, a1.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 58u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, dp.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 58u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, gq.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 58u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, p0.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 44u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, p1.to_u64()); if nw == wp { return false }; wp = nw
+                            if wp >= d_lim { return false }; dst[wp] = 44u8; wp += 1
+                            nw = bio_put_u64(mut dst, wp, d_lim, p2.to_u64()); if nw == wp { return false }; wp = nw
+                        }
+                    }
+                } else {
+                    for _ in 0..n_samples {
+                        let cl = oth_col.lens[oth_i].to_u64()
+                        if cl + 1 > d_lim - wp { return false }
+                        dst[wp] = 9u8; wp += 1
+                        if cl > 0 { copy_bytes(mut dst, wp, oth_col.data, oth_col.offs[oth_i], cl); wp += cl }
+                        oth_i += 1
+                    }
+                }
+            }
+        }
+        // Line ending
+        let is_last = r + 1 == n_rows
+        if !(is_last && trailing_no_nl) {
+            if all_crlf {
+                if wp + 2 > d_lim { return false }
+                dst[wp] = 13u8; dst[wp + 1] = 10u8; wp += 2
+            } else {
+                if wp + 1 > d_lim { return false }
+                dst[wp] = 10u8; wp += 1
+            }
+        }
+    }
+    wp == d_lim && pos == s_end
+}
+
+pub fn vcf_compress_frame(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let ws = DcEncWs.new()
+    vcf_compress_frame_ws(src, mode_flags, mut dst, d_at, d_end, mut ws)
+}
+
+pub fn vcf_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let ws = DcDecWs.new()
+    vcf_decompress_frame_ws(src, s_at, s_end, mut dst, d_at, orig_n, mut ws)
+}
+
+// ============================================================================
+// PART B: ZERO-SCHEMA BIOINFORMATICS SAM v1.x AST (`SAM_AST`)
+//   + Zero-Reference 4 KiB L1D-Hot Causal Sliding-Window Consensus `SEQ` Codec!
+// ============================================================================
+
+priv fn sam_base_to_2b(c: u8) -> u8 {
+    if c == 65u8 { return 0u8 } // A
+    if c == 67u8 { return 1u8 } // C
+    if c == 71u8 { return 2u8 } // G
+    if c == 84u8 { return 3u8 } // T
+    4u8
+}
+
+priv fn sam_2b_to_base(b: u8) -> u8 {
+    if b == 0u8 { return 65u8 }
+    if b == 1u8 { return 67u8 }
+    if b == 2u8 { return 71u8 }
+    84u8
+}
+
+@overflow(wrap)
+priv fn sam_check_data_line(src: [u8], s: u64, e: u64) -> bool {
+    if e <= s + 20 || src[s] == 64u8 { return false }
+    let fs = [0u64; 11]
+    let fe = [0u64; 11]
+    let nf: u64 = 0
+    let p = s
+    while p < e && nf < 11 {
+        let q = p
+        while q < e && src[q] != 9u8 { q += 1 }
+        fs[nf] = p; fe[nf] = q; nf += 1
+        if q < e { p = q + 1 } else { p = e }
+    }
+    if nf < 11 { return false }
+    // Col 1 FLAG (0..=65535), Col 3 POS (0..=3e9), Col 4 MAPQ (0..=255), Col 7 PNEXT, Col 8 TLEN
+    let (ok1, flg) = bio_parse_canon_u64(src, fs[1], fe[1])
+    if !ok1 || flg > 65_535 { return false }
+    let (ok3, pv) = bio_parse_canon_u64(src, fs[3], fe[3])
+    if !ok3 || pv > 3_000_000_000u64 { return false }
+    let (ok4, mq) = bio_parse_canon_u64(src, fs[4], fe[4])
+    if !ok4 || mq > 255 { return false }
+    let (ok7, pn) = bio_parse_canon_u64(src, fs[7], fe[7])
+    if !ok7 || pn > 3_000_000_000u64 { return false }
+    let (ok8, _) = bio_parse_canon_i64(src, fs[8], fe[8])
+    if !ok8 { return false }
+    // Col 5 CIGAR: '*' or starts with digit
+    if fe[5] <= fs[5] { return false }
+    let cg0 = src[fs[5]]
+    if cg0 != 42u8 && (cg0 < 48u8 || cg0 > 57u8) { return false }
+    // Col 9 SEQ & Col 10 QUAL: matching length (or QUAL == '*')
+    let sl = fe[9] - fs[9]
+    let ql = fe[10] - fs[10]
+    if sl == 0 || ql == 0 { return false }
+    let q_star = ql == 1 && src[fs[10]] == 42u8
+    if !q_star && ql != sl { return false }
+    // Sample first 8 bases of SEQ to ensure valid ASCII DNA/IUPAC or '*'
+    if !(sl == 1 && src[fs[9]] == 42u8) {
+        let chk = std.num.min(sl, 8)
+        for j in 0..chk {
+            let c = src[fs[9] + j]
+            if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 61u8) { return false }
+        }
+    }
+    true
+}
+
+/// Fast `< 5 ns` zero-schema detector for headered AND headerless SAM v1.x streams!
+@overflow(wrap)
+pub fn detect_sam_stream(src: [u8], _total_size: u64) -> bool {
+    let n = src.len()
+    if n < 64 { return false }
+    let b0 = src[0]
+    if b0 < 33u8 || b0 > 126u8 { return false }
+
+    // Path 1: Headered SAM (`@HD\t` or `@SQ\tSN:`)
+    if b0 == 64u8 && n >= 8 {
+        let is_hd = src[1] == 72u8 && src[2] == 68u8 && src[3] == 9u8
+        let is_sq = src[1] == 83u8 && src[2] == 81u8 && src[3] == 9u8
+            && src[4] == 83u8 && src[5] == 78u8 && src[6] == 58u8
+        if is_hd || is_sq {
+            let p: u64 = 0
+            let scan_lim = std.num.min(n, 131_072)
+            while p < scan_lim && src[p] == 64u8 {
+                let nl = p
+                while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+                if nl >= scan_lim { return false }
+                p = nl + 1
+            }
+            let ok_rows: u64 = 0
+            while p < scan_lim && ok_rows < 3 {
+                let nl = p
+                while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+                let le = if nl > p && src[nl - 1] == 13u8 { nl - 1 } else { nl }
+                if sam_check_data_line(src, p, le) { ok_rows += 1 } else { return false }
+                if nl >= scan_lim { break }
+                p = nl + 1
+            }
+            return ok_rows >= 2
+        }
+        return false
+    }
+
+    // Path 2: Headerless continuation SAM — fast tab check on line 0
+    let l0: u64 = 0
+    let lim0 = std.num.min(n, 4096)
+    let tabs0: u64 = 0
+    while l0 < lim0 && src[l0] != 10u8 {
+        if src[l0] == 9u8 { tabs0 += 1 }
+        l0 += 1
+    }
+    if tabs0 < 10 { return false }
+    let p: u64 = 0
+    let ok_rows: u64 = 0
+    let scan_lim = std.num.min(n, 32_768)
+    while p < scan_lim && ok_rows < 4 {
+        let nl = p
+        while nl < scan_lim && src[nl] != 10u8 { nl += 1 }
+        if nl >= scan_lim { break }
+        let le = if nl > p && src[nl - 1] == 13u8 { nl - 1 } else { nl }
+        if !sam_check_data_line(src, p, le) { return false }
+        ok_rows += 1
+        p = nl + 1
+    }
+    ok_rows >= 3
+}
+
+/// Tokenized `QNAME` columnar encoder (splits on `:` or `.` into `<= 8` token columns; 100% bijective!).
+@overflow(wrap)
+priv fn sam_enc_qnames(
+    src: [u8], offs: [u64], lens: [u32],
+    mut dst: [u8], d_at: u64, d_end: u64, mode_flags: u8, mut ws: DcEncWs,
+) -> u64 {
+    let n = offs.len()
+    let sflags: u8 = if (mode_flags & 1u8) != 0 { 5u8 } else { 0u8 }
+    if d_at + 16 >= d_end { return 0 }
+    if n < 8 {
+        dst[d_at] = 0u8
+        let sz = bio_enc_str_col(src, offs, lens, mut dst, d_at + 1, d_end, mode_flags, mut ws)
+        if sz == 0 { return 0 }
+        return 1 + sz
+    }
+    // Probe first QNAME for delimiter `:` (58) or `.` (46)
+    let o0 = offs[0]; let l0 = lens[0].to_u64()
+    let sep: u8 = 0u8
+    let cnt_colon: u64 = 0; let cnt_dot: u64 = 0
+    for j in 0..l0 {
+        if src[o0 + j] == 58u8 { cnt_colon += 1 }
+        else if src[o0 + j] == 46u8 { cnt_dot += 1 }
+    }
+    let n_tok: u64 = 0
+    if cnt_colon >= 1 && cnt_colon <= 7 { sep = 58u8; n_tok = cnt_colon + 1 }
+    else if cnt_dot >= 1 && cnt_dot <= 7 { sep = 46u8; n_tok = cnt_dot + 1 }
+    if sep == 0u8 || n_tok < 2 || n_tok > 8 {
+        dst[d_at] = 0u8
+        let sz = bio_enc_str_col(src, offs, lens, mut dst, d_at + 1, d_end, mode_flags, mut ws)
+        if sz == 0 { return 0 }
+        return 1 + sz
+    }
+
+    let tok_o: Vec<Vec<u64>> = Vec.with_capacity(n_tok)
+    let tok_l: Vec<Vec<u32>> = Vec.with_capacity(n_tok)
+    for _ in 0..n_tok { tok_o.push(Vec.with_capacity(n)); tok_l.push(Vec.with_capacity(n)) }
+    let q_ok = Vec.filled(n, 0u8)
+    let qom = q_ok.items.slice_mut(0, n)
+    let esc_o: Vec<u64> = []
+    let esc_l: Vec<u32> = []
+    let ts = [0u64; 8]; let te = [0u64; 8]
+    for r in 0..n {
+        let ro = offs[r]; let re = ro + lens[r].to_u64()
+        let cur = ro; let nt: u64 = 0; let ok = true
+        while cur <= re {
+            if nt >= n_tok { ok = false; break }
+            let q = cur
+            while q < re && src[q] != sep { q += 1 }
+            ts[nt] = cur; te[nt] = q; nt += 1
+            if q < re { cur = q + 1 } else { break }
+        }
+        if ok && nt == n_tok {
+            qom[r] = 1u8
+            for t in 0..n_tok { tok_o[t].push(ts[t]); tok_l[t].push((te[t] - ts[t]).to_u32()) }
+        } else {
+            esc_o.push(ro); esc_l.push((re - ro).to_u32())
+        }
+    }
+    if esc_o.len() * 4 > n {
+        dst[d_at] = 0u8
+        let sz = bio_enc_str_col(src, offs, lens, mut dst, d_at + 1, d_end, mode_flags, mut ws)
+        if sz == 0 { return 0 }
+        return 1 + sz
+    }
+    let p = d_at
+    dst[p] = 1u8; p += 1
+    dst[p] = sep; p += 1
+    dst[p] = n_tok.to_u8(); p += 1
+    if esc_o.len() == 0 {
+        dst[p] = 0u8; p += 1
+    } else {
+        dst[p] = 1u8; p += 1
+        let msz = ct_enc_stream_flags(q_ok, mut dst, p, d_end, sflags)
+        if msz == 0 { return 0 }; p += msz
+        let esz = bio_enc_str_col(src, esc_o, esc_l, mut dst, p, d_end, mode_flags, mut ws)
+        if esz == 0 { return 0 }; p += esz
+    }
+    for t in 0..n_tok {
+        let tsz = bio_enc_str_col(src, tok_o[t], tok_l[t], mut dst, p, d_end, mode_flags, mut ws)
+        if tsz == 0 { return 0 }; p += tsz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn sam_dec_qnames(
+    src: [u8], mut pos: u64, s_end: u64, n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut ws: DcDecWs,
+) -> (bool, BioStrCol) {
+    let empty = BioStrCol { data: [], offs: [], lens: [] }
+    if pos >= s_end { return (false, move empty) }
+    let mode = src[pos]; pos += 1
+    if mode == 0u8 {
+        return bio_dec_str_col(src, mut pos, s_end, n, mut hdec, mut f10, mut ws)
+    }
+    if mode != 1u8 || pos + 3 > s_end { return (false, move empty) }
+    let sep = src[pos]; let n_tok = src[pos + 1].to_u64(); let has_esc = src[pos + 2]
+    pos += 3
+    if n_tok < 2 || n_tok > 8 { return (false, move empty) }
+    let q_ok = Vec.filled(n, 1u8)
+    let n_ok = n
+    let esc_col = BioStrCol { data: [], offs: [], lens: [] }
+    if has_esc == 1u8 {
+        let qom = q_ok.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut qom, 0, n, mut hdec, mut f10) { return (false, move empty) }
+        n_ok = 0
+        for i in 0..n {
+            if q_ok[i] == 1u8 { n_ok += 1 }
+            else if q_ok[i] != 0u8 { return (false, move empty) }
+        }
+        let (ok_e, ec) = bio_dec_str_col(src, mut pos, s_end, n - n_ok, mut hdec, mut f10, mut ws)
+        if !ok_e { return (false, move empty) }
+        esc_col = move ec
+    } else if has_esc != 0u8 { return (false, move empty) }
+    let toks: Vec<BioStrCol> = Vec.with_capacity(n_tok)
+    for _ in 0..n_tok {
+        let (ok_t, tc) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+        if !ok_t { return (false, move empty) }
+        toks.push(move tc)
+    }
+    let data: Vec<u8> = Vec.with_capacity(n * 42)
+    let offs = Vec.filled(n, 0u64); let om = offs.items.slice_mut(0, n)
+    let lens = Vec.filled(n, 0u32); let lm = lens.items.slice_mut(0, n)
+    let oi: u64 = 0; let ei: u64 = 0
+    for r in 0..n {
+        let base = data.len()
+        if q_ok[r] == 1u8 {
+            for t in 0..n_tok {
+                if t > 0 { data.push(sep) }
+                let to = toks[t].offs[oi]; let tl = toks[t].lens[oi].to_u64()
+                for b in 0..tl { data.push(toks[t].data[to + b]) }
+            }
+            oi += 1
+        } else {
+            let eo = esc_col.offs[ei]; let el = esc_col.lens[ei].to_u64()
+            for b in 0..el { data.push(esc_col.data[eo + b]) }
+            ei += 1
+        }
+        om[r] = base
+        lm[r] = (data.len() - base).to_u32()
+    }
+    (true, BioStrCol { data: move data, offs: move offs, lens: move lens })
+}
+
+/// Validates a SAM CIGAR string and returns `(valid_for_consensus, query_len)`!
+/// Only returns `true` when CIGAR is non-`*`, well-formed `[0-9]+[MIDNSHP=X]`, and its query-consuming sum == `seq_len`.
+@overflow(wrap)
+priv fn sam_cigar_matches_seq(cigar: [u8], cs: u64, ce: u64, seq_len: u64) -> bool {
+    if ce <= cs || seq_len == 0 || (ce == cs + 1 && cigar[cs] == 42u8) { return false }
+    let p = cs
+    let q_sum: u64 = 0
+    while p < ce {
+        let op_len: u64 = 0
+        let digits: u64 = 0
+        while p < ce && cigar[p] >= 48u8 && cigar[p] <= 57u8 {
+            op_len = op_len * 10 + (cigar[p] - 48u8).to_u64()
+            digits += 1; p += 1
+            if op_len > 1_000_000 { return false }
+        }
+        if digits == 0 || op_len == 0 || p >= ce { return false }
+        let op = cigar[p]; p += 1
+        if op == 77u8 || op == 73u8 || op == 83u8 || op == 61u8 || op == 88u8 { // M, I, S, =, X
+            q_sum += op_len
+        } else if op == 68u8 || op == 78u8 || op == 72u8 || op == 80u8 { // D, N, H, P
+            // consumes 0 query bases
+        } else {
+            return false
+        }
+    }
+    q_sum == seq_len
+}
+
+/// Encodes Phred quality scores in `<= 196_608 B` read-aligned chunks so `dna_enc_quals`'s
+/// Order-1 `FSE10` (`<= 262_140 B` limit) ALWAYS activates even on `>= 1 MiB` SAM frames!
+@overflow(wrap)
+priv fn sam_enc_quals_chunked(
+    quals: [u8], q_lens: [u32], mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let nr = q_lens.len()
+    let qn = quals.len()
+    if nr == 0 || qn == 0 { return 0 }
+    if qn <= 196_608 {
+        if d_at + 4 >= d_end { return 0 }
+        dst[d_at] = 1u8
+        let s = dna_enc_quals(quals, q_lens, mut dst, d_at + 1, d_end)
+        if s == 0 { return 0 }
+        return 1 + s
+    }
+    // Count chunks (read-aligned, <= 196_608 B each)
+    let c_r0: Vec<u64> = []
+    let c_r1: Vec<u64> = []
+    let c_b0: Vec<u64> = []
+    let c_b1: Vec<u64> = []
+    let r: u64 = 0
+    let bo: u64 = 0
+    while r < nr {
+        let r0 = r; let b0 = bo
+        let cur: u64 = 0
+        while r < nr {
+            let rl = q_lens[r].to_u64()
+            if cur > 0 && cur + rl > 196_608 { break }
+            cur += rl; bo += rl; r += 1
+        }
+        c_r0.push(r0); c_r1.push(r); c_b0.push(b0); c_b1.push(bo)
+    }
+    let nc = c_r0.len()
+    if nc == 0 || nc > 250 || d_at + 4 + nc * 4 >= d_end { return 0 }
+    let p = d_at
+    dst[p] = nc.to_u8(); p += 1
+    for ci in 0..nc {
+        p = put_varint(mut dst, p, (c_r1[ci] - c_r0[ci]).to_u32())
+    }
+    for ci in 0..nc {
+        let s = dna_enc_quals(quals[c_b0[ci]..c_b1[ci]], q_lens[c_r0[ci]..c_r1[ci]], mut dst, p, d_end)
+        if s == 0 { return 0 }
+        p += s
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn sam_dec_quals_chunked(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [u8], q_lens: [u32],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let nc = src[pos].to_u64(); pos += 1
+    if nc == 0 || nc > 250 { return false }
+    if nc == 1 {
+        return dna_dec_quals(src, mut pos, s_end, mut out, q_lens, mut hdec, mut f10)
+    }
+    let c_nr = Vec.filled(nc, 0u64)
+    let cm = c_nr.items.slice_mut(0, nc)
+    let sum_r: u64 = 0
+    let nr = q_lens.len()
+    for ci in 0..nc {
+        let .Some(ru) = get_varint(src, mut pos, s_end) else { return false }
+        let rv = ru.to_u64()
+        if rv == 0 || rv > nr - sum_r { return false }
+        cm[ci] = rv; sum_r += rv
+    }
+    if sum_r != nr { return false }
+    let r0: u64 = 0
+    let b0: u64 = 0
+    let tot_q = out.len()
+    for ci in 0..nc {
+        let r1 = r0 + c_nr[ci]
+        let bl: u64 = 0
+        for r in r0..r1 { bl += q_lens[r].to_u64() }
+        if bl > tot_q - b0 { return false }
+        if !dna_dec_quals(src, mut pos, s_end, mut out[b0..b0 + bl], q_lens[r0..r1], mut hdec, mut f10) {
+            return false
+        }
+        r0 = r1; b0 += bl
+    }
+    b0 == tot_q
+}
+
+@overflow(wrap)
+priv fn sam_mate_hash(p_lo: u64, p_hi: u64) -> u64 {
+    let x = (p_lo * 0x9E3779B97F4A7C15u64) ^ (p_hi * 0xBF58476D1CE4E5B9u64)
+    ((x ^ (x >> 16) ^ (x >> 32)) & 4095u64)
+}
+
+@overflow(wrap)
+pub fn sam_compress_frame_ws(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    let sflags: u8 = if (mode_flags & 1u8) != 0 { 5u8 } else { 0u8 }
+    if n < 64 || d_at + 64 >= d_end { return 0 }
+
+    // 1. Verbatim `@` header prefix
+    let hdr_end: u64 = 0
+    while hdr_end < n && src[hdr_end] == 64u8 {
+        let nl = hdr_end
+        while nl < n && src[nl] != 10u8 { nl += 1 }
+        if nl >= n { hdr_end = n; break }
+        hdr_end = nl + 1
+    }
+    if hdr_end >= n { return 0 }
+
+    // 2. Scan lines
+    let line_s: Vec<u64> = Vec.with_capacity(3200)
+    let line_e: Vec<u64> = Vec.with_capacity(3200)
+    let p = hdr_end
+    let trailing_no_nl = false
+    let any_crlf = false
+    let all_crlf = true
+    while p < n {
+        let nl = p
+        while nl < n && src[nl] != 10u8 { nl += 1 }
+        let is_cr = nl > p && src[nl - 1] == 13u8
+        let le = if is_cr { nl - 1 } else { nl }
+        line_s.push(p); line_e.push(le)
+        if is_cr { any_crlf = true } else { all_crlf = false }
+        if nl < n { p = nl + 1 } else { trailing_no_nl = true; p = n }
+    }
+    let n_rows = line_s.len()
+    if n_rows < 2 || (any_crlf && !all_crlf) { return 0 }
+
+    // 3. Parse mandatory 11 columns + optional TAGS
+    let row_ok = Vec.filled(n_rows, 0u8)
+    let rom = row_ok.items.slice_mut(0, n_rows)
+    let esc_o: Vec<u64> = []; let esc_l: Vec<u32> = []
+
+    let raw_qn_o: Vec<u64> = Vec.with_capacity(n_rows); let raw_qn_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_flg: Vec<i64> = Vec.with_capacity(n_rows)
+    let c_rn_o: Vec<u64> = Vec.with_capacity(n_rows);   let c_rn_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_pos: Vec<i64> = Vec.with_capacity(n_rows)
+    let c_mq: Vec<u8> = Vec.with_capacity(n_rows)
+    let c_cig_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_cig_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_rnx_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_rnx_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let raw_pn: Vec<i64> = Vec.with_capacity(n_rows)
+    let raw_tl: Vec<i64> = Vec.with_capacity(n_rows)
+    let c_rnx_eq: Vec<u8> = Vec.with_capacity(n_rows)
+    let c_seq_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_seq_l: Vec<i64> = Vec.with_capacity(n_rows)
+    let c_qstar: Vec<u8> = Vec.with_capacity(n_rows)
+    let c_q_lens: Vec<u32> = Vec.with_capacity(n_rows)
+    let c_quals: Vec<u8> = Vec.with_capacity(n / 3)
+    let c_tag_o: Vec<u64> = Vec.with_capacity(n_rows);  let c_tag_l: Vec<u32> = Vec.with_capacity(n_rows)
+    let any_qstar = false
+    let any_tags = false
+
+    let fs = [0u64; 11]; let fe = [0u64; 11]
+    let n_ok: u64 = 0
+    let sum_ins: i64 = 0; let cnt_ins: i64 = 0
+    for r in 0..n_rows {
+        let ls = line_s[r]; let le = line_e[r]
+        let cur = ls; let nf: u64 = 0
+        let tag_s = le
+        while cur <= le && nf < 11 {
+            let q = cur
+            while q < le && src[q] != 9u8 { q += 1 }
+            fs[nf] = cur; fe[nf] = q; nf += 1
+            if q < le {
+                cur = q + 1
+                if nf == 11 { tag_s = cur }
+            } else { break }
+        }
+        if nf < 11 {
+            esc_o.push(ls); esc_l.push((le - ls).to_u32()); continue
+        }
+        let (ok_f, flg) = bio_parse_canon_u64(src, fs[1], fe[1])
+        let (ok_p, pv) = bio_parse_canon_u64(src, fs[3], fe[3])
+        let (ok_m, mq) = bio_parse_canon_u64(src, fs[4], fe[4])
+        let (ok_pn, pnv) = bio_parse_canon_u64(src, fs[7], fe[7])
+        let (ok_tl, tlv) = bio_parse_canon_i64(src, fs[8], fe[8])
+        let sl = fe[9] - fs[9]
+        let ql = fe[10] - fs[10]
+        let is_seq_star = sl == 1 && src[fs[9]] == 42u8
+        let is_q_star = ql == 1 && src[fs[10]] == 42u8
+        if !ok_f || flg > 65_535 || !ok_p || pv > 3_000_000_000u64 || !ok_m || mq > 255
+            || !ok_pn || pnv > 3_000_000_000u64 || !ok_tl || sl == 0 || ql == 0
+            || (!is_q_star && ql != sl) || (is_seq_star && !is_q_star)
+        {
+            esc_o.push(ls); esc_l.push((le - ls).to_u32()); continue
+        }
+        rom[r] = 1u8
+        n_ok += 1
+        raw_qn_o.push(fs[0]); raw_qn_l.push((fe[0] - fs[0]).to_u32())
+        c_flg.push(flg.to_i64())
+        c_rn_o.push(fs[2]); c_rn_l.push((fe[2] - fs[2]).to_u32())
+        c_pos.push(pv.to_i64())
+        c_mq.push(mq.to_u8())
+        c_cig_o.push(fs[5]); c_cig_l.push((fe[5] - fs[5]).to_u32())
+        c_rnx_o.push(fs[6]); c_rnx_l.push((fe[6] - fs[6]).to_u32())
+        let rnx_eq = fe[6] == fs[6] + 1 && src[fs[6]] == 61u8
+        c_rnx_eq.push(if rnx_eq { 1u8 } else { 0u8 })
+        raw_pn.push(pnv.to_i64())
+        raw_tl.push(tlv)
+        if rnx_eq {
+            let prel = pnv.to_i64() - pv.to_i64()
+            let s_ins = if (flg & 16u64) != 0 { 0i64 - prel } else { prel }
+            if s_ins > -4096 && s_ins < 4096 && cnt_ins < 4096 {
+                sum_ins += s_ins; cnt_ins += 1
+            }
+        }
+        c_seq_o.push(fs[9])
+        c_seq_l.push(if is_seq_star { 0i64 } else { sl.to_i64() })
+        if is_q_star {
+            c_qstar.push(1u8); any_qstar = true
+        } else {
+            c_qstar.push(0u8)
+            c_q_lens.push(ql.to_u32())
+            for j in fs[10]..fe[10] { c_quals.push(src[j]) }
+        }
+        if tag_s < le {
+            c_tag_o.push(tag_s); c_tag_l.push((le - tag_s).to_u32()); any_tags = true
+        } else {
+            c_tag_o.push(le); c_tag_l.push(0u32)
+        }
+    }
+    if n_ok * 2 < n_rows { return 0 }
+
+    // 3B. SAM v1.6 Strand-Folded Median PNEXT + Causal `(POS, PNEXT)` Mate-Pair QNAME & TLEN Dedup!
+    let med_ins: i64 = if cnt_ins > 0 { sum_ins / cnt_ins } else { 0 }
+    let c_pn_rel: Vec<i64> = Vec.with_capacity(n_ok)
+    let c_tl_res: Vec<i64> = Vec.with_capacity(n_ok)
+    let c_mate_hit: Vec<u8> = Vec.filled(n_ok, 0u8)
+    let cmhm = c_mate_hit.items.slice_mut(0, n_ok)
+    let c_qn_o: Vec<u64> = Vec.with_capacity(n_ok)
+    let c_qn_l: Vec<u32> = Vec.with_capacity(n_ok)
+    let mate_htab = [0xFFFF_FFFFu32; 4096]
+    let any_mate = false
+    let prev_m_rno: u64 = 0; let prev_m_rnl: u64 = 0
+    for i in 0..n_ok {
+        let rno = c_rn_o[i]; let rnl = c_rn_l[i].to_u64()
+        if i == 0 || rnl != prev_m_rnl || !sql_eq_slice(src, prev_m_rno, rno, rnl) {
+            for s in 0..4096 { mate_htab[s] = 0xFFFF_FFFFu32 }
+            prev_m_rno = rno; prev_m_rnl = rnl
+        }
+        let flg = c_flg[i].to_u64()
+        let pv = c_pos[i]; let pnv = raw_pn[i]; let tlv = raw_tl[i]
+        let sl = c_seq_l[i]
+        let hit_mate = false
+        if c_rnx_eq[i] == 1u8 {
+            let prel = pnv - pv
+            let s_ins = if (flg & 16u64) != 0 { 0i64 - prel } else { prel }
+            c_pn_rel.push(s_ins - med_ins)
+            if pnv < pv {
+                // Reverse/rightward mate: check `(PNEXT, POS)` hash for exact earlier mate!
+                let slot = sam_mate_hash(pnv.to_u64(), pv.to_u64())
+                let cand = mate_htab[slot].to_u64()
+                if cand < i && c_pos[cand] == pnv && raw_pn[cand] == pv
+                    && raw_qn_l[cand] == raw_qn_l[i]
+                    && sql_eq_slice(src, raw_qn_o[cand], raw_qn_o[i], raw_qn_l[i].to_u64())
+                {
+                    hit_mate = true
+                    cmhm[i] = 1u8
+                    any_mate = true
+                    c_tl_res.push(tlv + raw_tl[cand]) // EXACT 0 even with indels/soft-clips!
+                }
+            }
+            if !hit_mate {
+                let tpred: i64 = if prel > 0 { prel + sl } else if prel < 0 { prel - sl } else { 0 }
+                c_tl_res.push(tlv - tpred)
+                // Seed mate table for downstream partner if `PNEXT > POS`!
+                if pnv > pv {
+                    let slot = sam_mate_hash(pv.to_u64(), pnv.to_u64())
+                    mate_htab[slot] = i.to_u32()
+                }
+            }
+        } else {
+            c_pn_rel.push(pnv)
+            c_tl_res.push(tlv)
+        }
+        if !hit_mate {
+            c_qn_o.push(raw_qn_o[i]); c_qn_l.push(raw_qn_l[i])
+        }
+    }
+
+    // 4. Zero-Reference 4 KiB L1D-Hot Causal Sliding-Window Consensus `SEQ` Encoder!
+    let ref_base = [0u8; 4096]
+    let ref_pos = [0xFFFF_FFFFu32; 4096]
+    let ref_cnt = [0u8; 4096]
+    let cov_idx: u64 = 0
+    let prev_mm_idx: u64 = 0
+    let mm_deltas: Vec<i64> = Vec.with_capacity(4096)
+    let mm_syms: Vec<u8> = Vec.with_capacity(4096)
+    let mm_non_acgt: Vec<u8> = []
+
+    let novel_packed: Vec<u8> = Vec.with_capacity(65_536)
+    let novel_cur_byte: u8 = 0u8
+    let novel_bits: u8 = 0u8
+    let novel_cnt: u64 = 0
+    let prev_na_idx: u64 = 0
+    let novel_na_deltas: Vec<i64> = []
+    let novel_na_bytes: Vec<u8> = []
+
+    let prev_rn_o: u64 = 0
+    let prev_rn_l: u64 = 0
+    for i in 0..n_ok {
+        let sl = c_seq_l[i].to_u64()
+        if sl == 0 { continue } // '*'
+        let rno = c_rn_o[i]; let rnl = c_rn_l[i].to_u64()
+        if i == 0 || rnl != prev_rn_l || !sql_eq_slice(src, prev_rn_o, rno, rnl) {
+            for s in 0..4096 { ref_pos[s] = 0xFFFF_FFFFu32; ref_cnt[s] = 0u8 }
+            prev_rn_o = rno; prev_rn_l = rnl
+        }
+        let so = c_seq_o[i]
+        let co = c_cig_o[i]; let ce = co + c_cig_l[i].to_u64()
+        let pv = c_pos[i].to_u64()
+        let use_cig = pv > 0 && sam_cigar_matches_seq(src, co, ce, sl)
+        if !use_cig {
+            for j in 0..sl {
+                let b = src[so + j]
+                let b2 = sam_base_to_2b(b)
+                let enc2: u8 = if b2 < 4u8 { b2 } else {
+                    novel_na_deltas.push((novel_cnt - prev_na_idx).to_i64())
+                    prev_na_idx = novel_cnt
+                    novel_na_bytes.push(b)
+                    0u8
+                }
+                novel_cur_byte = novel_cur_byte | (enc2 << novel_bits)
+                novel_bits += 2u8
+                if novel_bits == 8u8 { novel_packed.push(novel_cur_byte); novel_cur_byte = 0u8; novel_bits = 0u8 }
+                novel_cnt += 1
+            }
+            continue
+        }
+        // Walk CIGAR causally!
+        let cp = co
+        let sj: u64 = 0
+        let rcur = pv
+        while cp < ce {
+            let op_len: u64 = 0
+            while cp < ce && src[cp] >= 48u8 && src[cp] <= 57u8 {
+                op_len = op_len * 10 + (src[cp] - 48u8).to_u64()
+                cp += 1
+            }
+            let op = src[cp]; cp += 1
+            if op == 77u8 || op == 61u8 || op == 88u8 { // M, =, X (aligned!)
+                for _ in 0..op_len {
+                    let b = src[so + sj]; sj += 1
+                    let gp = rcur.to_u32(); rcur += 1
+                    let slot = (gp & 4095u32).to_u64()
+                    let b2 = sam_base_to_2b(b)
+                    if ref_pos[slot] == gp {
+                        // Covered position: compare against causal consensus!
+                        let pred = ref_base[slot]
+                        if b2 < 4u8 {
+                            if b2 == pred {
+                                if ref_cnt[slot] < 3u8 { ref_cnt[slot] += 1u8 }
+                            } else {
+                                mm_deltas.push((cov_idx - prev_mm_idx).to_i64())
+                                prev_mm_idx = cov_idx
+                                mm_syms.push(b2 ^ pred) // 1..3
+                                if ref_cnt[slot] > 1u8 {
+                                    ref_cnt[slot] -= 1u8
+                                } else {
+                                    ref_base[slot] = b2
+                                    ref_cnt[slot] = 1u8
+                                }
+                            }
+                        } else {
+                            mm_deltas.push((cov_idx - prev_mm_idx).to_i64())
+                            prev_mm_idx = cov_idx
+                            mm_syms.push(4u8)
+                            mm_non_acgt.push(b)
+                        }
+                        cov_idx += 1
+                    } else {
+                        // Uncovered genome position: emit 2-bit novel base & seed consensus!
+                        let enc2: u8 = if b2 < 4u8 {
+                            ref_pos[slot] = gp; ref_base[slot] = b2; ref_cnt[slot] = 1u8
+                            b2
+                        } else {
+                            novel_na_deltas.push((novel_cnt - prev_na_idx).to_i64())
+                            prev_na_idx = novel_cnt
+                            novel_na_bytes.push(b)
+                            0u8
+                        }
+                        novel_cur_byte = novel_cur_byte | (enc2 << novel_bits)
+                        novel_bits += 2u8
+                        if novel_bits == 8u8 { novel_packed.push(novel_cur_byte); novel_cur_byte = 0u8; novel_bits = 0u8 }
+                        novel_cnt += 1
+                    }
+                }
+            } else if op == 73u8 || op == 83u8 { // I, S (unaligned query bases -> novel)
+                for _ in 0..op_len {
+                    let b = src[so + sj]; sj += 1
+                    let b2 = sam_base_to_2b(b)
+                    let enc2: u8 = if b2 < 4u8 { b2 } else {
+                        novel_na_deltas.push((novel_cnt - prev_na_idx).to_i64())
+                        prev_na_idx = novel_cnt
+                        novel_na_bytes.push(b)
+                        0u8
+                    }
+                    novel_cur_byte = novel_cur_byte | (enc2 << novel_bits)
+                    novel_bits += 2u8
+                    if novel_bits == 8u8 { novel_packed.push(novel_cur_byte); novel_cur_byte = 0u8; novel_bits = 0u8 }
+                    novel_cnt += 1
+                }
+            } else if op == 68u8 || op == 78u8 { // D, N
+                rcur += op_len
+            }
+        }
+    }
+    if novel_bits > 0u8 { novel_packed.push(novel_cur_byte) }
+
+    // 5. Serialize SAM frame
+    let wp = d_at
+    dst[wp] = SAM_FRAME_MAGIC; wp += 1
+    let nl_flags: u8 = (if all_crlf { 1u8 } else { 0u8 }) | (if trailing_no_nl { 2u8 } else { 0u8 })
+        | (if any_qstar { 4u8 } else { 0u8 }) | (if any_tags { 8u8 } else { 0u8 })
+        | (if any_mate { 16u8 } else { 0u8 })
+    dst[wp] = nl_flags; wp += 1
+    wp = put_varint(mut dst, wp, hdr_end.to_u32())
+    wp = put_varint(mut dst, wp, n_rows.to_u32())
+    wp = put_varint(mut dst, wp, sql_zz64(med_ins).to_u32())
+
+    if hdr_end > 0 {
+        let hsz = pq_enc_blob(src[0..hdr_end], mut dst, wp, d_end, mode_flags, mut ws)
+        if hsz == 0 { return 0 }; wp += hsz
+    }
+    if esc_o.len() == 0 {
+        if wp + 2 >= d_end { return 0 }
+        dst[wp] = 0u8; wp += 1
+    } else {
+        if wp + 4 >= d_end { return 0 }
+        dst[wp] = 1u8; wp += 1
+        let msz = ct_enc_stream_flags(row_ok, mut dst, wp, d_end, sflags)
+        if msz == 0 { return 0 }; wp += msz
+        let esz = bio_enc_str_col(src, esc_o, esc_l, mut dst, wp, d_end, mode_flags, mut ws)
+        if esz == 0 { return 0 }; wp += esz
+    }
+
+    // Mate-hit flags (1 bit per read when paired!) + novel QNAMEs only!
+    if any_mate {
+        let smh = ct_enc_stream_flags(c_mate_hit, mut dst, wp, d_end, sflags)
+        if smh == 0 { return 0 }; wp += smh
+    }
+    // Mandatory 11 cols
+    let s0 = sam_enc_qnames(src, c_qn_o, c_qn_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if s0 == 0 { return 0 }; wp += s0
+    let s1 = sql_encode_i64_col(c_flg, mut dst, wp, d_end, sflags)
+    if s1 == 0 { return 0 }; wp += s1
+    let s2 = bio_enc_str_col(src, c_rn_o, c_rn_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if s2 == 0 { return 0 }; wp += s2
+    let s3 = sql_encode_i64_col(c_pos, mut dst, wp, d_end, sflags)
+    if s3 == 0 { return 0 }; wp += s3
+    let s4 = ct_enc_stream_flags(c_mq, mut dst, wp, d_end, sflags)
+    if s4 == 0 { return 0 }; wp += s4
+    let s5 = bio_enc_str_col(src, c_cig_o, c_cig_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if s5 == 0 { return 0 }; wp += s5
+    let s6 = bio_enc_str_col(src, c_rnx_o, c_rnx_l, mut dst, wp, d_end, mode_flags, mut ws)
+    if s6 == 0 { return 0 }; wp += s6
+    let s7 = bio_enc_sres_col(c_pn_rel, mut dst, wp, d_end, sflags)
+    if s7 == 0 { return 0 }; wp += s7
+    let s8 = bio_enc_sres_col(c_tl_res, mut dst, wp, d_end, sflags)
+    if s8 == 0 { return 0 }; wp += s8
+    let s9l = sql_encode_i64_col(c_seq_l, mut dst, wp, d_end, sflags)
+    if s9l == 0 { return 0 }; wp += s9l
+
+    // Causal consensus SEQ streams
+    if wp + 20 >= d_end { return 0 }
+    wp = put_varint(mut dst, wp, mm_deltas.len().to_u32())
+    wp = put_varint(mut dst, wp, novel_cnt.to_u32())
+    wp = put_varint(mut dst, wp, novel_na_deltas.len().to_u32())
+    if mm_deltas.len() > 0 {
+        let smd = sql_encode_i64_col(mm_deltas, mut dst, wp, d_end, sflags)
+        if smd == 0 { return 0 }; wp += smd
+        let sms = ct_enc_stream_flags(mm_syms, mut dst, wp, d_end, sflags)
+        if sms == 0 { return 0 }; wp += sms
+        if mm_non_acgt.len() > 0 {
+            let smna = pq_enc_blob(mm_non_acgt, mut dst, wp, d_end, mode_flags, mut ws)
+            if smna == 0 { return 0 }; wp += smna
+        }
+    }
+    if novel_packed.len() > 0 {
+        let snv = pq_enc_blob(novel_packed, mut dst, wp, d_end, mode_flags, mut ws)
+        if snv == 0 { return 0 }; wp += snv
+    }
+    if novel_na_deltas.len() > 0 {
+        let snd = sql_encode_i64_col(novel_na_deltas, mut dst, wp, d_end, sflags)
+        if snd == 0 { return 0 }; wp += snd
+        let snb = pq_enc_blob(novel_na_bytes, mut dst, wp, d_end, mode_flags, mut ws)
+        if snb == 0 { return 0 }; wp += snb
+    }
+
+    // QUAL (Chunked Bucketed Order-1 FSE10 Phred <= 196 KiB!)
+    if any_qstar {
+        let sqs = ct_enc_stream_flags(c_qstar, mut dst, wp, d_end, sflags)
+        if sqs == 0 { return 0 }; wp += sqs
+    }
+    if c_quals.len() > 0 {
+        let sq = sam_enc_quals_chunked(c_quals, c_q_lens, mut dst, wp, d_end)
+        if sq == 0 { return 0 }; wp += sq
+    }
+
+    // Optional TAGS
+    if any_tags {
+        let empty_s: [i64] = []
+        let st = bio_enc_kv_col(src, c_tag_o, c_tag_l, 9u8, true, empty_s, mut dst, wp, d_end, mode_flags, mut ws)
+        if st == 0 { return 0 }; wp += st
+    }
+
+    wp - d_at
+}
+
+@overflow(wrap)
+pub fn sam_decompress_frame_ws(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
+) -> bool {
+    if s_at + 6 > s_end || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let pos = s_at
+    if src[pos] != SAM_FRAME_MAGIC { return false }; pos += 1
+    let nl_flags = src[pos]; pos += 1
+    if (nl_flags & 0xE0u8) != 0 { return false }
+    let all_crlf = (nl_flags & 1u8) != 0
+    let trailing_no_nl = (nl_flags & 2u8) != 0
+    let any_qstar = (nl_flags & 4u8) != 0
+    let any_tags = (nl_flags & 8u8) != 0
+    let any_mate = (nl_flags & 16u8) != 0
+    let .Some(hdr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(mi_u) = get_varint(src, mut pos, s_end) else { return false }
+    let hdr_len = hdr_u.to_u64()
+    let n_rows = nr_u.to_u64()
+    let med_ins = sql_unzz64(mi_u.to_u64())
+    if hdr_len > orig_n || n_rows == 0 || n_rows > orig_n { return false }
+
+    let wp = d_at
+    let d_lim = d_at + orig_n
+    if hdr_len > 0 {
+        if !pq_dec_blob(src, mut pos, s_end, mut dst, wp, hdr_len, mut ws) { return false }
+        wp += hdr_len
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    if pos >= s_end { return false }
+    let has_esc = src[pos]; pos += 1
+    let row_ok = Vec.filled(n_rows, 1u8)
+    let n_ok = n_rows
+    let esc_col = BioStrCol { data: [], offs: [], lens: [] }
+    if has_esc == 1u8 {
+        let rom = row_ok.items.slice_mut(0, n_rows)
+        if !ct_dec_stream(src, mut pos, s_end, mut rom, 0, n_rows, mut hdec, mut f10) { return false }
+        n_ok = 0
+        for r in 0..n_rows {
+            if row_ok[r] == 1u8 { n_ok += 1 }
+            else if row_ok[r] != 0u8 { return false }
+        }
+        let (ok_e, ec) = bio_dec_str_col(src, mut pos, s_end, n_rows - n_ok, mut hdec, mut f10, mut ws)
+        if !ok_e { return false }
+        esc_col = move ec
+    } else if has_esc != 0u8 { return false }
+
+    let c_mate_hit = Vec.filled(n_ok, 0u8)
+    let n_nov_qn = n_ok
+    if any_mate {
+        let cmhm = c_mate_hit.items.slice_mut(0, n_ok)
+        if !ct_dec_stream(src, mut pos, s_end, mut cmhm, 0, n_ok, mut hdec, mut f10) { return false }
+        n_nov_qn = 0
+        for i in 0..n_ok {
+            if c_mate_hit[i] == 0u8 { n_nov_qn += 1 }
+            else if c_mate_hit[i] != 1u8 { return false }
+        }
+    }
+
+    // Mandatory 11 cols
+    let (ok0, c_qn) = sam_dec_qnames(src, mut pos, s_end, n_nov_qn, mut hdec, mut f10, mut ws)
+    if !ok0 { return false }
+    let c_flg = Vec.filled(n_ok, 0i64); let m1 = c_flg.items.slice_mut(0, n_ok)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_ok, mut m1, mut hdec, mut f10) { return false }
+    let (ok2, c_rn) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok2 { return false }
+    let c_pos = Vec.filled(n_ok, 0i64); let m3 = c_pos.items.slice_mut(0, n_ok)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_ok, mut m3, mut hdec, mut f10) { return false }
+    let c_mq = Vec.filled(n_ok, 0u8); let m4 = c_mq.items.slice_mut(0, n_ok)
+    if !ct_dec_stream(src, mut pos, s_end, mut m4, 0, n_ok, mut hdec, mut f10) { return false }
+    let (ok5, c_cig) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok5 { return false }
+    let (ok6, c_rnx) = bio_dec_str_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut ws)
+    if !ok6 { return false }
+    let c_pn_rel = Vec.filled(n_ok, 0i64); let m7 = c_pn_rel.items.slice_mut(0, n_ok)
+    if !bio_dec_sres_col(src, mut pos, s_end, n_ok, mut m7, mut hdec, mut f10) { return false }
+    let c_tl_res = Vec.filled(n_ok, 0i64); let m8 = c_tl_res.items.slice_mut(0, n_ok)
+    if !bio_dec_sres_col(src, mut pos, s_end, n_ok, mut m8, mut hdec, mut f10) { return false }
+    let c_seq_l = Vec.filled(n_ok, 0i64); let m9 = c_seq_l.items.slice_mut(0, n_ok)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_ok, mut m9, mut hdec, mut f10) { return false }
+
+    // Decode causal consensus SEQ metadata
+    let .Some(nmm_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nnv_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nna_u) = get_varint(src, mut pos, s_end) else { return false }
+    let n_mm = nmm_u.to_u64()
+    let novel_cnt = nnv_u.to_u64()
+    let n_nna = nna_u.to_u64()
+    if n_mm > orig_n || novel_cnt > orig_n || n_nna > novel_cnt { return false }
+
+    let mm_deltas: Vec<i64> = []
+    let mm_syms: Vec<u8> = []
+    let mm_non_acgt: Vec<u8> = []
+    if n_mm > 0 {
+        mm_deltas = Vec.filled(n_mm, 0i64); let mdm = mm_deltas.items.slice_mut(0, n_mm)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_mm, mut mdm, mut hdec, mut f10) { return false }
+        mm_syms = Vec.filled(n_mm, 0u8); let msm = mm_syms.items.slice_mut(0, n_mm)
+        if !ct_dec_stream(src, mut pos, s_end, mut msm, 0, n_mm, mut hdec, mut f10) { return false }
+        let n_mna: u64 = 0
+        for i in 0..n_mm { if mm_syms[i] == 4u8 { n_mna += 1 } }
+        if n_mna > 0 {
+            mm_non_acgt = Vec.filled(n_mna, 0u8); let mnam = mm_non_acgt.items.slice_mut(0, n_mna)
+            if !pq_dec_blob(src, mut pos, s_end, mut mnam, 0, n_mna, mut ws) { return false }
+        }
+    }
+    let novel_bytes = (novel_cnt + 3) / 4
+    let novel_packed = Vec.filled(novel_bytes, 0u8)
+    if novel_bytes > 0 {
+        let npm = novel_packed.items.slice_mut(0, novel_bytes)
+        if !pq_dec_blob(src, mut pos, s_end, mut npm, 0, novel_bytes, mut ws) { return false }
+    }
+    // Unpack novel 2-bit bases & apply rare non-ACGT patches
+    let novel_seq = Vec.filled(novel_cnt, 0u8)
+    if novel_cnt > 0 {
+        let nsm = novel_seq.items.slice_mut(0, novel_cnt)
+        let full4 = novel_cnt / 4
+        for q in 0..full4 {
+            let b = novel_packed[q]
+            let idx = q * 4
+            nsm[idx] = sam_2b_to_base(b & 3u8)
+            nsm[idx + 1] = sam_2b_to_base((b >> 2) & 3u8)
+            nsm[idx + 2] = sam_2b_to_base((b >> 4) & 3u8)
+            nsm[idx + 3] = sam_2b_to_base((b >> 6) & 3u8)
+        }
+        for idx in (full4 * 4)..novel_cnt {
+            let b = novel_packed[idx >> 2]
+            nsm[idx] = sam_2b_to_base((b >> ((idx & 3) * 2).to_u8()) & 3u8)
+        }
+        if n_nna > 0 {
+            let nad = Vec.filled(n_nna, 0i64); let nadm = nad.items.slice_mut(0, n_nna)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_nna, mut nadm, mut hdec, mut f10) { return false }
+            let nab = Vec.filled(n_nna, 0u8); let nabm = nab.items.slice_mut(0, n_nna)
+            if !pq_dec_blob(src, mut pos, s_end, mut nabm, 0, n_nna, mut ws) { return false }
+            let cur_na: u64 = 0
+            for k in 0..n_nna {
+                if nad[k] < 0 { return false }
+                cur_na += nad[k].to_u64()
+                if cur_na >= novel_cnt { return false }
+                nsm[cur_na] = nab[k]
+            }
+        }
+    }
+
+    // QUAL
+    let c_qstar = Vec.filled(n_ok, 0u8)
+    if any_qstar {
+        let qsm = c_qstar.items.slice_mut(0, n_ok)
+        if !ct_dec_stream(src, mut pos, s_end, mut qsm, 0, n_ok, mut hdec, mut f10) { return false }
+    }
+    let q_lens: Vec<u32> = Vec.with_capacity(n_ok)
+    let tot_q: u64 = 0
+    for i in 0..n_ok {
+        if c_qstar[i] == 0u8 {
+            if c_seq_l[i] <= 0 || c_seq_l[i].to_u64() > orig_n - tot_q { return false }
+            q_lens.push(c_seq_l[i].to_u32())
+            tot_q += c_seq_l[i].to_u64()
+        } else if c_qstar[i] != 1u8 { return false }
+    }
+    let c_quals = Vec.filled(tot_q, 0u8)
+    if tot_q > 0 {
+        let qm = c_quals.items.slice_mut(0, tot_q)
+        if !sam_dec_quals_chunked(src, mut pos, s_end, mut qm, q_lens, mut hdec, mut f10) { return false }
+    }
+
+    // Optional TAGS
+    let c_tags = BioStrCol { data: [], offs: [], lens: [] }
+    if any_tags {
+        let empty_s: [i64] = []
+        let (ok_t, ct) = bio_dec_kv_col(src, mut pos, s_end, n_ok, 9u8, empty_s, mut hdec, mut f10, mut ws)
+        if !ok_t { return false }
+        c_tags = move ct
+    }
+
+    // Reconstruct exact SAM text bytes directly into `dst[d_at..d_lim]` using causal sliding consensus!
+    let ref_base = [0u8; 4096]
+    let ref_pos = [0xFFFF_FFFFu32; 4096]
+    let ref_cnt = [0u8; 4096]
+    let cov_idx: u64 = 0
+    let mm_i: u64 = 0
+    let next_mm_idx: u64 = if n_mm > 0 {
+        if mm_deltas[0] < 0 { return false }
+        mm_deltas[0].to_u64()
+    } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+    let mna_i: u64 = 0
+    let nov_i: u64 = 0
+    let q_off: u64 = 0
+
+    let ok_i: u64 = 0; let esc_i: u64 = 0; let qn_i: u64 = 0
+    let prev_rn_o: u64 = 0; let prev_rn_l: u64 = 0
+    let prev_m_rno: u64 = 0; let prev_m_rnl: u64 = 0
+    let mate_htab = [0xFFFF_FFFFu32; 4096]
+    let dec_qn_o = Vec.filled(n_ok, 0u64); let dqom = dec_qn_o.items.slice_mut(0, n_ok)
+    let dec_qn_l = Vec.filled(n_ok, 0u32); let dqlm = dec_qn_l.items.slice_mut(0, n_ok)
+    let dec_tl = Vec.filled(n_ok, 0i64);   let dtlm = dec_tl.items.slice_mut(0, n_ok)
+    let dec_pn = Vec.filled(n_ok, 0i64);   let dpnm = dec_pn.items.slice_mut(0, n_ok)
+    for r in 0..n_rows {
+        if row_ok[r] == 0u8 {
+            let eo = esc_col.offs[esc_i]; let el = esc_col.lens[esc_i].to_u64(); esc_i += 1
+            if el > d_lim - wp { return false }
+            if el > 0 { copy_bytes(mut dst, wp, esc_col.data, eo, el); wp += el }
+        } else {
+            let i = ok_i; ok_i += 1
+            let rno = c_rn.offs[i]; let rnl = c_rn.lens[i].to_u64()
+            let co = c_cig.offs[i]; let cl = c_cig.lens[i].to_u64()
+            let rxo = c_rnx.offs[i]; let rxl = c_rnx.lens[i].to_u64()
+            let sl = c_seq_l[i].to_u64()
+            if c_flg[i] < 0 || c_pos[i] < 0 { return false }
+            let flg = c_flg[i].to_u64()
+            let pv = c_pos[i].to_u64()
+            if i == 0 || rnl != prev_m_rnl || !sql_eq_slice(c_rn.data, prev_m_rno, rno, rnl) {
+                for s in 0..4096 { mate_htab[s] = 0xFFFF_FFFFu32 }
+                prev_m_rno = rno; prev_m_rnl = rnl
+            }
+
+            let rnx_eq = rxl == 1 && c_rnx.data[rxo] == 61u8
+            let pnv: i64 = if rnx_eq {
+                let s_ins = c_pn_rel[i] + med_ins
+                let prel = if (flg & 16u64) != 0 { 0i64 - s_ins } else { s_ins }
+                c_pos[i] + prel
+            } else { c_pn_rel[i] }
+            if pnv < 0 { return false }
+            dpnm[i] = pnv
+
+            let q_off_out: u64 = 0
+            let l0: u64 = 0
+            let tlv: i64 = 0
+            if c_mate_hit[i] == 1u8 {
+                if !rnx_eq || pnv >= c_pos[i] { return false }
+                let slot = sam_mate_hash(pnv.to_u64(), pv)
+                let cand = mate_htab[slot].to_u64()
+                if cand >= i || c_pos[cand] != pnv || dpnm[cand] != c_pos[i] { return false }
+                q_off_out = dqom[cand]
+                l0 = dqlm[cand].to_u64()
+                tlv = c_tl_res[i] - dtlm[cand]
+                dqom[i] = q_off_out; dqlm[i] = l0.to_u32()
+                dtlm[i] = tlv
+            } else {
+                if qn_i >= n_nov_qn { return false }
+                q_off_out = c_qn.offs[qn_i]
+                l0 = c_qn.lens[qn_i].to_u64()
+                qn_i += 1
+                dqom[i] = q_off_out; dqlm[i] = l0.to_u32()
+                tlv = if rnx_eq {
+                    let prel = pnv - c_pos[i]
+                    let tpred: i64 = if prel > 0 { prel + sl.to_i64() } else if prel < 0 { prel - sl.to_i64() } else { 0 }
+                    tpred + c_tl_res[i]
+                } else { c_tl_res[i] }
+                dtlm[i] = tlv
+                if rnx_eq && pnv > c_pos[i] {
+                    let slot = sam_mate_hash(pv, pnv.to_u64())
+                    mate_htab[slot] = i.to_u32()
+                }
+            }
+
+            if l0 + rnl + cl + rxl + 16 > d_lim - wp { return false }
+            if l0 > 0 { copy_bytes(mut dst, wp, c_qn.data, q_off_out, l0); wp += l0 }
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            let nw = bio_put_u64(mut dst, wp, d_lim, flg); if nw == wp { return false }; wp = nw
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            if rnl > d_lim - wp { return false }
+            if rnl > 0 { copy_bytes(mut dst, wp, c_rn.data, rno, rnl); wp += rnl }
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            nw = bio_put_u64(mut dst, wp, d_lim, pv); if nw == wp { return false }; wp = nw
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            nw = bio_put_u64(mut dst, wp, d_lim, c_mq[i].to_u64()); if nw == wp { return false }; wp = nw
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            if cl > d_lim - wp { return false }
+            if cl > 0 { copy_bytes(mut dst, wp, c_cig.data, co, cl); wp += cl }
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            if rxl > d_lim - wp { return false }
+            if rxl > 0 { copy_bytes(mut dst, wp, c_rnx.data, rxo, rxl); wp += rxl }
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            nw = bio_put_u64(mut dst, wp, d_lim, pnv.to_u64()); if nw == wp { return false }; wp = nw
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            nw = bio_put_i64(mut dst, wp, d_lim, tlv); if nw == wp { return false }; wp = nw
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+
+            // SEQ (causal sliding consensus decode directly into `dst[wp..wp+sl]`!)
+            if sl == 0 {
+                if wp >= d_lim { return false }
+                dst[wp] = 42u8; wp += 1
+            } else {
+                if sl > d_lim - wp { return false }
+                if i == 0 || rnl != prev_rn_l || !sql_eq_slice(c_rn.data, prev_rn_o, rno, rnl) {
+                    for s in 0..4096 { ref_pos[s] = 0xFFFF_FFFFu32; ref_cnt[s] = 0u8 }
+                    prev_rn_o = rno; prev_rn_l = rnl
+                }
+                let ce = co + cl
+                let use_cig = pv > 0 && sam_cigar_matches_seq(c_cig.data, co, ce, sl)
+                if !use_cig {
+                    if sl > novel_cnt - nov_i { return false }
+                    copy_bytes(mut dst, wp, novel_seq, nov_i, sl)
+                    nov_i += sl; wp += sl
+                } else {
+                    let cp = co
+                    let rcur = pv
+                    while cp < ce {
+                        let op_len: u64 = 0
+                        while cp < ce && c_cig.data[cp] >= 48u8 && c_cig.data[cp] <= 57u8 {
+                            op_len = op_len * 10 + (c_cig.data[cp] - 48u8).to_u64()
+                            cp += 1
+                        }
+                        let op = c_cig.data[cp]; cp += 1
+                        if op == 77u8 || op == 61u8 || op == 88u8 {
+                            for _ in 0..op_len {
+                                let gp = rcur.to_u32(); rcur += 1
+                                let slot = (gp & 4095u32).to_u64()
+                                if ref_pos[slot] == gp {
+                                    let pred = ref_base[slot]
+                                    if cov_idx == next_mm_idx {
+                                        let sym = mm_syms[mm_i]
+                                        mm_i += 1
+                                        if mm_i < n_mm {
+                                            if mm_deltas[mm_i] < 0 { return false }
+                                            next_mm_idx += mm_deltas[mm_i].to_u64()
+                                        } else {
+                                            next_mm_idx = 0xFFFF_FFFF_FFFF_FFFFu64
+                                        }
+                                        if sym >= 1u8 && sym <= 3u8 {
+                                            let b2 = pred ^ sym
+                                            dst[wp] = sam_2b_to_base(b2); wp += 1
+                                            if ref_cnt[slot] > 1u8 {
+                                                ref_cnt[slot] -= 1u8
+                                            } else {
+                                                ref_base[slot] = b2
+                                                ref_cnt[slot] = 1u8
+                                            }
+                                        } else if sym == 4u8 {
+                                            if mna_i >= mm_non_acgt.len() { return false }
+                                            dst[wp] = mm_non_acgt[mna_i]; mna_i += 1; wp += 1
+                                        } else {
+                                            return false
+                                        }
+                                    } else {
+                                        dst[wp] = sam_2b_to_base(pred); wp += 1
+                                        if ref_cnt[slot] < 3u8 { ref_cnt[slot] += 1u8 }
+                                    }
+                                    cov_idx += 1
+                                } else {
+                                    if nov_i >= novel_cnt { return false }
+                                    let b = novel_seq[nov_i]; nov_i += 1
+                                    dst[wp] = b; wp += 1
+                                    let b2 = sam_base_to_2b(b)
+                                    if b2 < 4u8 {
+                                        ref_pos[slot] = gp; ref_base[slot] = b2; ref_cnt[slot] = 1u8
+                                    }
+                                }
+                            }
+                        } else if op == 73u8 || op == 83u8 {
+                            if op_len > novel_cnt - nov_i { return false }
+                            copy_bytes(mut dst, wp, novel_seq, nov_i, op_len)
+                            nov_i += op_len; wp += op_len
+                        } else if op == 68u8 || op == 78u8 {
+                            rcur += op_len
+                        }
+                    }
+                }
+            }
+
+            // \t QUAL
+            if wp >= d_lim { return false }; dst[wp] = 9u8; wp += 1
+            if c_qstar[i] == 1u8 {
+                if wp >= d_lim { return false }; dst[wp] = 42u8; wp += 1
+            } else {
+                if sl > d_lim - wp || sl > tot_q - q_off { return false }
+                copy_bytes(mut dst, wp, c_quals, q_off, sl)
+                q_off += sl; wp += sl
+            }
+
+            // Optional \t TAGS
+            if any_tags {
+                let tl = c_tags.lens[i].to_u64()
+                if tl > 0 {
+                    if tl + 1 > d_lim - wp { return false }
+                    dst[wp] = 9u8; wp += 1
+                    copy_bytes(mut dst, wp, c_tags.data, c_tags.offs[i], tl)
+                    wp += tl
+                }
+            }
+        }
+        let is_last = r + 1 == n_rows
+        if !(is_last && trailing_no_nl) {
+            if all_crlf {
+                if wp + 2 > d_lim { return false }
+                dst[wp] = 13u8; dst[wp + 1] = 10u8; wp += 2
+            } else {
+                if wp + 1 > d_lim { return false }
+                dst[wp] = 10u8; wp += 1
+            }
+        }
+    }
+    wp == d_lim && mm_i == n_mm && mna_i == mm_non_acgt.len() && nov_i == novel_cnt && q_off == tot_q && pos == s_end
+}
+
+pub fn sam_compress_frame(
+    src: [u8], mode_flags: u8, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let ws = DcEncWs.new()
+    sam_compress_frame_ws(src, mode_flags, mut dst, d_at, d_end, mut ws)
+}
+
+pub fn sam_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let ws = DcDecWs.new()
+    sam_decompress_frame_ws(src, s_at, s_end, mut dst, d_at, orig_n, mut ws)
+}

@@ -5296,3 +5296,340 @@ test "v131_core_engine_depth2_split_cold_qlfc_regression" {
         }
     }
 }
+
+@overflow(wrap)
+priv fn t132_build_vcf(n_vars: u64, n_samps: u64, crlf: bool, sites_only: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n_vars * 420 + 1024)
+    let nl = if crlf { "\r\n" } else { "\n" }
+    out.push_str("##fileformat=VCFv4.2"); out.push_str(nl)
+    out.push_str("##INFO=<ID=AC,Number=A,Type=Integer,Description=\"Allele count\">"); out.push_str(nl)
+    out.push_str("##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Total alleles\">"); out.push_str(nl)
+    out.push_str("##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">"); out.push_str(nl)
+    out.push_str("##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele freq\">"); out.push_str(nl)
+    out.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"); out.push_str(nl)
+    out.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+    if !sites_only {
+        out.push_str("\tFORMAT")
+        for s in 0..n_samps { out.push_str("\tS"); out.push_u64(s) }
+    }
+    out.push_str(nl)
+
+    let bases = ["A", "C", "G", "T"]
+    let pos: u64 = 10_000
+    let st: u64 = 0x517CC1B727220A95u64
+    for r in 0..n_vars {
+        st = v119_lcg(st)
+        pos += 40 + ((st >> 40) & 255)
+        if !sites_only && r == 111 {
+            // Deliberate quirky row (wrong tab count) -> tests verbatim row escape!
+            out.push_str("chr1\t"); out.push_u64(pos); out.push_str("\t.\tA\tG\t50.0\tPASS\tNOTE=escaped_row"); out.push_str(nl)
+            continue
+        }
+        let chr = if r < n_vars / 2 { "chr1" } else { "chr2" }
+        out.push_str(chr); out.push_byte(9u8)
+        out.push_u64(pos); out.push_byte(9u8)
+        if (r % 5) == 0 { out.push_str("rs"); out.push_u64(10_000_000 + r * 37) }
+        else if r == 23 { out.push_str("custom_var_23") }
+        else { out.push_byte(46u8) }
+        out.push_byte(9u8)
+        let b0 = (r & 3); let b1 = ((r + 1) & 3)
+        out.push_str(bases[b0]); out.push_byte(9u8)
+        if (r % 19) == 0 { out.push_str(bases[b0]); out.push_str(bases[b1]) } else { out.push_str(bases[b1]) }
+        out.push_byte(9u8)
+        out.push_u64(300 + ((st >> 24) % 900)); out.push_str(".25\t")
+        out.push_str(if (r % 17) == 0 { "LowQual" } else { "PASS" }); out.push_byte(9u8)
+
+        let is_alt_fmt = !sites_only && (r % 30) == 5
+        // Pre-compute sample cells so INFO AC/AN/DP/AF are causally consistent (with intentional residual on r == 17!)
+        let s_ac: u64 = 0; let s_an: u64 = 0; let s_dp: u64 = 0
+        let cells = std.bytes.Bytes.with_capacity(n_samps * 28)
+        if !sites_only {
+            if is_alt_fmt {
+                cells.push_str("\tGT:DP:GQ")
+                for s in 0..n_samps {
+                    let g = if ((r + s) % 4) == 0 { "0/1" } else { "0/0" }
+                    let dp = 18 + ((r + s * 3) % 15)
+                    cells.push_byte(9u8); cells.push_str(g); cells.push_byte(58u8); cells.push_u64(dp); cells.push_str(":99")
+                }
+            } else {
+                cells.push_str("\tGT:AD:DP:GQ:PL")
+                for s in 0..n_samps {
+                    st = v119_lcg(st)
+                    cells.push_byte(9u8)
+                    if r == 41 && s == 2 {
+                        // Multi-allelic cell escape!
+                        cells.push_str("0/2:10,5,3:18:40:200,0,300,100,150,400")
+                        continue
+                    }
+                    if r == 42 && s == 3 {
+                        // Non-standard missing cell escape!
+                        cells.push_str("./.:1,0:1:5:0,5,50")
+                        continue
+                    }
+                    if ((st >> 48) % 23) == 0 {
+                        cells.push_str("./.:0,0:0:.:0,0,0")
+                        continue
+                    }
+                    let dp = 20 + ((st >> 32) % 20)
+                    let kind = (st >> 16) % 10
+                    s_an += 2; s_dp += dp
+                    let phased = (r % 11) == 0
+                    if kind < 6 {
+                        // 0/0 or 0|0
+                        let a1 = if ((st >> 8) & 15) == 0 { 1u64 } else { 0u64 }
+                        let a0 = dp - a1
+                        let p1 = std.num.min(99u64, a0 * 3)
+                        let p2 = a0 * 36 + ((st >> 4) & 3)
+                        let gq = std.num.min(99u64, p1)
+                        cells.push_str(if phased { "0|0:" } else { "0/0:" })
+                        cells.push_u64(a0); cells.push_byte(44u8); cells.push_u64(a1); cells.push_byte(58u8)
+                        cells.push_u64(dp); cells.push_byte(58u8); cells.push_u64(gq); cells.push_str(":0,")
+                        cells.push_u64(p1); cells.push_byte(44u8); cells.push_u64(p2)
+                    } else if kind < 9 {
+                        // 0/1, 0|1, or 1|0
+                        s_ac += 1
+                        let a1 = dp / 2 + ((st >> 8) & 1)
+                        let a0 = dp - a1
+                        let p0 = a1 * 28; let p2 = a0 * 28
+                        let gq = std.num.min(99u64, std.num.min(p0, p2))
+                        let gs = if !phased { "0/1:" } else if (s & 1) == 0 { "0|1:" } else { "1|0:" }
+                        cells.push_str(gs)
+                        cells.push_u64(a0); cells.push_byte(44u8); cells.push_u64(a1); cells.push_byte(58u8)
+                        cells.push_u64(dp); cells.push_byte(58u8); cells.push_u64(gq); cells.push_byte(58u8)
+                        cells.push_u64(p0); cells.push_str(",0,"); cells.push_u64(p2)
+                    } else {
+                        // 1/1 or 1|1
+                        s_ac += 2
+                        let a0 = 0u64; let a1 = dp
+                        let p1 = std.num.min(99u64, a1 * 3); let p0 = a1 * 36
+                        let gq = std.num.min(99u64, p1)
+                        cells.push_str(if phased { "1|1:" } else { "1/1:" })
+                        cells.push_u64(a0); cells.push_byte(44u8); cells.push_u64(a1); cells.push_byte(58u8)
+                        cells.push_u64(dp); cells.push_byte(58u8); cells.push_u64(gq); cells.push_byte(58u8)
+                        cells.push_u64(p0); cells.push_byte(44u8); cells.push_u64(p1); cells.push_str(",0")
+                    }
+                }
+            }
+        }
+        // INFO column
+        if r == 99 {
+            out.push_str("CUSTOM_RAW_INFO_FLAG;EXTRA=123456789012345")
+        } else {
+            let ac_w = if r == 17 { s_ac + 1 } else { s_ac } // intentional off-by-1 causal residual!
+            let af_m = if s_an > 0 { (ac_w * 1000 + s_an / 2) / s_an } else { 0u64 }
+            out.push_str("AC="); out.push_u64(ac_w)
+            out.push_str(";AN="); out.push_u64(s_an)
+            out.push_str(";DP="); out.push_u64(s_dp)
+            out.push_str(";AF="); out.push_u64(af_m / 1000); out.push_byte(46u8)
+            out.push_byte((48 + (af_m / 100) % 10).to_u8())
+            out.push_byte((48 + (af_m / 10) % 10).to_u8())
+            out.push_byte((48 + af_m % 10).to_u8())
+            if (r % 20) == 0 { out.push_str(";DB;MQ=60.00") } else { out.push_str(";MQ=59.85;FS=1.25") }
+        }
+        if !sites_only { out.push_bytes(cells.view_of()) }
+        out.push_str(nl)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t132_build_sam(n_pairs: u64, crlf: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n_pairs * 800 + 512)
+    let nl = if crlf { "\r\n" } else { "\n" }
+    out.push_str("@HD\tVN:1.6\tSO:coordinate"); out.push_str(nl)
+    out.push_str("@SQ\tSN:chr1\tLN:248956422"); out.push_str(nl)
+    out.push_str("@RG\tID:L1\tSM:NA12878\tPL:ILLUMINA"); out.push_str(nl)
+    out.push_str("@PG\tID:bwa\tPN:bwa\tVN:0.7.17"); out.push_str(nl)
+
+    // Deterministic 10 KiB reference genome so overlapping reads hit the 4 KiB causal consensus window!
+    let ref_len: u64 = 10_000
+    let ref_dna = Vec.filled(ref_len, 65u8)
+    let rdm = ref_dna.items.slice_mut(0, ref_len)
+    let btab = "ACGT"
+    let st: u64 = 0x1234_5678_9ABC_DEF1u64
+    for i in 0..ref_len {
+        st = v119_lcg(st)
+        rdm[i] = btab.byte((st >> 56) & 3)
+    }
+    // Emit coordinate-sorted mate1 & mate2 reads (interleaved by genomic start position!)
+    let rlen: u64 = 150
+    let q_hi = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF::::::,,,,##"
+    for p_i in 0..(n_pairs * 2) {
+        let is_m2 = (p_i & 1) == 1 && p_i >= 8
+        let pair_id = if is_m2 { (p_i - 8) / 2 } else { p_i / 2 }
+        let p1 = 100 + pair_id * 16
+        let p2 = p1 + 64
+        let pos = if is_m2 { p2 } else { p1 }
+        let pnext = if is_m2 { p1 } else { p2 }
+        let flg: u64 = if is_m2 { 147 } else { 99 }
+        let tlen: i64 = if is_m2 { 0i64 - (p2 - p1 + rlen).to_i64() } else { (p2 - p1 + rlen).to_i64() }
+
+        // Edge case read: unmapped SEQ == '*' and QUAL == '*' and CIGAR == '*'
+        if p_i == 13 {
+            out.push_str("LH00214:1:1101:9999:8888\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*"); out.push_str(nl)
+            continue
+        }
+        out.push_str("LH00214:1:1101:"); out.push_u64(1000 + pair_id * 3); out.push_byte(58u8); out.push_u64(2000 + (pair_id & 255))
+        out.push_byte(9u8); out.push_u64(flg)
+        out.push_str("\tchr1\t"); out.push_u64(pos)
+        out.push_str("\t60\t")
+        let cig_kind = p_i % 25
+        if cig_kind == 7 { out.push_str("70M1I79M") }
+        else if cig_kind == 11 { out.push_str("60M1D90M") }
+        else if cig_kind == 17 { out.push_str("3S147M") }
+        else { out.push_str("150M") }
+        out.push_str("\t=\t"); out.push_u64(pnext); out.push_byte(9u8)
+        out.push_i64(tlen); out.push_byte(9u8)
+        for k in 0..rlen {
+            let gp = (pos + k) % ref_len
+            let b = ref_dna[gp]
+            if p_i == 5 && k == 10 { b = 78u8 } // 'N' in novel/covered pos
+            else if p_i == 21 && k == 40 { b = 97u8 } // lowercase 'a'
+            else if ((p_i + k) % 199) == 0 { b = btab.byte(((k + 1) & 3)) } // rare SNP/error
+            out.push_byte(b)
+        }
+        out.push_byte(9u8)
+        if p_i == 19 {
+            out.push_byte(42u8) // QUAL == '*'
+        } else {
+            for k in 0..rlen { out.push_byte(q_hi.byte(k % q_hi.len())) }
+        }
+        if p_i != 29 { // leave p_i == 29 without optional tags
+            out.push_str("\tNM:i:"); out.push_u64(p_i & 3)
+            out.push_str("\tAS:i:"); out.push_u64(145 + (p_i & 3))
+            out.push_str("\tRG:Z:L1")
+        }
+        out.push_str(nl)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v132_bio_vcf_and_sam_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
+
+        // 1. Multi-sample VCFv4.2 (16 samples, phased, missing, escaped cells/rows, mixed FORMAT, causal INFO AC/AN/DP/AF!)
+        let vcf = t132_build_vcf(220, 16, false, false)
+        assert detect_vcf_stream(vcf, vcf.len())
+        assert !detect_sam_stream(vcf, vcf.len())
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(vcf.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(vcf, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < vcf.len() * 14 // >86% reduction even on tiny 220-variant frame!
+            let dec = Vec.filled(vcf.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == vcf.len() && eq_bytes(vcf, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, vcf.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, vcf[vcf.len() / 2..vcf.len() / 2 + 1_024])
+        }
+
+        // 1b. CRLF VCF + Sites-only 8-column VCF!
+        let vcf_crlf = t132_build_vcf(80, 4, true, false)
+        let vcf_sites = t132_build_vcf(120, 0, false, true)
+        assert detect_vcf_stream(vcf_crlf, vcf_crlf.len())
+        assert detect_vcf_stream(vcf_sites, vcf_sites.len())
+        for src_v in [vcf_crlf, vcf_sites] {
+            let pf = Params.default_for(.Fast)
+            let cb = Vec.filled(compress_bound(src_v.len(), pf), 0u8)
+            let .Ok(csz) = eng.compress(src_v, mut cb.items.slice_mut(0, cb.len()), pf, Dict.empty()) else { assert false; return }
+            let dec = Vec.filled(src_v.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == src_v.len() && eq_bytes(src_v, dec)
+        }
+
+        // 2. Coordinate-sorted SAM v1.6 (paired-end mate dedup + causal sliding consensus + indels/soft-clip/N/lowercase/unmapped + >196 KiB chunked QUAL!)
+        let sam = t132_build_sam(700, false) // 1,400 reads -> ~210 KiB QUAL -> exercises multi-chunk sam_enc_quals_chunked!
+        assert detect_sam_stream(sam, sam.len())
+        assert !detect_vcf_stream(sam, sam.len())
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(sam.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(sam, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < sam.len() * 6 // >94% reduction!
+            let dec = Vec.filled(sam.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == sam.len() && eq_bytes(sam, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, sam.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, sam[sam.len() / 2..sam.len() / 2 + 1_024])
+        }
+        // 2b. CRLF SAM!
+        let sam_crlf = t132_build_sam(60, true)
+        assert detect_sam_stream(sam_crlf, sam_crlf.len())
+        let cbs = Vec.filled(compress_bound(sam_crlf.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szs) = eng.compress(sam_crlf, mut cbs.items.slice_mut(0, cbs.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let decs = Vec.filled(sam_crlf.len(), 0u8)
+        let .Ok(dszs) = eng.decompress(cbs[0..szs], mut decs.items.slice_mut(0, decs.len()), Dict.empty(), 0) else { assert false; return }
+        assert dszs == sam_crlf.len() && eq_bytes(sam_crlf, decs)
+
+        // 3. Bounded-RAM live CStream pipes on BOTH VCF and SAM!
+        for pi in 0..2u64 {
+            let src_p = if pi == 0 { vcf.view_of() } else { sam.view_of() }
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 65_536
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_331)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            assert sop * 100 < src_p.len() * 18
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 4. Fail-closed corruption & reserved-bit rejection on raw VCF_AST & SAM_AST frames!
+        let rv_cap = vcf.len() + 2_048
+        let rv_buf = Vec.filled(rv_cap, 0u8)
+        let rv_sz = vcf_compress_frame(vcf, 1u8, mut rv_buf.items.slice_mut(0, rv_cap), 0, rv_cap)
+        assert rv_sz > 16
+        let rv_bad1 = rv_buf.slice(0, rv_sz); rv_bad1[1] |= 0x80u8 // reserved nl_flags bit!
+        let rv_out = Vec.filled(vcf.len(), 0u8)
+        assert !vcf_decompress_frame(rv_bad1, 0, rv_sz, mut rv_out.items.slice_mut(0, vcf.len()), 0, vcf.len())
+        assert !vcf_decompress_frame(rv_buf, 0, rv_sz - 2, mut rv_out.items.slice_mut(0, vcf.len()), 0, vcf.len())
+        // Trailing garbage rejected (`pos == s_end`)!
+        let rv_trail = rv_buf.slice(0, rv_sz); rv_trail.push(0xAAu8)
+        assert !vcf_decompress_frame(rv_trail, 0, rv_sz + 1, mut rv_out.items.slice_mut(0, vcf.len()), 0, vcf.len())
+
+        let rs_cap = sam_crlf.len() + 2_048
+        let rs_buf = Vec.filled(rs_cap, 0u8)
+        let rs_sz = sam_compress_frame(sam_crlf, 1u8, mut rs_buf.items.slice_mut(0, rs_cap), 0, rs_cap)
+        assert rs_sz > 16
+        let rs_bad1 = rs_buf.slice(0, rs_sz); rs_bad1[1] |= 0x80u8
+        let rs_out = Vec.filled(sam_crlf.len(), 0u8)
+        assert !sam_decompress_frame(rs_bad1, 0, rs_sz, mut rs_out.items.slice_mut(0, sam_crlf.len()), 0, sam_crlf.len())
+        assert !sam_decompress_frame(rs_buf, 0, rs_sz - 2, mut rs_out.items.slice_mut(0, sam_crlf.len()), 0, sam_crlf.len())
+        let rs_trail = rs_buf.slice(0, rs_sz); rs_trail.push(0xAAu8)
+        assert !sam_decompress_frame(rs_trail, 0, rs_sz + 1, mut rs_out.items.slice_mut(0, sam_crlf.len()), 0, sam_crlf.len())
+
+        // 5. Zero false positives on random, telemetry, text, CSV, NDJSON, FASTQ, FASTA!
+        let rnd = gen_random(16_384, 134)
+        let tel = gen_telemetry(16_384, 32)
+        let txt = gen_text(16_384)
+        let csv_fp = std.bytes.of_str("a,b,c,d,e,f,g,h,i,j,k\n1,2,3,4,5,6,7,8,9,10,11\n1,2,3,4,5,6,7,8,9,10,11\n")
+        let fq_fp = std.bytes.of_str("@READ_1\nACGTACGTACGT\n+\nFFFFFFFFFFFF\n@READ_2\nACGTACGTACGT\n+\nFFFFFFFFFFFF\n")
+        for fp in [rnd, tel, txt, csv_fp, fq_fp] {
+            assert !detect_vcf_stream(fp, fp.len())
+            assert !detect_sam_stream(fp, fp.len())
+        }
+    }
+}

@@ -952,6 +952,7 @@ pub struct FileHints {
     pub pcap_linktype: u32
     pub parquet_mode: u8
     pub stl_mode: u8
+    pub bio_mode: u8        // 1 = VCF_AST, 2 = SAM_AST
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -971,6 +972,7 @@ pub fn FileHints.none() -> FileHints {
         pcap_linktype: 0u32,
         parquet_mode: 0u8,
         stl_mode: 0u8,
+        bio_mode: 0u8,
     }
 }
 
@@ -978,7 +980,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
     h.img.w > 0 || h.sp.rec_len > 0 || h.sql.page_size > 0 || h.flt.elem_bytes > 0
         || h.arrow.n_cols > 0 || h.med16.w > 0 || h.proto_mode > 0 || h.mp_mode > 0
         || h.bson_mode > 0 || h.stride > 0 || h.avro_hdr_end > 0 || h.pcap_mode > 0
-        || h.parquet_mode > 0 || h.stl_mode > 0
+        || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1012,6 +1014,8 @@ priv fn detect_file_hints(
         if pcm > 0 { h.pcap_mode = pcm; h.pcap_linktype = pclt; return h }
         if detect_parquet_stream(src, total_size) { h.parquet_mode = 1u8; return h }
         if detect_stl_stream(src, total_size) { h.stl_mode = 1u8; return h }
+        if detect_vcf_stream(src, total_size) { h.bio_mode = 1u8; return h }
+        if detect_sam_stream(src, total_size) { h.bio_mode = 2u8; return h }
         let mpm = detect_msgpack_cbor_stream(src)
         if mpm > 0 { h.mp_mode = mpm; return h }
         if detect_bson_stream(src) { h.bson_mode = 1u8; return h }
@@ -1177,6 +1181,20 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + tsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.bio_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_a = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcEncWs.new() }
+            let bsz = if hints.bio_mode == 1u8 {
+                vcf_compress_frame_ws(src, 1u8, mut dst, d_at + 1, max_out, mut dws_a)
+            } else {
+                sam_compress_frame_ws(src, 1u8, mut dst, d_at + 1, max_out, mut dws_a)
+            }
+            w.dc = .Some(move dws_a)
+            if bsz > 0 && 1 + bsz < n {
+                dst[d_at] = if hints.bio_mode == 1u8 { ARCH_TF_VCF } else { ARCH_TF_SAM }
+                return (1 + bsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1312,6 +1330,20 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = DC_TF_STL
             w.dc = .Some(move dws)
             return (1 + tsz, CODEC_DC_AST)
+        }
+    }
+    if hints.bio_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let bmf: u8 = if prof != .Turbo { 1u8 } else { 0u8 }
+        let bsz = if hints.bio_mode == 1u8 {
+            vcf_compress_frame_ws(src, bmf, mut dst, d_at + 1, max_out, mut dws)
+        } else {
+            sam_compress_frame_ws(src, bmf, mut dst, d_at + 1, max_out, mut dws)
+        }
+        if bsz > 0 && 1 + bsz < n {
+            dst[d_at] = if hints.bio_mode == 1u8 { DC_TF_VCF } else { DC_TF_SAM }
+            w.dc = .Some(move dws)
+            return (1 + bsz, CODEC_DC_AST)
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2219,6 +2251,7 @@ priv fn plan_var_frames(
     if hints.pcap_mode > 0 { return pcap_plan_frames(src, hints.pcap_mode, span_max_blk) }
     if hints.parquet_mode > 0 { return parquet_plan_frames(src, span_max_blk) }
     if hints.stl_mode > 0 { return stl_plan_frames(src, span_max_blk) }
+    if hints.bio_mode > 0 { return bio_plan_line_frames(src, span_max_blk, if hints.bio_mode == 1u8 { 35u8 } else { 64u8 }) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2379,7 +2412,7 @@ priv fn tar_plan_frames(
 
         let var_done = false
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
-            || fh.parquet_mode > 0 || fh.stl_mode > 0
+            || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0
             || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
@@ -2457,7 +2490,7 @@ pub fn Engine.compress(
     let span_max_blk = if is_arch_profile(prof) { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() }
     let (arr_offs, arr_lens) = if params.block_size == 0
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
-            || fhints.parquet_mode > 0 || fhints.stl_mode > 0
+            || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0
             || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
@@ -2469,6 +2502,7 @@ pub fn Engine.compress(
     if fhints.pcap_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.pcap_mode = 0 }
     if fhints.parquet_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.parquet_mode = 0 }
     if fhints.stl_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.stl_mode = 0 }
+    if fhints.bio_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bio_mode = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
     if fhints.bson_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bson_mode = 0 }
     if fhints.proto_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.proto_mode = 0 }
@@ -3099,6 +3133,7 @@ priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
             || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM
             || tf0 == ARCH_TF_ARROW || tf0 == ARCH_TF_PROTO || tf0 == ARCH_TF_MSGPACK || tf0 == ARCH_TF_BSON
             || tf0 == ARCH_TF_AVRO || tf0 == ARCH_TF_PCAP || tf0 == ARCH_TF_PARQUET || tf0 == ARCH_TF_STL
+            || tf0 == ARCH_TF_VCF || tf0 == ARCH_TF_SAM
         {
             return true
         }
@@ -3140,6 +3175,8 @@ priv fn decode_arch_bwt_free_into(
     if tf0 == ARCH_TF_PCAP { return pcap_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_PARQUET { return parquet_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_STL { return stl_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_VCF { return vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_SAM { return sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p)
 }
 
@@ -3638,6 +3675,10 @@ pub fn Engine.decompress(
                                 parquet_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else if tf0 == ARCH_TF_STL {
                                 stl_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_VCF {
+                                vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_SAM {
+                                sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -3713,6 +3754,10 @@ pub fn Engine.decompress(
                             parquet_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else if tf0 == ARCH_TF_STL {
                             stl_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_VCF {
+                            vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_SAM {
+                            sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -4221,6 +4266,9 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.stl_mode > 0 {
         let c = stl_find_last_tri_end(bv, blk_off == 0)
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.bio_mode > 0 {
+        let c = bio_find_last_line_end(bv, blk_off == 0, if cs.hints.bio_mode == 1u8 { 35u8 } else { 64u8 })
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2

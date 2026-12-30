@@ -215,7 +215,7 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
         {
             return (2, false)
         }
-        if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" { return (3, false) }
+        if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" || ext == "vcf" || ext == "sam" { return (3, false) }
         if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" { return (4, false) }
         if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
             || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
@@ -252,8 +252,8 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (2, fsize >= 8_192)
     }
-    // Group 3: Lossless PCM audio & Genomics FASTQ/FASTA (>= 8 KiB -> isolated for PCM_AST / DNA_AST!)
-    if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" {
+    // Group 3: Lossless PCM audio & Genomics FASTQ/FASTA/VCF/SAM (>= 8 KiB -> isolated for PCM_AST / DNA_AST / VCF_AST / SAM_AST!)
+    if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" || ext == "vcf" || ext == "sam" {
         return (3, fsize >= 8_192)
     }
     // Group 4: 3D LiDAR / PLY point clouds & Binary STL meshes (>= 8 KiB -> isolated for SPATIAL_AST / STL_AST!)
@@ -1298,6 +1298,56 @@ priv fn stpk_plan_parquet_fd(
     (1u8, move lens)
 }
 
+/// Streams `\n`-aligned `~1 MiB` frames for a VCF or SAM file in constant bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_bio_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 4_096 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 131_072)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let bm: u8 = if detect_vcf_stream(head, file_size) { 1u8 }
+        else if detect_sam_stream(head, file_size) { 2u8 }
+        else { 0u8 }
+    if bm == 0u8 { return (0u8, empty_l) }
+    let target = std.num.min(max_blk, 1_310_720u64)
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    while cur < file_size {
+        if file_size - cur <= target + 16_384 && file_size - cur <= max_blk {
+            lens.push(file_size - cur)
+            cur = file_size
+            break
+        }
+        let want = cur + target
+        let win_lo = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+        let win_len = want - win_lo
+        let wbuf = match try std.sys.Fs.read_exact_at(fd, win_lo, win_len) {
+            .Ok(v) => v
+            .Err(_) => return (0u8, empty_l)
+        }
+        let cut: u64 = 0
+        let i = win_len
+        while i > 0 {
+            i -= 1
+            if wbuf[i] == 10u8 { cut = win_lo + i + 1; break }
+        }
+        if cut <= cur || cut >= file_size {
+            lens.push(file_size - cur)
+            cur = file_size
+            break
+        }
+        lens.push(cut - cur)
+        cur = cut
+    }
+    if cur != file_size || lens.len() == 0 { return (0u8, empty_l) }
+    (bm, move lens)
+}
+
 /// Plans triangle-aligned `~1 MiB` frames for a Binary 3D STL file from its first 4 KiB header!
 @overflow(wrap)
 priv fn stpk_plan_stl_fd(
@@ -1534,6 +1584,9 @@ pub fn stpk_pack(
                 } else if it.ext == "stl" {
                     let (stm, stl) = stpk_plan_stl_fd(in_fd, it.file_size, lim_blk)
                     if stm > 0 && stl.len() > 0 { plan_h.stl_mode = stm; plan_lens = move stl }
+                } else if it.ext == "vcf" || it.ext == "sam" {
+                    let (bm, bl) = stpk_plan_bio_fd(in_fd, it.file_size, lim_blk)
+                    if bm > 0 && bl.len() > 0 { plan_h.bio_mode = bm; plan_lens = move bl }
                 } else if it.ext == "fits" || it.ext == "fit" || it.ext == "fts" || it.ext == "pgm" {
                     let (mh, ml) = stpk_plan_med16_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mh.w > 0 && ml.len() > 0 { plan_h.med16 = mh; plan_lens = move ml }
