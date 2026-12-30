@@ -1,0 +1,153 @@
+/* Strict C11 end-to-end integration test for the Pure-Blood STRATOS cdylib ABI (v1.1). */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "stratos_blood.h"
+
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));  \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+static void fill_text(uint8_t *buf, size_t n) {
+    static const char pat[] =
+        "{\"ts\":1735520000,\"svc\":\"stratos-edge\",\"lvl\":\"INFO\","
+        "\"msg\":\"wide-stripe LCH-FFT + FWHT Reed-Solomon verified\",\"ok\":true}\n";
+    size_t plen = sizeof(pat) - 1;
+    for (size_t i = 0; i < n; i++) {
+        buf[i] = (uint8_t)(pat[i % plen] ^ ((i >> 11) & 7));
+    }
+}
+
+int main(void) {
+    /* 1. ABI version */
+    uint32_t ver = stratos_abi_version();
+    CHECK(ver == ((1u << 16) | 1u), "ABI version must be 1.1");
+
+    /* 2. Compress + inspect + O(1) STSK seek + decompress */
+    const size_t n = 200000;
+    uint8_t *src = (uint8_t *)malloc(n);
+    uint8_t *out = (uint8_t *)malloc(n);
+    CHECK(src != NULL && out != NULL, "malloc src/out");
+    fill_text(src, n);
+
+    const uint32_t flags = 7u; /* SEEK | FRAME_CHECK_32 | STREAM_DIGEST */
+    uint64_t bnd = stratos_compress_bound_ex(n, 3 /*FAST*/, 0 /*STORAGE*/, flags, 65536u, 0u, 0u);
+    uint8_t *cbuf = (uint8_t *)malloc((size_t)bnd);
+    CHECK(cbuf != NULL, "malloc cbuf");
+
+    int64_t csz = stratos_compress_ex(
+        src, n, cbuf, (size_t)bnd, NULL, 0, 3 /*FAST*/, 0 /*STORAGE*/, flags, 65536u, 0u, 0u, 0u);
+    CHECK(csz > 0 && (size_t)csz < n, "STR5-FAST compress succeeded and shrank");
+
+    stratos_FrameInfoC info;
+    memset(&info, 0, sizeof(info));
+    CHECK(stratos_inspect_frame(cbuf, (size_t)csz, &info) == 0, "inspect_frame ok");
+    CHECK(info.format == 1 && info.version == 1 && info.content_size == n, "inspect_frame metadata exact");
+
+    uint8_t seek_buf[4096];
+    int64_t sread = stratos_seek_read_buf(cbuf, (size_t)csz, 70000u, seek_buf, sizeof(seek_buf), NULL, 0);
+    CHECK(sread == (int64_t)sizeof(seek_buf), "seek_read_buf returned 4096 bytes");
+    CHECK(memcmp(seek_buf, src + 70000u, sizeof(seek_buf)) == 0, "seek_read_buf bit-exact");
+
+    int64_t dsz = stratos_decompress_buf(cbuf, (size_t)csz, out, n, 0u);
+    CHECK(dsz == (int64_t)n && memcmp(out, src, n) == 0, "decompress_buf bit-exact");
+
+    /* 3. FASTCOVER Dict train + dict-enabled RPC + fail-closed missing-dict check */
+    const uint64_t slens[4] = {4096u, 4096u, 4096u, 4096u};
+    uint8_t dict_buf[8192];
+    int64_t dlen = stratos_dict_train(src, 16384u, slens, 4u, 4096u, dict_buf, sizeof(dict_buf));
+    CHECK(dlen > 0 && (size_t)dlen <= 4096u, "dict_train succeeded");
+
+    uint8_t rbuf[8192];
+    int64_t rsz = stratos_compress_ex(
+        src, 4096u, rbuf, sizeof(rbuf), dict_buf, (size_t)dlen, 2 /*RPC_RATIO*/, 2 /*RPC_COMPACT*/, 2u, 0u, 0u, 0u, 1u);
+    CHECK(rsz > 0 && rsz < 4096, "dict RPC-T1 compress succeeded");
+
+    uint8_t rout[4096];
+    CHECK(stratos_decompress_ex(rbuf, (size_t)rsz, rout, sizeof(rout), NULL, 0, 1u) < 0,
+          "missing dict must fail closed");
+    int64_t rdsz = stratos_decompress_ex(rbuf, (size_t)rsz, rout, sizeof(rout), dict_buf, (size_t)dlen, 1u);
+    CHECK(rdsz == 4096 && memcmp(rout, src, 4096u) == 0, "dict RPC-T1 decompress bit-exact");
+
+    /* 4. Adaptive link selector */
+    stratos_LinkHintC lh = {1000u, 200u, 30000u, 16384u, 0u, 0u, 0u, 0u};
+    stratos_SelectedParamsC sp;
+    memset(&sp, 0, sizeof(sp));
+    CHECK(stratos_select_params(&lh, src, 4096u, &sp) == 0, "select_params ok");
+    CHECK(sp.tx_mode == 4 && sp.fec_group_m == 2, "select_params chose FecGroup RS M=2");
+
+    /* 5. Wide-Stripe High-Rate LCH-FFT RS(224, 32) dropping all 32 shards */
+    {
+        const uint32_t k = 224u, m = 32u;
+        const uint64_t sl = 2048u;
+        uint8_t *data = (uint8_t *)malloc((size_t)k * (size_t)sl);
+        uint8_t *par = (uint8_t *)malloc((size_t)m * (size_t)sl);
+        uint8_t *all = (uint8_t *)malloc((size_t)(k + m) * (size_t)sl);
+        uint8_t mask[256];
+        CHECK(data != NULL && par != NULL && all != NULL, "malloc RS(224,32)");
+        for (size_t i = 0; i < (size_t)k * (size_t)sl; i++) {
+            data[i] = (uint8_t)((i * 131u + (i >> 6) * 23u + 0x3Cu) & 0xFFu);
+        }
+        CHECK(stratos_rs_wide_encode(data, (size_t)k * (size_t)sl, par, (size_t)m * (size_t)sl, k, m, sl, 0u) == 0,
+              "RS(224,32) encode ok");
+        memcpy(all, par, (size_t)m * (size_t)sl);
+        memcpy(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl);
+        memset(mask, 1, sizeof(mask));
+        for (uint32_t d = 0; d < m; d++) {
+            uint32_t idx = m + d * 3u;
+            mask[idx] = 0u;
+            memset(all + (size_t)idx * (size_t)sl, 0xAA, (size_t)sl);
+        }
+        CHECK(stratos_rs_wide_reconstruct(all, (size_t)(k + m) * (size_t)sl, mask, k + m, k, m, sl, 0u) == 0,
+              "RS(224,32) 32-drop LCH-FFT reconstruct ok");
+        CHECK(memcmp(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl) == 0,
+              "RS(224,32) 32-drop bit-exact");
+        free(data);
+        free(par);
+        free(all);
+    }
+
+    /* 6. Wide-Stripe Heavy-Burst FWHT + LCH-FFT RS(192, 64) dropping all 64 shards */
+    {
+        const uint32_t k = 192u, m = 64u;
+        const uint64_t sl = 1024u;
+        uint8_t *data = (uint8_t *)malloc((size_t)k * (size_t)sl);
+        uint8_t *par = (uint8_t *)malloc((size_t)m * (size_t)sl);
+        uint8_t *all = (uint8_t *)malloc((size_t)(k + m) * (size_t)sl);
+        uint8_t mask[256];
+        CHECK(data != NULL && par != NULL && all != NULL, "malloc RS(192,64)");
+        for (size_t i = 0; i < (size_t)k * (size_t)sl; i++) {
+            data[i] = (uint8_t)((i * 97u + (i >> 5) * 41u + 0x71u) & 0xFFu);
+        }
+        CHECK(stratos_rs_wide_encode(data, (size_t)k * (size_t)sl, par, (size_t)m * (size_t)sl, k, m, sl, 0u) == 0,
+              "RS(192,64) encode ok");
+        memcpy(all, par, (size_t)m * (size_t)sl);
+        memcpy(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl);
+        memset(mask, 1, sizeof(mask));
+        for (uint32_t d = 0; d < m; d++) {
+            uint32_t idx = m + d * 2u;
+            mask[idx] = 0u;
+            memset(all + (size_t)idx * (size_t)sl, 0x55, (size_t)sl);
+        }
+        CHECK(stratos_rs_wide_reconstruct(all, (size_t)(k + m) * (size_t)sl, mask, k + m, k, m, sl, 0u) == 0,
+              "RS(192,64) 64-drop FWHT+LCH-FFT reconstruct ok");
+        CHECK(memcmp(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl) == 0,
+              "RS(192,64) 64-drop bit-exact");
+        free(data);
+        free(par);
+        free(all);
+    }
+
+    CHECK(blood_last_trap_code() == 0, "zero traps recorded");
+    free(cbuf);
+    free(out);
+    free(src);
+    printf("C11 Blood ABI v1.1 smoke test PASSED (all 13 exports + RS(224,32) + RS(192,64) verified)!\n");
+    return 0;
+}

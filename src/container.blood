@@ -677,64 +677,9 @@ priv fn gf256_inv(a: u8) -> u8 {
 }
 
 /// Portable 64-byte in-lane `VPSHUFB` nibble-table SIMD `dst[d_at..+len] ^= coeff * src[s_at..+len]` in GF(2^8).
-@inline(never)
-@overflow(wrap)
+@inline
 pub fn gf256_mul_add_simd(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, len: u64, coeff: u8) {
-    if coeff == 0 || len == 0 { return }
-    if coeff == 1 {
-        xor_slices_into(mut dst, d_at, src, s_at, len)
-        return
-    }
-    if d_at > dst.len() || len > dst.len() - d_at || s_at > src.len() || len > src.len() - s_at { return }
-
-    let lo_arr = [0u8; 64]
-    let hi_arr = [0u8; 64]
-    for x in 0..16u64 {
-        let lv = gf256_mul(coeff, x.to_u8())
-        let hv = gf256_mul(coeff, (x << 4).to_u8())
-        lo_arr[x] = lv; lo_arr[16 + x] = lv; lo_arr[32 + x] = lv; lo_arr[48 + x] = lv
-        hi_arr[x] = hv; hi_arr[16 + x] = hv; hi_arr[32 + x] = hv; hi_arr[48 + x] = hv
-    }
-    let lo_tbl = std.simd.u8x64.from_array(lo_arr)
-    let hi_tbl = std.simd.u8x64.from_array(hi_arr)
-    let m0f = std.simd.u8x64.splat(0x0F)
-    let hia = [0u8; 64]
-    let hib = [0u8; 64]
-    let i: u64 = 0
-
-    // 2x unrolled 128-byte/iter VPSHUFB loop (avoids narrow-store-to-wide-load stalls!)
-    while i + 128 <= len {
-        let sp0 = s_at + i
-        let sp1 = sp0 + 64
-        for w in 0..8u64 {
-            let wo = w << 3
-            std.bytes.store_u64_le_slice(mut hia, wo, (std.bytes.load_u64_le(src, sp0 + wo) >> 4) & 0x0F0F_0F0F_0F0F_0F0F)
-            std.bytes.store_u64_le_slice(mut hib, wo, (std.bytes.load_u64_le(src, sp1 + wo) >> 4) & 0x0F0F_0F0F_0F0F_0F0F)
-        }
-        let va = std.simd.u8x64.load(src, sp0)
-        let vb = std.simd.u8x64.load(src, sp1)
-        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, std.simd.u8x64.load(hia, 0))
-        let pb = std.simd.u8x64.swizzle(lo_tbl, vb & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, std.simd.u8x64.load(hib, 0))
-        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i) ^ pa, mut dst, d_at + i)
-        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i + 64) ^ pb, mut dst, d_at + i + 64)
-        i += 128
-    }
-    while i + 64 <= len {
-        let sp0 = s_at + i
-        for w in 0..8u64 {
-            let wo = w << 3
-            std.bytes.store_u64_le_slice(mut hia, wo, (std.bytes.load_u64_le(src, sp0 + wo) >> 4) & 0x0F0F_0F0F_0F0F_0F0F)
-        }
-        let va = std.simd.u8x64.load(src, sp0)
-        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, std.simd.u8x64.load(hia, 0))
-        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i) ^ pa, mut dst, d_at + i)
-        i += 64
-    }
-    while i < len {
-        let b = src[s_at + i].to_u64()
-        dst[d_at + i] ^= lo_arr[b & 15] ^ hi_arr[b >> 4]
-        i += 1
-    }
+    rs_mul_add_leaf(mut dst, d_at, src, s_at, len, coeff)
 }
 
 /// Exact Gauss-Jordan inversion of an `e x e` matrix (`1 <= e <= 8`) over GF(2^8).
@@ -3866,5 +3811,195 @@ pub fn c_decompress_buf(src: [u8], mut dst: [u8], num_threads: u32) -> i64 {
             .Ok(n) => n.to_i64()
             .Err(st) => status_code(st).to_i64()
         }
+    }
+}
+
+/// Extended compress bound supporting custom `block_size` and `RS(fec_k, fec_m)` FEC parameters.
+@export("stratos_compress_bound_ex")
+pub fn c_compress_bound_ex(
+    src_len: u64, profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8,
+) -> u64 {
+    let prof = profile_from_u8(profile_id) ?? Profile.Fast
+    let tx = tx_mode_from_u8(tx_mode_id) ?? TxMode.Storage
+    let p = Params.default_for(prof)
+    p.tx_mode = tx
+    p.flags = flags
+    p.block_size = block_size
+    if fec_k > 0 { p.fec_group_k = fec_k.to_u16() }
+    if fec_m > 0 { p.fec_group_m = fec_m.to_u16() }
+    compress_bound(src_len, p)
+}
+
+/// Extended one-shot compression with optional prefix dictionary (`(NULL, 0)` for none),
+/// custom `block_size`, and `RS(fec_k, fec_m)` packet FEC (`M = 1..=8`).
+@export("stratos_compress_ex")
+pub fn c_compress_ex(
+    src: [u8], mut dst: [u8], dict_bytes: [u8],
+    profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8, num_threads: u32,
+) -> i64 {
+    let .Some(prof) = profile_from_u8(profile_id) else { return status_code(.InvalidArg).to_i64() }
+    let .Some(tx) = tx_mode_from_u8(tx_mode_id) else { return status_code(.InvalidArg).to_i64() }
+    let dict = if dict_bytes.len() == 0 {
+        Dict.empty()
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d
+    }
+    let p = Params.default_for(prof)
+    p.tx_mode = tx
+    p.flags = flags
+    p.block_size = block_size
+    p.num_threads = num_threads
+    if fec_k > 0 { p.fec_group_k = fec_k.to_u16() }
+    if fec_m > 0 { p.fec_group_m = fec_m.to_u16() }
+    provide { std.tasks.PoolTasks } {
+        match compress(src, mut dst, p, dict) {
+            .Ok(n) => n.to_i64()
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
+
+/// Extended one-shot decompression with optional fail-closed dictionary (`(NULL, 0)` for none).
+@export("stratos_decompress_ex")
+pub fn c_decompress_ex(
+    src: [u8], mut dst: [u8], dict_bytes: [u8], num_threads: u32,
+) -> i64 {
+    let dict = if dict_bytes.len() == 0 {
+        Dict.empty()
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d
+    }
+    provide { std.tasks.PoolTasks } {
+        match decompress(src, mut dst, dict, num_threads) {
+            .Ok(n) => n.to_i64()
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
+
+/// Inspect `STR5` / `S5RP` / `S5PK` header metadata without decompressing. Returns `0` on success.
+@export("stratos_inspect_frame")
+pub fn c_inspect_frame(src: [u8], mut out_info: FrameInfoC) -> i32 {
+    match inspect_frame(src) {
+        .Ok(info) => {
+            out_info = FrameInfoC {
+                format: format_to_u8(info.format),
+                version: info.version,
+                profile: profile_to_u8(info.profile),
+                tx_mode: tx_mode_to_u8(info.tx_mode),
+                block_size: info.block_size,
+                dict_id: info.dict_id,
+                header_bytes: info.header_bytes,
+                flags: info.flags,
+                reserved: 0,
+                content_size: info.content_size,
+                stream_id: info.stream_id,
+            }
+            0
+        }
+        .Err(st) => status_code(st)
+    }
+}
+
+/// `O(1)` random-access range read from a seekable `STR5` (`STSK`) archive buffer.
+/// Reads up to `dst.len()` bytes starting at `offset`; returns bytes read (`>= 0`) or negative `status_code`.
+@export("stratos_seek_read_buf")
+pub fn c_seek_read_buf(
+    archive: [u8], offset: u64, mut dst: [u8], dict_bytes: [u8],
+) -> i64 {
+    let dict = if dict_bytes.len() == 0 {
+        Dict.empty()
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d
+    }
+    let idx = match seek_index_load(archive) {
+        .Ok(i) => i
+        .Err(st) => return status_code(st).to_i64()
+    }
+    provide { std.tasks.PoolTasks } {
+        match seek_read_range(archive, idx, offset, dst.len(), mut dst, dict) {
+            .Ok(n) => n.to_i64()
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
+
+/// Train a FASTCOVER-class prefix dictionary from concatenated sample buffers + per-sample lengths.
+/// Returns dictionary byte length (`>= 0`) written to `dst_dict`, or negative `status_code`.
+@export("stratos_dict_train")
+pub fn c_dict_train(
+    samples_concat: [u8], sample_lens: [u64], max_dict_bytes: u64, mut dst_dict: [u8],
+) -> i64 {
+    let ns = sample_lens.len()
+    if ns == 0 || samples_concat.len() == 0 { return status_code(.InvalidArg).to_i64() }
+    let samples: Vec<Vec<u8>> = Vec.with_capacity(ns)
+    let pos: u64 = 0
+    for i in 0..ns {
+        let sl = sample_lens[i]
+        if sl > samples_concat.len() - pos { return status_code(.InvalidArg).to_i64() }
+        let sv = Vec.filled(sl, 0u8)
+        if sl > 0 {
+            let sm = sv.items.slice_mut(0, sl)
+            copy_bytes(mut sm, 0, samples_concat, pos, sl)
+        }
+        samples.push(move sv)
+        pos += sl
+    }
+    let .Some(dict) = Dict.train(samples, max_dict_bytes) else {
+        return status_code(.InvalidArg).to_i64()
+    }
+    let dlen = dict.data.len()
+    if dlen > dst_dict.len() { return status_code(.DstTooSmall).to_i64() }
+    copy_bytes(mut dst_dict, 0, dict.data.view_of(), 0, dlen)
+    dlen.to_i64()
+}
+
+/// Adaptive link/latency/loss/data-probe parameter selector. Returns `0` on success.
+@export("stratos_select_params")
+pub fn c_select_params(
+    hint: LinkHintC, sample: [u8], mut out_params: SelectedParamsC,
+) -> i32 {
+    let lh = LinkHint {
+        link_mbps: hint.link_mbps,
+        latency_budget_us: hint.latency_budget_us,
+        loss_rate_ppm: hint.loss_rate_ppm,
+        payload_bytes: hint.payload_bytes,
+        prefer_ratio: hint.prefer_ratio,
+    }
+    let p = select_params(lh, sample)
+    out_params = SelectedParamsC {
+        profile: profile_to_u8(p.profile),
+        tx_mode: tx_mode_to_u8(p.tx_mode),
+        fec_group_k: p.fec_group_k.to_u8(),
+        fec_group_m: p.fec_group_m.to_u8(),
+        block_size: p.block_size,
+        flags: p.flags,
+    }
+    0
+}
+
+/// Wide-Stripe High-Rate LCH-FFT + FWHT Reed-Solomon `RS(K, M)` encoder (`K >= 1, M >= 1, K + M <= 256`).
+/// Returns `0` on success or negative `status_code`.
+@export("stratos_rs_wide_encode")
+pub fn c_rs_wide_encode(
+    data_shards: [u8], mut parity_shards: [u8], k: u32, m: u32, shard_len: u64, num_threads: u32,
+) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        status_code(rs_wide_encode(data_shards, mut parity_shards, k.to_u64(), m.to_u64(), shard_len, num_threads))
+    }
+}
+
+/// Wide-Stripe High-Rate LCH-FFT + FWHT Reed-Solomon `RS(K, M)` in-place erasure recovery (`K + M <= 256`).
+/// `all_shards` layout: `[parity_0..parity_{M-1}, data_0..data_{K-1}]`; `present_mask[i] == 0` marks erased shards.
+/// Returns `0` on success or negative `status_code`.
+@export("stratos_rs_wide_reconstruct")
+pub fn c_rs_wide_reconstruct(
+    mut all_shards: [u8], present_mask: [u8], k: u32, m: u32, shard_len: u64, num_threads: u32,
+) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        status_code(rs_wide_reconstruct(mut all_shards, present_mask, k.to_u64(), m.to_u64(), shard_len, num_threads))
     }
 }

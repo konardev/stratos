@@ -1,9 +1,9 @@
-# STRATOS Technical Report (v1.10.0 — Pure Blood Architecture)
+# STRATOS Technical Report (v1.11.0 — Pure Blood Architecture)
 
-**Status:** Release `v1.10.0` (MIT License)  
-**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 10 modules, 25,978 LOC, **0 `unsafe` blocks**, **0 external C dependencies**)  
+**Status:** Release `v1.11.0` (MIT License)  
+**Implementation:** 100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`, 11 modules, 27,452 LOC, **0 `unsafe` blocks**, **0 external C dependencies**)  
 **Reference Benchmark Platform:** AMD Ryzen 9 9950X3D (16C/32T), DDR5, Blood `--release --opt 3 --lto full`, Med-5 every-run byte-exact verified  
-**Primary Raw Logs:** [`docs/results_blood/21_blood_v1_10_all.txt`](results_blood/21_blood_v1_10_all.txt), [`docs/results_blood/22_blood_v1_10_roofline.txt`](results_blood/22_blood_v1_10_roofline.txt), [`docs/results_v5/03_native_competitors_with_zstd19.txt`](results_v5/03_native_competitors_with_zstd19.txt), [`docs/results_v5/08_domain_sota_matrix_v51.txt`](results_v5/08_domain_sota_matrix_v51.txt), [`docs/results_v4/12_blosc2_native.txt`](results_v4/12_blosc2_native.txt)
+**Primary Raw Logs:** [`docs/results_blood/23_blood_v1_11_all.txt`](results_blood/23_blood_v1_11_all.txt), [`docs/results_blood/24_blood_v1_11_roofline.txt`](results_blood/24_blood_v1_11_roofline.txt), [`docs/results_v5/03_native_competitors_with_zstd19.txt`](results_v5/03_native_competitors_with_zstd19.txt), [`docs/results_v5/08_domain_sota_matrix_v51.txt`](results_v5/08_domain_sota_matrix_v51.txt), [`docs/results_v4/12_blosc2_native.txt`](results_v4/12_blosc2_native.txt)
 
 ---
 
@@ -16,7 +16,7 @@ Following its full clean-room rewrite from C++/CUDA into pure **Blood** and ten 
 1. **Regime 1 — Single-Threaded RPC, Zero-Header Small-Block Adaptive Coding, FASTCOVER Dictionaries & MDS Burst FEC (`S5RP` / `S5PK`, `<256 KiB` RAM):**
    - Call-free zero-trap `rpc_t0_decode_fast_leaf` delivers **52.10%** on 64 KiB Silesia (`> LZ4 51.82%`, **4.42 GB/s** D / **4.85 GB/s** at 256 KiB), **6.61 GB/s** (`10 µs` p50) on 64 KiB NDJSON, **5.37 GB/s** on 4 KiB NDJSON, and **4.27 GB/s** on 64 KiB source code.
    - Dual-stream pipelined zero-header AVX2 `i16x16` escape-adaptive coding (`smode = 3`) + cached dict prior + non-dict `RPC-T1` lazy lookahead deliver **58.39%** on 4 KiB Silesia, **69.95%** on 4 KiB NDJSON, **81.04% (`5.27×`!)** on FASTCOVER Dict 4 KiB NDJSON (with `T0` at `72.74%`, `+17.53 pp`), and **82.53% @ 2,661 D** on 64 KiB NDJSON (`77.28% @ 1,941 D` Source, `65.40% / 66.77%` on 64K/256K Silesia).
-   - Pure-Blood SIMD MDS Reed–Solomon `RS(K, M)` (`M = 1..=8`) over $\mathbb{F}_{2^8}$ using a column-normalized Cauchy matrix and 64-byte `VPSHUFB` nibble-table SIMD: **0.002 ms** parity encode (`M=2`), **0.023 ms** 2-packet burst recovery + decode on 64 KiB, strictly inside **148.0 KiB Enc / 168.6 KiB Dec** streaming RAM (`<< 256 KiB`).
+   - **NEW `v1.11.0` Wide-Stripe High-Rate LCH-FFT + FWHT (`arXiv:2611.39008`) `RS(K, M)` (`K + M <= 256`):** 100% pure-Blood (`0` `unsafe`, `0` ASM) 3-regime Reed–Solomon engine achieving **`RS(240,16)` 45.04 GB/s Enc / 40.98 GB/s 16-Drop (`0.38 ms`)**, **`RS(224,32)` 32.52 GB/s Enc / 152.28 GB/s 1-Drop (`0.10 ms`) / 23.43 GB/s 32-Drop (`0.63 ms`)**, and **`RS(192,64)` 22.20 GB/s Enc / 13.10 GB/s 64-Drop (`0.96 ms`)**, exposed directly via **13-export C11 ABI v1.1**!
 2. **Regime 2 — Multi-Core Datacenter LZ (`STR5-TURBO` / `FAST` / `BALANCED` / `HIGH`):**
    - **`turbo` (3-way sweep over `LZ4`):** Lock-free `turbo_lz_compress_stack` + `!need_pool` zero-mutex decode reaches **52.89% at 14.41 GB/s C / 28.65 GB/s D** on 212 MB Silesia (`1T D = 4.74 GB/s`!) — **sweeping `LZ4` on all three axes AND beating `Zstd -3` D**, and reaching **33.13 GB/s** (`enwik8`), **45.90 GB/s** (`source`), and **47.17 GB/s** (`ndjson`).
    - **`fast` (5-Axis Sweep Over Native C `Zstd -3` + Sub-Millisecond 16 MiB Decode!):** Zero-ejection `12/12/32` FSE sequence decode leaf + inline 2-refill + decoupled 8-strip AVX2 `i32x8` `MED16_V2` + zero-stall SWAR `bcj_decode_inplace_at` push `fast` to **68.53% (+0.31 pp over `Zstd -3`) at 7.49 GB/s C / 28.31 GB/s raw** (**74.0% of physical DDR5 `memcpy`**, `28.21 GB/s` checked; `1T 2,337`, `16T 21,895`), with Wiki/Source/NDJSON D at **29.80 / 32.79 / 41.44–44.91 GB/s**, **16 MiB decode latency at `0.96 ms`**, and **`STSK` 4 KiB seek at `0.274 ms p50`**.
@@ -47,21 +47,22 @@ STRATOS is structured as a single self-contained Blood package (`package.blood`)
 
 | Module | Lines | Bytes | Core Responsibilities |
 |---|---:|---:|---|
-| [`src/core.blood`](../src/core.blood) | 941 | 25,980 | Public types/enums (`Status`, `Format`, `Profile` incl. `Turbo`, `TxMode`, `Params` incl. `fec_group_m`, `LinkHint`, `FrameInfo`, `SeekEntry`, `MemStats`, `Dict`), `hash64` & $O(1)$-RAM `Hash64Stream`, Q8.8 entropy LUT, varints, call-free SIMD match/copy primitives, block-size (`512 KiB` L2-hot `Fast` unstructured default) & slack constants (`DECODE_SLACK = 96`) |
+| [`src/core.blood`](../src/core.blood) | 993 | 27,067 | Public types/enums (`Status`, `Format`, `Profile` incl. `Turbo`, `TxMode`, `Params` incl. `fec_group_m`, `LinkHint`, `FrameInfo`, `SeekEntry`, `MemStats`, `Dict`), flat `@repr(C)` C11 ABI structs (`FrameInfoC`, `LinkHintC`, `SelectedParamsC`), `ABI_VERSION = 1.1`, `hash64` & $O(1)$-RAM `Hash64Stream`, Q8.8 entropy LUT, varints, SIMD match/copy primitives |
 | [`src/entropy.blood`](../src/entropy.blood) | 2,037 | 69,657 | 4-stream 11-bit Huffman (`LZCNT`-sentinel 4×5 decode + zero-run `HUF_MODE_COMPACT`/`REPEAT_COMPACT`), 3-stream FSE/tANS (KL-optimal greedy `fse_normalize` + remaining-budget bit-packed `FSE_MODE_PACKED` + `fse_read_table_norm`), 4-stream 10-bit FSE10 |
 | [`src/lz.blood`](../src/lz.blood) | 4,619 | 196,871 | Unified LZ engine: lock-free `turbo_lz_compress_stack`, `RPC` T0/T1 (pre-digested 2-way `dict_htab`, lazy matching, dual-stream zero-header AVX2 `i16x16` escape-adaptive `smode=3` + 544 B cached `dict_prior`), `DC5` (`Fast`, `Balanced`, `High` deeper `BT4` + 4-way `h3` + split `hash6` + 16 KiB split DP), zero-ejection `12/12/32` `dc_decode_seq_fast_leaf` + inline 2-refill |
 | [`src/ast.blood`](../src/ast.blood) | 4,967 | 226,589 | Zero-schema portable SIMD transforms: 2-point ASCII fast-reject, `u8x64.usdot` 4-quarter SAD, 5-of-6 midpoint S2/ZIP bypass, zero-spill `u8x32` `STRD_V2` + `STRD_ENC_PACK`, decoupled 8-strip AVX2 `i32x8` row-context `MED16_V2` / auto-fast `MED16_FAST`, zero-stall SWAR `BijE8E9` + `ARM64 BL` & `Alpha BSR` RISC BCJ |
 | [`src/bwt.blood`](../src/bwt.blood) | 1,616 | 57,905 | Clean-room in-place $O(n)$ SA-IS BWT up to **8 MiB**, parallel 3-pass tiled pre-adjusted LF (`bwt_row_to_u` + 8-byte run fast path), zero-spill `32 × 8-way` interleaved anchored InvBWT (`inv_bwt_8way_chunk`, `anc_r = 16_384` / `32_768`) |
 | [`src/archival.blood`](../src/archival.blood) | 5,299 | 219,540 | Regime 4 codecs: parallel 8/16-strip `MED16_V3`, 3-stage JS + 2B-aligned 1B Neyman–Pearson ML `ARCH_TF_SPLIT = 7`, 256K 18-bit LZP, x86/ARM64/Alpha BCJ, `ARCH-FAST` (`FASTDEC_V2` 4-quarter split-stream `rsym`/`zsym` 1-load `u64` rANS + branchless `vpshufb` zero-run + `u8x16` Sticky-M1FF) & `ARCH-MAX` (16-tile zero-extra-heap `QLFC-v9`) |
-| [`src/container.blood`](../src/container.blood) | 3,870 | 182,744 | `STR5` (`!need_pool` zero-mutex decode + zero-memcpy `Box<WorkerDec/Enc>` Knuth-hashed 32-shard pools + zero-starvation archival decoder split + outer archival ZIP bypass & parallel wave blast), `S5RP` (`dict_id_hint` prior cache), `S5PK` + `XOR(K,1)` & SIMD MDS `RS(K, M)` (`M=1..=8`), `STSK` `O(1)` seek index (`0.274 ms`), bounded wave pools, `CStream`/`DStream`, FASTCOVER `Dict.train`, `select_params`, and `@export` C11 ABI |
+| [`src/container.blood`](../src/container.blood) | 4,005 | 187,726 | `STR5`, `S5RP`, `S5PK` + `XOR(K,1)` & `RS(K, M)` FEC, `STSK` `O(1)` seek index (`0.274 ms`), bounded wave pools, `CStream`/`DStream`, FASTCOVER `Dict.train`, `select_params`, and **13 `@export` C11 ABI v1.1 functions** |
+| [`src/rs_wide.blood`](../src/rs_wide.blood) | 1,102 | 42,786 | Clean-room Wide-Stripe High-Rate `RS(K, M)` (`K + M <= 256`): 0-mult 1-drop XOR, adaptive $O(N \log e + e^2)$ Top-$Q$ LCH-FFT Syndrome with fused 1-pass `u8x64` butterflies + 1-instruction `vbroadcasti32x4` 8 KiB LUTs, and $O(N \log N)$ FWHT (`arXiv:2611.39008`) vanishing polynomial + LCH formal derivative |
 | [`src/cli.blood`](../src/cli.blood) | 218 | 8,998 | CLI front-end (`compress` incl. `--profile turbo`, `--fec-k`, `--fec-m`, `decompress`, `inspect`, `seek`, `bench`) |
-| [`src/bench.blood`](../src/bench.blood) | 783 | 42,395 | Reproducible 4-regime, `STR5-TURBO`, FASTCOVER Dict T0/T1, `RS(8,2)` FEC, 18-domain, hardware DDR5 `memcpy` roofline & empirical Shannon ($H_0$, $H_1$) benchmark harness |
-| [`src/stratos_tests.blood`](../src/stratos_tests.blood) | 1,628 | 83,362 | 21 unit/adversarial regression tests (incl. `v110_archival_p11_regression` for `FASTDEC_V2` + v1 compat, 5 MiB `ARCH-FAST`, 3 MiB Neyman–Pearson 2B-aligned split + `QLFC-v9`, and `<120 MiB` receiver RAM caps), `@budget(max_heap_allocs: 0)`, and VM-shrinking fuzz test |
-| **Total** | **25,978** | **1,114,041** | **0 `unsafe` lines · 0 C dependencies · 0 lint warnings** |
+| [`src/bench.blood`](../src/bench.blood) | 851 | 46,350 | Reproducible 4-regime, `STR5-TURBO`, FASTCOVER Dict T0/T1, `RS(8,2)` & wide-stripe `RS(240,16)`/`RS(224,32)`/`RS(192,64)` FEC, 18-domain, hardware DDR5 `memcpy` roofline & empirical Shannon ($H_0$, $H_1$) benchmark harness |
+| [`src/stratos_tests.blood`](../src/stratos_tests.blood) | 1,745 | 90,237 | 22 unit/adversarial regression tests (incl. `v111_rs_wide_lch_fwht_and_c11_abi_regression` covering all 3 wide-RS regimes up to `RS(128,128)` & all 13 C11 exports), `@budget(max_heap_allocs: 0)`, and VM-shrinking fuzz test |
+| **Total** | **27,452** | **1,173,726** | **0 `unsafe` lines · 0 C dependencies · 0 lint warnings** |
 
 ### 2.2 Memory Safety & Compiler Guarantees
 
-- **Zero `unsafe`:** Full-tree audit confirms zero `unsafe` keywords in executable code across all 10 `.blood` files (the word appears solely in two comments).
+- **Zero `unsafe`:** Full-tree audit confirms zero `unsafe` keywords in executable code across all 11 `.blood` files (the word appears solely in comments).
 - **Compile-Time Bounds Elimination:** Hot sequence decode (`dc_decode_seq_fast_leaf`, `dc_decode_seq_wide_leaf`), Huffman/FSE loops, and SA-IS induction passes are structured as call-free `@inline(never)` leaves with explicit slice clamping (`src[0..n]`) and `DECODE_SLACK = 96` / `EMIT_SLACK = 96` buffer headroom so Blood's LLVM backend proves `0` bounds-check traps inside inner loops without `unsafe`.
 - **Static Allocation Budgets:** Steady-state RPC compression/decompression is statically enforced via `@budget(max_heap_allocs: 0)` (`zero_alloc_rpc_steady` in `src/stratos_tests.blood:119`).
 - **Explicit Arithmetic Semantics:** Wrapping hash, bit-packing, and pointer-index arithmetic is explicitly annotated with `@overflow(wrap)`, leaving non-annotated bounds and allocation arithmetic overflow-checked.
@@ -108,16 +109,21 @@ STRATOS exposes four tightly coupled wire structures sharing one versioned speci
 - **`Dict.train(samples, max_bytes)`:** Extracts and frequency-ranks 32-byte substrings across sample payloads (up to `64 KiB`), placing the **hottest chunks at the tail** of the prefix dictionary so LZ matches against them emit minimal offsets. Identified by a non-zero 32-bit `dict_id` enforced fail-closed (`MissingDict` / `DictMismatch`). Improves 4 KiB NDJSON compression from `55.21%` → **`65.63%` (+10.42 pp)**.
 - **`select_params(LinkHint, sample)`:** Automatically selects `Profile`, `TxMode`, block size, and `fec_group_k` from link bandwidth (`link_mbps`), latency budget (`latency_budget_us`), packet loss (`loss_rate_ppm`), payload size, and a quick sample probe (`is_block_incompressible` + stride detection).
 
-### 3.6 C11 `@export` Shared Library ABI
+### 3.6 C11 `@export` Shared Library ABI (v1.1 — 13 Zero-`unsafe` Exports)
 
-Blood generates a strict `-std=c11 -Wall -Wextra -Werror` compliant `stratos.h` directly from `@export` declarations in `src/container.blood`:
+Blood generates a strict `-std=c11 -Wall -Wextra -Werror` compliant `stratos.h` (with compile-time `_Static_assert` layout checks) directly from `@export` declarations in `src/container.blood`, verified end-to-end by [`tests/c11_blood_abi_smoke.c`](../tests/c11_blood_abi_smoke.c):
 
-| Exported Symbol | Signature | Semantics |
-|---|---|---|
-| `stratos_abi_version` | `uint32_t (void)` | Packed `(1 << 16) | 0` (`ABI_VERSION`) |
-| `stratos_compress_bound` | `uint64_t (uint64_t src_len, uint8_t profile, uint8_t tx_mode, uint32_t flags)` | Exact worst-case destination buffer size |
-| `stratos_compress_buf` | `int64_t (const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len, uint8_t profile, uint8_t tx_mode, uint32_t flags, uint32_t num_threads)` | Returns `>= 0` compressed bytes or negative `Status` code (`-1..-99`) |
-| `stratos_decompress_buf` | `int64_t (const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len, uint32_t num_threads)` | Auto-detects `STR5`/`S5RP`/`S5PK`; returns `>= 0` decoded bytes or negative `Status` code |
+| Exported Symbol | Semantics |
+|---|---|
+| `stratos_abi_version` | Packed `(1 << 16) | 1` (`ABI_VERSION = 1.1`, backward-compatible superset of `1.0`) |
+| `stratos_compress_bound` / `stratos_compress_bound_ex` | Exact worst-case buffer size (incl. custom `block_size` & `RS(fec_k, fec_m)` FEC) |
+| `stratos_compress_buf` / `stratos_compress_ex` | One-shot compression with optional prefix dict `(NULL, 0)` for none, custom block size & `RS(K, M)` FEC |
+| `stratos_decompress_buf` / `stratos_decompress_ex` | Auto-detects `STR5`/`S5RP`/`S5PK` with optional fail-closed dictionary verification |
+| `stratos_inspect_frame` | Fills `stratos_FrameInfoC` metadata without decompressing |
+| `stratos_seek_read_buf` | `O(1)` `STSK` seek-index load + random-access range read from an archive buffer |
+| `stratos_dict_train` | FASTCOVER-class prefix dictionary training from concatenated sample buffers |
+| `stratos_select_params` | Adaptive link/latency/loss/data-probe parameter selector (`stratos_LinkHintC` → `stratos_SelectedParamsC`) |
+| `stratos_rs_wide_encode` / `stratos_rs_wide_reconstruct` | Wide-stripe LCH-FFT + FWHT `RS(K, M)` (`K + M <= 256`) multi-threaded erasure encoder & in-place decoder |
 
 ---
 
@@ -209,7 +215,11 @@ In addition, uniform non-archival multi-frame `STR5` inputs (`total_frames <= 40
 | `binary_telemetry` | `rpc` / `rpc-ratio` | 64 KiB | **79.11%** | **761.7** | `0.085 / 0.101 ms` | **4,248.5** | `0.015 / 0.021 ms` |
 
 - **FASTCOVER 30 KiB Trained Dictionary (`S5RP`, 4 KiB NDJSON, `dict_id=3361399077`):** `T0` `55.21% → 72.74%` (**+17.53 pp**, `438.9 C / 2,664.1 D MB/s`); `T1` (with 544 B cached `dict_prior` `smode = 3`) `69.85% →` **`81.04%` (`5.27×`!)** (`162.0 C / 241.5 D MB/s`, `EXACT=YES`).
-- **SIMD MDS `RS(8,2)` FEC (`S5PK`, 64 KiB = `8 × 8 KiB` + 2 parities):** Parity encode **0.002 ms** (`M=2`), 2-packet burst recovery + full decode **0.023 ms**, streaming peak RAM **148.0 KiB Enc / 168.6 KiB Dec** (`<< 256 KiB`, `EXACT=YES`).
+- **SIMD MDS `RS(8,2)` FEC (`S5PK`, 64 KiB = `8 × 8 KiB` + 2 parities):** Parity encode **0.002 ms** (`M=2`), 2-packet burst recovery + full decode **0.022 ms**, streaming peak RAM **148.0 KiB Enc / 168.6 KiB Dec** (`<< 256 KiB`, `EXACT=YES`).
+- **Wide-Stripe High-Rate LCH-FFT + FWHT `RS(K, M)` (`23_blood_v1_11_all.txt`, Pure-Blood SIMD, `EXACT=YES`):**
+  - `RS(240, 16)` (15 MiB, LCH-FFT): **45.04 GB/s** Encode (`0.35 ms`) · **40.98 GB/s** 16-Drop Recovery (`0.38 ms`)
+  - `RS(224, 32)` (14 MiB, LCH-FFT): **32.52 GB/s** Encode (`0.45 ms`) · **152.28 GB/s** 1-Drop XOR (`0.10 ms`) · **23.43 GB/s** 32-Drop Recovery (`0.63 ms`)
+  - `RS(192, 64)` (12 MiB, FWHT `arXiv:2611.39008` + LCH-FFT): **22.20 GB/s** Encode (`0.57 ms`) · **13.10 GB/s** 64-Drop Recovery (`0.96 ms`)
 
 ### 6.2 Regime 2 & 3 — Datacenter (`STR5`) & Structured Telemetry (32T)
 
@@ -326,7 +336,7 @@ Measured directly via `stratos bench roofline` ([`22_blood_v1_10_roofline.txt`](
 
 ### 7.1 Test & Adversarial Regression Suite (`src/stratos_tests.blood`)
 
-All **21 deterministic release tests** plus a VM-shrinking fuzz test run in CI on every push and release:
+All **22 deterministic release tests** plus a VM-shrinking fuzz test and a real compiled C11 `cdylib` integration test (`tests/c11_blood_abi_smoke.c`) run in CI on every push and release:
 
 - **Primitives & Codecs:** `hash64_streaming_matches_oneshot`, `entropy_huf_fse_fse10_roundtrip`, `lz_rpc_and_dc5_all_levels`, `strd2_all_strides_and_med16_and_bcj`, `sais_bwt_and_archival_fast_max_roundtrip`, `c_abi_exports_roundtrip`.
 - **Static Allocation Gate:** `rpc_steady_state_zero_heap_allocs` enforcing `@budget(max_heap_allocs: 0)`.
@@ -362,9 +372,8 @@ A live scorecard is maintained in [`docs/SOTA_TRACKER.md`](SOTA_TRACKER.md). Sum
 7. **Zero-Header Adaptive Small-Block & FASTCOVER Dict 1T RPC (`<256 KiB` RAM) + SIMD MDS `RS(K, M)` FEC:** `4K` `RPC-T1` **58.39%** Silesia / **69.95%** NDJSON / **81.04% (`5.27×`!)** Dict 4K NDJSON; `64K` NDJSON **6.61 GB/s** (`10 µs`) / **82.53% @ 2.66 GB/s**; `RS(8,2)` `0.002 ms` parity / `0.023 ms` 2-drop recover inside `148/169 KiB`.
 8. **Ultra-Fast Incompressible / Pre-Compressed Auto-Bypass:** **43.57–46.51 GB/s C / 44.47 GB/s D** on random data (`3.6× C / 2.5× D` vs `LZ4`), `8.000 bpb` zero expansion.
 
-### 8.2 Next Engineering Frontier (`v1.11.0+`)
+### 8.2 Next Engineering Frontier (`v1.12.0+`)
 
-1. **Wide-Stripe High-Rate `RS(K, M)` (`arXiv:2611.39008`) & Expanded C11 ABI (`P12`):** Clean-room pure-Blood wide-stripe `RS(K, M)` (`K <= 224, M <= 32`) via FWHT vanishing polynomial + LCH-FFT additive FFT ($O(n \log M)$ erasure recovery!) + streaming/dict/RS/seek/inspect C11 ABI exports verified with a real compiled C11 `cdylib` test binary.
-2. **`STR5-HIGH` Enwik8/Source 32T Decode (`16.9–19.0 → 25+ GB/s`) & Enwik8 C (`98 → 115+ MB/s`) + Dict-Enabled `STR5` (`P13`):** Eliminating 2 MiB block wave quantization on medium-sized corpora without sacrificing `STR5-HIGH`'s 4/4 ratio sweep over `Zstd -19`, plus wiring trained `dict_id` prefixes into `STR5-FAST/BALANCED/HIGH` frames.
-3. **Zero-Schema Scientific Float32/Float64 Tensors & 16/24-bit PCM Audio ASTs (`P14`):** Extending `ast.blood` for IEEE-754 floating-point byte-plane/XOR-delta streams and lossless stereo PCM linear prediction.
-4. **Out-of-Scope Specialized Codecs:** Dedicated typed columnar DB encodings (Parquet/ALP/Vortex), static web dictionaries (Brotli), and multi-GB offline archivers (LZMA2/PAQ/CMIX) remain distinct problem classes outside bounded-RAM general-purpose single-pass compression.
+1. **`STR5-HIGH` Enwik8/Source 32T Decode (`18.0–19.2 → 25+ GB/s`) & Enwik8 C (`98 → 115+ MB/s`) + Dict-Enabled `STR5` (`P13`):** Eliminating 2 MiB block wave quantization on medium-sized corpora without sacrificing `STR5-HIGH`'s 4/4 ratio sweep over `Zstd -19`, plus wiring trained `dict_id` prefixes into `STR5-FAST/BALANCED/HIGH` frames.
+2. **Zero-Schema Scientific Float32/Float64 Tensors & 16/24-bit PCM Audio ASTs (`P14`):** Extending `ast.blood` for IEEE-754 floating-point byte-plane/XOR-delta streams and lossless stereo PCM linear prediction.
+3. **Out-of-Scope Specialized Codecs:** Dedicated typed columnar DB encodings (Parquet/ALP/Vortex), static web dictionaries (Brotli), and multi-GB offline archivers (LZMA2/PAQ/CMIX) remain distinct problem classes outside bounded-RAM general-purpose single-pass compression.

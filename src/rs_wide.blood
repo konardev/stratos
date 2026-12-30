@@ -1,0 +1,1102 @@
+/// Pure-Blood Wide-Stripe High-Rate Reed-Solomon `RS(K, M)` over GF(2^8) (`K + M <= 256`).
+///
+/// Combines three mathematically optimal regimes in 100% safe Blood (zero `unsafe`):
+///   1. `M == 1` / `e == 1`: Zero-multiplication pure 64-byte SIMD XOR (`par_for_chunks_mut`).
+///   2. High-rate encode (`M` power of 2 or `<= 32`) & low/mid erasure count (`2 <= e <= 32`):
+///      Adaptive `O(N log e + e^2)` Top-Q Lin-Chung-Han (LCH) novel-basis additive FFT
+///      with fused 1-pass 128-byte/iter `VPSHUFB` (`u8x64.swizzle`) butterflies.
+///   3. Heavy burst erasure recovery (`e > 32`, up to `e = 255`, e.g. `RS(192, 64)` / `RS(128, 128)`):
+///      `O(N log N)` Fast Walsh-Hadamard Transform (FWHT) vanishing polynomial & formal derivative
+///      (Didier 2009 / Chen `arXiv:2611.39008`) + LCH-FFT novel-basis formal derivative.
+namespace stratos
+
+priv struct RsWideTables {
+    exp: [u8; 512]
+    log: [u8; 256]
+    nib_lo: [u8; 4096]
+    nib_hi: [u8; 4096]
+    sbar: [u8; 2048]
+    dconst: [u8; 8]
+    fwht_log_hat: [i32; 256]
+}
+
+priv fn ct_gf_mul(exp: [u8; 512], log: [u8; 256], a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 { return 0 }
+    exp[log[a.to_u64()].to_u64() + log[b.to_u64()].to_u64()]
+}
+
+priv fn ct_gf_inv(exp: [u8; 512], log: [u8; 256], a: u8) -> u8 {
+    if a == 0 { return 0 }
+    exp[255 - log[a.to_u64()].to_u64()]
+}
+
+priv fn build_rs_wide_tables() -> RsWideTables {
+    let exp = [0u8; 512]
+    let log = [0u8; 256]
+    let x: u32 = 1
+    for i in 0..255u64 {
+        exp[i] = x.to_u8()
+        exp[i + 255] = x.to_u8()
+        log[x.to_u64()] = i.to_u8()
+        x <<= 1
+        if (x & 0x100) != 0 { x ^= 0x11D }
+    }
+    exp[510] = exp[0]
+    exp[511] = exp[1]
+
+    let nib_lo = [0u8; 4096]
+    let nib_hi = [0u8; 4096]
+    for c in 0..256u64 {
+        let base = c << 4
+        for n in 0..16u64 {
+            nib_lo[base + n] = ct_gf_mul(exp, log, c.to_u8(), n.to_u8())
+            nib_hi[base + n] = ct_gf_mul(exp, log, c.to_u8(), (n << 4).to_u8())
+        }
+    }
+
+    // LCH normalized subspace polynomials s_bar[i][x] and constant formal derivatives dconst[i]
+    let sp_cur = [0u8; 256]
+    let sp_nxt = [0u8; 256]
+    let sbar = [0u8; 2048]
+    let dconst = [0u8; 8]
+    for v in 0..256u64 { sp_cur[v] = v.to_u8() }
+    for i in 0..8u64 {
+        let vi = 1u64 << i
+        let sv = sp_cur[vi]
+        let inv_sv = ct_gf_inv(exp, log, sv)
+        let row = i << 8
+        for v in 0..256u64 {
+            sbar[row + v] = ct_gf_mul(exp, log, sp_cur[v], inv_sv)
+        }
+        let prod: u8 = 1
+        for w in 1..vi {
+            prod = ct_gf_mul(exp, log, prod, w.to_u8())
+        }
+        dconst[i] = ct_gf_mul(exp, log, prod, inv_sv)
+        if i + 1 < 8 {
+            for v in 0..256u64 {
+                sp_nxt[v] = ct_gf_mul(exp, log, sp_cur[v], sp_cur[v] ^ sv)
+            }
+            for v in 0..256u64 { sp_cur[v] = sp_nxt[v] }
+        }
+    }
+
+    // Compile-time 256-point FWHT of g(x) = [0, log(1..255)]
+    let fwht_log_hat = [0i32; 256]
+    for v in 1..256u64 { fwht_log_hat[v] = log[v].to_i32() }
+    let h: u64 = 1
+    while h < 256 {
+        let step = h << 1
+        let base: u64 = 0
+        while base < 256 {
+            for j in 0..h {
+                let u = fwht_log_hat[base + j]
+                let w = fwht_log_hat[base + j + h]
+                fwht_log_hat[base + j] = u + w
+                fwht_log_hat[base + j + h] = u - w
+            }
+            base += step
+        }
+        h = step
+    }
+
+    RsWideTables { exp, log, nib_lo, nib_hi, sbar, dconst, fwht_log_hat }
+}
+
+priv const RS_WIDE_TBL: RsWideTables = build_rs_wide_tables()
+priv const RS_EXP: [u8; 512] = RS_WIDE_TBL.exp
+priv const RS_LOG: [u8; 256] = RS_WIDE_TBL.log
+priv const RS_NIB_LO: [u8; 4096] = RS_WIDE_TBL.nib_lo
+priv const RS_NIB_HI: [u8; 4096] = RS_WIDE_TBL.nib_hi
+priv const LCH_SBAR: [u8; 2048] = RS_WIDE_TBL.sbar
+priv const LCH_DCONST: [u8; 8] = RS_WIDE_TBL.dconst
+priv const FWHT_LOG_HAT: [i32; 256] = RS_WIDE_TBL.fwht_log_hat
+
+@inline(always)
+priv fn rs_gf_mul(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 { return 0 }
+    RS_EXP[RS_LOG[a.to_u64()].to_u64() + RS_LOG[b.to_u64()].to_u64()]
+}
+
+@inline(always)
+priv fn rs_gf_inv(a: u8) -> u8 {
+    if a == 0 { return 0 }
+    RS_EXP[255 - RS_LOG[a.to_u64()].to_u64()]
+}
+
+@inline(always)
+priv fn load_nib_tables64(coeff: u8) -> (simd<u8, 64>, simd<u8, 64>) {
+    let base = coeff.to_u64() << 4
+    let v_lo = std.simd.u8x16.load(RS_NIB_LO, base)
+    let v_hi = std.simd.u8x16.load(RS_NIB_HI, base)
+    let lo_arr = [0u8; 64]
+    let hi_arr = [0u8; 64]
+    std.simd.u8x16.store(v_lo, mut lo_arr, 0)
+    std.simd.u8x16.store(v_lo, mut lo_arr, 16)
+    std.simd.u8x16.store(v_lo, mut lo_arr, 32)
+    std.simd.u8x16.store(v_lo, mut lo_arr, 48)
+    std.simd.u8x16.store(v_hi, mut hi_arr, 0)
+    std.simd.u8x16.store(v_hi, mut hi_arr, 16)
+    std.simd.u8x16.store(v_hi, mut hi_arr, 32)
+    std.simd.u8x16.store(v_hi, mut hi_arr, 48)
+    (std.simd.u8x64.load(lo_arr, 0), std.simd.u8x64.load(hi_arr, 0))
+}
+
+/// 128-byte/iter `u8x64` SIMD XOR `dst[d_at..+len] ^= src[s_at..+len]`.
+@inline(never)
+priv fn rs_xor_into_leaf(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, len: u64) {
+    if len == 0 || d_at > dst.len() || len > dst.len() - d_at || s_at > src.len() || len > src.len() - s_at { return }
+    let i: u64 = 0
+    while i + 128 <= len {
+        let d0 = std.simd.u8x64.load(dst, d_at + i) ^ std.simd.u8x64.load(src, s_at + i)
+        let d1 = std.simd.u8x64.load(dst, d_at + i + 64) ^ std.simd.u8x64.load(src, s_at + i + 64)
+        std.simd.u8x64.store(d0, mut dst, d_at + i)
+        std.simd.u8x64.store(d1, mut dst, d_at + i + 64)
+        i += 128
+    }
+    while i + 64 <= len {
+        let d0 = std.simd.u8x64.load(dst, d_at + i) ^ std.simd.u8x64.load(src, s_at + i)
+        std.simd.u8x64.store(d0, mut dst, d_at + i)
+        i += 64
+    }
+    while i < len {
+        dst[d_at + i] ^= src[s_at + i]
+        i += 1
+    }
+}
+
+/// In-buffer 128-byte/iter `u8x64` XOR: `buf[d_at..+len] ^= buf[s_at..+len]` (disjoint ranges).
+@inline(never)
+priv fn rs_xor_inbuf_leaf(mut buf: [u8], d_at: u64, s_at: u64, len: u64) {
+    if len == 0 || d_at > buf.len() || len > buf.len() - d_at || s_at > buf.len() || len > buf.len() - s_at { return }
+    let i: u64 = 0
+    while i + 128 <= len {
+        let d0 = std.simd.u8x64.load(buf, d_at + i) ^ std.simd.u8x64.load(buf, s_at + i)
+        let d1 = std.simd.u8x64.load(buf, d_at + i + 64) ^ std.simd.u8x64.load(buf, s_at + i + 64)
+        std.simd.u8x64.store(d0, mut buf, d_at + i)
+        std.simd.u8x64.store(d1, mut buf, d_at + i + 64)
+        i += 128
+    }
+    while i + 64 <= len {
+        let d0 = std.simd.u8x64.load(buf, d_at + i) ^ std.simd.u8x64.load(buf, s_at + i)
+        std.simd.u8x64.store(d0, mut buf, d_at + i)
+        i += 64
+    }
+    while i < len {
+        buf[d_at + i] ^= buf[s_at + i]
+        i += 1
+    }
+}
+
+/// Register-only 128-byte/iter `u8x64.swizzle` `dst[d_at..+len] ^= coeff * src[s_at..+len]`.
+@inline(never)
+priv fn rs_mul_add_leaf(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, len: u64, coeff: u8) {
+    if coeff == 0 || len == 0 { return }
+    if coeff == 1 {
+        rs_xor_into_leaf(mut dst, d_at, src, s_at, len)
+        return
+    }
+    if d_at > dst.len() || len > dst.len() - d_at || s_at > src.len() || len > src.len() - s_at { return }
+    let (lo_tbl, hi_tbl) = load_nib_tables64(coeff)
+    let m0f = std.simd.u8x64.splat(0x0F)
+    let sh4 = std.simd.u8x64.splat(4)
+    let i: u64 = 0
+    while i + 128 <= len {
+        let va = std.simd.u8x64.load(src, s_at + i)
+        let vb = std.simd.u8x64.load(src, s_at + i + 64)
+        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+        let pb = std.simd.u8x64.swizzle(lo_tbl, vb & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb >> sh4)
+        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i) ^ pa, mut dst, d_at + i)
+        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i + 64) ^ pb, mut dst, d_at + i + 64)
+        i += 128
+    }
+    while i + 64 <= len {
+        let va = std.simd.u8x64.load(src, s_at + i)
+        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+        std.simd.u8x64.store(std.simd.u8x64.load(dst, d_at + i) ^ pa, mut dst, d_at + i)
+        i += 64
+    }
+    let base = coeff.to_u64() << 4
+    while i < len {
+        let b = src[s_at + i].to_u64()
+        dst[d_at + i] ^= RS_NIB_LO[base + (b & 15)] ^ RS_NIB_HI[base + (b >> 4)]
+        i += 1
+    }
+}
+
+/// Register-only 128-byte/iter `dst[d_at..+len] = coeff * src[s_at..+len]` (store, no prior read of `dst`).
+@inline(never)
+priv fn rs_mul_store_leaf(mut dst: [u8], d_at: u64, src: [u8], s_at: u64, len: u64, coeff: u8) {
+    if len == 0 || d_at > dst.len() || len > dst.len() - d_at || s_at > src.len() || len > src.len() - s_at { return }
+    if coeff == 0 {
+        fill_bytes(mut dst, d_at, len, 0)
+        return
+    }
+    if coeff == 1 {
+        copy_bytes(mut dst, d_at, src, s_at, len)
+        return
+    }
+    let (lo_tbl, hi_tbl) = load_nib_tables64(coeff)
+    let m0f = std.simd.u8x64.splat(0x0F)
+    let sh4 = std.simd.u8x64.splat(4)
+    let i: u64 = 0
+    while i + 128 <= len {
+        let va = std.simd.u8x64.load(src, s_at + i)
+        let vb = std.simd.u8x64.load(src, s_at + i + 64)
+        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+        let pb = std.simd.u8x64.swizzle(lo_tbl, vb & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb >> sh4)
+        std.simd.u8x64.store(pa, mut dst, d_at + i)
+        std.simd.u8x64.store(pb, mut dst, d_at + i + 64)
+        i += 128
+    }
+    while i + 64 <= len {
+        let va = std.simd.u8x64.load(src, s_at + i)
+        let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+        std.simd.u8x64.store(pa, mut dst, d_at + i)
+        i += 64
+    }
+    let base = coeff.to_u64() << 4
+    while i < len {
+        let b = src[s_at + i].to_u64()
+        dst[d_at + i] = RS_NIB_LO[base + (b & 15)] ^ RS_NIB_HI[base + (b >> 4)]
+        i += 1
+    }
+}
+
+/// Fused 1-pass forward LCH-FFT butterfly block over `h` adjacent slice pairs `[base..base+h)` & `[base+h..base+2h)`.
+/// Loads `lo_tbl`/`hi_tbl` ONCE per `(base, t)` (`16x-128x` fewer LUT loads!).
+@inline(never)
+priv fn lch_block_fwd_leaf(mut buf: [u8], base: u64, h: u64, tlen: u64, t: u8) {
+    if tlen == 0 || h == 0 { return }
+    let end_need = (base + (h << 1)) * tlen
+    if end_need > buf.len() { return }
+    if t == 0 {
+        for j in 0..h {
+            rs_xor_inbuf_leaf(mut buf, (base + j + h) * tlen, (base + j) * tlen, tlen)
+        }
+        return
+    }
+    if t == 1 {
+        for j in 0..h {
+            let a_at = (base + j) * tlen
+            let b_at = (base + j + h) * tlen
+            let i: u64 = 0
+            while i + 64 <= tlen {
+                let va = std.simd.u8x64.load(buf, a_at + i)
+                let vb = std.simd.u8x64.load(buf, b_at + i)
+                std.simd.u8x64.store(va ^ vb, mut buf, a_at + i)
+                std.simd.u8x64.store(va, mut buf, b_at + i)
+                i += 64
+            }
+            while i < tlen {
+                let va = buf[a_at + i]
+                let vb = buf[b_at + i]
+                buf[a_at + i] = va ^ vb
+                buf[b_at + i] = va
+                i += 1
+            }
+        }
+        return
+    }
+    let (lo_tbl, hi_tbl) = load_nib_tables64(t)
+    let m0f = std.simd.u8x64.splat(0x0F)
+    let sh4 = std.simd.u8x64.splat(4)
+    let tbl_base = t.to_u64() << 4
+    for j in 0..h {
+        let a_at = (base + j) * tlen
+        let b_at = (base + j + h) * tlen
+        let i: u64 = 0
+        while i + 128 <= tlen {
+            let va0 = std.simd.u8x64.load(buf, a_at + i)
+            let vb0 = std.simd.u8x64.load(buf, b_at + i)
+            let va1 = std.simd.u8x64.load(buf, a_at + i + 64)
+            let vb1 = std.simd.u8x64.load(buf, b_at + i + 64)
+            let p0 = std.simd.u8x64.swizzle(lo_tbl, vb0 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb0 >> sh4)
+            let p1 = std.simd.u8x64.swizzle(lo_tbl, vb1 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb1 >> sh4)
+            let na0 = va0 ^ p0
+            let na1 = va1 ^ p1
+            std.simd.u8x64.store(na0, mut buf, a_at + i)
+            std.simd.u8x64.store(na0 ^ vb0, mut buf, b_at + i)
+            std.simd.u8x64.store(na1, mut buf, a_at + i + 64)
+            std.simd.u8x64.store(na1 ^ vb1, mut buf, b_at + i + 64)
+            i += 128
+        }
+        while i + 64 <= tlen {
+            let va0 = std.simd.u8x64.load(buf, a_at + i)
+            let vb0 = std.simd.u8x64.load(buf, b_at + i)
+            let p0 = std.simd.u8x64.swizzle(lo_tbl, vb0 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb0 >> sh4)
+            let na0 = va0 ^ p0
+            std.simd.u8x64.store(na0, mut buf, a_at + i)
+            std.simd.u8x64.store(na0 ^ vb0, mut buf, b_at + i)
+            i += 64
+        }
+        while i < tlen {
+            let va = buf[a_at + i]
+            let vb = buf[b_at + i]
+            let b64 = vb.to_u64()
+            let na = va ^ RS_NIB_LO[tbl_base + (b64 & 15)] ^ RS_NIB_HI[tbl_base + (b64 >> 4)]
+            buf[a_at + i] = na
+            buf[b_at + i] = na ^ vb
+            i += 1
+        }
+    }
+}
+
+/// Fused 1-pass inverse LCH-FFT butterfly block over `h` adjacent slice pairs `[base..base+h)` & `[base+h..base+2h)`.
+@inline(never)
+priv fn lch_block_inv_leaf(mut buf: [u8], base: u64, h: u64, tlen: u64, t: u8) {
+    if tlen == 0 || h == 0 { return }
+    let end_need = (base + (h << 1)) * tlen
+    if end_need > buf.len() { return }
+    if t == 0 {
+        for j in 0..h {
+            rs_xor_inbuf_leaf(mut buf, (base + j + h) * tlen, (base + j) * tlen, tlen)
+        }
+        return
+    }
+    if t == 1 {
+        for j in 0..h {
+            let a_at = (base + j) * tlen
+            let b_at = (base + j + h) * tlen
+            let i: u64 = 0
+            while i + 64 <= tlen {
+                let va = std.simd.u8x64.load(buf, a_at + i)
+                let vb = std.simd.u8x64.load(buf, b_at + i)
+                std.simd.u8x64.store(vb, mut buf, a_at + i)
+                std.simd.u8x64.store(va ^ vb, mut buf, b_at + i)
+                i += 64
+            }
+            while i < tlen {
+                let va = buf[a_at + i]
+                let vb = buf[b_at + i]
+                buf[a_at + i] = vb
+                buf[b_at + i] = va ^ vb
+                i += 1
+            }
+        }
+        return
+    }
+    let (lo_tbl, hi_tbl) = load_nib_tables64(t)
+    let m0f = std.simd.u8x64.splat(0x0F)
+    let sh4 = std.simd.u8x64.splat(4)
+    let tbl_base = t.to_u64() << 4
+    for j in 0..h {
+        let a_at = (base + j) * tlen
+        let b_at = (base + j + h) * tlen
+        let i: u64 = 0
+        while i + 128 <= tlen {
+            let va0 = std.simd.u8x64.load(buf, a_at + i)
+            let vb0 = std.simd.u8x64.load(buf, b_at + i)
+            let va1 = std.simd.u8x64.load(buf, a_at + i + 64)
+            let vb1 = std.simd.u8x64.load(buf, b_at + i + 64)
+            let nb0 = va0 ^ vb0
+            let nb1 = va1 ^ vb1
+            let p0 = std.simd.u8x64.swizzle(lo_tbl, nb0 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, nb0 >> sh4)
+            let p1 = std.simd.u8x64.swizzle(lo_tbl, nb1 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, nb1 >> sh4)
+            std.simd.u8x64.store(va0 ^ p0, mut buf, a_at + i)
+            std.simd.u8x64.store(nb0, mut buf, b_at + i)
+            std.simd.u8x64.store(va1 ^ p1, mut buf, a_at + i + 64)
+            std.simd.u8x64.store(nb1, mut buf, b_at + i + 64)
+            i += 128
+        }
+        while i + 64 <= tlen {
+            let va0 = std.simd.u8x64.load(buf, a_at + i)
+            let vb0 = std.simd.u8x64.load(buf, b_at + i)
+            let nb0 = va0 ^ vb0
+            let p0 = std.simd.u8x64.swizzle(lo_tbl, nb0 & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, nb0 >> sh4)
+            std.simd.u8x64.store(va0 ^ p0, mut buf, a_at + i)
+            std.simd.u8x64.store(nb0, mut buf, b_at + i)
+            i += 64
+        }
+        while i < tlen {
+            let va = buf[a_at + i]
+            let vb = buf[b_at + i]
+            let nb = va ^ vb
+            let b64 = nb.to_u64()
+            buf[a_at + i] = va ^ RS_NIB_LO[tbl_base + (b64 & 15)] ^ RS_NIB_HI[tbl_base + (b64 >> 4)]
+            buf[b_at + i] = nb
+            i += 1
+        }
+    }
+}
+
+/// Forward LCH-FFT on `2^tau` slices of length `tlen` inside `buf`.
+priv fn lch_fft_tile(mut buf: [u8], tau: u64, shift: u64, tlen: u64) {
+    let n = 1u64 << tau
+    let i = tau
+    while i > 0 {
+        i -= 1
+        let h = 1u64 << i
+        let step = h << 1
+        let row = i << 8
+        let base: u64 = 0
+        while base < n {
+            lch_block_fwd_leaf(mut buf, base, h, tlen, LCH_SBAR[row + (shift ^ base)])
+            base += step
+        }
+    }
+}
+
+/// Inverse LCH-FFT on `2^tau` slices of length `tlen` inside `buf`.
+priv fn lch_ifft_tile(mut buf: [u8], tau: u64, shift: u64, tlen: u64) {
+    let n = 1u64 << tau
+    for i in 0..tau {
+        let h = 1u64 << i
+        let step = h << 1
+        let row = i << 8
+        let base: u64 = 0
+        while base < n {
+            lch_block_inv_leaf(mut buf, base, h, tlen, LCH_SBAR[row + (shift ^ base)])
+            base += step
+        }
+    }
+}
+
+/// Hoisted-LUT formal derivative contribution for one basis bit (`bit in 1..8`) across all 128 matching rows.
+@inline(never)
+priv fn lch_deriv_bit_leaf(mut wd: [u8], w: [u8], bit: u64, tlen: u64, coef: u8) {
+    if tlen == 0 || wd.len() < 256 * tlen || w.len() < 256 * tlen { return }
+    let (lo_tbl, hi_tbl) = load_nib_tables64(coef)
+    let m0f = std.simd.u8x64.splat(0x0F)
+    let sh4 = std.simd.u8x64.splat(4)
+    let tbl_base = coef.to_u64() << 4
+    let mask = 1u64 << bit
+    for r in 0..256u64 {
+        if (r & mask) != 0 { continue }
+        let d_at = r * tlen
+        let s_at = (r | mask) * tlen
+        let i: u64 = 0
+        while i + 128 <= tlen {
+            let va = std.simd.u8x64.load(w, s_at + i)
+            let vb = std.simd.u8x64.load(w, s_at + i + 64)
+            let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+            let pb = std.simd.u8x64.swizzle(lo_tbl, vb & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, vb >> sh4)
+            std.simd.u8x64.store(std.simd.u8x64.load(wd, d_at + i) ^ pa, mut wd, d_at + i)
+            std.simd.u8x64.store(std.simd.u8x64.load(wd, d_at + i + 64) ^ pb, mut wd, d_at + i + 64)
+            i += 128
+        }
+        while i + 64 <= tlen {
+            let va = std.simd.u8x64.load(w, s_at + i)
+            let pa = std.simd.u8x64.swizzle(lo_tbl, va & m0f) ^ std.simd.u8x64.swizzle(hi_tbl, va >> sh4)
+            std.simd.u8x64.store(std.simd.u8x64.load(wd, d_at + i) ^ pa, mut wd, d_at + i)
+            i += 64
+        }
+        while i < tlen {
+            let b = w[s_at + i].to_u64()
+            wd[d_at + i] ^= RS_NIB_LO[tbl_base + (b & 15)] ^ RS_NIB_HI[tbl_base + (b >> 4)]
+            i += 1
+        }
+    }
+}
+
+/// Scalar 1-byte inverse LCH-FFT on `2^tau` elements for building exact `e x e` syndrome matrices.
+priv fn lch_ifft_scalar(mut a: [u8], tau: u64, shift: u64) {
+    let n = 1u64 << tau
+    for i in 0..tau {
+        let h = 1u64 << i
+        let step = h << 1
+        let row = i << 8
+        let base: u64 = 0
+        while base < n {
+            let t = LCH_SBAR[row + (shift ^ base)]
+            for j in 0..h {
+                let u2 = a[base + j]
+                let v2 = a[base + j + h]
+                let v = u2 ^ v2
+                let u = u2 ^ rs_gf_mul(t, v)
+                a[base + j] = u
+                a[base + j + h] = v
+            }
+            base += step
+        }
+    }
+}
+
+/// Exact Gauss-Jordan inversion of an `e x e` matrix (`1 <= e <= 32`) over GF(2^8).
+priv fn rs_invert_matrix_n(mut mat: [u8], e: u64, mut inv: [u8]) -> bool {
+    if e < 1 || e > 32 || mat.len() < e * e || inv.len() < e * e { return false }
+    for z in 0..(e * e) { inv[z] = 0 }
+    for r in 0..e { inv[r * e + r] = 1 }
+    for col in 0..e {
+        let piv = e
+        for r in col..e {
+            if mat[r * e + col] != 0 { piv = r; break }
+        }
+        if piv == e { return false }
+        if piv != col {
+            for c in 0..e {
+                let t1 = mat[col * e + c]; mat[col * e + c] = mat[piv * e + c]; mat[piv * e + c] = t1
+                let t2 = inv[col * e + c]; inv[col * e + c] = inv[piv * e + c]; inv[piv * e + c] = t2
+            }
+        }
+        let scale = rs_gf_inv(mat[col * e + col])
+        for c in 0..e {
+            mat[col * e + c] = rs_gf_mul(mat[col * e + c], scale)
+            inv[col * e + c] = rs_gf_mul(inv[col * e + c], scale)
+        }
+        for r in 0..e {
+            if r == col { continue }
+            let f = mat[r * e + col]
+            if f != 0 {
+                for c in 0..e {
+                    mat[r * e + c] ^= rs_gf_mul(f, mat[col * e + c])
+                    inv[r * e + c] ^= rs_gf_mul(f, inv[col * e + c])
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 256-point Fast Walsh-Hadamard Transform (`arXiv:2611.39008` / Didier) for vanishing polynomials.
+/// Returns `lam[x]` = `Lambda(x)` for `x not in E`, and `Lambda'(x)` for `x in E`!
+priv fn fwht_vanishing_evals(erased_idx: [u8]) -> [u8; 256] {
+    let a = [0i32; 256]
+    for i in 0..erased_idx.len() {
+        a[erased_idx[i].to_u64()] = 1
+    }
+    // Forward FWHT
+    let h: u64 = 1
+    while h < 256 {
+        let step = h << 1
+        let base: u64 = 0
+        while base < 256 {
+            for j in 0..h {
+                let u = a[base + j]
+                let w = a[base + j + h]
+                a[base + j] = u + w
+                a[base + j + h] = u - w
+            }
+            base += step
+        }
+        h = step
+    }
+    for k in 0..256u64 { a[k] = a[k] * FWHT_LOG_HAT[k] }
+    // Inverse FWHT (unscaled, then >> 8)
+    let h2: u64 = 1
+    while h2 < 256 {
+        let step = h2 << 1
+        let base: u64 = 0
+        while base < 256 {
+            for j in 0..h2 {
+                let u = a[base + j]
+                let w = a[base + j + h2]
+                a[base + j] = u + w
+                a[base + j + h2] = u - w
+            }
+            base += step
+        }
+        h2 = step
+    }
+    let out = [0u8; 256]
+    for x in 0..256u64 {
+        let s = a[x] >> 8
+        let r = s % 255
+        let idx = if r < 0 { r + 255 } else { r }
+        out[x] = RS_EXP[idx.to_u64()]
+    }
+    out
+}
+
+priv fn ceil_log2_u64(v: u64) -> u64 {
+    let p: u64 = 0
+    while (1u64 << p) < v { p += 1 }
+    p
+}
+
+/// Core tiled Top-Q LCH-FFT Syndrome encode for a byte slice `[r0..r1]` of `shard_len`.
+/// Writes `m` contiguous slices of length `r1 - r0` into `out_par`.
+priv fn rs_wide_encode_range_lch(
+    data_shards: [u8], k: u64, m: u64, shard_len: u64,
+    tau: u64, inv_m: [u8], r0: u64, r1: u64, mut out_par: [u8],
+) {
+    let rlen = r1 - r0
+    let p2 = 1u64 << tau
+    let ntot = k + m
+    let ncosets = (ntot + p2 - 1) / p2
+    let tile_max: u64 = std.num.max(256, std.num.min(2_048, 32_768 / p2))
+    let work_v = Vec.filled(p2 * tile_max, 0u8)
+    let acc_v = Vec.filled(p2 * tile_max, 0u8)
+    let work = work_v.items.slice_mut(0, p2 * tile_max)
+    let acc = acc_v.items.slice_mut(0, p2 * tile_max)
+    let is_pow2 = m == p2
+
+    let off = r0
+    while off < r1 {
+        let tlen = std.num.min(tile_max, r1 - off)
+        let loff = off - r0
+        let first_c = true
+        for c in 0..ncosets {
+            let c_start = c * p2
+            let c_end = std.num.min(ntot, c_start + p2)
+            if c_end <= m { continue }
+            let s_from = std.num.max(m, c_start)
+            if first_c {
+                if s_from > c_start { fill_bytes(mut acc, 0, (s_from - c_start) * tlen, 0) }
+                for s in s_from..c_end {
+                    let d_idx = s - m
+                    copy_bytes(mut acc, (s - c_start) * tlen, data_shards, d_idx * shard_len + off, tlen)
+                }
+                if c_end < c_start + p2 {
+                    fill_bytes(mut acc, (c_end - c_start) * tlen, (c_start + p2 - c_end) * tlen, 0)
+                }
+                lch_ifft_tile(mut acc, tau, c_start, tlen)
+                first_c = false
+            } else {
+                if s_from > c_start { fill_bytes(mut work, 0, (s_from - c_start) * tlen, 0) }
+                for s in s_from..c_end {
+                    let d_idx = s - m
+                    copy_bytes(mut work, (s - c_start) * tlen, data_shards, d_idx * shard_len + off, tlen)
+                }
+                if c_end < c_start + p2 {
+                    fill_bytes(mut work, (c_end - c_start) * tlen, (c_start + p2 - c_end) * tlen, 0)
+                }
+                lch_ifft_tile(mut work, tau, c_start, tlen)
+                rs_xor_into_leaf(mut acc, 0, work, 0, p2 * tlen)
+            }
+        }
+        if first_c { fill_bytes(mut acc, 0, p2 * tlen, 0) }
+        if is_pow2 {
+            lch_fft_tile(mut acc, tau, 0, tlen)
+            for p in 0..m {
+                copy_bytes(mut out_par, p * rlen + loff, acc, p * tlen, tlen)
+            }
+        } else {
+            let syn_base = p2 - m
+            for r in 0..m {
+                let dst_at = r * rlen + loff
+                let row = r * m
+                let wrote = false
+                for c in 0..m {
+                    let coef = inv_m[row + c]
+                    if coef != 0 {
+                        if !wrote {
+                            rs_mul_store_leaf(mut out_par, dst_at, acc, (syn_base + c) * tlen, tlen, coef)
+                            wrote = true
+                        } else {
+                            rs_mul_add_leaf(mut out_par, dst_at, acc, (syn_base + c) * tlen, tlen, coef)
+                        }
+                    }
+                }
+                if !wrote { fill_bytes(mut out_par, dst_at, tlen, 0) }
+            }
+        }
+        off += tlen
+    }
+}
+
+/// Core tiled Top-Q LCH-FFT Syndrome erasure recovery (`2 <= e <= 32`) for `[r0..r1]`.
+/// Writes `e` contiguous recovered slices of length `r1 - r0` into `out_rec`.
+priv fn rs_wide_recover_range_lch(
+    all_shards: [u8], present_mask: [u8], ntot: u64, shard_len: u64,
+    sigma: u64, e: u64, inv_e: [u8], r0: u64, r1: u64, mut out_rec: [u8],
+) {
+    let rlen = r1 - r0
+    let q = 1u64 << sigma
+    let ncosets = (ntot + q - 1) / q
+    let tile_max: u64 = std.num.max(256, std.num.min(2_048, 32_768 / q))
+    let work_v = Vec.filled(q * tile_max, 0u8)
+    let acc_v = Vec.filled(q * tile_max, 0u8)
+    let work = work_v.items.slice_mut(0, q * tile_max)
+    let acc = acc_v.items.slice_mut(0, q * tile_max)
+    let syn_base = q - e
+
+    let off = r0
+    while off < r1 {
+        let tlen = std.num.min(tile_max, r1 - off)
+        let loff = off - r0
+        let first_c = true
+        for c in 0..ncosets {
+            let c_start = c * q
+            let c_end = std.num.min(ntot, c_start + q)
+            let any_live = for s in c_start..c_end {
+                if present_mask[s] != 0 { break true }
+            } else { false }
+            if !any_live { continue }
+            if first_c {
+                for s in c_start..c_end {
+                    let loc = s - c_start
+                    if present_mask[s] != 0 {
+                        copy_bytes(mut acc, loc * tlen, all_shards, s * shard_len + off, tlen)
+                    } else {
+                        fill_bytes(mut acc, loc * tlen, tlen, 0)
+                    }
+                }
+                if c_end < c_start + q {
+                    fill_bytes(mut acc, (c_end - c_start) * tlen, (c_start + q - c_end) * tlen, 0)
+                }
+                lch_ifft_tile(mut acc, sigma, c_start, tlen)
+                first_c = false
+            } else {
+                for s in c_start..c_end {
+                    let loc = s - c_start
+                    if present_mask[s] != 0 {
+                        copy_bytes(mut work, loc * tlen, all_shards, s * shard_len + off, tlen)
+                    } else {
+                        fill_bytes(mut work, loc * tlen, tlen, 0)
+                    }
+                }
+                if c_end < c_start + q {
+                    fill_bytes(mut work, (c_end - c_start) * tlen, (c_start + q - c_end) * tlen, 0)
+                }
+                lch_ifft_tile(mut work, sigma, c_start, tlen)
+                rs_xor_into_leaf(mut acc, 0, work, 0, q * tlen)
+            }
+        }
+        if first_c { fill_bytes(mut acc, 0, q * tlen, 0) }
+        for r in 0..e {
+            let dst_at = r * rlen + loff
+            let row = r * e
+            let wrote = false
+            for c in 0..e {
+                let coef = inv_e[row + c]
+                if coef != 0 {
+                    if !wrote {
+                        rs_mul_store_leaf(mut out_rec, dst_at, acc, (syn_base + c) * tlen, tlen, coef)
+                        wrote = true
+                    } else {
+                        rs_mul_add_leaf(mut out_rec, dst_at, acc, (syn_base + c) * tlen, tlen, coef)
+                    }
+                }
+            }
+            if !wrote { fill_bytes(mut out_rec, dst_at, tlen, 0) }
+        }
+        off += tlen
+    }
+}
+
+/// Core tiled Full `O(N log N)` FWHT Vanishing Polynomial (`arXiv:2611.39008`) + LCH-FFT Formal Derivative
+/// recovery for arbitrary erasure count `e <= 255` (used for heavy burst drops `e > 32` & non-pow2 `M > 32` encode).
+priv fn rs_wide_recover_range_fwht(
+    src_shards: [u8], src_base_idx: u64, present_mask: [u8], ntot: u64, shard_len: u64,
+    erased_idx: [u8], lam: [u8; 256], r0: u64, r1: u64, mut out_rec: [u8],
+) {
+    let rlen = r1 - r0
+    let e = erased_idx.len()
+    let tile_max: u64 = 256
+    let w_v = Vec.filled(256 * tile_max, 0u8)
+    let wd_v = Vec.filled(256 * tile_max, 0u8)
+    let w = w_v.items.slice_mut(0, 256 * tile_max)
+    let wd = wd_v.items.slice_mut(0, 256 * tile_max)
+
+    let inv_lam = [0u8; 256]
+    for r in 0..e {
+        let j = erased_idx[r].to_u64()
+        inv_lam[r] = rs_gf_inv(lam[j])
+    }
+
+    let off = r0
+    while off < r1 {
+        let tlen = std.num.min(tile_max, r1 - off)
+        let loff = off - r0
+        fill_bytes(mut w, 0, 256 * tlen, 0)
+        // Step 2: w[j] = Lambda(j) * y[j] for intact shards
+        for j in 0..ntot {
+            if present_mask[j] != 0 && j >= src_base_idx {
+                let s_idx = j - src_base_idx
+                rs_mul_store_leaf(mut w, j * tlen, src_shards, s_idx * shard_len + off, tlen, lam[j])
+            }
+        }
+        // Step 3: W_hat = IFFT_256(w)
+        lch_ifft_tile(mut w, 8, 0, tlen)
+        // Step 4: Formal derivative W'_hat in LCH novel basis (hoisted LUT per bit!)
+        fill_bytes(mut wd, 0, 256 * tlen, 0)
+        for r in 0..128u64 {
+            let ev = r << 1
+            copy_bytes(mut wd, ev * tlen, w, (ev | 1) * tlen, tlen)
+        }
+        for bit in 1..8u64 {
+            lch_deriv_bit_leaf(mut wd, w, bit, tlen, LCH_DCONST[bit])
+        }
+        // Step 5: Wd_eval = FFT_256(Wd_hat), then P(j) = Wd_eval[j] / Lambda'(j) for j in E
+        lch_fft_tile(mut wd, 8, 0, tlen)
+        for r in 0..e {
+            let j = erased_idx[r].to_u64()
+            rs_mul_store_leaf(mut out_rec, r * rlen + loff, wd, j * tlen, tlen, inv_lam[r])
+        }
+        off += tlen
+    }
+}
+
+/// Wide-stripe High-Rate Reed-Solomon encoder (`K >= 1`, `M >= 1`, `K + M <= 256`).
+/// `data_shards`: `K * shard_len` contiguous bytes (`[data_0 .. data_{K-1}]`).
+/// `parity_shards`: `M * shard_len` contiguous output bytes (`[parity_0 .. parity_{M-1}]`).
+pub fn rs_wide_encode(
+    data_shards: [u8], mut parity_shards: [u8], k: u64, m: u64, shard_len: u64, num_threads: u32,
+) -> Status needs { std.tasks.Tasks } {
+    if k < 1 || m < 1 || k + m > 256 { return .InvalidArg }
+    if shard_len == 0 { return .Ok }
+    let need_d = k * shard_len
+    let need_p = m * shard_len
+    if data_shards.len() < need_d || parity_shards.len() < need_p { return .DstTooSmall }
+
+    let hw = std.tasks.Tasks.width()
+    let req_t: u64 = if num_threads > 0 { num_threads.to_u64() } else { hw }
+    let min_chunk: u64 = if m >= 64 { 2_048 } else { 4_096 }
+    let nt = std.num.max(1, std.num.min(req_t, shard_len / min_chunk))
+
+    // Path 1: M == 1 -> pure zero-copy SIMD XOR across all K data shards!
+    if m == 1 {
+        if nt > 1 {
+            let chunk = (shard_len + nt - 1) / nt
+            std.tasks.par_for_chunks_mut(mut parity_shards[0..shard_len], chunk, |ci, mut pchunk| {
+                let off = ci * chunk
+                let clen = pchunk.len()
+                copy_bytes(mut pchunk, 0, data_shards, off, clen)
+                for d in 1..k {
+                    rs_xor_into_leaf(mut pchunk, 0, data_shards, d * shard_len + off, clen)
+                }
+            })
+        } else {
+            copy_bytes(mut parity_shards, 0, data_shards, 0, shard_len)
+            for d in 1..k {
+                rs_xor_into_leaf(mut parity_shards, 0, data_shards, d * shard_len, shard_len)
+            }
+        }
+        return .Ok
+    }
+
+    let tau = ceil_log2_u64(m)
+    let p2 = 1u64 << tau
+    let is_pow2 = m == p2
+
+    // Path 2: High-rate LCH-FFT (`M` power of 2 up to 128, OR `M <= 32`)
+    if is_pow2 || m <= 32 {
+        let inv_v: Vec<u8> = if is_pow2 { [] } else {
+            let mat = Vec.filled(m * m, 0u8)
+            let inv = Vec.filled(m * m, 0u8)
+            let unit = [0u8; 32]
+            for col in 0..m {
+                for z in 0..p2 { unit[z] = 0 }
+                unit[col] = 1
+                lch_ifft_scalar(mut unit, tau, 0)
+                for row in 0..m { mat[row * m + col] = unit[p2 - m + row] }
+            }
+            let mm = mat.items.slice_mut(0, m * m)
+            let im = inv.items.slice_mut(0, m * m)
+            if !rs_invert_matrix_n(mut mm, m, mut im) { return .Internal }
+            inv
+        }
+        let inv_s = inv_v.view_of()
+        if nt <= 1 {
+            rs_wide_encode_range_lch(data_shards, k, m, shard_len, tau, inv_s, 0, shard_len, mut parity_shards)
+            return .Ok
+        }
+        let chunk = ((shard_len + nt - 1) / nt + 63) & ~63u64
+        let ntasks = (shard_len + chunk - 1) / chunk
+        let ids: Vec<u64> = Vec.with_capacity(ntasks)
+        for ti in 0..ntasks { ids.push(ti) }
+        let parts = std.tasks.par_map(ids, |ti| {
+            let r0 = ti * chunk
+            let r1 = std.num.min(shard_len, r0 + chunk)
+            let out_v = Vec.filled(m * (r1 - r0), 0u8)
+            let om = out_v.items.slice_mut(0, out_v.len())
+            rs_wide_encode_range_lch(data_shards, k, m, shard_len, tau, inv_s, r0, r1, mut om)
+            out_v
+        })
+        for ti in 0..ntasks {
+            let r0 = ti * chunk
+            let r1 = std.num.min(shard_len, r0 + chunk)
+            let rlen = r1 - r0
+            let pv = parts[ti].view_of()
+            for p in 0..m {
+                copy_bytes(mut parity_shards, p * shard_len + r0, pv, p * rlen, rlen)
+            }
+        }
+        return .Ok
+    }
+
+    // Path 3: Non-power-of-2 M > 32 -> exact FWHT + LCH-FFT encoding (parity slots 0..m treated as erasures!)
+    let ntot = k + m
+    let pmask = Vec.filled(ntot, 1u8)
+    let eidx = Vec.filled(m, 0u8)
+    for p in 0..m {
+        pmask[p] = 0
+        eidx[p] = p.to_u8()
+    }
+    let lam = fwht_vanishing_evals(eidx.view_of())
+    if nt <= 1 {
+        rs_wide_recover_range_fwht(data_shards, m, pmask.view_of(), ntot, shard_len, eidx.view_of(), lam, 0, shard_len, mut parity_shards)
+        return .Ok
+    }
+    let chunk = ((shard_len + nt - 1) / nt + 63) & ~63u64
+    let ntasks = (shard_len + chunk - 1) / chunk
+    let ids: Vec<u64> = Vec.with_capacity(ntasks)
+    for ti in 0..ntasks { ids.push(ti) }
+    let pm_v = pmask.view_of()
+    let ei_v = eidx.view_of()
+    let parts = std.tasks.par_map(ids, |ti| {
+        let r0 = ti * chunk
+        let r1 = std.num.min(shard_len, r0 + chunk)
+        let out_v = Vec.filled(m * (r1 - r0), 0u8)
+        let om = out_v.items.slice_mut(0, out_v.len())
+        rs_wide_recover_range_fwht(data_shards, m, pm_v, ntot, shard_len, ei_v, lam, r0, r1, mut om)
+        out_v
+    })
+    for ti in 0..ntasks {
+        let r0 = ti * chunk
+        let r1 = std.num.min(shard_len, r0 + chunk)
+        let rlen = r1 - r0
+        let pv = parts[ti].view_of()
+        for p in 0..m {
+            copy_bytes(mut parity_shards, p * shard_len + r0, pv, p * rlen, rlen)
+        }
+    }
+    .Ok
+}
+
+/// Wide-stripe High-Rate Reed-Solomon in-place erasure recovery (`K >= 1`, `M >= 1`, `K + M <= 256`).
+/// `all_shards`: `(K + M) * shard_len` contiguous bytes laid out as `[parity_0..parity_{M-1}, data_0..data_{K-1}]`.
+/// `present_mask`: `K + M` bytes (`0` = erased shard to reconstruct in-place, nonzero = intact shard).
+pub fn rs_wide_reconstruct(
+    mut all_shards: [u8], present_mask: [u8], k: u64, m: u64, shard_len: u64, num_threads: u32,
+) -> Status needs { std.tasks.Tasks } {
+    if k < 1 || m < 1 || k + m > 256 { return .InvalidArg }
+    let ntot = k + m
+    if present_mask.len() < ntot { return .InvalidArg }
+    if shard_len == 0 { return .Ok }
+    if all_shards.len() < ntot * shard_len { return .DstTooSmall }
+
+    let eidx: Vec<u8> = []
+    for i in 0..ntot {
+        if present_mask[i] == 0 { eidx.push(i.to_u8()) }
+    }
+    let e = eidx.len()
+    if e == 0 { return .Ok }
+    if e > m { return .FecUnrecoverable }
+
+    let hw = std.tasks.Tasks.width()
+    let req_t: u64 = if num_threads > 0 { num_threads.to_u64() } else { hw }
+    let min_chunk: u64 = if e >= 32 { 2_048 } else { 4_096 }
+    let nt = std.num.max(1, std.num.min(req_t, shard_len / min_chunk))
+
+    // Path 1: Single erasure (e == 1) -> ZERO GF mults, pure SIMD XOR of all N-1 surviving shards!
+    if e == 1 {
+        let target = eidx[0].to_u64()
+        let dst_off = target * shard_len
+        if nt <= 1 {
+            fill_bytes(mut all_shards, dst_off, shard_len, 0)
+            for s in 0..ntot {
+                if s != target {
+                    rs_xor_inbuf_leaf(mut all_shards, dst_off, s * shard_len, shard_len)
+                }
+            }
+            return .Ok
+        }
+        let chunk = ((shard_len + nt - 1) / nt + 63) & ~63u64
+        let ntasks = (shard_len + chunk - 1) / chunk
+        let ids: Vec<u64> = Vec.with_capacity(ntasks)
+        for ti in 0..ntasks { ids.push(ti) }
+        let snap = all_shards
+        let parts = std.tasks.par_map(ids, |ti| {
+            let r0 = ti * chunk
+            let r1 = std.num.min(shard_len, r0 + chunk)
+            let rlen = r1 - r0
+            let out_v = Vec.filled(rlen, 0u8)
+            let om = out_v.items.slice_mut(0, rlen)
+            for s in 0..ntot {
+                if s != target {
+                    rs_xor_into_leaf(mut om, 0, snap, s * shard_len + r0, rlen)
+                }
+            }
+            out_v
+        })
+        for ti in 0..ntasks {
+            let r0 = ti * chunk
+            let rlen = parts[ti].len()
+            copy_bytes(mut all_shards, dst_off + r0, parts[ti].view_of(), 0, rlen)
+        }
+        return .Ok
+    }
+
+    // Path 2: Adaptive-e Top-Q LCH-FFT Syndrome (`2 <= e <= 32`) -> O(N log e + e^2)!
+    if e <= 32 {
+        let sigma = ceil_log2_u64(e)
+        let q = 1u64 << sigma
+        let mat = Vec.filled(e * e, 0u8)
+        let inv = Vec.filled(e * e, 0u8)
+        let unit = [0u8; 32]
+        for col in 0..e {
+            let idx = eidx[col].to_u64()
+            let c_start = (idx / q) * q
+            let o = idx - c_start
+            for z in 0..q { unit[z] = 0 }
+            unit[o] = 1
+            lch_ifft_scalar(mut unit, sigma, c_start)
+            for row in 0..e { mat[row * e + col] = unit[q - e + row] }
+        }
+        let mm = mat.items.slice_mut(0, e * e)
+        let im = inv.items.slice_mut(0, e * e)
+        if !rs_invert_matrix_n(mut mm, e, mut im) { return .FecUnrecoverable }
+
+        if nt <= 1 {
+            let rec_v = Vec.filled(e * shard_len, 0u8)
+            let rm = rec_v.items.slice_mut(0, e * shard_len)
+            rs_wide_recover_range_lch(all_shards, present_mask, ntot, shard_len, sigma, e, inv.view_of(), 0, shard_len, mut rm)
+            for r in 0..e {
+                copy_bytes(mut all_shards, eidx[r].to_u64() * shard_len, rec_v.view_of(), r * shard_len, shard_len)
+            }
+            return .Ok
+        }
+        let chunk = ((shard_len + nt - 1) / nt + 63) & ~63u64
+        let ntasks = (shard_len + chunk - 1) / chunk
+        let ids: Vec<u64> = Vec.with_capacity(ntasks)
+        for ti in 0..ntasks { ids.push(ti) }
+        let snap = all_shards
+        let inv_s = inv.view_of()
+        let parts = std.tasks.par_map(ids, |ti| {
+            let r0 = ti * chunk
+            let r1 = std.num.min(shard_len, r0 + chunk)
+            let out_v = Vec.filled(e * (r1 - r0), 0u8)
+            let om = out_v.items.slice_mut(0, out_v.len())
+            rs_wide_recover_range_lch(snap, present_mask, ntot, shard_len, sigma, e, inv_s, r0, r1, mut om)
+            out_v
+        })
+        for ti in 0..ntasks {
+            let r0 = ti * chunk
+            let r1 = std.num.min(shard_len, r0 + chunk)
+            let rlen = r1 - r0
+            let pv = parts[ti].view_of()
+            for r in 0..e {
+                copy_bytes(mut all_shards, eidx[r].to_u64() * shard_len + r0, pv, r * rlen, rlen)
+            }
+        }
+        return .Ok
+    }
+
+    // Path 3: Heavy burst recovery (e > 32, up to e = 255!) -> O(N log N) FWHT + LCH-FFT Formal Derivative!
+    let lam = fwht_vanishing_evals(eidx.view_of())
+    if nt <= 1 {
+        let rec_v = Vec.filled(e * shard_len, 0u8)
+        let rm = rec_v.items.slice_mut(0, e * shard_len)
+        rs_wide_recover_range_fwht(all_shards, 0, present_mask, ntot, shard_len, eidx.view_of(), lam, 0, shard_len, mut rm)
+        for r in 0..e {
+            copy_bytes(mut all_shards, eidx[r].to_u64() * shard_len, rec_v.view_of(), r * shard_len, shard_len)
+        }
+        return .Ok
+    }
+    let chunk = ((shard_len + nt - 1) / nt + 63) & ~63u64
+    let ntasks = (shard_len + chunk - 1) / chunk
+    let ids: Vec<u64> = Vec.with_capacity(ntasks)
+    for ti in 0..ntasks { ids.push(ti) }
+    let snap = all_shards
+    let ei_v = eidx.view_of()
+    let parts = std.tasks.par_map(ids, |ti| {
+        let r0 = ti * chunk
+        let r1 = std.num.min(shard_len, r0 + chunk)
+        let out_v = Vec.filled(e * (r1 - r0), 0u8)
+        let om = out_v.items.slice_mut(0, out_v.len())
+        rs_wide_recover_range_fwht(snap, 0, present_mask, ntot, shard_len, ei_v, lam, r0, r1, mut om)
+        out_v
+    })
+    for ti in 0..ntasks {
+        let r0 = ti * chunk
+        let r1 = std.num.min(shard_len, r0 + chunk)
+        let rlen = r1 - r0
+        let pv = parts[ti].view_of()
+        for r in 0..e {
+            copy_bytes(mut all_shards, eidx[r].to_u64() * shard_len + r0, pv, r * rlen, rlen)
+        }
+    }
+    .Ok
+}

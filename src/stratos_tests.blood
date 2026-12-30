@@ -1583,6 +1583,123 @@ test "v110_archival_p11_regression" {
     }
 }
 
+test "v111_rs_wide_lch_fwht_and_c11_abi_regression" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Exhaustive Wide-Stripe RS(K, M) across ALL 3 optimal regimes (XOR, LCH-FFT Syndrome, FWHT+LCH-FFT!)
+        let cfgs: [(u64, u64, u64, u64, u32)] = [
+            (255, 1, 257, 1, 1),          // M=1 pure XOR, odd shard_len
+            (224, 32, 137, 1, 1),         // RS(224,32) 1-drop pure XOR
+            (224, 32, 137, 8, 1),         // RS(224,32) 8-drop LCH-FFT Syndrome (Q=8)
+            (224, 32, 24_576, 32, 0),     // RS(224,32) max 32-drop parallel 32T multi-tile!
+            (236, 20, 513, 20, 1),        // Non-pow2 M=20 encode & 20-drop recovery
+            (192, 64, 16_384, 64, 0),     // Heavy burst e=64 -> FWHT + LCH-FFT parallel 32T!
+            (200, 50, 311, 50, 1),        // Non-pow2 M=50 -> FWHT + LCH-FFT encode & 50-drop recovery!
+            (128, 128, 521, 128, 1),      // Extreme 50% loss (all 128 data shards dropped -> FWHT+LCH!)
+        ]
+        for ci in 0..cfgs.len() {
+            let (k, m, slen, ndrop, nth) = cfgs[ci]
+            let ntot = k + m
+            let data = Vec.filled(k * slen, 0u8)
+            for i in 0..data.len() {
+                data[i] = ((i * 73 + (i >> 5) * 19 + ci * 37 + 11) & 255).to_u8()
+            }
+            let par = Vec.filled(m * slen, 0u8)
+            assert rs_wide_encode(data, mut par.items.slice_mut(0, par.len()), k, m, slen, nth) == .Ok
+
+            let all = Vec.filled(ntot * slen, 0u8)
+            let am = all.items.slice_mut(0, all.len())
+            copy_bytes(mut am, 0, par, 0, par.len())
+            copy_bytes(mut am, par.len(), data, 0, data.len())
+
+            let mask = Vec.filled(ntot, 1u8)
+            for di in 0..ndrop {
+                // Mix parity + data erasures (for 128,128 drop all 128 data shards!)
+                let idx = if ndrop == k { m + di } else { (di * 3 + ci) % ntot }
+                let idx2 = if mask[idx] == 0 {
+                    let found: u64 = 0
+                    for s in 0..ntot { if mask[s] != 0 { found = s; break } }
+                    found
+                } else { idx }
+                mask[idx2] = 0
+                fill_bytes(mut am, idx2 * slen, slen, 0xEE)
+            }
+            assert rs_wide_reconstruct(mut am, mask, k, m, slen, nth) == .Ok
+            assert eq_bytes(am[0..par.len()], par)
+            assert eq_bytes(am[par.len()..am.len()], data)
+
+            // Verify e = M + 1 fails closed with FecUnrecoverable (when k >= 1 and m + 1 <= ntot)
+            if m + 1 <= ntot && slen <= 1_024 {
+                let bad_mask = Vec.filled(ntot, 1u8)
+                for z in 0..(m + 1) { bad_mask[z] = 0 }
+                assert rs_wide_reconstruct(mut am, bad_mask, k, m, slen, 1) == .FecUnrecoverable
+            }
+        }
+        // Invalid args rejected cleanly
+        let tiny = Vec.filled(64, 0u8)
+        let tiny_p = Vec.filled(64, 0u8)
+        assert rs_wide_encode(tiny, mut tiny_p.items.slice_mut(0, 64), 200, 57, 1, 1) == .InvalidArg
+        assert rs_wide_encode(tiny, mut tiny_p.items.slice_mut(0, 64), 0, 4, 1, 1) == .InvalidArg
+
+        // 2. Verify all expanded v1.1 C11 `@export` ABI entrypoints!
+        assert c_abi_version() == ((1u32 << 16) | 1u32)
+        let src = gen_text(200_000)
+        let bnd = c_compress_bound_ex(src.len(), profile_to_u8(.Fast), tx_mode_to_u8(.Storage), FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST, 65_536, 0, 0)
+        let cbuf = Vec.filled(bnd, 0u8)
+        let empty_d: [u8] = []
+        let csz = c_compress_ex(src, mut cbuf.items.slice_mut(0, bnd), empty_d, profile_to_u8(.Fast), tx_mode_to_u8(.Storage), FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST, 65_536, 0, 0, 0)
+        assert csz > 0
+
+        let finfo = FrameInfoC { format: 0, version: 0, profile: 0, tx_mode: 0, block_size: 0, dict_id: 0, header_bytes: 0, flags: 0, reserved: 0, content_size: 0, stream_id: 0 }
+        assert c_inspect_frame(cbuf[0..csz.to_u64()], mut finfo) == 0
+        assert finfo.format == 1 && finfo.version == STR5_VERSION && finfo.content_size == src.len()
+
+        // O(1) STSK seek read via C11 ABI
+        let slice_out = Vec.filled(4_096, 0u8)
+        let sread = c_seek_read_buf(cbuf[0..csz.to_u64()], 70_000, mut slice_out.items.slice_mut(0, 4_096), empty_d)
+        assert sread == 4_096 && eq_bytes(slice_out, src[70_000..74_096])
+
+        // FASTCOVER Dict train + dict-enabled RPC compress/decompress + fail-closed missing dict
+        let sc = Vec.filled(16_384, 0u8)
+        let slens: [u64; 4] = [4_096, 4_096, 4_096, 4_096]
+        let t_samp = gen_text(4_096)
+        for s in 0..4u64 {
+            copy_bytes(mut sc.items.slice_mut(0, 16_384), s * 4_096, t_samp, 0, 4_096)
+        }
+        let dbuf = Vec.filled(8_192, 0u8)
+        let dlen = c_dict_train(sc, slens, 4_096, mut dbuf.items.slice_mut(0, 8_192))
+        assert dlen > 0
+        let rbuf = Vec.filled(8_192, 0u8)
+        let rsz = c_compress_ex(t_samp, mut rbuf.items.slice_mut(0, 8_192), dbuf[0..dlen.to_u64()], profile_to_u8(.RpcRatio), tx_mode_to_u8(.RpcCompact), FLAG_FRAME_CHECK_32, 0, 0, 0, 1)
+        assert rsz > 0
+        let rout = Vec.filled(4_096, 0u8)
+        // Missing dict fails closed!
+        assert c_decompress_ex(rbuf[0..rsz.to_u64()], mut rout.items.slice_mut(0, 4_096), empty_d, 1) < 0
+        // Matching dict succeeds bit-exact!
+        assert c_decompress_ex(rbuf[0..rsz.to_u64()], mut rout.items.slice_mut(0, 4_096), dbuf[0..dlen.to_u64()], 1) == 4_096
+        assert eq_bytes(rout, t_samp)
+
+        // Adaptive link selector via C11 ABI
+        let lh = LinkHintC { link_mbps: 1_000, latency_budget_us: 200, loss_rate_ppm: 30_000, payload_bytes: 16_384, prefer_ratio: 0, pad0: 0, pad1: 0, pad2: 0 }
+        let sp = SelectedParamsC { profile: 0, tx_mode: 0, fec_group_k: 0, fec_group_m: 0, block_size: 0, flags: 0 }
+        assert c_select_params(lh, t_samp, mut sp) == 0
+        assert sp.tx_mode == tx_mode_to_u8(.FecGroup) && sp.fec_group_m == 2
+
+        // Wide-stripe RS via C11 ABI
+        let rk: u64 = 32; let rm: u64 = 8; let rsl: u64 = 256
+        let rd = Vec.filled(rk * rsl, 0u8); for i in 0..rd.len() { rd[i] = ((i * 29 + 7) & 255).to_u8() }
+        let rp = Vec.filled(rm * rsl, 0u8)
+        assert c_rs_wide_encode(rd, mut rp.items.slice_mut(0, rp.len()), rk.to_u32(), rm.to_u32(), rsl, 1) == 0
+        let rall = Vec.filled((rk + rm) * rsl, 0u8)
+        let ralm = rall.items.slice_mut(0, rall.len())
+        copy_bytes(mut ralm, 0, rp, 0, rp.len())
+        copy_bytes(mut ralm, rp.len(), rd, 0, rd.len())
+        let rmask = Vec.filled(rk + rm, 1u8)
+        for z in 0..rm { rmask[rm + z * 2] = 0; fill_bytes(mut ralm, (rm + z * 2) * rsl, rsl, 0x99) }
+        assert c_rs_wide_reconstruct(mut ralm, rmask, rk.to_u32(), rm.to_u32(), rsl, 1) == 0
+        assert eq_bytes(rall[rp.len()..rall.len()], rd)
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1

@@ -436,7 +436,7 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
         }
     }
 
-    if mode == "all" || mode == "quick" {
+    if mode == "all" || mode == "quick" || mode == "fec" {
         emit_line("")
         emit_line("=== SUITE 5B: O(1) SEEK RANGE-READ, MDS RS(8,2) SIMD FEC & STREAMING MEMORY CAPS ===")
         if sil_opt is .Some(d) {
@@ -552,6 +552,74 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
                     let dec_kib = dm_rs.peak_arena_bytes.to_f64() / 1_024.0
                     emit_line("[MDS RS(8,2) SIMD FEC 64KiB] Parity=${fmt_fixed3(p_ms)} ms | 2-Drop Recover+Decode=${fmt_fixed3(r_ms)} ms | StreamEnc=${fmt_fixed1(enc_kib)} KiB Dec=${fmt_fixed1(dec_kib)} KiB (<256 KiB!) | EXACT=${if r_ok { "YES" } else { "NO" }}")
                 }
+            }
+        }
+        // Wide-Stripe High-Rate LCH-FFT + FWHT RS(K, M) benchmark (RS(224,32) & RS(192,64), Med-5 verified!)
+        let rs_cfgs: [(str, u64, u64, u64, u64)] = [
+            ("RS(240,16) 15MiB LCH-FFT", 240, 16, 65_536, 16),
+            ("RS(224,32) 14MiB LCH-FFT", 224, 32, 65_536, 32),
+            ("RS(192,64) 12MiB FWHT+LCH", 192, 64, 65_536, 64),
+        ]
+        for ci in 0..rs_cfgs.len() {
+            let (label, k, m, slen, ndrop) = rs_cfgs[ci]
+            let ntot = k + m
+            let data_b = k * slen
+            let par_b = m * slen
+            let d_v = Vec.filled(data_b, 0u8)
+            let p_v = Vec.filled(par_b, 0u8)
+            let all_v = Vec.filled(ntot * slen, 0u8)
+            let dm = d_v.items.slice_mut(0, data_b)
+            for bi in 0..data_b {
+                dm[bi] = ((bi * 131 + (bi >> 7) * 17 + 0x5A) & 255).to_u8()
+            }
+            let e_times: Vec<u64> = []
+            for _ in 0..5u64 {
+                let pm = p_v.items.slice_mut(0, par_b)
+                let t0 = std.perf.now_ns()
+                let _ = rs_wide_encode(d_v, mut pm, k, m, slen, 0)
+                e_times.push(std.perf.now_ns() - t0)
+            }
+            sort_u64(mut e_times)
+            let mask_max = Vec.filled(ntot, 1u8)
+            let mm = mask_max.items.slice_mut(0, ntot)
+            for di in 0..ndrop { mm[m + di * 2] = 0 }
+            let r_times: Vec<u64> = []
+            let ok_all = true
+            for _ in 0..5u64 {
+                let am = all_v.items.slice_mut(0, ntot * slen)
+                copy_bytes(mut am, 0, p_v, 0, par_b)
+                copy_bytes(mut am, par_b, d_v, 0, data_b)
+                for di in 0..ndrop { fill_bytes(mut am, (m + di * 2) * slen, slen, 0xCC) }
+                let t0 = std.perf.now_ns()
+                let st = rs_wide_reconstruct(mut am, mask_max, k, m, slen, 0)
+                r_times.push(std.perf.now_ns() - t0)
+                if st != .Ok || !bytes_equal(all_v[par_b..ntot * slen], d_v) { ok_all = false }
+            }
+            sort_u64(mut r_times)
+            // Also time 1-drop pure-XOR recovery on RS(224,32)
+            let enc_gbs = (data_b.to_f64() / (e_times[2].to_f64() / 1e9)) / 1e9
+            let rec_gbs = (data_b.to_f64() / (r_times[2].to_f64() / 1e9)) / 1e9
+            let e_ms = e_times[2].to_f64() / 1e6
+            let r_ms = r_times[2].to_f64() / 1e6
+            if k == 224 && m == 32 {
+                let m1 = Vec.filled(ntot, 1u8); m1[m + 7] = 0
+                let r1_times: Vec<u64> = []
+                for _ in 0..5u64 {
+                    let am1 = all_v.items.slice_mut(0, ntot * slen)
+                    copy_bytes(mut am1, 0, p_v, 0, par_b)
+                    copy_bytes(mut am1, par_b, d_v, 0, data_b)
+                    fill_bytes(mut am1, (m + 7) * slen, slen, 0xCC)
+                    let t0 = std.perf.now_ns()
+                    let st1 = rs_wide_reconstruct(mut am1, m1, k, m, slen, 0)
+                    r1_times.push(std.perf.now_ns() - t0)
+                    if st1 != .Ok || !bytes_equal(all_v[par_b..ntot * slen], d_v) { ok_all = false }
+                }
+                sort_u64(mut r1_times)
+                let r1_gbs = (data_b.to_f64() / (r1_times[2].to_f64() / 1e9)) / 1e9
+                let r1_ms = r1_times[2].to_f64() / 1e6
+                emit_line("[Wide ${pad_right(label, 25)}] Encode=${fmt_fixed2(enc_gbs)} GB/s (${fmt_fixed2(e_ms)} ms) | 1-Drop=${fmt_fixed2(r1_gbs)} GB/s (${fmt_fixed2(r1_ms)} ms) | ${ndrop}-Drop Rec=${fmt_fixed2(rec_gbs)} GB/s (${fmt_fixed2(r_ms)} ms) | EXACT=${if ok_all { "YES" } else { "NO" }}")
+            } else {
+                emit_line("[Wide ${pad_right(label, 25)}] Encode=${fmt_fixed2(enc_gbs)} GB/s (${fmt_fixed2(e_ms)} ms) | ${ndrop}-Drop Rec=${fmt_fixed2(rec_gbs)} GB/s (${fmt_fixed2(r_ms)} ms) | EXACT=${if ok_all { "YES" } else { "NO" }}")
             }
         }
     }
