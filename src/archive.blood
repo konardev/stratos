@@ -244,6 +244,8 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
         || ext == "log" || ext == "syslog" || ext == "xml" || ext == "svg" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
         || ext == "sql" || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "lock"
         || ext == "gcode" || ext == "gco" || ext == "cnc"
+        || ext == "lp" || ext == "ilp" || ext == "influx" || ext == "prom" || ext == "metrics"
+        || ext == "mbox" || ext == "eml" || ext == "har"
     {
         return (1, fsize >= 8_192)
     }
@@ -2059,6 +2061,65 @@ priv fn stpk_plan_gltfgcode_fd(
     (0u8, 0u32, empty_h, empty_l)
 }
 
+/// Streams newline/message-aligned InfluxDB LP / Prometheus (`mode 1..2`) or `mbox` / `.har` (`mode 3..4`) frames from disk!
+@overflow(wrap)
+priv fn stpk_plan_tsdbhttp_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 32_768)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let mhm = detect_mbox_har_stream(head)
+    let mode: u8 = if mhm > 0u8 { mhm + 2u8 } else { detect_metrics_stream(head) }
+    if mode == 0u8 { return (0u8, empty_l) }
+    let tgt = std.num.min(max_blk, if mode <= 2u8 {
+        if is_arch { 2_621_440 } else { 2_097_152 }
+    } else {
+        if is_arch { 2_097_152 } else { 1_572_864 }
+    })
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    while cur < file_size {
+        if file_size - cur <= max_blk && file_size - cur <= tgt + (tgt >> 2) {
+            lens.push(file_size - cur); break
+        }
+        let want = cur + tgt
+        let win_s = if want > cur + 131_072 { want - 131_072 } else { cur + 1 }
+        let win_l = want - win_s
+        let cut = want
+        match try std.sys.Fs.read_exact_at(fd, win_s, win_l) {
+            .Ok(win) => {
+                let found: u64 = 0
+                if mode == 3u8 {
+                    let q = win_l
+                    while q > 6 {
+                        q -= 1
+                        if win[q - 1] == 10u8 && win[q] == 70u8 && win[q + 1] == 114u8 && win[q + 2] == 111u8 && win[q + 3] == 109u8 && win[q + 4] == 32u8 {
+                            found = win_s + q; break
+                        }
+                    }
+                }
+                if found == 0 {
+                    let i = win_l
+                    while i > 0 {
+                        i -= 1
+                        if win[i] == 10u8 { found = win_s + i + 1; break }
+                    }
+                }
+                if found > cur && found < file_size { cut = found }
+            }
+            .Err(_) => {}
+        }
+        if cut <= cur || cut >= file_size { cut = std.num.min(file_size, cur + max_blk) }
+        lens.push(cut - cur); cur = cut
+    }
+    (mode, move lens)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -2389,6 +2450,9 @@ pub fn stpk_pack(
                 } else if it.ext == "glb" || it.ext == "gcode" || it.ext == "gco" || it.ext == "cnc" {
                     let (ggm, gghe, gghdr, ggl) = stpk_plan_gltfgcode_fd(in_fd, it.file_size, lim_blk)
                     if ggm > 0 && ggl.len() > 0 { plan_h.gltfgcode_mode = ggm; plan_h.glb_hdr_end = gghe; plan_avro_hdr = move gghdr; plan_lens = move ggl }
+                } else if it.ext == "lp" || it.ext == "ilp" || it.ext == "influx" || it.ext == "prom" || it.ext == "metrics" || it.ext == "mbox" || it.ext == "eml" || it.ext == "har" {
+                    let (thm, thl) = stpk_plan_tsdbhttp_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if thm > 0 && thl.len() > 0 { plan_h.tsdbhttp_mode = thm; plan_lens = move thl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }

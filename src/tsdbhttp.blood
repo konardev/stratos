@@ -1,0 +1,1679 @@
+/// Zero-Schema Time-Series Metrics (`METRICS_AST`: InfluxDB Line Protocol + Prometheus / OpenMetrics)
+/// & Email `mbox` / MIME + HTTP Archive `.har` (`MBOX_AST` w/ 100%-Bijective Base64 Decoding):
+///   - 100% Pure Blood, ZERO `unsafe`, ZERO external C dependencies, 100% BWT-free 32T wave-parallel!
+///   - `METRICS_AST` (`DC_TF_METRICS = 48`, `ARCH_TF_METRICS = 45`):
+///       * Zero-FP detector distinguishing InfluxDB Line Protocol (`mode = 1`) & Prometheus/OpenMetrics (`mode = 2`).
+///       * Deduplicates repeating `(measurement, tags, field_layout)` / `metric{labels}` series keys into a
+///         compact per-frame Series Table (`<= 16,384` series), compressing unique series strings once via `DC5`.
+///       * Groups numeric field values by schema and applies **Causal Per-Series Gorilla/TSM Prediction**
+///         racing `{RAW/SQL, SER_D1, SER_D2}` per column (with cross-series first-sight initialization) + global
+///         monotonic timestamp `D1` + `yt_enc_col` on string/bool fields — 100% bit-exact original text restoration!
+///   - `MBOX_AST` (`DC_TF_MBOX = 49`, `ARCH_TF_MBOX = 46`):
+///       * Zero-FP detector distinguishing RFC 4155 `mbox`/MIME (`mode = 1`) & W3C HAR 1.2 JSON (`mode = 2`).
+///       * 4-Stream Segment Engine (`hdr_pool`, `body_pool`, `b64_comp_pool`, `b64_raw_pool`) with **100% bit-exact
+///         canonical RFC 4648 Base64 decoding** (`wrap_w = 0` single-line or `4..=252` MIME-wrapped, LF/CRLF):
+///         compressible Base64 payloads (JSON/HTML/text/diffs) coalesce in `b64_comp_pool` (`DC5`), while
+///         incompressible Base64 attachments (PNG/JPEG/WebP/PDF/ZIP) bypass verbatim in `b64_raw_pool` at `0.000`
+///         coding overhead!
+namespace stratos
+
+pub const DC_TF_METRICS: u8   = 48
+pub const ARCH_TF_METRICS: u8 = 45
+pub const DC_TF_MBOX: u8      = 49
+pub const ARCH_TF_MBOX: u8    = 46
+
+priv const MTR_MAGIC_B: u8 = 0x4D
+priv const MTR_VER: u8     = 1
+priv const MBX_MAGIC_B: u8 = 0x42
+priv const MBX_VER: u8     = 1
+
+// ============================================================================
+// 1. SHARED FAST ASCII / DECIMAL / SUBSTRING HELPERS
+// ============================================================================
+
+@inline(always)
+priv fn th_pow10_i64(e: u8) -> i64 {
+    if e == 0u8 { 1 }
+    else if e == 1u8 { 10 }
+    else if e == 2u8 { 100 }
+    else if e == 3u8 { 1_000 }
+    else if e == 4u8 { 10_000 }
+    else if e == 5u8 { 100_000 }
+    else if e == 6u8 { 1_000_000 }
+    else if e == 7u8 { 10_000_000 }
+    else if e == 8u8 { 100_000_000 }
+    else { 1_000_000_000 }
+}
+
+@inline(always)
+priv fn th_is_ident(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 95u8 || c == 45u8 || c == 46u8 || c == 58u8 || c == 47u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn th_eq_lit(src: [u8], pos: u64, lim: u64, lit: str) -> bool {
+    let n = lit.len()
+    if pos + n > lim { return false }
+    for i in 0..n { if src[pos + i] != lit.byte(i) { return false } }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn th_eq_lit_ci(src: [u8], pos: u64, lim: u64, lit_lower: str) -> bool {
+    let n = lit_lower.len()
+    if pos + n > lim { return false }
+    for i in 0..n {
+        let c = src[pos + i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != lit_lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn th_find_lit(src: [u8], start: u64, lim: u64, lit: str) -> u64 {
+    let n = lit.len()
+    if n == 0 || start + n > lim { return std.u64.MAX }
+    let b0 = lit.byte(0)
+    let end = lim - n + 1
+    let p = start
+    while p < end {
+        if src[p] == b0 && th_eq_lit(src, p, lim, lit) { return p }
+        p += 1
+    }
+    std.u64.MAX
+}
+
+/// Parses a canonical decimal integer/float `src[pos..lim)` (up to 9 fractional digits, `<= 18` total digits,
+/// rejecting leading zeros like `007`, `-0.0`, trailing dots, or `e`/`E` scientific notation).
+/// Returns `(ok, scaled_i64, dp, end_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn th_parse_dec(src: [u8], pos: u64, lim: u64) -> (bool, i64, u8, u64) {
+    if pos >= lim { return (false, 0, 0u8, pos) }
+    let p = pos
+    let neg = false
+    if src[p] == 45u8 { neg = true; p += 1 }
+    if p >= lim || src[p] < 48u8 || src[p] > 57u8 { return (false, 0, 0u8, pos) }
+    if src[p] == 48u8 && p + 1 < lim && src[p + 1] >= 48u8 && src[p + 1] <= 57u8 {
+        return (false, 0, 0u8, pos)
+    }
+    let ip: u64 = 0
+    let idig: u64 = 0
+    while p < lim && src[p] >= 48u8 && src[p] <= 57u8 {
+        if idig >= 18 { return (false, 0, 0u8, pos) }
+        ip = ip * 10 + (src[p] - 48u8).to_u64()
+        p += 1; idig += 1
+    }
+    let fp: u64 = 0
+    let dp: u8 = 0u8
+    if p < lim && src[p] == 46u8 {
+        p += 1
+        let fs = p
+        while p < lim && src[p] >= 48u8 && src[p] <= 57u8 {
+            if dp >= 9u8 || idig + dp.to_u64() >= 18 { return (false, 0, 0u8, pos) }
+            fp = fp * 10 + (src[p] - 48u8).to_u64()
+            p += 1; dp += 1u8
+        }
+        if p == fs { return (false, 0, 0u8, pos) }
+    }
+    if p < lim && (src[p] == 101u8 || src[p] == 69u8) { return (false, 0, 0u8, pos) }
+    let scale = th_pow10_i64(dp).to_u64()
+    if ip > 9_000_000_000_000_000_000u64 / scale { return (false, 0, 0u8, pos) }
+    let mag = ip * scale + fp
+    if mag > 9_000_000_000_000_000_000u64 { return (false, 0, 0u8, pos) }
+    if neg && mag == 0 { return (false, 0, 0u8, pos) }
+    (true, if neg { 0i64 - mag.to_i64() } else { mag.to_i64() }, dp, p)
+}
+
+/// Parses an unsigned non-negative canonical timestamp `10..=19` digits fitting in positive `i64`.
+@inline(always)
+@overflow(wrap)
+priv fn th_parse_ts_i64(src: [u8], pos: u64, lim: u64) -> (bool, i64, u64) {
+    if pos >= lim || src[pos] < 49u8 || src[pos] > 57u8 { return (false, 0, pos) }
+    let p = pos
+    let v: u64 = 0
+    let nd: u64 = 0
+    while p < lim && src[p] >= 48u8 && src[p] <= 57u8 {
+        if nd >= 19 { return (false, 0, pos) }
+        let d = (src[p] - 48u8).to_u64()
+        if v > 922_337_203_685_477_580u64 || (v == 922_337_203_685_477_580u64 && d > 7) {
+            return (false, 0, pos)
+        }
+        v = v * 10 + d
+        p += 1; nd += 1
+    }
+    if nd < 9 { return (false, 0, pos) }
+    (true, v.to_i64(), p)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn th_fmt_dec(val: i64, dp: u8, mut dst: [u8], out_p: u64, d_lim: u64) -> u64 {
+    let p = out_p
+    let mag: u64 = if val < 0 {
+        if p >= d_lim { return 0 }
+        dst[p] = 45u8; p += 1
+        (0i64 - val).to_u64()
+    } else { val.to_u64() }
+    let scale = th_pow10_i64(dp).to_u64()
+    let ip = mag / scale
+    let fp = mag % scale
+    let tmp = [0u8; 24]
+    let k: u64 = 0
+    if ip == 0 { tmp[0] = 48u8; k = 1 }
+    else { let v = ip; while v > 0 { tmp[k] = (48u64 + (v % 10)).to_u8(); v /= 10; k += 1 } }
+    let need = k + (if dp > 0u8 { 1 + dp.to_u64() } else { 0 })
+    if p + need > d_lim { return 0 }
+    let j = k
+    while j > 0 { j -= 1; dst[p] = tmp[j]; p += 1 }
+    if dp > 0u8 {
+        dst[p] = 46u8; p += 1
+        let dn = dp.to_u64()
+        let f = fp; let fi = dn
+        while fi > 0 { fi -= 1; dst[p + fi] = (48u64 + (f % 10)).to_u8(); f /= 10 }
+        p += dn
+    }
+    p - out_p
+}
+
+// ============================================================================
+// 2. METRICS_AST: INFLUXDB LINE PROTOCOL (mode=1) & PROMETHEUS (mode=2)
+// ============================================================================
+
+/// Parses one InfluxDB Line Protocol line `src[l0..l1)` into:
+///   - `ser_key`: exact bijective series+field template with slot tokens `[1u8, meta]`
+///     (`meta in 0..=9` = numeric field w/ `dp = meta`, `10` = string/bool field, `11` = timestamp)
+///   - `sch_key`: measurement + ordered field names + field value types (identifies column layout!)
+///   - `num_vals`: numeric field values (`<= 16`), `str_spans`: `(off, len)` string field spans (`<= 8`)
+///   - `has_ts` / `ts_val`: optional integer timestamp
+@overflow(wrap)
+priv fn th_parse_ilp_line(
+    src: [u8], l0: u64, l1: u64,
+    mut ser_key: Vec<u8>, mut sch_key: Vec<u8>,
+    mut num_vals: Vec<i64>, mut str_offs: Vec<u64>, mut str_lens: Vec<u64>,
+) -> (bool, bool, i64, bool) {
+    ser_key.clear(); sch_key.clear(); num_vals.clear(); str_offs.clear(); str_lens.clear()
+    // Strip trailing `\r\n` or `\n` cleanly
+    let eol_s = l1
+    while eol_s > l0 && (src[eol_s - 1] == 10u8 || src[eol_s - 1] == 13u8) { eol_s -= 1 }
+    if eol_s <= l0 + 5 || eol_s - l0 > 2_048 { return (false, false, 0, false) }
+    if src[l0] == 35u8 || src[l0] == 32u8 { return (false, false, 0, false) }
+
+    // Part 0: measurement[,tag_k=tag_v,...] up to first unescaped space `' '`
+    let p = l0
+    let meas_end: u64 = 0
+    let has_tag = false
+    while p < eol_s && src[p] != 32u8 {
+        let c = src[p]
+        if c == 1u8 || c == 92u8 || c < 33u8 || c > 126u8 { return (false, false, 0, false) }
+        if c == 44u8 {
+            if meas_end == 0 { meas_end = p }
+            has_tag = true
+        }
+        ser_key.push(c)
+        p += 1
+    }
+    if p <= l0 || p + 3 >= eol_s || src[p] != 32u8 { return (false, false, 0, false) }
+    if meas_end == 0 { meas_end = p }
+    if meas_end == l0 { return (false, false, 0, false) }
+    // Verify measurement starts with alpha/underscore
+    let m0 = src[l0]
+    if !((m0 >= 65u8 && m0 <= 90u8) || (m0 >= 97u8 && m0 <= 122u8) || m0 == 95u8) {
+        return (false, false, 0, false)
+    }
+    // Copy measurement name to `sch_key`
+    for mi in l0..meas_end { sch_key.push(src[mi]) }
+    sch_key.push(32u8)
+    ser_key.push(32u8)
+    p += 1
+
+    // Part 1: comma-separated `field_k=field_v` up to space `' '` or `eol_s`
+    let n_fields: u64 = 0
+    let has_int_sfx = false
+    while p < eol_s && src[p] != 32u8 {
+        if n_fields > 0 {
+            if src[p] != 44u8 { return (false, false, 0, false) }
+            ser_key.push(44u8); sch_key.push(44u8)
+            p += 1
+        }
+        let ks = p
+        while p < eol_s && src[p] != 61u8 && src[p] != 32u8 && src[p] != 44u8 {
+            let c = src[p]
+            if c == 1u8 || c == 92u8 || c < 33u8 || c > 126u8 { return (false, false, 0, false) }
+            ser_key.push(c); sch_key.push(c)
+            p += 1
+        }
+        if p == ks || p + 1 >= eol_s || src[p] != 61u8 { return (false, false, 0, false) }
+        ser_key.push(61u8); sch_key.push(61u8)
+        p += 1
+
+        // Parse field value: quoted string `"..."`, numeric (optional `i`/`u`), or bool
+        if src[p] == 34u8 {
+            let vs = p; p += 1
+            while p < eol_s && src[p] != 34u8 {
+                if src[p] == 92u8 || src[p] == 1u8 { return (false, false, 0, false) }
+                p += 1
+            }
+            if p >= eol_s || src[p] != 34u8 || str_offs.len() >= 8 { return (false, false, 0, false) }
+            p += 1
+            ser_key.push(1u8); ser_key.push(10u8)
+            sch_key.push(83u8) // 'S'
+            str_offs.push(vs); str_lens.push(p - vs)
+        } else {
+            let (okn, nv, dp, np) = th_parse_dec(src, p, eol_s)
+            if okn {
+                let sfx: u8 = 0u8
+                let vp = np
+                if dp == 0u8 && vp < eol_s && (src[vp] == 105u8 || src[vp] == 117u8) {
+                    sfx = src[vp]; vp += 1; has_int_sfx = true
+                }
+                if vp < eol_s && src[vp] != 44u8 && src[vp] != 32u8 { return (false, false, 0, false) }
+                if num_vals.len() >= 16 { return (false, false, 0, false) }
+                ser_key.push(1u8); ser_key.push(dp)
+                sch_key.push(78u8); sch_key.push(dp)
+                if sfx != 0u8 { ser_key.push(sfx); sch_key.push(sfx) }
+                num_vals.push(nv)
+                p = vp
+            } else {
+                // Boolean literal (`t`/`f`/`true`/`false`/`T`/`F`/`TRUE`/`FALSE`)
+                let vs = p
+                while p < eol_s && src[p] != 44u8 && src[p] != 32u8 {
+                    if src[p] == 1u8 { return (false, false, 0, false) }
+                    p += 1
+                }
+                let vl = p - vs
+                let is_b = (vl == 1 && (src[vs] == 116u8 || src[vs] == 102u8 || src[vs] == 84u8 || src[vs] == 70u8))
+                    || (vl == 4 && (th_eq_lit(src, vs, p, "true") || th_eq_lit(src, vs, p, "TRUE")))
+                    || (vl == 5 && (th_eq_lit(src, vs, p, "false") || th_eq_lit(src, vs, p, "FALSE")))
+                if !is_b || str_offs.len() >= 8 { return (false, false, 0, false) }
+                ser_key.push(1u8); ser_key.push(10u8)
+                sch_key.push(83u8)
+                str_offs.push(vs); str_lens.push(vl)
+            }
+        }
+        n_fields += 1
+    }
+    if n_fields == 0 { return (false, false, 0, false) }
+
+    // Optional Part 2: ` <timestamp>`
+    let has_ts = false
+    let ts_val: i64 = 0
+    if p < eol_s {
+        if src[p] != 32u8 { return (false, false, 0, false) }
+        ser_key.push(32u8)
+        p += 1
+        let (okt, tv, tp) = th_parse_ts_i64(src, p, eol_s)
+        if !okt || tp != eol_s { return (false, false, 0, false) }
+        has_ts = true; ts_val = tv
+        ser_key.push(1u8); ser_key.push(11u8)
+    }
+    for ei in eol_s..l1 { ser_key.push(src[ei]) }
+    let strong = has_ts || has_int_sfx || (has_tag && num_vals.len() > 0)
+    (true, has_ts, ts_val, strong)
+}
+
+/// Parses one Prometheus / OpenMetrics sample line `src[l0..l1)` into exact `ser_key`, `sch_key`, value, & optional ts.
+@overflow(wrap)
+priv fn th_parse_prom_line(
+    src: [u8], l0: u64, l1: u64,
+    mut ser_key: Vec<u8>, mut sch_key: Vec<u8>,
+    mut num_vals: Vec<i64>,
+) -> (bool, bool, i64, bool) {
+    ser_key.clear(); sch_key.clear(); num_vals.clear()
+    let eol_s = l1
+    while eol_s > l0 && (src[eol_s - 1] == 10u8 || src[eol_s - 1] == 13u8) { eol_s -= 1 }
+    if eol_s <= l0 + 4 || eol_s - l0 > 2_048 { return (false, false, 0, false) }
+    let c0 = src[l0]
+    if !((c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || c0 == 95u8 || c0 == 58u8) {
+        return (false, false, 0, false)
+    }
+
+    let p = l0
+    while p < eol_s && (th_is_ident(src[p]) && src[p] != 45u8 && src[p] != 46u8 && src[p] != 47u8) {
+        ser_key.push(src[p]); sch_key.push(src[p])
+        p += 1
+    }
+    if p == l0 || p >= eol_s { return (false, false, 0, false) }
+
+    let has_braces = false
+    if src[p] == 123u8 { // '{'
+        has_braces = true
+        ser_key.push(123u8); p += 1
+        let in_q = false
+        while p < eol_s {
+            let c = src[p]
+            if c == 1u8 { return (false, false, 0, false) }
+            ser_key.push(c); p += 1
+            if in_q {
+                if c == 92u8 {
+                    if p >= eol_s || src[p] == 1u8 { return (false, false, 0, false) }
+                    ser_key.push(src[p]); p += 1
+                } else if c == 34u8 { in_q = false }
+            } else {
+                if c == 34u8 { in_q = true }
+                else if c == 125u8 { break } // '}'
+            }
+        }
+        if in_q || p == 0 || src[p - 1] != 125u8 { return (false, false, 0, false) }
+    }
+    if p >= eol_s || src[p] != 32u8 { return (false, false, 0, false) }
+    ser_key.push(32u8); p += 1
+
+    let (okv, nv, dp, vp) = th_parse_dec(src, p, eol_s)
+    if !okv { return (false, false, 0, false) }
+    ser_key.push(1u8); ser_key.push(dp)
+    sch_key.push(58u8); sch_key.push(dp)
+    num_vals.push(nv)
+    p = vp
+
+    let has_ts = false
+    let ts_val: i64 = 0
+    if p < eol_s {
+        if src[p] != 32u8 { return (false, false, 0, false) }
+        ser_key.push(32u8); p += 1
+        let (okt, tv, tp) = th_parse_ts_i64(src, p, eol_s)
+        if !okt || tp != eol_s { return (false, false, 0, false) }
+        has_ts = true; ts_val = tv
+        ser_key.push(1u8); ser_key.push(11u8)
+    }
+    for ei in eol_s..l1 { ser_key.push(src[ei]) }
+    (true, has_ts, ts_val, has_braces)
+}
+
+/// Zero-FP detector returning `1` (InfluxDB Line Protocol), `2` (Prometheus/OpenMetrics), or `0`.
+@overflow(wrap)
+pub fn detect_metrics_stream(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 512 { return 0u8 }
+    for i in 0..64u64 {
+        let c = src[i]
+        if c < 9u8 || (c > 13u8 && c < 32u8) { return 0u8 }
+    }
+    let slim = std.num.min(n, 32_768)
+    let ser: Vec<u8> = Vec.with_capacity(256)
+    let sch: Vec<u8> = Vec.with_capacity(128)
+    let nv: Vec<i64> = Vec.with_capacity(16)
+    let so: Vec<u64> = Vec.with_capacity(8)
+    let sl: Vec<u64> = Vec.with_capacity(8)
+
+    let tot: u64 = 0
+    let ilp_ok: u64 = 0; let ilp_strong: u64 = 0; let ilp_cmt: u64 = 0
+    let prom_ok: u64 = 0; let prom_br: u64 = 0; let prom_meta: u64 = 0
+    let p: u64 = 0
+    while p < slim && tot < 128 {
+        let e = p
+        while e < slim && src[e] != 10u8 { e += 1 }
+        if e >= slim { break }
+        e += 1
+        tot += 1
+        if src[p] == 35u8 {
+            if th_eq_lit(src, p, e, "# HELP ") || th_eq_lit(src, p, e, "# TYPE ") || th_eq_lit(src, p, e, "# UNIT ") {
+                prom_meta += 1
+            } else {
+                ilp_cmt += 1
+            }
+        } else if src[p] == 10u8 || src[p] == 13u8 {
+            ilp_cmt += 1
+        } else {
+            let (oi, _, _, si) = th_parse_ilp_line(src, p, e, mut ser, mut sch, mut nv, mut so, mut sl)
+            if oi { ilp_ok += 1; if si { ilp_strong += 1 } }
+            let (op, _, _, br) = th_parse_prom_line(src, p, e, mut ser, mut sch, mut nv)
+            if op { prom_ok += 1; if br { prom_br += 1 } }
+        }
+        p = e
+    }
+    if tot < 10 { return 0u8 }
+    if prom_ok >= 8 && (prom_ok + prom_meta) * 100 >= tot * 75 && (prom_meta >= 1 || prom_br >= 6) {
+        return 2u8
+    }
+    if ilp_ok >= 8 && ilp_strong >= 6 && (ilp_ok + ilp_cmt) * 100 >= tot * 75 {
+        return 1u8
+    }
+    0u8
+}
+
+/// Plans newline-aligned frames (`~2.0 MiB` DC / `~2.5 MiB` ARCH) so multiple scrapes amortize series defs!
+@overflow(wrap)
+pub fn metrics_plan_frames(src: [u8], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []; let lens: Vec<u64> = []
+    if n < 512 || max_blk < 65_536 { return (offs, lens) }
+    let tgt = std.num.min(max_blk, if is_arch { 2_621_440 } else { 2_097_152 })
+    let cur: u64 = 0
+    while cur < n {
+        if n - cur <= max_blk && n - cur <= tgt + (tgt >> 2) {
+            offs.push(cur); lens.push(n - cur); break
+        }
+        let want = cur + tgt
+        let cut = want
+        let lo = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+        while cut > lo {
+            if src[cut - 1] == 10u8 { break }
+            cut -= 1
+        }
+        if cut <= cur || cut >= n { cut = std.num.min(n, cur + max_blk) }
+        offs.push(cur); lens.push(cut - cur); cur = cut
+    }
+    (offs, lens)
+}
+
+pub fn metrics_find_pipe_cut(buf: [u8]) -> u64 {
+    let n = buf.len()
+    if n < 4_096 { return 0 }
+    let lo = if n > 65_536 { n - 65_536 } else { 1 }
+    let p = n
+    while p > lo {
+        if buf[p - 1] == 10u8 { return p }
+        p -= 1
+    }
+    0
+}
+
+/// Encodes one schema numeric column with Causal Per-Series Gorilla/TSM + Conservation-Law Prediction:
+///   - `pmode = 0`: raw `sql_encode_i64_col` (CONST / FOR / D1 / D2 / STEP across rows)
+///   - `pmode = 1`: Per-Series `D1` (`v - prev1[sid]`, or `v - last_init` on first sight of `sid`)
+///   - `pmode = 2`: Per-Series `D2` (`v - (2*prev1[sid] - prev2[sid])`)
+///   - `pmode = 3`: 2-col sum conservation `r = v + col[ref1]` (e.g., `active + available = total_ram`!)
+///   - `pmode = 4`: 2-col diff conservation `r = v - col[ref1]` (e.g., `max - min`, `total - used`!)
+///   - `pmode = 5`: 3-col sum conservation `r = v + col[ref1] + col[ref2]` (e.g., `idle + sys + user = 100%`!)
+@overflow(wrap)
+priv fn th_enc_series_num_col(
+    all_cols: Vec<Vec<i64>>, fi: u64, sids: [u32], n_series: u64,
+    mut dst: [u8], pos: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let vals = all_cols[fi].view_of()
+    let n = vals.len()
+    if pos + 6 >= d_end { return 0 }
+    if n == 0 { dst[pos] = 0u8; return 1 }
+
+    // Evaluate bit-cost of Raw-D1 vs Per-Series D1 vs Per-Series D2 in one linear pass!
+    let prev1 = Vec.filled(n_series + 1, 0i64)
+    let prev2 = Vec.filled(n_series + 1, 0i64)
+    let seen = Vec.filled(n_series + 1, 0u8)
+    let last_init: i64 = 0
+    let have_init = false
+
+    let cost0: u64 = 0; let cost1: u64 = 0; let cost2: u64 = 0
+    let d1_buf: Vec<i64> = Vec.with_capacity(n)
+    let d2_buf: Vec<i64> = Vec.with_capacity(n)
+    let n_multi: u64 = 0
+
+    for i in 0..n {
+        let v = vals[i]
+        let sid = sids[i].to_u64()
+        let raw_d = if i == 0 { v } else { v - vals[i - 1] }
+        cost0 += sql_bits_u64(sql_zz64(raw_d))
+
+        let sc = seen[sid]
+        let r1: i64 = 0
+        let r2: i64 = 0
+        if sc == 0u8 {
+            let pred = if have_init { last_init } else { 0i64 }
+            r1 = v - pred; r2 = r1
+            last_init = v; have_init = true
+            prev1[sid] = v; seen[sid] = 1u8
+        } else if sc == 1u8 {
+            r1 = v - prev1[sid]; r2 = r1
+            prev2[sid] = prev1[sid]; prev1[sid] = v; seen[sid] = 2u8
+            n_multi += 1
+        } else {
+            r1 = v - prev1[sid]
+            let p2 = prev1[sid] * 2 - prev2[sid]
+            r2 = v - p2
+            prev2[sid] = prev1[sid]; prev1[sid] = v
+            n_multi += 1
+        }
+        cost1 += sql_bits_u64(sql_zz64(r1))
+        cost2 += sql_bits_u64(sql_zz64(r2))
+        d1_buf.push(r1); d2_buf.push(r2)
+    }
+
+    let best_m: u8 = 0u8
+    let best_c = cost0
+    if n_multi >= 4 {
+        if cost1 * 100 < best_c * 96 { best_c = cost1; best_m = 1u8 }
+        if cost2 * 100 < best_c * 97 { best_c = cost2; best_m = 2u8 }
+    }
+
+    // Probe causal conservation laws (`+ col[r1]`, `- col[r1]`, `+ col[r1] + col[r2]`) over 256 samples!
+    let best_r1: u64 = 0; let best_r2: u64 = 0
+    if fi >= 1 && n >= 16 && best_c > n {
+        let lim = std.num.min(n, 256)
+        let ref_lim_c = (best_c * lim) / n
+        let cand_m: u8 = 0u8
+        let cand_c = ref_lim_c
+        for r1 in 0..fi {
+            let c1 = all_cols[r1].view_of()
+            let cs_add: u64 = 0; let cs_sub: u64 = 0
+            let b_add = vals[0] + c1[0]
+            let b_sub = vals[0] - c1[0]
+            for i in 1..lim {
+                cs_add += sql_bits_u64(sql_zz64((vals[i] + c1[i]) - b_add))
+                cs_sub += sql_bits_u64(sql_zz64((vals[i] - c1[i]) - b_sub))
+            }
+            if cs_add * 100 < cand_c * 75 { cand_c = cs_add; cand_m = 3u8; best_r1 = r1 }
+            if cs_sub * 100 < cand_c * 75 { cand_c = cs_sub; cand_m = 4u8; best_r1 = r1 }
+        }
+        if fi >= 2 && fi <= 8 {
+            for r1 in 0..fi {
+                let c1 = all_cols[r1].view_of()
+                for r2 in (r1 + 1)..fi {
+                    let c2 = all_cols[r2].view_of()
+                    let cs3: u64 = 0
+                    let b3 = vals[0] + c1[0] + c2[0]
+                    for i in 1..lim {
+                        cs3 += sql_bits_u64(sql_zz64((vals[i] + c1[i] + c2[i]) - b3))
+                    }
+                    if cs3 * 100 < cand_c * 75 { cand_c = cs3; cand_m = 5u8; best_r1 = r1; best_r2 = r2 }
+                }
+            }
+        }
+        if cand_m >= 3u8 {
+            let xbuf: Vec<i64> = Vec.with_capacity(n)
+            let c1 = all_cols[best_r1].view_of()
+            let xcost: u64 = 0
+            let xbase: i64 = 0
+            if cand_m == 3u8 {
+                xbase = vals[0] + c1[0]
+                for i in 0..n { let xv = vals[i] + c1[i]; xbuf.push(xv); xcost += sql_bits_u64(sql_zz64(xv - xbase)) }
+            } else if cand_m == 4u8 {
+                xbase = vals[0] - c1[0]
+                for i in 0..n { let xv = vals[i] - c1[i]; xbuf.push(xv); xcost += sql_bits_u64(sql_zz64(xv - xbase)) }
+            } else {
+                let c2 = all_cols[best_r2].view_of()
+                xbase = vals[0] + c1[0] + c2[0]
+                for i in 0..n { let xv = vals[i] + c1[i] + c2[i]; xbuf.push(xv); xcost += sql_bits_u64(sql_zz64(xv - xbase)) }
+            }
+            if xcost * 100 < best_c * 85 {
+                let p = pos
+                dst[p] = cand_m; dst[p + 1] = best_r1.to_u8(); p += 2
+                if cand_m == 5u8 { dst[p] = best_r2.to_u8(); p += 1 }
+                let sz = sql_encode_i64_col(xbuf, mut dst, p, d_end, sflags)
+                if sz > 0 { return (p + sz) - pos }
+            }
+        }
+    }
+
+    dst[pos] = best_m
+    let sz = if best_m == 0u8 {
+        sql_encode_i64_col(vals, mut dst, pos + 1, d_end, sflags)
+    } else if best_m == 1u8 {
+        sql_encode_i64_col(d1_buf, mut dst, pos + 1, d_end, sflags)
+    } else {
+        sql_encode_i64_col(d2_buf, mut dst, pos + 1, d_end, sflags)
+    }
+    if sz == 0 { 0 } else { 1 + sz }
+}
+
+@overflow(wrap)
+priv fn th_dec_series_num_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, sids: [u32], n_series: u64,
+    prev_cols: Vec<Vec<i64>>, mut out: [i64], mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let pmode = src[pos]; pos += 1
+    if pmode > 5u8 { return false }
+    if n == 0 { return true }
+    if pmode >= 3u8 {
+        if pos >= s_end { return false }
+        let r1 = src[pos].to_u64(); pos += 1
+        let r2: u64 = 0
+        if pmode == 5u8 {
+            if pos >= s_end { return false }
+            r2 = src[pos].to_u64(); pos += 1
+        }
+        if r1 >= prev_cols.len() || (pmode == 5u8 && r2 >= prev_cols.len()) { return false }
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut out, mut hdec, mut f10) { return false }
+        let c1 = prev_cols[r1].view_of()
+        if pmode == 3u8 {
+            for i in 0..n { out[i] = out[i] - c1[i] }
+        } else if pmode == 4u8 {
+            for i in 0..n { out[i] = out[i] + c1[i] }
+        } else {
+            let c2 = prev_cols[r2].view_of()
+            for i in 0..n { out[i] = out[i] - c1[i] - c2[i] }
+        }
+        return true
+    }
+    if !sql_decode_i64_col(src, mut pos, s_end, n, mut out, mut hdec, mut f10) { return false }
+    if pmode == 0u8 { return true }
+
+    let prev1 = Vec.filled(n_series + 1, 0i64)
+    let prev2 = Vec.filled(n_series + 1, 0i64)
+    let seen = Vec.filled(n_series + 1, 0u8)
+    let last_init: i64 = 0
+    let have_init = false
+
+    for i in 0..n {
+        let sid = sids[i].to_u64()
+        let r = out[i]
+        let sc = seen[sid]
+        let v: i64 = 0
+        if sc == 0u8 {
+            let pred = if have_init { last_init } else { 0i64 }
+            v = pred + r
+            last_init = v; have_init = true
+            prev1[sid] = v; seen[sid] = 1u8
+        } else if sc == 1u8 || pmode == 1u8 {
+            v = prev1[sid] + r
+            prev2[sid] = prev1[sid]; prev1[sid] = v
+            if sc == 1u8 { seen[sid] = 2u8 }
+        } else {
+            let p2 = prev1[sid] * 2 - prev2[sid]
+            v = p2 + r
+            prev2[sid] = prev1[sid]; prev1[sid] = v
+        }
+        out[i] = v
+    }
+    true
+}
+
+/// Compresses one InfluxDB LP (`sub_mode=1`) or Prometheus (`sub_mode=2`) frame cleanly (100% BWT-free!).
+@overflow(wrap)
+pub fn metrics_compress_frame(
+    src: [u8], sub_mode: u8, mut dst: [u8], d_at: u64, d_end: u64,
+    lvl: LzLevel, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 512 || (sub_mode != 1u8 && sub_mode != 2u8) || d_at + 64 >= d_end { return 0 }
+    let sflags: u8 = if lvl == .Turbo { 3u8 } else { 7u8 }
+
+    let sch_map: Map<Vec<u8>, u32> = Map.new()
+    let sch_nnum: Vec<u8> = []
+    let sch_nstr: Vec<u8> = []
+    let sch_sids: Vec<Vec<u32>> = []
+    let sch_nums: Vec<Vec<Vec<i64>>> = []
+    let sch_str_data: Vec<Vec<std.bytes.Bytes>> = []
+    let sch_str_offs: Vec<Vec<Vec<u32>>> = []
+
+    let ser_map: Map<Vec<u8>, u32> = Map.new()
+    let ser_sch: Vec<i64> = []
+    let ser_lens: Vec<i64> = []
+    let ser_pool = std.bytes.Bytes.with_capacity(65_536)
+
+    let line_sid: Vec<i64> = Vec.with_capacity(n / 64)
+    let raw_lens: Vec<i64> = []
+    let raw_pool = std.bytes.Bytes.with_capacity(n >> 4)
+    let ts_col: Vec<i64> = Vec.with_capacity(n / 64)
+
+    let tmp_ser: Vec<u8> = Vec.with_capacity(256)
+    let tmp_sch: Vec<u8> = Vec.with_capacity(128)
+    let tmp_nv: Vec<i64> = Vec.with_capacity(16)
+    let tmp_so: Vec<u64> = Vec.with_capacity(8)
+    let tmp_sl: Vec<u64> = Vec.with_capacity(8)
+
+    let n_parsed: u64 = 0
+    let p: u64 = 0
+    while p < n {
+        let e = p
+        while e < n && src[e] != 10u8 { e += 1 }
+        if e < n { e += 1 }
+
+        let parsed = false; let has_ts = false; let ts_v: i64 = 0
+        if sub_mode == 1u8 {
+            let (ok, ht, tv, _) = th_parse_ilp_line(src, p, e, mut tmp_ser, mut tmp_sch, mut tmp_nv, mut tmp_so, mut tmp_sl)
+            parsed = ok; has_ts = ht; ts_v = tv
+        } else {
+            let (ok, ht, tv, _) = th_parse_prom_line(src, p, e, mut tmp_ser, mut tmp_sch, mut tmp_nv)
+            parsed = ok; has_ts = ht; ts_v = tv
+            tmp_so.clear(); tmp_sl.clear()
+        }
+
+        let sid: u32 = 0u32
+        if parsed {
+            sid = match ser_map.lookup(tmp_ser) {
+                .Some(id) => id
+                .None => {
+                    if ser_lens.len() < 16_384 {
+                        let scid: u32 = match sch_map.lookup(tmp_sch) {
+                            .Some(cid) => cid
+                            .None => {
+                                if sch_nnum.len() < 255 {
+                                    let ncid = sch_nnum.len().to_u32()
+                                    let nn = tmp_nv.len().to_u8()
+                                    let ns = tmp_so.len().to_u8()
+                                    sch_nnum.push(nn); sch_nstr.push(ns)
+                                    sch_sids.push(Vec.new<u32>())
+                                    let ncs: Vec<Vec<i64>> = Vec.with_capacity(nn.to_u64())
+                                    for _ in 0..nn.to_u64() { ncs.push(Vec.new<i64>()) }
+                                    sch_nums.push(move ncs)
+                                    let sds: Vec<std.bytes.Bytes> = Vec.with_capacity(ns.to_u64())
+                                    let sos: Vec<Vec<u32>> = Vec.with_capacity(ns.to_u64())
+                                    for _ in 0..ns.to_u64() {
+                                        sds.push(std.bytes.Bytes.new())
+                                        let ov: Vec<u32> = [0u32]
+                                        sos.push(move ov)
+                                    }
+                                    sch_str_data.push(move sds)
+                                    sch_str_offs.push(move sos)
+                                    let skc = tmp_sch.slice(0, tmp_sch.len())
+                                    sch_map.insert(move skc, ncid)
+                                    ncid
+                                } else { 255u32 }
+                            }
+                        }
+                        if scid < 255u32 {
+                            let nsid = (ser_lens.len() + 1).to_u32()
+                            ser_sch.push(scid.to_i64())
+                            ser_lens.push(tmp_ser.len().to_i64())
+                            ser_pool.push_bytes(tmp_ser)
+                            let serc = tmp_ser.slice(0, tmp_ser.len())
+                            ser_map.insert(move serc, nsid)
+                            nsid
+                        } else { 0u32 }
+                    } else { 0u32 }
+                }
+            }
+        }
+
+        if sid > 0u32 {
+            n_parsed += 1
+            line_sid.push(sid.to_i64())
+            let sc = ser_sch[(sid - 1).to_u64()].to_u64()
+            sch_sids[sc].push(sid)
+            for fi in 0..tmp_nv.len() { sch_nums[sc][fi].push(tmp_nv[fi]) }
+            for si in 0..tmp_so.len() {
+                let so = tmp_so[si]; let sl = tmp_sl[si]
+                sch_str_data[sc][si].push_bytes(src[so..so + sl])
+                sch_str_offs[sc][si].push(sch_str_data[sc][si].len().to_u32())
+            }
+            if has_ts { ts_col.push(ts_v) }
+        } else {
+            line_sid.push(0i64)
+            raw_lens.push((e - p).to_i64())
+            raw_pool.push_bytes(src[p..e])
+        }
+        p = e
+    }
+
+    let n_lines = line_sid.len()
+    let n_series = ser_lens.len()
+    let n_schemas = sch_nnum.len()
+    if n_lines < 8 || n_parsed * 100 < n_lines * 50 || n_series == 0 { return 0 }
+
+    let pos = d_at
+    dst[pos] = MTR_MAGIC_B; dst[pos + 1] = MTR_VER; dst[pos + 2] = sub_mode; pos += 3
+    pos = put_varint(mut dst, pos, n_lines.to_u32())
+    pos = put_varint(mut dst, pos, n_series.to_u32())
+    pos = put_varint(mut dst, pos, n_schemas.to_u32())
+    pos = put_varint(mut dst, pos, raw_lens.len().to_u32())
+    pos = put_varint(mut dst, pos, ts_col.len().to_u32())
+
+    for sc in 0..n_schemas {
+        if pos + 8 >= d_end { return 0 }
+        dst[pos] = sch_nnum[sc]; dst[pos + 1] = sch_nstr[sc]; pos += 2
+        pos = put_varint(mut dst, pos, sch_sids[sc].len().to_u32())
+    }
+
+    let s_sc = sql_encode_i64_col(ser_sch, mut dst, pos, d_end, sflags)
+    if s_sc == 0 { return 0 }
+    pos += s_sc
+    let s_sl = sql_encode_i64_col(ser_lens, mut dst, pos, d_end, sflags)
+    if s_sl == 0 { return 0 }
+    pos += s_sl
+    let s_sp = hs_put_blob(ser_pool.view_of(), mut dst, pos, d_end, lvl, sflags, mut ws)
+    if s_sp == 0 { return 0 }
+    pos += s_sp
+
+    let s_ls = sql_encode_i64_col(line_sid, mut dst, pos, d_end, sflags)
+    if s_ls == 0 { return 0 }
+    pos += s_ls
+
+    if raw_lens.len() > 0 {
+        let s_rl = sql_encode_i64_col(raw_lens, mut dst, pos, d_end, sflags)
+        if s_rl == 0 { return 0 }
+        pos += s_rl
+        let s_rp = hs_put_blob(raw_pool.view_of(), mut dst, pos, d_end, lvl, sflags, mut ws)
+        if s_rp == 0 { return 0 }
+        pos += s_rp
+    }
+    if ts_col.len() > 0 {
+        let s_ts = sql_encode_i64_col(ts_col, mut dst, pos, d_end, sflags)
+        if s_ts == 0 { return 0 }
+        pos += s_ts
+    }
+
+    for sc in 0..n_schemas {
+        let cnt = sch_sids[sc].len()
+        if cnt == 0 { continue }
+        for fi in 0..sch_nnum[sc].to_u64() {
+            let sz = th_enc_series_num_col(sch_nums[sc], fi, sch_sids[sc], n_series, mut dst, pos, d_end, sflags)
+            if sz == 0 { return 0 }
+            pos += sz
+        }
+        for si in 0..sch_nstr[sc].to_u64() {
+            let sz = yt_enc_col(sch_str_data[sc][si].view_of(), sch_str_offs[sc][si], cnt, mut dst, pos, d_end, lvl, sflags, mut ws, lvl == .High, 0u8, true)
+            if sz == 0 { return 0 }
+            pos += sz
+        }
+    }
+    pos - d_at
+}
+
+@overflow(wrap)
+pub fn metrics_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 12 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != MTR_MAGIC_B || src[s_at + 1] != MTR_VER { return false }
+    let sub_mode = src[s_at + 2]
+    if sub_mode != 1u8 && sub_mode != 2u8 { return false }
+    let pos = s_at + 3
+
+    let .Some(nl32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(ns32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nc32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nt32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_lines = nl32.to_u64(); let n_series = ns32.to_u64(); let n_schemas = nc32.to_u64()
+    let n_raw = nr32.to_u64(); let n_ts = nt32.to_u64()
+    if n_lines == 0 || n_lines > 1_048_576 || n_series == 0 || n_series > 16_384 || n_schemas == 0 || n_schemas > 255 || n_raw > n_lines || n_ts > n_lines {
+        return false
+    }
+
+    let sch_nnum: Vec<u8> = Vec.with_capacity(n_schemas)
+    let sch_nstr: Vec<u8> = Vec.with_capacity(n_schemas)
+    let sch_cnts: Vec<u64> = Vec.with_capacity(n_schemas)
+    let sum_sc: u64 = 0
+    for _ in 0..n_schemas {
+        if pos + 3 > s_end { return false }
+        let nn = src[pos]; let ns = src[pos + 1]; pos += 2
+        if nn > 16u8 || ns > 8u8 { return false }
+        let .Some(c32) = get_varint(src, mut pos, s_end) else { return false }
+        let c = c32.to_u64()
+        if c > n_lines { return false }
+        sch_nnum.push(nn); sch_nstr.push(ns); sch_cnts.push(c)
+        sum_sc += c
+    }
+    if sum_sc + n_raw != n_lines { return false }
+
+    let hdec = HufDecTable.new(); let f10 = Fse10DecTable.new(); let dws = DcDecWs.new()
+
+    let ser_sch = Vec.filled(n_series, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_series, mut ser_sch.items.slice_mut(0, n_series), mut hdec, mut f10) { return false }
+    for i in 0..n_series { if ser_sch[i] < 0 || ser_sch[i].to_u64() >= n_schemas { return false } }
+
+    let ser_lens = Vec.filled(n_series, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_series, mut ser_lens.items.slice_mut(0, n_series), mut hdec, mut f10) { return false }
+    let ser_offs: Vec<u64> = Vec.with_capacity(n_series + 1)
+    let tot_ser: u64 = 0
+    ser_offs.push(0)
+    for i in 0..n_series {
+        if ser_lens[i] <= 0 || ser_lens[i] > 2_048 { return false }
+        tot_ser += ser_lens[i].to_u64()
+        ser_offs.push(tot_ser)
+    }
+    let .Some(ser_pool) = hs_get_blob(src, mut pos, s_end, tot_ser, mut hdec, mut f10, mut dws) else { return false }
+    if ser_pool.len() != tot_ser { return false }
+
+    let line_sid = Vec.filled(n_lines, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_lines, mut line_sid.items.slice_mut(0, n_lines), mut hdec, mut f10) { return false }
+
+    // Build per-schema `sids` arrays for exact causal per-series decoding!
+    let sch_sids: Vec<Vec<u32>> = Vec.with_capacity(n_schemas)
+    for sc in 0..n_schemas { sch_sids.push(Vec.with_capacity(sch_cnts[sc])) }
+    let chk_raw: u64 = 0
+    for li in 0..n_lines {
+        let sid_i = line_sid[li]
+        if sid_i < 0 || sid_i.to_u64() > n_series { return false }
+        if sid_i == 0 { chk_raw += 1 }
+        else {
+            let sc = ser_sch[(sid_i - 1).to_u64()].to_u64()
+            sch_sids[sc].push(sid_i.to_u32())
+        }
+    }
+    if chk_raw != n_raw { return false }
+    for sc in 0..n_schemas { if sch_sids[sc].len() != sch_cnts[sc] { return false } }
+
+    let raw_lens = Vec.filled(n_raw, 0i64)
+    let raw_pool: Vec<u8> = []
+    if n_raw > 0 {
+        if !sql_decode_i64_col(src, mut pos, s_end, n_raw, mut raw_lens.items.slice_mut(0, n_raw), mut hdec, mut f10) { return false }
+        let .Some(rp) = hs_get_blob(src, mut pos, s_end, orig_n, mut hdec, mut f10, mut dws) else { return false }
+        raw_pool = move rp
+    }
+
+    let ts_col = Vec.filled(n_ts, 0i64)
+    if n_ts > 0 {
+        if !sql_decode_i64_col(src, mut pos, s_end, n_ts, mut ts_col.items.slice_mut(0, n_ts), mut hdec, mut f10) { return false }
+    }
+
+    let sch_nums: Vec<Vec<Vec<i64>>> = Vec.with_capacity(n_schemas)
+    let sch_str_d: Vec<Vec<Vec<u8>>> = Vec.with_capacity(n_schemas)
+    let sch_str_o: Vec<Vec<Vec<u32>>> = Vec.with_capacity(n_schemas)
+    for sc in 0..n_schemas {
+        let cnt = sch_cnts[sc]
+        let nn = sch_nnum[sc].to_u64(); let ns = sch_nstr[sc].to_u64()
+        let ncs: Vec<Vec<i64>> = Vec.with_capacity(nn)
+        let sds: Vec<Vec<u8>> = Vec.with_capacity(ns)
+        let sos: Vec<Vec<u32>> = Vec.with_capacity(ns)
+        if cnt > 0 {
+            for _ in 0..nn {
+                let col = Vec.filled(cnt, 0i64)
+                if !th_dec_series_num_col(src, mut pos, s_end, cnt, sch_sids[sc], n_series, ncs, mut col.items.slice_mut(0, cnt), mut hdec, mut f10) {
+                    return false
+                }
+                ncs.push(move col)
+            }
+            for _ in 0..ns {
+                let (ok, sd, so) = yt_dec_col(src, mut pos, s_end, cnt, mut hdec, mut f10, mut dws, 0u8)
+                if !ok || so.len() != cnt + 1 { return false }
+                sds.push(move sd); sos.push(move so)
+            }
+        }
+        sch_nums.push(move ncs); sch_str_d.push(move sds); sch_str_o.push(move sos)
+    }
+    if pos != s_end { return false }
+
+    // Reconstruct every metric line 100% bit-exact in one linear pass!
+    let out_p = d_at; let d_lim = d_at + orig_n
+    let sch_pos = Vec.filled(n_schemas, 0u64)
+    let ri: u64 = 0; let rp: u64 = 0; let ti: u64 = 0
+
+    for li in 0..n_lines {
+        let sid_i = line_sid[li]
+        if sid_i == 0 {
+            if ri >= n_raw || raw_lens[ri] < 0 { return false }
+            let rl = raw_lens[ri].to_u64(); ri += 1
+            if rp + rl > raw_pool.len() || out_p + rl > d_lim { return false }
+            if rl > 0 { copy_bytes(mut dst, out_p, raw_pool, rp, rl); rp += rl; out_p += rl }
+            continue
+        }
+        let sidx = (sid_i - 1).to_u64()
+        let sc = ser_sch[sidx].to_u64()
+        let row_i = sch_pos[sc]; sch_pos[sc] = row_i + 1
+        let fi: u64 = 0; let si: u64 = 0
+        let sp = ser_offs[sidx]; let sp_end = ser_offs[sidx + 1]
+        let nn = sch_nnum[sc].to_u64(); let ns = sch_nstr[sc].to_u64()
+
+        while sp < sp_end {
+            let b = ser_pool[sp]; sp += 1
+            if b != 1u8 {
+                if out_p >= d_lim { return false }
+                dst[out_p] = b; out_p += 1
+                continue
+            }
+            if sp >= sp_end { return false }
+            let meta = ser_pool[sp]; sp += 1
+            if meta <= 9u8 {
+                if fi >= nn { return false }
+                let w = th_fmt_dec(sch_nums[sc][fi][row_i], meta, mut dst, out_p, d_lim)
+                if w == 0 { return false }
+                out_p += w; fi += 1
+            } else if meta == 10u8 {
+                if si >= ns { return false }
+                let o0 = sch_str_o[sc][si][row_i].to_u64()
+                let o1 = sch_str_o[sc][si][row_i + 1].to_u64()
+                let sl = o1 - o0
+                if o1 > sch_str_d[sc][si].len() || out_p + sl > d_lim { return false }
+                if sl > 0 { copy_bytes(mut dst, out_p, sch_str_d[sc][si], o0, sl); out_p += sl }
+                si += 1
+            } else if meta == 11u8 {
+                if ti >= n_ts { return false }
+                let w = th_fmt_dec(ts_col[ti], 0u8, mut dst, out_p, d_lim)
+                if w == 0 { return false }
+                out_p += w; ti += 1
+            } else { return false }
+        }
+        if fi != nn || si != ns { return false }
+    }
+    out_p == d_lim && ri == n_raw && rp == raw_pool.len() && ti == n_ts
+}
+
+// ============================================================================
+// 3. MBOX_AST: 100%-BIJECTIVE BASE64 + RFC 4155 `mbox` & W3C `.har` ENGINE
+// ============================================================================
+
+@inline(always)
+priv fn th_b64_val(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c - 65u8 }         // A..Z -> 0..25
+    else if c >= 97u8 && c <= 122u8 { c - 71u8 }   // a..z -> 26..51
+    else if c >= 48u8 && c <= 57u8 { c + 4u8 }     // 0..9 -> 52..61
+    else if c == 43u8 { 62u8 }                     // '+'
+    else if c == 47u8 { 63u8 }                     // '/'
+    else { 255u8 }
+}
+
+@inline(always)
+priv fn th_b64_chr(v: u8) -> u8 {
+    let x = v & 63u8
+    if x < 26u8 { 65u8 + x }
+    else if x < 52u8 { 97u8 + (x - 26u8) }
+    else if x < 62u8 { 48u8 + (x - 52u8) }
+    else if x == 62u8 { 43u8 }
+    else { 47u8 }
+}
+
+/// Strictly verifies canonical RFC 4648 Base64 on `src[s0..s1)` (single-line `wrap_w=0` OR uniform
+/// wrapped MIME `wrap_w in 4..=252` multiple of 4 with uniform LF/CRLF) and decodes into `out_raw`.
+/// Returns `(ok, wrap_w, eol_flags)` where:
+///   - `wrap_w == 0`: `eol_flags` is `0` (none), `1` (`\n`), or `2` (`\r\n`)
+///   - `wrap_w >= 4`: bit 0 = `\r\n` vs `\n`, bit 1 = trailing EOL present after final line!
+@overflow(wrap)
+priv fn th_b64_try_decode(src: [u8], s0: u64, s1: u64, allow_wrap: bool, mut out_raw: Vec<u8>) -> (bool, u8, u8) {
+    out_raw.clear()
+    if s1 <= s0 + 47 { return (false, 0u8, 0u8) }
+
+    let wrap_w: u64 = 0
+    let is_crlf = false
+    let have_eol_style = false
+    let trail_eol = false
+    let cur_col: u64 = 0
+    let n_chars: u64 = 0
+
+    let q0: u8 = 0u8; let q1: u8 = 0u8; let q2: u8 = 0u8; let q3: u8 = 0u8
+    let qn: u8 = 0u8
+    let saw_pad = false
+
+    let p = s0
+    while p < s1 {
+        let c = src[p]
+        if c == 10u8 || c == 13u8 {
+            if !allow_wrap {
+                // Only permitted as final trailing EOL if single-line
+                if c == 13u8 {
+                    if p + 2 != s1 || src[p + 1] != 10u8 { return (false, 0u8, 0u8) }
+                    is_crlf = true; trail_eol = true; p = s1; break
+                } else {
+                    if p + 1 != s1 { return (false, 0u8, 0u8) }
+                    is_crlf = false; trail_eol = true; p = s1; break
+                }
+            }
+            let this_crlf = false
+            if c == 13u8 {
+                if p + 1 >= s1 || src[p + 1] != 10u8 { return (false, 0u8, 0u8) }
+                this_crlf = true; p += 2
+            } else {
+                p += 1
+            }
+            if cur_col == 0 { return (false, 0u8, 0u8) }
+            if !have_eol_style { is_crlf = this_crlf; have_eol_style = true }
+            else if is_crlf != this_crlf { return (false, 0u8, 0u8) }
+
+            if p == s1 {
+                trail_eol = true
+                if wrap_w > 0 && cur_col > wrap_w { return (false, 0u8, 0u8) }
+                cur_col = 0
+                break
+            } else {
+                if wrap_w == 0 {
+                    if cur_col < 4 || cur_col > 252 || (cur_col & 3) != 0 { return (false, 0u8, 0u8) }
+                    wrap_w = cur_col
+                } else if cur_col != wrap_w {
+                    return (false, 0u8, 0u8)
+                }
+                cur_col = 0
+                continue
+            }
+        }
+        if saw_pad { return (false, 0u8, 0u8) }
+        if wrap_w > 0 && cur_col >= wrap_w { return (false, 0u8, 0u8) }
+        if qn == 0u8 { q0 = c } else if qn == 1u8 { q1 = c } else if qn == 2u8 { q2 = c } else { q3 = c }
+        qn += 1u8; cur_col += 1; n_chars += 1; p += 1
+
+        if qn == 4u8 {
+            let v0 = th_b64_val(q0); let v1 = th_b64_val(q1)
+            if v0 == 255u8 || v1 == 255u8 { return (false, 0u8, 0u8) }
+            if q2 == 61u8 {
+                if q3 != 61u8 || (v1 & 15u8) != 0u8 { return (false, 0u8, 0u8) }
+                out_raw.push((v0 << 2) | (v1 >> 4))
+                saw_pad = true
+            } else if q3 == 61u8 {
+                let v2 = th_b64_val(q2)
+                if v2 == 255u8 || (v2 & 3u8) != 0u8 { return (false, 0u8, 0u8) }
+                out_raw.push((v0 << 2) | (v1 >> 4))
+                out_raw.push((v1 << 4) | (v2 >> 2))
+                saw_pad = true
+            } else {
+                let v2 = th_b64_val(q2); let v3 = th_b64_val(q3)
+                if v2 == 255u8 || v3 == 255u8 { return (false, 0u8, 0u8) }
+                out_raw.push((v0 << 2) | (v1 >> 4))
+                out_raw.push((v1 << 4) | (v2 >> 2))
+                out_raw.push((v2 << 6) | v3)
+            }
+            qn = 0u8
+        }
+    }
+    if qn != 0u8 || n_chars < 48 || out_raw.len() == 0 { return (false, 0u8, 0u8) }
+    if wrap_w == 0 {
+        let ef: u8 = if !trail_eol { 0u8 } else if is_crlf { 2u8 } else { 1u8 }
+        return (true, 0u8, ef)
+    }
+    if cur_col > wrap_w { return (false, 0u8, 0u8) }
+    let ef: u8 = (if is_crlf { 1u8 } else { 0u8 }) | (if trail_eol { 2u8 } else { 0u8 })
+    (true, wrap_w.to_u8(), ef)
+}
+
+/// Deterministically re-encodes `raw[r0..r0+rlen)` to the exact canonical RFC 4648 Base64 bytes into `dst[out_p..d_lim)`.
+@overflow(wrap)
+priv fn th_b64_encode_exact(
+    raw: [u8], r0: u64, rlen: u64, wrap_w_u8: u8, eol_flags: u8,
+    mut dst: [u8], out_p: u64, d_lim: u64,
+) -> u64 {
+    let p = out_p
+    let wrap_w = wrap_w_u8.to_u64()
+    let is_crlf = if wrap_w == 0 { eol_flags == 2u8 } else { (eol_flags & 1u8) != 0u8 }
+    let trail_eol = if wrap_w == 0 { eol_flags != 0u8 } else { (eol_flags & 2u8) != 0u8 }
+    let col: u64 = 0
+    let i: u64 = 0
+
+    while i < rlen {
+        let rem = rlen - i
+        if p + 6 > d_lim && p + 4 > d_lim { return 0 }
+        let b0 = raw[r0 + i]
+        if rem >= 3 {
+            let b1 = raw[r0 + i + 1]; let b2 = raw[r0 + i + 2]
+            if p + 4 > d_lim { return 0 }
+            dst[p]     = th_b64_chr(b0 >> 2)
+            dst[p + 1] = th_b64_chr(((b0 & 3u8) << 4) | (b1 >> 4))
+            dst[p + 2] = th_b64_chr(((b1 & 15u8) << 2) | (b2 >> 6))
+            dst[p + 3] = th_b64_chr(b2 & 63u8)
+            p += 4; i += 3
+        } else if rem == 2 {
+            let b1 = raw[r0 + i + 1]
+            if p + 4 > d_lim { return 0 }
+            dst[p]     = th_b64_chr(b0 >> 2)
+            dst[p + 1] = th_b64_chr(((b0 & 3u8) << 4) | (b1 >> 4))
+            dst[p + 2] = th_b64_chr((b1 & 15u8) << 2)
+            dst[p + 3] = 61u8
+            p += 4; i += 2
+        } else {
+            if p + 4 > d_lim { return 0 }
+            dst[p]     = th_b64_chr(b0 >> 2)
+            dst[p + 1] = th_b64_chr((b0 & 3u8) << 4)
+            dst[p + 2] = 61u8
+            dst[p + 3] = 61u8
+            p += 4; i += 1
+        }
+        col += 4
+        if wrap_w > 0 && col == wrap_w {
+            if i < rlen || trail_eol {
+                if is_crlf {
+                    if p + 2 > d_lim { return 0 }
+                    dst[p] = 13u8; dst[p + 1] = 10u8; p += 2
+                } else {
+                    if p + 1 > d_lim { return 0 }
+                    dst[p] = 10u8; p += 1
+                }
+            }
+            col = 0
+        }
+    }
+    if trail_eol && (wrap_w == 0 || col > 0) {
+        if is_crlf {
+            if p + 2 > d_lim { return 0 }
+            dst[p] = 13u8; dst[p + 1] = 10u8; p += 2
+        } else {
+            if p + 1 > d_lim { return 0 }
+            dst[p] = 10u8; p += 1
+        }
+    }
+    p - out_p
+}
+
+/// Zero-FP detector returning `1` (RFC 4155 `mbox`/MIME), `2` (W3C HAR 1.2 JSON), or `0`.
+@overflow(wrap)
+pub fn detect_mbox_har_stream(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 512 { return 0u8 }
+    // 1. Check RFC 4155 `mbox`: starts with `"From "` + email headers in first 4 KiB
+    if th_eq_lit(src, 0, n, "From ") {
+        let lim = std.num.min(n, 4_096)
+        let has_from_or_date = th_find_lit(src, 5, lim, "\nDate: ") != std.u64.MAX
+            || th_find_lit(src, 5, lim, "\nFrom: ") != std.u64.MAX
+            || th_find_lit(src, 5, lim, "\r\nDate: ") != std.u64.MAX
+        let has_subj_or_mime = th_find_lit(src, 5, lim, "\nSubject: ") != std.u64.MAX
+            || th_find_lit(src, 5, lim, "\nMessage-ID: ") != std.u64.MAX
+            || th_find_lit(src, 5, lim, "\nMIME-Version: ") != std.u64.MAX
+            || th_find_lit(src, 5, lim, "\r\nSubject: ") != std.u64.MAX
+        if has_from_or_date && has_subj_or_mime { return 1u8 }
+    }
+    // 2. Check W3C HAR 1.2 JSON: starts with `{` (optional ws) + `"log"`, `"entries"`, `"startedDateTime"`, `"request"`, `"response"`
+    let p: u64 = 0
+    while p < std.num.min(n, 64) && (src[p] == 32u8 || src[p] == 9u8 || src[p] == 10u8 || src[p] == 13u8) { p += 1 }
+    if p < n && src[p] == 123u8 {
+        let lim1 = std.num.min(n, 1_024)
+        let lim2 = std.num.min(n, 16_384)
+        if th_find_lit(src, p, lim1, "\"log\"") != std.u64.MAX
+            && th_find_lit(src, p, lim1, "\"entries\"") != std.u64.MAX
+            && th_find_lit(src, p, lim2, "\"startedDateTime\"") != std.u64.MAX
+            && th_find_lit(src, p, lim2, "\"request\"") != std.u64.MAX
+            && th_find_lit(src, p, lim2, "\"response\"") != std.u64.MAX
+        {
+            return 2u8
+        }
+    }
+    0u8
+}
+
+/// Plans message-boundary (`\nFrom `) frames for `mbox` or entry-boundary frames for `.har` (`~1.5–2.0 MiB`).
+@overflow(wrap)
+pub fn mbox_plan_frames(src: [u8], sub_mode: u8, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []; let lens: Vec<u64> = []
+    if n < 512 || max_blk < 65_536 { return (offs, lens) }
+    let tgt = std.num.min(max_blk, if is_arch { 2_097_152 } else { 1_572_864 })
+    let cur: u64 = 0
+    while cur < n {
+        if n - cur <= max_blk && n - cur <= tgt + (tgt >> 2) {
+            offs.push(cur); lens.push(n - cur); break
+        }
+        let want = cur + tgt
+        let lo = if want > cur + 131_072 { want - 131_072 } else { cur + 1 }
+        let cut: u64 = 0
+        if sub_mode == 1u8 {
+            // Search backwards for `\nFrom ` message start!
+            let q = want
+            while q > lo + 6 {
+                q -= 1
+                if src[q - 1] == 10u8 && th_eq_lit(src, q, want, "From ") { cut = q; break }
+            }
+        } else {
+            // Search backwards for `"startedDateTime"` line start!
+            let q = want
+            while q > lo + 20 {
+                q -= 1
+                if src[q - 1] == 10u8 && th_find_lit(src, q, std.num.min(want, q + 40), "\"startedDateTime\"") != std.u64.MAX {
+                    cut = q; break
+                }
+            }
+        }
+        if cut <= cur || cut >= n {
+            // Fallback to newline cut
+            let q = want
+            while q > lo {
+                if src[q - 1] == 10u8 { cut = q; break }
+                q -= 1
+            }
+        }
+        if cut <= cur || cut >= n { cut = std.num.min(n, cur + max_blk) }
+        offs.push(cur); lens.push(cut - cur); cur = cut
+    }
+    (offs, lens)
+}
+
+@overflow(wrap)
+pub fn mbox_find_pipe_cut(buf: [u8], sub_mode: u8) -> u64 {
+    let n = buf.len()
+    if n < 8_192 { return 0 }
+    let lo = if n > 131_072 { n - 131_072 } else { 1 }
+    if sub_mode == 1u8 {
+        let q = n
+        while q > lo + 6 {
+            q -= 1
+            if buf[q - 1] == 10u8 && th_eq_lit(buf, q, n, "From ") { return q }
+        }
+    } else {
+        let q = n
+        while q > lo + 20 {
+            q -= 1
+            if buf[q - 1] == 10u8 && th_find_lit(buf, q, std.num.min(n, q + 40), "\"startedDateTime\"") != std.u64.MAX {
+                return q
+            }
+        }
+    }
+    let q = n
+    while q > lo {
+        if buf[q - 1] == 10u8 { return q }
+        q -= 1
+    }
+    0
+}
+
+@inline(always)
+priv fn th_push_seg(
+    mut ops: Vec<i64>, mut lens: Vec<i64>, mut pool: std.bytes.Bytes,
+    op_id: i64, src: [u8], s0: u64, s1: u64,
+) {
+    if s1 <= s0 { return }
+    let ln = s1 - s0
+    pool.push_bytes(src[s0..s1])
+    if ops.len() > 0 && ops[ops.len() - 1] == op_id {
+        let last = ops.len() - 1
+        lens[last] = lens[last] + ln.to_i64()
+    } else {
+        ops.push(op_id)
+        lens.push(ln.to_i64())
+    }
+}
+
+/// Compresses one `mbox`/MIME (`sub_mode=1`) or W3C `.har` (`sub_mode=2`) frame via 4-Stream Bijective Base64!
+@overflow(wrap)
+pub fn mbox_compress_frame(
+    src: [u8], sub_mode: u8, mut dst: [u8], d_at: u64, d_end: u64,
+    lvl: LzLevel, mut ws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 512 || (sub_mode != 1u8 && sub_mode != 2u8) || d_at + 64 >= d_end { return 0 }
+    let sflags: u8 = if lvl == .Turbo { 3u8 } else { 7u8 }
+
+    let seg_op: Vec<i64> = Vec.with_capacity(2_048)
+    let seg_len: Vec<i64> = Vec.with_capacity(2_048)
+    let b64_meta: Vec<i64> = []
+
+    let hdr_pool = std.bytes.Bytes.with_capacity(n >> 1)
+    let body_pool = std.bytes.Bytes.with_capacity(n >> 1)
+    let b64_comp = std.bytes.Bytes.with_capacity(n >> 2)
+    let b64_raw = std.bytes.Bytes.with_capacity(n >> 2)
+    let tmp_raw: Vec<u8> = Vec.with_capacity(8_192)
+    let n_b64_hits: u64 = 0
+
+    if sub_mode == 1u8 {
+        // RFC 4155 `mbox` + MIME part parser:
+        //   - Message headers (`From ` .. blank line) & MIME headers (`--bnd` .. blank line) -> `hdr_pool` (`op=0`)
+        //   - Plain bodies -> `body_pool` (`op=1`)
+        //   - Canonical `Content-Transfer-Encoding: base64` bodies -> `b64_comp` (`op=2`) or `b64_raw` (`op=3`)!
+        let in_hdr = th_eq_lit(src, 0, n, "From ")
+        let cur_b64 = false
+        let p: u64 = 0
+        while p < n {
+            let e = p
+            while e < n && src[e] != 10u8 { e += 1 }
+            if e < n { e += 1 }
+            let is_blank = (e == p + 1 && src[p] == 10u8) || (e == p + 2 && src[p] == 13u8 && src[p + 1] == 10u8)
+
+            if in_hdr {
+                if !is_blank {
+                    if th_eq_lit_ci(src, p, e, "content-transfer-encoding:") {
+                        let q = p + 26
+                        while q < e && (src[q] == 32u8 || src[q] == 9u8) { q += 1 }
+                        if th_eq_lit_ci(src, q, e, "base64") { cur_b64 = true }
+                    }
+                    th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, e)
+                    p = e; continue
+                }
+                // Blank line ends header block
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, e)
+                in_hdr = false
+                p = e
+
+                // If `Content-Transfer-Encoding: base64`, scan contiguous Base64 body up to `--` / `From ` / blank!
+                if cur_b64 {
+                    let b_start = p
+                    let b_end = p
+                    while b_end < n {
+                        let le = b_end
+                        while le < n && src[le] != 10u8 { le += 1 }
+                        if le < n { le += 1 }
+                        let lb = (le == b_end + 1 && src[b_end] == 10u8) || (le == b_end + 2 && src[b_end] == 13u8 && src[b_end + 1] == 10u8)
+                        if lb || th_eq_lit(src, b_end, le, "--") || th_eq_lit(src, b_end, le, "From ") { break }
+                        b_end = le
+                    }
+                    if b_end > b_start {
+                        let (okb, ww, ef) = th_b64_try_decode(src, b_start, b_end, true, mut tmp_raw)
+                        if okb {
+                            n_b64_hits += 1
+                            let h0 = fast_h0_q8(tmp_raw)
+                            let is_incomp = tmp_raw.len() >= 256 && h0 >= 1_888u32
+                            if is_incomp {
+                                seg_op.push(3i64); seg_len.push(tmp_raw.len().to_i64())
+                                b64_raw.push_bytes(tmp_raw)
+                            } else {
+                                seg_op.push(2i64); seg_len.push(tmp_raw.len().to_i64())
+                                b64_comp.push_bytes(tmp_raw)
+                            }
+                            b64_meta.push(((ww.to_u64() << 2) | ef.to_u64()).to_i64())
+                            p = b_end
+                        }
+                    }
+                    cur_b64 = false
+                }
+                continue
+            }
+
+            // Inside body: check for next `From ` message header OR MIME `--<boundary>` part header!
+            if th_eq_lit(src, p, e, "From ") {
+                in_hdr = true; cur_b64 = false
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, e)
+                p = e; continue
+            }
+            if e >= p + 6 && src[p] == 45u8 && src[p + 1] == 45u8 {
+                let trim_e = e
+                while trim_e > p && (src[trim_e - 1] == 10u8 || src[trim_e - 1] == 13u8) { trim_e -= 1 }
+                let is_closing = trim_e >= p + 4 && src[trim_e - 1] == 45u8 && src[trim_e - 2] == 45u8
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, e)
+                if !is_closing { in_hdr = true; cur_b64 = false }
+                p = e; continue
+            }
+            th_push_seg(mut seg_op, mut seg_len, mut body_pool, 1i64, src, p, e)
+            p = e
+        }
+    } else {
+        // W3C HAR 1.2 JSON scanner:
+        //   - Outer HAR JSON boilerplate -> `hdr_pool` (`op=0`)
+        //   - `"text": "..."` non-Base64 API JSON/HTML/JS payloads -> `body_pool` (`op=1`)
+        //   - `"text": "<canonical base64>"` -> `b64_comp` (`op=2`) or `b64_raw` (`op=3`)!
+        let p: u64 = 0
+        while p < n {
+            let hit = th_find_lit(src, p, n, "\"text\"")
+            if hit == std.u64.MAX {
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, n)
+                break
+            }
+            let q = hit + 6
+            while q < n && (src[q] == 32u8 || src[q] == 9u8) { q += 1 }
+            if q >= n || src[q] != 58u8 {
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, hit + 6)
+                p = hit + 6; continue
+            }
+            q += 1
+            while q < n && (src[q] == 32u8 || src[q] == 9u8) { q += 1 }
+            if q >= n || src[q] != 34u8 {
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, q)
+                p = q; continue
+            }
+            // Emit boilerplate up through opening quote `"` into `hdr_pool`!
+            let vs = q + 1
+            th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, p, vs)
+            // Find closing unescaped `"`
+            let ve = vs
+            let has_esc = false
+            while ve < n {
+                let c = src[ve]
+                if c == 92u8 { has_esc = true; ve += 2; continue }
+                if c == 34u8 { break }
+                ve += 1
+            }
+            if ve >= n {
+                th_push_seg(mut seg_op, mut seg_len, mut hdr_pool, 0i64, src, vs, n)
+                break
+            }
+            let vlen = ve - vs
+            let did_b64 = false
+            if !has_esc && vlen >= 48 && (vlen & 3) == 0 {
+                let (okb, ww, ef) = th_b64_try_decode(src, vs, ve, false, mut tmp_raw)
+                if okb {
+                    did_b64 = true; n_b64_hits += 1
+                    let h0 = fast_h0_q8(tmp_raw)
+                    let is_incomp = tmp_raw.len() >= 256 && h0 >= 1_888u32
+                    if is_incomp {
+                        seg_op.push(3i64); seg_len.push(tmp_raw.len().to_i64())
+                        b64_raw.push_bytes(tmp_raw)
+                    } else {
+                        seg_op.push(2i64); seg_len.push(tmp_raw.len().to_i64())
+                        b64_comp.push_bytes(tmp_raw)
+                    }
+                    b64_meta.push(((ww.to_u64() << 2) | ef.to_u64()).to_i64())
+                }
+            }
+            if !did_b64 && vlen > 0 {
+                th_push_seg(mut seg_op, mut seg_len, mut body_pool, 1i64, src, vs, ve)
+            }
+            p = ve // closing `"` goes into next `hdr_pool` chunk
+        }
+    }
+
+    if seg_op.len() == 0 || (n_b64_hits == 0 && body_pool.len() == 0) { return 0 }
+
+    let pos = d_at
+    dst[pos] = MBX_MAGIC_B; dst[pos + 1] = MBX_VER; dst[pos + 2] = sub_mode; pos += 3
+    pos = put_varint(mut dst, pos, seg_op.len().to_u32())
+    pos = put_varint(mut dst, pos, b64_meta.len().to_u32())
+
+    let s_op = sql_encode_i64_col(seg_op, mut dst, pos, d_end, sflags)
+    if s_op == 0 { return 0 }
+    pos += s_op
+    let s_ln = sql_encode_i64_col(seg_len, mut dst, pos, d_end, sflags)
+    if s_ln == 0 { return 0 }
+    pos += s_ln
+    if b64_meta.len() > 0 {
+        let s_bm = sql_encode_i64_col(b64_meta, mut dst, pos, d_end, sflags)
+        if s_bm == 0 { return 0 }
+        pos += s_bm
+    }
+
+    let s_h = th_put_smart_pool(hdr_pool.view_of(), mut dst, pos, d_end, lvl, sflags, mut ws)
+    if s_h == 0 { return 0 }
+    pos += s_h
+    let body_lvl = if lvl == .Fast { LzLevel.Balanced } else { lvl }
+    let s_b = hs_put_blob(body_pool.view_of(), mut dst, pos, d_end, body_lvl, sflags, mut ws)
+    if s_b == 0 { return 0 }
+    pos += s_b
+    let s_bc = hs_put_blob(b64_comp.view_of(), mut dst, pos, d_end, body_lvl, sflags, mut ws)
+    if s_bc == 0 { return 0 }
+    pos += s_bc
+
+    // Pool 3 (`b64_raw`): stored 100% verbatim raw (zero expansion, zero wasted CPU!)
+    let br_v = b64_raw.view_of()
+    if pos + 6 + br_v.len() > d_end { return 0 }
+    pos = put_varint(mut dst, pos, br_v.len().to_u32())
+    if br_v.len() > 0 {
+        copy_bytes(mut dst, pos, br_v, 0, br_v.len())
+        pos += br_v.len()
+    }
+    pos - d_at
+}
+
+/// Races `YAML_AST` line-skeleton columnarizer vs `DC5` (`hs_put_blob`) on `hdr_pool` (`mbox` RFC 5322 headers & `.har` JSON lines)!
+@overflow(wrap)
+priv fn th_put_smart_pool(
+    data: [u8], mut dst: [u8], pos: u64, d_end: u64, lvl: LzLevel, sflags: u8, mut ws: DcEncWs,
+) -> u64 {
+    let n = data.len()
+    if pos + 16 >= d_end { return 0 }
+    if n >= 2_048 && lvl != .Turbo {
+        let cap = n + 256
+        let ybuf = Vec.filled(cap, 0u8)
+        let ysz = yamltoml_compress_frame(data, 1u8, mut ybuf.items.slice_mut(0, cap), 0, cap, lvl, mut ws)
+        if ysz > 0 && ysz * 100 < n * 25 {
+            // Compare against DC5 only if YAML isn't already ultra-tight, or always race on `High`!
+            let eff_lvl = if lvl == .Fast { LzLevel.Balanced } else { lvl }
+            let dcb = Vec.filled(cap, 0u8)
+            let dcsz = hs_put_blob(data, mut dcb.items.slice_mut(0, cap), 0, cap, eff_lvl, sflags, mut ws)
+            if dcsz == 0 || ysz + 10 < dcsz {
+                let p = pos
+                dst[p] = 1u8; p += 1
+                p = put_varint(mut dst, p, n.to_u32())
+                p = put_varint(mut dst, p, ysz.to_u32())
+                if p + ysz > d_end { return 0 }
+                copy_bytes(mut dst, p, ybuf, 0, ysz)
+                return (p + ysz) - pos
+            }
+            if pos + 1 + dcsz > d_end { return 0 }
+            dst[pos] = 0u8
+            copy_bytes(mut dst, pos + 1, dcb, 0, dcsz)
+            return 1 + dcsz
+        }
+    }
+    dst[pos] = 0u8
+    let eff_lvl = if lvl == .Fast { LzLevel.Balanced } else { lvl }
+    let sz = hs_put_blob(data, mut dst, pos + 1, d_end, eff_lvl, sflags, mut ws)
+    if sz == 0 { 0 } else { 1 + sz }
+}
+
+@overflow(wrap)
+priv fn th_get_smart_pool(
+    src: [u8], mut pos: u64, s_end: u64, max_out: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> Option<Vec<u8>> {
+    if pos >= s_end { return .None }
+    let tag = src[pos]; pos += 1
+    if tag == 0u8 {
+        return hs_get_blob(src, mut pos, s_end, max_out, mut hdec, mut f10, mut dws)
+    }
+    if tag == 1u8 {
+        let .Some(ul32) = get_varint(src, mut pos, s_end) else { return .None }
+        let .Some(cl32) = get_varint(src, mut pos, s_end) else { return .None }
+        let ul = ul32.to_u64(); let cl = cl32.to_u64()
+        if ul > max_out || cl > s_end - pos { return .None }
+        let out = Vec.filled(ul, 0u8)
+        if !yamltoml_decompress_frame(src, pos, pos + cl, mut out.items.slice_mut(0, ul), 0, ul, mut dws) {
+            return .None
+        }
+        pos += cl
+        return .Some(move out)
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn mbox_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 10 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != MBX_MAGIC_B || src[s_at + 1] != MBX_VER { return false }
+    let sub_mode = src[s_at + 2]
+    if sub_mode != 1u8 && sub_mode != 2u8 { return false }
+    let pos = s_at + 3
+
+    let .Some(ns32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nb32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_segs = ns32.to_u64(); let n_b64 = nb32.to_u64()
+    if n_segs == 0 || n_segs > 1_048_576 || n_b64 > n_segs { return false }
+
+    let hdec = HufDecTable.new(); let f10 = Fse10DecTable.new(); let dws = DcDecWs.new()
+    let seg_op = Vec.filled(n_segs, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_segs, mut seg_op.items.slice_mut(0, n_segs), mut hdec, mut f10) { return false }
+    let seg_len = Vec.filled(n_segs, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_segs, mut seg_len.items.slice_mut(0, n_segs), mut hdec, mut f10) { return false }
+    let b64_meta = Vec.filled(n_b64, 0i64)
+    if n_b64 > 0 {
+        if !sql_decode_i64_col(src, mut pos, s_end, n_b64, mut b64_meta.items.slice_mut(0, n_b64), mut hdec, mut f10) { return false }
+    }
+
+    let .Some(hdr_pool) = th_get_smart_pool(src, mut pos, s_end, orig_n, mut hdec, mut f10, mut dws) else { return false }
+    let .Some(body_pool) = hs_get_blob(src, mut pos, s_end, orig_n, mut hdec, mut f10, mut dws) else { return false }
+    let .Some(b64_comp) = hs_get_blob(src, mut pos, s_end, orig_n, mut hdec, mut f10, mut dws) else { return false }
+    let .Some(br32) = get_varint(src, mut pos, s_end) else { return false }
+    let br_len = br32.to_u64()
+    if br_len > orig_n || pos + br_len != s_end { return false }
+    let br_at = pos
+
+    let out_p = d_at; let d_lim = d_at + orig_n
+    let hp: u64 = 0; let bp: u64 = 0; let bcp: u64 = 0; let brp: u64 = 0; let bi: u64 = 0
+
+    for si in 0..n_segs {
+        let op = seg_op[si]
+        if seg_len[si] <= 0 { return false }
+        let ln = seg_len[si].to_u64()
+        if op == 0i64 {
+            if hp + ln > hdr_pool.len() || out_p + ln > d_lim { return false }
+            copy_bytes(mut dst, out_p, hdr_pool, hp, ln); hp += ln; out_p += ln
+        } else if op == 1i64 {
+            if bp + ln > body_pool.len() || out_p + ln > d_lim { return false }
+            copy_bytes(mut dst, out_p, body_pool, bp, ln); bp += ln; out_p += ln
+        } else if op == 2i64 || op == 3i64 {
+            if bi >= n_b64 || b64_meta[bi] < 0 { return false }
+            let meta = b64_meta[bi].to_u64(); bi += 1
+            let ww = (meta >> 2).to_u8(); let ef = (meta & 3).to_u8()
+            if ww > 0u8 && (ww < 4u8 || ww > 252u8 || (ww & 3u8) != 0u8) { return false }
+            let w: u64 = if op == 2i64 {
+                if bcp + ln > b64_comp.len() { return false }
+                let wr = th_b64_encode_exact(b64_comp, bcp, ln, ww, ef, mut dst, out_p, d_lim)
+                bcp += ln; wr
+            } else {
+                if brp + ln > br_len { return false }
+                let wr = th_b64_encode_exact(src, br_at + brp, ln, ww, ef, mut dst, out_p, d_lim)
+                brp += ln; wr
+            }
+            if w == 0 { return false }
+            out_p += w
+        } else {
+            return false
+        }
+    }
+    out_p == d_lim && hp == hdr_pool.len() && bp == body_pool.len() && bcp == b64_comp.len() && brp == br_len && bi == n_b64
+}

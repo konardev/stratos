@@ -8161,3 +8161,165 @@ test "v143_glb_and_gcode_ast_regression" {
         assert !detect_gcode_stream(txt)
     }
 }
+
+priv fn t52_build_ilp() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    let ts: u64 = 1735560000_000_000_000
+    for tick in 0..80u64 {
+        for h in 0..8u64 {
+            b.push_str("cpu,cpu=cpu0,host=node-0"); b.push_u64(h)
+            b.push_str(" usage_idle="); b.push_u64(85 + ((tick + h) % 10)); b.push_str(".25,usage_sys=1.50,ok=true ")
+            b.push_u64(ts); b.push_byte(10u8)
+            b.push_str("net,host=node-0"); b.push_u64(h)
+            b.push_str(" bytes_rx="); b.push_u64(50_000_000 + tick * 120_000 + h * 1_000)
+            b.push_str("i,status=\"ok\" "); b.push_u64(ts); b.push_byte(10u8)
+        }
+        ts += 10_000_000_000
+    }
+    b.push_str("# comment line verbatim escape\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t52_build_prom() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    let ts: u64 = 1735560000000
+    for sc in 0..60u64 {
+        b.push_str("# HELP node_cpu_seconds_total CPU seconds.\n# TYPE node_cpu_seconds_total counter\n")
+        for i in 0..10u64 {
+            b.push_str("node_cpu_seconds_total{cpu=\"0\",instance=\"10.0.0."); b.push_u64(10 + i)
+            b.push_str(":9100\",mode=\"idle\"} "); b.push_u64(10000 + sc * 13 + i * 7); b.push_str(".50 ")
+            b.push_u64(ts); b.push_byte(10u8)
+        }
+        ts += 15000
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t52_build_mbox() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    // 76-col valid canonical RFC 4648 base64 (random binary + compressible JSON)
+    let b64_json = "eyJyZXBvcnQiOjEsInN0YXR1cyI6Im9rIiwibWV0cmljcyI6WzEsMiwzLDQsNSw2LDcsOCw5LDEw\nLDExLDEyLDEzLDE0LDE1LDE2LDE3LDE4LDE5LDIwXSwibm9kZSI6InByb2QtMDAxIn0=\n"
+    let rnd_raw = gen_random(384, 144)
+    let b64_bin = Vec.filled(600, 0u8)
+    let bn = th_b64_encode_exact(rnd_raw, 0, rnd_raw.len(), 76u8, 2u8, mut b64_bin.items.slice_mut(0, 600), 0, 600)
+    for m in 0..40u64 {
+        b.push_str("From alice@acme.io Mon Dec 30 10:00:00 2026\nDate: Mon, 30 Dec 2026 10:00:00 +0000\nFrom: Alice <alice@acme.io>\nTo: eng@acme.io\nSubject: Digest #")
+        b.push_u64(m); b.push_str("\nMessage-ID: <m"); b.push_u64(m); b.push_str("@acme.io>\nMIME-Version: 1.0\n")
+        if (m & 1) == 0 {
+            b.push_str("Content-Type: multipart/mixed; boundary=\"BND\"\n\n--BND\nContent-Type: text/plain\n\nHello body #")
+            b.push_u64(m); b.push_str(".\n\n--BND\nContent-Type: application/json\nContent-Transfer-Encoding: base64\n\n")
+            b.push_str(b64_json); b.push_str("--BND--\n\n")
+        } else {
+            b.push_str("Content-Type: multipart/mixed; boundary=\"BND\"\n\n--BND\nContent-Type: application/octet-stream\nContent-Transfer-Encoding: base64\n\n")
+            b.push_bytes(b64_bin[0..bn]); b.push_str("--BND--\n\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t52_build_har() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    let rnd_raw = gen_random(384, 145)
+    let b64_bin = Vec.filled(600, 0u8)
+    let bn = th_b64_encode_exact(rnd_raw, 0, rnd_raw.len(), 0u8, 0u8, mut b64_bin.items.slice_mut(0, 600), 0, 600)
+    b.push_str("{\"log\":{\"version\":\"1.2\",\"entries\":[\n")
+    for i in 0..45u64 {
+        if i > 0 { b.push_str(",\n") }
+        b.push_str("  {\"startedDateTime\":\"2026-12-30T10:00:"); b.push_u64(10 + (i % 50))
+        b.push_str(".000Z\",\"request\":{\"method\":\"GET\",\"url\":\"https://api.acme.io/v1/item/")
+        b.push_u64(i); b.push_str("\"},\"response\":{\"status\":200,\"content\":{\"size\":384,\"text\":\"")
+        if (i & 1) == 0 {
+            b.push_bytes(b64_bin[0..bn])
+            b.push_str("\",\"encoding\":\"base64\"}}}")
+        } else {
+            b.push_str("{\\\"id\\\":"); b.push_u64(i); b.push_str(",\\\"ok\\\":true}\"}}}")
+        }
+    }
+    b.push_str("\n]}}\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v144_metrics_and_mbox_har_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let ilp = t52_build_ilp()
+        let prom = t52_build_prom()
+        let mbox = t52_build_mbox()
+        let har = t52_build_har()
+        assert detect_metrics_stream(ilp) == 1u8
+        assert detect_metrics_stream(prom) == 2u8
+        assert detect_mbox_har_stream(mbox) == 1u8
+        assert detect_mbox_har_stream(har) == 2u8
+
+        let eng = Engine.new()
+        let cases = [ilp, prom, mbox, har]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for ci in 0..cases.len() {
+            let inp = cases[ci].view_of()
+            for pi in 0..profs.len() {
+                let p = Params.default_for(profs[pi])
+                p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+                let cap = compress_bound(inp.len(), p)
+                let comp = Vec.filled(cap, 0u8)
+                let .Ok(csz) = eng.compress(inp, mut comp.items.slice_mut(0, cap), p, Dict.empty()) else { assert false; return }
+                assert csz < inp.len()
+                let dec = Vec.filled(inp.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(comp[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == inp.len() && eq_bytes(inp, dec)
+                let mid = inp.len() / 2
+                let .Ok(idx) = seek_index_load(comp[0..csz]) else { assert false; return }
+                let rbuf = Vec.filled(1_024, 0u8)
+                let .Ok(rr) = seek_read_range(comp[0..csz], idx, mid, 1_024, mut rbuf.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+                assert rr == 1_024 && eq_bytes(inp[mid..mid + 1_024], rbuf)
+            }
+            // Bounded-RAM live CStream pipe
+            let cs = CStream.new()
+            let sp = Params.default_for(.High)
+            sp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(sp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(inp.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0; let sip: u64 = 0
+            while sip < inp.len() {
+                let se = std.num.min(inp.len(), sip + 4_096)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, inp[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []; let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec2 = Vec.filled(inp.len(), 0u8)
+            let .Ok(ds2) = eng.decompress(sout[0..sop], mut dec2.items.slice_mut(0, dec2.len()), Dict.empty(), 0) else { assert false; return }
+            assert ds2 == inp.len() && eq_bytes(inp, dec2)
+        }
+
+        // Fail-closed corruption rejection & 0-false-positive checks!
+        let dws = DcEncWs.new()
+        let iv = cases[0].view_of()
+        let icap = iv.len() + 4_096
+        let icb = Vec.filled(icap, 0u8)
+        let icsz = metrics_compress_frame(iv, 1u8, mut icb.items.slice_mut(0, icap), 0, icap, .Fast, mut dws)
+        assert icsz > 16 && icsz < iv.len()
+        let idout = Vec.filled(iv.len(), 0u8)
+        assert !metrics_decompress_frame(icb, 0, icsz - 2, mut idout.items.slice_mut(0, iv.len()), 0, iv.len())
+        let ibad = icb.slice(0, icsz); ibad[0] = 0x99u8
+        assert !metrics_decompress_frame(ibad, 0, icsz, mut idout.items.slice_mut(0, iv.len()), 0, iv.len())
+
+        let mv = cases[2].view_of()
+        let mcap = mv.len() + 4_096
+        let mcb = Vec.filled(mcap, 0u8)
+        let mcsz = mbox_compress_frame(mv, 1u8, mut mcb.items.slice_mut(0, mcap), 0, mcap, .Fast, mut dws)
+        assert mcsz > 16 && mcsz < mv.len()
+        let mdout = Vec.filled(mv.len(), 0u8)
+        assert !mbox_decompress_frame(mcb, 0, mcsz - 2, mut mdout.items.slice_mut(0, mv.len()), 0, mv.len())
+        let mbad = mcb.slice(0, mcsz); mbad[0] = 0x99u8
+        assert !mbox_decompress_frame(mbad, 0, mcsz, mut mdout.items.slice_mut(0, mv.len()), 0, mv.len())
+
+        let rnd = gen_random(16_384, 144)
+        let txt = gen_text(16_384)
+        assert detect_metrics_stream(rnd) == 0u8
+        assert detect_metrics_stream(txt) == 0u8
+        assert detect_mbox_har_stream(rnd) == 0u8
+        assert detect_mbox_har_stream(txt) == 0u8
+    }
+}
