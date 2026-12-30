@@ -75,6 +75,31 @@ int main(void) {
     int64_t rdsz = stratos_decompress_ex(rbuf, (size_t)rsz, rout, sizeof(rout), dict_buf, (size_t)dlen, 1u);
     CHECK(rdsz == 4096 && memcmp(rout, src, 4096u) == 0, "dict RPC-T1 decompress bit-exact");
 
+    /* 3b. Dictionary-accelerated STR5-FAST (16 KiB frames + STSK seek + fail-closed missing/wrong dict) */
+    {
+        uint8_t *dcbuf = (uint8_t *)malloc((size_t)bnd);
+        CHECK(dcbuf != NULL, "malloc dcbuf");
+        int64_t dcsz = stratos_compress_ex(
+            src, n, dcbuf, (size_t)bnd, dict_buf, (size_t)dlen, 3 /*FAST*/, 0 /*STORAGE*/, flags, 16384u, 0u, 0u, 0u);
+        CHECK(dcsz > 0 && (size_t)dcsz < n, "dict STR5-FAST compress ok");
+        stratos_FrameInfoC dinfo;
+        memset(&dinfo, 0, sizeof(dinfo));
+        CHECK(stratos_inspect_frame(dcbuf, (size_t)dcsz, &dinfo) == 0 && dinfo.dict_id != 0u,
+              "dict STR5-FAST inspect_frame dict_id != 0");
+        CHECK(stratos_decompress_ex(dcbuf, (size_t)dcsz, out, n, NULL, 0, 0u) < 0,
+              "dict STR5-FAST missing dict fails closed");
+        uint8_t wrong_dict[64];
+        memset(wrong_dict, 0x5Au, sizeof(wrong_dict));
+        CHECK(stratos_decompress_ex(dcbuf, (size_t)dcsz, out, n, wrong_dict, sizeof(wrong_dict), 0u) < 0,
+              "dict STR5-FAST wrong dict fails closed");
+        int64_t ddsz = stratos_decompress_ex(dcbuf, (size_t)dcsz, out, n, dict_buf, (size_t)dlen, 0u);
+        CHECK(ddsz == (int64_t)n && memcmp(out, src, n) == 0, "dict STR5-FAST decompress bit-exact");
+        int64_t dsread = stratos_seek_read_buf(dcbuf, (size_t)dcsz, 70000u, seek_buf, sizeof(seek_buf), dict_buf, (size_t)dlen);
+        CHECK(dsread == (int64_t)sizeof(seek_buf) && memcmp(seek_buf, src + 70000u, sizeof(seek_buf)) == 0,
+              "dict STR5-FAST STSK seek_read_buf bit-exact");
+        free(dcbuf);
+    }
+
     /* 4. Adaptive link selector */
     stratos_LinkHintC lh = {1000u, 200u, 30000u, 16384u, 0u, 0u, 0u, 0u};
     stratos_SelectedParamsC sp;

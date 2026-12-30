@@ -1017,10 +1017,10 @@ priv fn compress_one_frame_payload(
     }
     let lvl = match prof { .Balanced => LzLevel.Balanced, .High => LzLevel.High, _ => LzLevel.Fast }
     let sbias = prof == .Structured
-    let cs = if skip_incomp {
-        dc_ast_compress_block_ext(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias, true)
-    } else {
+    let cs = if dp.len() == 0 && !skip_incomp {
         dc_ast_compress_block(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias)
+    } else {
+        dc_ast_compress_block_dict(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias, skip_incomp, dp)
     }
     w.dc = .Some(move dws)
     if cs > 0 && cs < n { return (cs, CODEC_DC_AST) }
@@ -1051,7 +1051,11 @@ priv fn decompress_one_frame_payload(
     }
     if ctf == CODEC_DC_AST {
         let dws = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcDecWs.new() }
-        let ok = dc_ast_decompress_block(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+        let ok = if dict.data.len() == 0 {
+            dc_ast_decompress_block(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+        } else {
+            dc_ast_decompress_block_dict(src, s_at, s_end, mut dst, d_at, orig_n, mut dws, dict.data.view_of())
+        }
         w.dc = .Some(move dws)
         return ok
     }
@@ -1738,8 +1742,29 @@ pub fn Engine.compress(
         params.block_size
     }
     let bsz32 = effective_block_size(prof, params.tx_mode, req_blk, n, false)
-    let b_log = blk_log2(bsz32)
-    let bsz = (1u32 << b_log).to_u64()
+    let hw = std.tasks.Tasks.width()
+    let is_arch = is_arch_profile(prof)
+    // Wave-aligned frame partitioning for one-shot `STR5-HIGH` (when `params.block_size == 0`):
+    // Eliminates tail-wave core starvation (`32+1`, `32+16`, `96+5`!) by snapping frame count to
+    // an exact multiple of the active thread count while preserving a `>= 1.50 MiB` BT4 window (`[1.50..2.10 MiB]`).
+    // 100% wire-compatible: STR5 header encodes `b_log = ceil(log2(frame_u))`, STSK stores exact `ublk = frame_u`!
+    let frame_u = bsz32.to_u64()
+    if prof == .High && params.block_size == 0 && !is_arch {
+        let est_t: u64 = if params.num_threads > 0 { params.num_threads.to_u64() } else { hw }
+        let min_per_blk: u64 = 1_048_576 // 1.00 MiB L2-hot floor!
+        let max_per_blk: u64 = 1_572_864 // 1.50 MiB (12 x 128 KiB) cap keeps deep BT4 ratio while saturating all cores!
+        if est_t >= 4 && n >= est_t * min_per_blk {
+            let waves = (n + est_t * max_per_blk - 1) / (est_t * max_per_blk)
+            let target_nb = waves * est_t
+            let raw_u = (n + target_nb - 1) / target_nb
+            let aligned_u = (raw_u + 131_071) & 0xFFFF_FFFF_FFFE_0000 // 128 KiB DC_SUB_BLK aligned (0 runt sub-blocks!)
+            frame_u = std.num.clamp(aligned_u, min_per_blk, DC_MAX_BLK.to_u64())
+        } else if est_t >= 4 && n > 16_777_216 {
+            frame_u = min_per_blk
+        }
+    }
+    let b_log = blk_log2(frame_u.to_u32())
+    let bsz = frame_u
     let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
     let frame_chk = (params.flags & FLAG_FRAME_CHECK_32) != 0
     let stream_dig = (params.flags & FLAG_STREAM_DIGEST) != 0
@@ -1763,8 +1788,6 @@ pub fn Engine.compress(
     std.bytes.store_u16_le_slice(mut dst, 10, str5_hdr_hash16(dst, 0))
 
     let nb: u64 = if n == 0 { 0 } else { (n + bsz - 1) / bsz }
-    let hw = std.tasks.Tasks.width()
-    let is_arch = is_arch_profile(prof)
     let nt: u64 = if is_rpc_profile(prof) || nb <= 1 {
         1
     } else if params.num_threads > 0 {
@@ -1856,7 +1879,10 @@ pub fn Engine.compress(
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
                 let csz: u64 = 0
                 let ctf: u8 = CODEC_RAW
-                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                let is_incomp = if !force_st && !is_rpc_profile(prof) {
+                    if prof == .High { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }
+                } else { false }
+                if is_incomp {
                     csz = len; ctf = CODEC_RAW
                 } else if turbo_lockfree {
                     let c1 = turbo_lz_compress_stack(blk, mut slot_buf, slot_hdr, slot_stride)
@@ -2322,6 +2348,7 @@ pub fn Engine.decompress(
     let any_arch = false
     let any_arch_max = false
     let all_uniform = true
+    let first_ulen: u64 = 0
     let actual_dir_h = Hash64Stream.new(STSK_DIR_SEED)
     let frames_end_off = STR5_HDR_BYTES
     let b8 = [0u8; 8]
@@ -2345,7 +2372,12 @@ pub fn Engine.decompress(
         if total_u + ulen.to_u64() > dst.len() { return .Err(.DstTooSmall) }
         if ctf == CODEC_ARCH_FAST || ctf == CODEC_ARCH_MAX { any_arch = true }
         if ctf == CODEC_ARCH_MAX { any_arch_max = true }
-        if total_frames > 0 && total_u != total_frames * bsz { all_uniform = false }
+        if total_frames == 0 {
+            first_ulen = ulen.to_u64()
+            if first_ulen == 0 { all_uniform = false }
+        } else if total_u != total_frames * first_ulen || ulen.to_u64() > first_ulen {
+            all_uniform = false
+        }
         if has_seek {
             std.bytes.store_u32_le_slice(mut b8, 0, (STR5_FRAME_HDR + clen.to_u64()).to_u32())
             std.bytes.store_u32_le_slice(mut b8, 4, ulen)
@@ -2409,7 +2441,7 @@ pub fn Engine.decompress(
         let chk_a = std.sync.Atomic.new<u64>(0)
         let h_xor = std.sync.Atomic.new<u64>(0)
         if !need_pool {
-            std.tasks.par_for_chunks_mut(mut dst[0..total_u], bsz, |b, mut out_chunk| {
+            std.tasks.par_for_chunks_mut(mut dst[0..total_u], first_ulen, |b, mut out_chunk| {
                 if cap_conc { nt_sem.acquire(1) }
                 let fr = frefs[b]
                 let ok: bool = if fr.ctf == CODEC_RAW {
@@ -2434,7 +2466,7 @@ pub fn Engine.decompress(
                 if cap_conc { nt_sem.release(1) }
             })
         } else {
-            let (sh_err, sh_chk, sh_hx) = decompress_par_sharded(src, mut dst[0..total_u], bsz, frefs, dict, mut eng.dc_dec, nt, hw, stream_dig)
+            let (sh_err, sh_chk, sh_hx) = decompress_par_sharded(src, mut dst[0..total_u], first_ulen, frefs, dict, mut eng.dc_dec, nt, hw, stream_dig)
             if sh_err { err_a.store(1, .Relaxed) }
             if sh_chk { chk_a.store(1, .Relaxed) }
             h_xor.store(sh_hx, .Relaxed)
@@ -2515,7 +2547,7 @@ pub fn Engine.decompress(
                 // Spawns AT MOST `max_ent_w` outer lanes (4 for ARCH-FAST, 0 threads parked on `esem`!),
                 // leaving ALL 28 remaining PoolTasks worker threads 100% awake for inner 32-tile rANS + 32-chunk InvBWT!
                 let blocks_per_lane = (wcnt + max_ent_w - 1) / max_ent_w
-                let lane_bytes = blocks_per_lane * bsz
+                let lane_bytes = blocks_per_lane * first_ulen
                 let actual_lanes = (wcnt + blocks_per_lane - 1) / blocks_per_lane
                 let cap_bwt = max_bwt_w < actual_lanes
                 std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], lane_bytes, |lane, mut lane_dst| {
@@ -2526,7 +2558,7 @@ pub fn Engine.decompress(
                     for wi in b0..b1 {
                         let fr = wave[wi]
                         let ulen = fr.ulen.to_u64()
-                        let loc_off = (wi - b0) * bsz
+                        let loc_off = (wi - b0) * first_ulen
                         let ok: bool = if fr.ctf == CODEC_RAW {
                             if fr.clen != fr.ulen { false }
                             else { copy_bytes(mut lane_dst, loc_off, src, fr.pay_at, ulen); true }
@@ -2567,7 +2599,7 @@ pub fn Engine.decompress(
                 let esem = std.sync.Semaphore.new(max_ent_w)
                 let cap_ent = max_ent_w < wcnt
                 let cap_bwt = max_bwt_w < wcnt
-                std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bsz, |wi, mut out_chunk| {
+                std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], first_ulen, |wi, mut out_chunk| {
                     let fr = wave[wi]
                     let ulen = fr.ulen.to_u64()
                     let ok: bool = if fr.ctf == CODEC_RAW {

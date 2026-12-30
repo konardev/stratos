@@ -326,6 +326,42 @@ pub fn run_bench_suite(mode: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.T
                 let mb_d1 = if d_ns1 > 0 { (tot_raw * 1000.0) / d_ns1.to_f64() } else { 0.0 }
                 emit_line("[DICT-S5RP T0 4KiB NDJSON] dict_id=${dict.id} (${dict.data.len()}B) | NoDict=${fmt_fixed2(r_no0)}% -> Dict=${fmt_fixed2(r_di0)}% (+${fmt_fixed2(r_di0 - r_no0)} pp) | 1T C=${fmt_fixed1(mb_c0)} D=${fmt_fixed1(mb_d0)} MB/s | EXACT=${if ok_d0 { "YES" } else { "NO" }}")
                 emit_line("[DICT-S5RP T1 4KiB NDJSON] dict_id=${dict.id} (${dict.data.len()}B) | NoDict=${fmt_fixed2(r_no1)}% -> Dict=${fmt_fixed2(r_di1)}% (+${fmt_fixed2(r_di1 - r_no1)} pp) | 1T C=${fmt_fixed1(mb_c1)} D=${fmt_fixed1(mb_d1)} MB/s | EXACT=${if ok_d1 { "YES" } else { "NO" }}")
+
+                // Dictionary-Accelerated STR5-FAST & STR5-HIGH on 16 KiB NDJSON frames (with O(1) STSK seekable read!)
+                if d.len() >= 1_048_576 {
+                    let s16_n: u64 = 1_048_576
+                    let s16_src = d[d.len() - s16_n..d.len()]
+                    let pf = Params.default_for(.Fast); pf.block_size = 16_384; pf.flags |= FLAG_WRITE_SEEK_TBL
+                    let bnd16 = compress_bound(s16_n, pf)
+                    let cb16 = Vec.filled(bnd16, 0u8); let db16 = Vec.filled(s16_n, 0u8)
+                    let c_no_f = match eng.compress(s16_src, mut cb16.items.slice_mut(0, bnd16), pf, Dict.empty()) { .Ok(z) => z, .Err(_) => s16_n }
+                    let c_di_f: u64 = s16_n; let c_f_ns: Vec<u64> = []; let d_f_ns: Vec<u64> = []; let ok_df = true
+                    for _ in 0..5u64 {
+                        let t0 = std.perf.now_ns()
+                        c_di_f = match eng.compress(s16_src, mut cb16.items.slice_mut(0, bnd16), pf, dict) { .Ok(z) => z, .Err(_) => s16_n }
+                        c_f_ns.push(std.perf.now_ns() - t0)
+                        let t1 = std.perf.now_ns()
+                        let dn = match eng.decompress(cb16[0..c_di_f], mut db16.items.slice_mut(0, s16_n), dict, 0) { .Ok(z) => z, .Err(_) => 0 }
+                        d_f_ns.push(std.perf.now_ns() - t1)
+                        if dn != s16_n || !bytes_equal(s16_src, db16) { ok_df = false }
+                    }
+                    // Verify O(1) STSK dictionary seekable read across frame boundary!
+                    let sk_out = Vec.filled(4_096, 0u8)
+                    let sk_ok = match seek_index_load(cb16[0..c_di_f]) {
+                        .Ok(idx) => match seek_read_range(cb16[0..c_di_f], idx, 200_000, 4_096, mut sk_out.items.slice_mut(0, 4_096), dict) {
+                            .Ok(z) => z == 4_096 && bytes_equal(sk_out, s16_src[200_000..204_096])
+                            .Err(_) => false
+                        }
+                        .Err(_) => false
+                    }
+                    if !sk_ok { ok_df = false }
+                    c_f_ns.sort(); d_f_ns.sort()
+                    let rn_f = (1.0 - c_no_f.to_f64() / s16_n.to_f64()) * 100.0
+                    let rd_f = (1.0 - c_di_f.to_f64() / s16_n.to_f64()) * 100.0
+                    let cf_mb = (s16_n.to_f64() * 1000.0) / c_f_ns[2].to_f64()
+                    let df_mb = (s16_n.to_f64() * 1000.0) / d_f_ns[2].to_f64()
+                    emit_line("[DICT-STR5-FAST 16KiB NDJSON] dict_id=${dict.id} (${dict.data.len()}B) | NoDict=${fmt_fixed2(rn_f)}% -> Dict=${fmt_fixed2(rd_f)}% (+${fmt_fixed2(rd_f - rn_f)} pp) | 32T C=${fmt_fixed1(cf_mb)} D=${fmt_fixed1(df_mb)} MB/s | STSK+EXACT=${if ok_df { "YES" } else { "NO" }}")
+                }
             }
         }
         if src_opt is .Some(d) { bench_rpc_suite("real_source_code.bin", d, 65_536) }

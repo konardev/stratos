@@ -1700,6 +1700,174 @@ test "v111_rs_wide_lch_fwht_and_c11_abi_regression" {
     }
 }
 
+test "v112_str5_dict_fse10_bt4_wave_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Dictionary-accelerated STR5-FAST, STR5-BALANCED & STR5-HIGH (One-Shot + CStream/DStream + STSK + fail-closed!)
+        let svcs: [str; 4] = ["stratos-dc5-router", "telemetry-ingestor", "billing-ledger-v2", "auth-token-issuer"]
+        let regs: [str; 4] = ["us-west-2", "us-east-1", "eu-central-1", "ap-northeast-1"]
+        let eps: [str; 4] = ["/api/v2/ingest/events", "/api/v2/metrics/flush", "/api/v2/ledger/commit", "/api/v2/oauth/verify"]
+        let samples: Vec<Vec<u8>> = []
+        for si in 0..24u64 {
+            let b = std.bytes.Bytes.with_capacity(2_048)
+            for j in 0..6u64 {
+                let id = si * 13 + j * 5
+                b.push_str("{\"timestamp\":\"2026-12-29T22:")
+                b.push_u64((id / 60) % 60); b.push_str(":"); b.push_u64(id % 60)
+                b.push_str("Z\",\"service\":\""); b.push_str(svcs[id & 3])
+                b.push_str("\",\"region\":\""); b.push_str(regs[(id >> 2) & 3])
+                b.push_str("\",\"endpoint\":\""); b.push_str(eps[(id >> 1) & 3])
+                b.push_str("\",\"codec\":\"dc5-fse10-bmi2\",\"status\":200,\"latency_us\":")
+                b.push_u64(100 + ((id * 73) % 900))
+                b.push_str(",\"trace_id\":\"trc-"); b.push_u64(100_000 + id * 997)
+                b.push_str("\",\"user_agent\":\"stratos-client/1.12.0-blood\"}\n")
+            }
+            samples.push(std.bytes.Bytes.into_vec(move b))
+        }
+        let .Some(dict) = Dict.train(samples, 8_192) else { assert false; return }
+        let .Some(wrong_dict) = Dict.from_bytes(gen_text(4_096)) else { assert false; return }
+        assert dict.id != 0 && wrong_dict.id != dict.id
+
+        // Unseen 24 KiB diverse JSON log stream (6 x 4 KiB frames -> realistic dictionary-assisted log/RPC batch!)
+        let ub = std.bytes.Bytes.with_capacity(26_000)
+        for j in 0..100u64 {
+            let id = j * 17 + 3
+            ub.push_str("{\"timestamp\":\"2026-12-29T23:")
+            ub.push_u64((id / 60) % 60); ub.push_str(":"); ub.push_u64(id % 60)
+            ub.push_str("Z\",\"service\":\""); ub.push_str(svcs[(id + 1) & 3])
+            ub.push_str("\",\"region\":\""); ub.push_str(regs[(id + 2) & 3])
+            ub.push_str("\",\"endpoint\":\""); ub.push_str(eps[(id + 3) & 3])
+            ub.push_str("\",\"codec\":\"dc5-fse10-bmi2\",\"status\":200,\"latency_us\":")
+            ub.push_u64(200 + ((id * 131) % 800))
+            ub.push_str(",\"trace_id\":\"trc-"); ub.push_u64(900_000 + j * 1009)
+            ub.push_str("\",\"user_agent\":\"stratos-client/1.12.0-blood\"}\n")
+        }
+        let payload = std.bytes.Bytes.into_vec(move ub)
+        let plen = payload.len()
+
+        for prof in [Profile.Fast, Profile.Balanced, Profile.High] {
+            let p = Params.default_for(prof)
+            p.block_size = 4_096
+            p.flags |= FLAG_WRITE_SEEK_TBL
+            let bnd = compress_bound(plen, p)
+            let cb_no = Vec.filled(bnd, 0u8)
+            let cb_di = Vec.filled(bnd, 0u8)
+            let .Ok(sz_no) = eng.compress(payload, mut cb_no.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+            let .Ok(sz_di) = eng.compress(payload, mut cb_di.items.slice_mut(0, bnd), p, dict) else { assert false; return }
+            // Dictionary MUST strictly shrink 4 KiB frames across ALL 3 DC5 profiles!
+            assert sz_di < sz_no
+            // inspect_frame MUST expose exact dict_id!
+            let .Ok(info) = inspect_frame(cb_di[0..sz_di]) else { assert false; return }
+            assert info.dict_id == dict.id
+            // Missing or wrong dictionary MUST fail closed!
+            let db = Vec.filled(plen, 0u8)
+            assert eng.decompress(cb_di[0..sz_di], mut db.items.slice_mut(0, plen), Dict.empty(), 0) == .Err(.MissingDict)
+            assert eng.decompress(cb_di[0..sz_di], mut db.items.slice_mut(0, plen), wrong_dict, 0) == .Err(.DictMismatch)
+            // Matching dictionary decodes bit-exact (both 1T and multi-thread)!
+            let .Ok(d1) = eng.decompress(cb_di[0..sz_di], mut db.items.slice_mut(0, plen), dict, 1) else { assert false; return }
+            assert d1 == plen && eq_bytes(payload, db)
+            let .Ok(dm) = eng.decompress(cb_di[0..sz_di], mut db.items.slice_mut(0, plen), dict, 0) else { assert false; return }
+            assert dm == plen && eq_bytes(payload, db)
+            // O(1) STSK seekable range-read with dictionary across frame boundary!
+            let sk = Vec.filled(4_096, 0u8)
+            let .Ok(sidx) = seek_index_load(cb_di[0..sz_di]) else { assert false; return }
+            assert seek_read_range(cb_di[0..sz_di], sidx, 6_000, 4_096, mut sk.items.slice_mut(0, 4_096), Dict.empty()) == .Err(.MissingDict)
+            let .Ok(sn) = seek_read_range(cb_di[0..sz_di], sidx, 6_000, 4_096, mut sk.items.slice_mut(0, 4_096), dict) else { assert false; return }
+            assert sn == 4_096 && eq_bytes(sk, payload[6_000..10_096])
+        }
+
+        // Streaming CStream + DStream with dictionary on STR5-HIGH (verifies < 4.00 MiB CStream HIGH ceiling too!)
+        let p_st = Params.default_for(.High)
+        p_st.block_size = 16_384
+        let cs = CStream.new()
+        assert cs.init(p_st, plen, dict) == .Ok
+        let sc_out = Vec.filled(compress_bound(plen, p_st), 0u8)
+        let inp_pos: u64 = 0; let out_pos: u64 = 0
+        while inp_pos < plen {
+            let take = std.num.min(3_333, plen - inp_pos)
+            let sub_in: u64 = 0
+            let st = cs.step(mut sc_out.items.slice_mut(0, sc_out.len()), mut out_pos, payload[inp_pos..inp_pos + take], mut sub_in, .Continue)
+            assert st == .Ok || st == .NeedMoreInput || st == .NeedMoreOutput
+            inp_pos += sub_in
+        }
+        let empty_in: [u8] = []
+        loop {
+            let zi: u64 = 0
+            let st = cs.step(mut sc_out.items.slice_mut(0, sc_out.len()), mut out_pos, empty_in, mut zi, .End)
+            if st == .StreamEnd { break }
+            assert st == .NeedMoreOutput || st == .Ok
+        }
+        assert cs.mem_stats().peak_arena_bytes <= 4_194_304 // CStream HIGH strictly < 4.00 MiB!
+        let ds = DStream.new(STR5_MAX_OUT)
+        ds.init(dict)
+        let sd_out = Vec.filled(plen + 64, 0u8)
+        let di_pos: u64 = 0; let do_pos: u64 = 0
+        loop {
+            let take = std.num.min(1_024, out_pos - di_pos)
+            let sub_in: u64 = 0
+            let st = ds.update(mut sd_out.items.slice_mut(0, sd_out.len()), mut do_pos, sc_out[di_pos..di_pos + take], mut sub_in)
+            di_pos += sub_in
+            if st == .StreamEnd { break }
+            assert st == .Ok || st == .NeedMoreInput
+        }
+        assert do_pos == plen && eq_bytes(payload, sd_out[0..plen])
+
+        // 2. FSE10 compact (mode=3) & repeat (mode=4) literal roundtrip + fail-closed corrupt rejection!
+        let fsrc1 = Vec.filled(8_192, 0u8)
+        let fsrc2 = Vec.filled(8_192, 0u8)
+        for i in 0..8_192u64 {
+            fsrc1[i] = if (i & 3) == 0 { 0x20u8 } else if (i % 5) == 0 { 0x22u8 } else { (97 + (i % 19)).to_u8() }
+            fsrc2[i] = if (i & 3) == 1 { 0x20u8 } else if (i % 7) == 0 { 0x22u8 } else { (97 + ((i * 3) % 19)).to_u8() }
+        }
+        let lcnt1 = [0u32; 256]; histogram256(fsrc1, mut lcnt1)
+        let lcnt2 = [0u32; 256]; histogram256(fsrc2, mut lcnt2)
+        let fenc = Fse10EncTable.new()
+        let fdec = Fse10DecTable.new()
+        let fbuf = Vec.filled(16_384, 0u8)
+        let fout = Vec.filled(8_192, 0u8)
+        let fsz1 = fse10_encode_lit(fsrc1, lcnt1, mut fbuf.items.slice_mut(0, 16_384), 0, 8_192, mut fenc, false)
+        assert fsz1 > 0 && fbuf[0] == 3 // mode 3 COMPACT!
+        let .Some(fc1) = fse10_decode(fbuf, 0, fsz1, mut fout.items.slice_mut(0, 8_192), 0, 8_192, mut fdec) else { assert false; return }
+        assert fc1 == fsz1 && eq_bytes(fsrc1, fout)
+        // Corrupt / truncated mode=3 MUST fail closed!
+        assert fse10_decode(fbuf, 0, fsz1 - 1, mut fout.items.slice_mut(0, 8_192), 0, 8_192, mut fdec).is_none()
+        let bad_minmax = [3u8, 120, 100, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert fse10_decode(bad_minmax, 0, bad_minmax.len(), mut fout.items.slice_mut(0, 64), 0, 64, mut fdec).is_none()
+        // Repeat (mode=4) without prior table MUST fail closed, and WITH prior table MUST decode bit-exact!
+        let fsz2 = fse10_encode_lit(fsrc2, lcnt2, mut fbuf.items.slice_mut(0, 16_384), 0, 8_192, mut fenc, true)
+        assert fsz2 > 0 && (fbuf[0] == 3 || fbuf[0] == 4)
+        let fresh_dec = Fse10DecTable.new()
+        if fbuf[0] == 4 {
+            assert fse10_decode(fbuf, 0, fsz2, mut fout.items.slice_mut(0, 8_192), 0, 8_192, mut fresh_dec).is_none()
+        }
+        let .Some(fc2) = fse10_decode(fbuf, 0, fsz2, mut fout.items.slice_mut(0, 8_192), 0, 8_192, mut fdec) else { assert false; return }
+        assert fc2 == fsz2 && eq_bytes(fsrc2, fout)
+
+        // 3. BT4 256-byte splice invariant regression (repeating 120-byte XML-like lines differing at byte 96!)
+        let xbuf = std.bytes.Bytes.with_capacity(2_200_000)
+        for k in 0..16_500u64 {
+            xbuf.push_str("<record xmlns=\"http://stratos.dev/schema/bt4-splice-invariant-check/v112\" attr=\"fixed_prefix_0123456789_abcdef_")
+            xbuf.push_u64(k % 7)
+            xbuf.push_str("_")
+            xbuf.push_u64(k)
+            xbuf.push_str("\"/>\n")
+        }
+        let xsrc = std.bytes.Bytes.into_vec(move xbuf)
+        let ph = Params.default_for(.High); ph.flags |= FLAG_WRITE_SEEK_TBL
+        let xb = Vec.filled(compress_bound(xsrc.len(), ph), 0u8)
+        let .Ok(xcsz) = eng.compress(xsrc, mut xb.items.slice_mut(0, xb.len()), ph, Dict.empty()) else { assert false; return }
+        let xd = Vec.filled(xsrc.len(), 0u8)
+        let .Ok(xdsz) = eng.decompress(xb[0..xcsz], mut xd.items.slice_mut(0, xsrc.len()), Dict.empty(), 0) else { assert false; return }
+        assert xdsz == xsrc.len() && eq_bytes(xsrc, xd)
+        // Non-pow2 uniform wave-aligned STSK seek check!
+        let xsk = Vec.filled(4_096, 0u8)
+        let .Ok(xidx) = seek_index_load(xb[0..xcsz]) else { assert false; return }
+        let .Ok(xsn) = seek_read_range(xb[0..xcsz], xidx, 1_500_000, 4_096, mut xsk.items.slice_mut(0, 4_096), Dict.empty()) else { assert false; return }
+        assert xsn == 4_096 && eq_bytes(xsk, xsrc[1_500_000..1_504_096])
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1
