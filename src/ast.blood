@@ -4904,9 +4904,9 @@ priv fn dc_ast_compress_block_ext(
         dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
     }
 
-    // Zero-schema IEEE-754 f32/f64 tensor AST (`tf = 11`) & 16/24-bit PCM audio AST (`tf = 12`)
-    // Checked BEFORE generic stride so floats & PCM audio aren't hijacked by 1D byte-stride!
-    if !structured_bias {
+    // Zero-schema IEEE-754 f32/f64/BF16/FP16 tensor AST (`tf = 11`), 16/24-bit PCM audio AST (`tf = 12`),
+    // and columnar NDJSON/CSV text AST (`tf = 13`). Skipped when `hint_stride > 0` (already fixed-stride binary)!
+    if !structured_bias && ws.hint_stride == 0 {
         let (fb, fch, fpm) = detect_float_tensor(src)
         if fb > 0 {
             dst[d_at] = 11
@@ -4926,6 +4926,14 @@ priv fn dc_ast_compress_block_ext(
                 dst[d_at] = 12
                 let s = pcm_compress_seq(src, pbps, pch, phdr, max_lpc, mut dst, d_at + 1, d_end)
                 if s > 0 && 1 + s < n + 1 && (phdr >= 12 || (1 + s) * 100 < n * 80) { return 1 + s }
+            }
+        }
+        if lvl != .Turbo && n >= 16_384 {
+            let ctk = detect_coltext(src)
+            if ctk > 0 {
+                dst[d_at] = DC_TF_COLTEXT
+                let s = coltext_compress_seq(src, ctk, mut dst, d_at + 1, d_end, true)
+                if s > 0 && (1 + s) * 100 < n * 85 { return 1 + s }
             }
         }
     }
@@ -5086,5 +5094,6 @@ pub fn dc_ast_decompress_block_dict(
     }
     if tf == 11 { return flt_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     if tf == 12 { return pcm_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
+    if tf == DC_TF_COLTEXT { return coltext_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     false
 }

@@ -2369,3 +2369,158 @@ test "v115_bf16_fp16_phase_bcj_regression" {
         assert tdsz == f32_w.len() && eq_bytes(f32_w, tdb)
     }
 }
+
+/// Regression #27 (v1.16.0): Zero-Schema Columnar Text AST (`COL_TEXT_AST` — NDJSON multi-template + quote-aware CSV/TSV,
+/// all 6 column modes, mid-line chunks, CStream/DStream, STSK seek, zero false positives, and fail-closed corruption rejection!)
+test "v116_coltext_ndjson_csv_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Multi-template heterogeneous NDJSON (nested objects, escaped quotes, CONST/DICT/INT_D1/UINT16/HEX/STR_PFX + escape lines!)
+        let jbuf = std.bytes.Bytes.new()
+        let ts: u64 = 1_798_600_000_000
+        let lvls = ["INFO", "WARN", "ERROR", "DEBUG"]
+        let svcs = ["api-gw", "auth-svc", "search-node", "billing"]
+        let hex_lo = "0123456789abcdef"
+        let hex_hi = "0123456789ABCDEF"
+        // Include a partial leading line to prove mid-line chunk detection works!
+        jbuf.push_str("partial_leading_fragment\"}\n")
+        for i in 0..220u64 {
+            ts += 5 + (i % 29)
+            let lv = lvls[i & 3]
+            let sv = svcs[(i >> 2) & 3]
+            let b_out = 100 + ((i * 73) % 50_000)
+            if (i % 25) == 0 {
+                // Schema 1: DB event with nested JSON + escaped quotes + uppercase hex
+                jbuf.push_str("{\"ts\":"); jbuf.push_u64(ts)
+                jbuf.push_str(",\"kind\":\"db\",\"svc\":\""); jbuf.push_str(sv)
+                jbuf.push_str("\",\"meta\":{\"ok\":true,\"note\":\"hi \\\"q\\\"\"},\"span\":\"")
+                for k in 0..8u64 { jbuf.push_byte(hex_hi.byte((i + k * 5) & 15)) }
+                jbuf.push_str("\"}\n")
+            } else if i == 111 {
+                // Deliberate malformed non-JSON line -> verbatim 0xFF escape stream!
+                jbuf.push_str("RAW_NON_JSON_EVENT_LINE_PRESERVED_BIT_EXACT\n")
+            } else {
+                // Schema 0: HTTP event with CONST, DICT, INT_D1, UINT16_BIN, HEX_LO, STR_PFX (prefix+suffix)
+                jbuf.push_str("{\"ts\":"); jbuf.push_u64(ts)
+                jbuf.push_str(",\"const\":\"prod-v1\",\"lvl\":\""); jbuf.push_str(lv)
+                jbuf.push_str("\",\"svc\":\""); jbuf.push_str(sv)
+                jbuf.push_str("\",\"bytes\":"); jbuf.push_u64(b_out)
+                jbuf.push_str(",\"host\":\"ip-10-"); jbuf.push_u64((i * 13) % 250)
+                jbuf.push_str(".local\",\"trace\":\"")
+                for k in 0..16u64 { jbuf.push_byte(hex_lo.byte((i * 3 + k * 7) & 15)) }
+                jbuf.push_str("\"}\n")
+            }
+        }
+        // Trailing partial line without '\n'
+        jbuf.push_str("{\"ts\":1798609999999,\"tail\":true}")
+        let jdata = jbuf.view_of()
+        assert detect_coltext(jdata) == 1
+
+        // Roundtrip across FAST, HIGH, ARCH-FAST, ARCH-MAX + STSK seek!
+        let profs: [Profile; 4] = [.Fast, .High, .ArchivalFast, .ArchivalMax]
+        for pi in 0..4u64 {
+            let pp = Params.default_for(profs[pi])
+            pp.flags |= FLAG_WRITE_SEEK_TBL
+            let cap = compress_bound(jdata.len(), pp)
+            let cb = Vec.filled(cap, 0u8)
+            let cm = cb.items.slice_mut(0, cap)
+            let .Ok(csz) = eng.compress(jdata, mut cm, pp, Dict.empty()) else { assert false; return }
+            assert csz * 100 < jdata.len() * 25 // > 75% reduction!
+            let db = Vec.filled(jdata.len(), 0u8)
+            let dm = db.items.slice_mut(0, jdata.len())
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+            assert dsz == jdata.len() && eq_bytes(jdata, db)
+            // Verify STSK random-access range read!
+            let .Ok(idx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sb = Vec.filled(512, 0u8)
+            let sm = sb.items.slice_mut(0, 512)
+            let .Ok(sn) = seek_read_range(cb[0..csz], idx, 4_096, 512, mut sm, Dict.empty()) else { assert false; return }
+            assert sn == 512 && eq_bytes(jdata[4_096..4_608], sb)
+        }
+
+        // 2. Quote-aware CRLF CSV (header row + embedded commas + long >260B string column + signed zz8/zz16 delta!)
+        let cbuf = std.bytes.Bytes.new()
+        cbuf.push_str("id,delta_s,ccy,price,tx_hex,note\r\n")
+        let oid: u64 = 500_000
+        let val_s: u64 = 10_000
+        for i in 0..240u64 {
+            oid += 1 + (i & 3)
+            val_s = if (i & 1) == 0 { val_s + 15 } else { val_s - 9 }
+            cbuf.push_u64(oid); cbuf.push_str(",")
+            cbuf.push_u64(val_s); cbuf.push_str(",")
+            cbuf.push_str(if (i & 1) == 0 { "USD" } else { "EUR" }); cbuf.push_str(",")
+            cbuf.push_u64(10 + (i % 90)); cbuf.push_str(".99,")
+            for k in 0..8u64 { cbuf.push_byte(hex_lo.byte((i * 5 + k) & 15)) }
+            cbuf.push_str(",\"Item, ")
+            if i == 7 {
+                // Force >= 255 byte stripped value (`has_long` varint length branch!)
+                for _ in 0..270u64 { cbuf.push_byte(97u8) }
+            } else {
+                cbuf.push_str("ok-")
+                cbuf.push_u64(i % 19)
+            }
+            cbuf.push_str("\"\r\n")
+        }
+        let cdata = cbuf.view_of()
+        assert detect_coltext(cdata) == 2 // CSV ','
+        let pf = Params.default_for(.Fast)
+        let ccap = compress_bound(cdata.len(), pf)
+        let ccb = Vec.filled(ccap, 0u8)
+        let ccm = ccb.items.slice_mut(0, ccap)
+        let .Ok(ccsz) = eng.compress(cdata, mut ccm, pf, Dict.empty()) else { assert false; return }
+        assert ccsz * 100 < cdata.len() * 35
+        let cdb = Vec.filled(cdata.len(), 0u8)
+        let cdm = cdb.items.slice_mut(0, cdata.len())
+        let .Ok(cdsz) = eng.decompress(ccb[0..ccsz], mut cdm, Dict.empty(), 0) else { assert false; return }
+        assert cdsz == cdata.len() && eq_bytes(cdata, cdb)
+
+        // 3. CStream/DStream bounded-RAM streaming roundtrip on CSV!
+        let cs = CStream.new()
+        assert cs.init(pf, cdata.len(), Dict.empty()) == .Ok
+        let scb = Vec.filled(ccap, 0u8); let scp: u64 = 0; let sip: u64 = 0
+        let scm = scb.items.slice_mut(0, ccap)
+        assert cs.step(mut scm, mut scp, cdata, mut sip, .End) == .StreamEnd
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let sdb = Vec.filled(cdata.len(), 0u8); let sdp: u64 = 0; let sdip: u64 = 0
+        let sdm = sdb.items.slice_mut(0, cdata.len())
+        assert ds.update(mut sdm, mut sdp, scb[0..scp], mut sdip) == .StreamEnd
+        assert sdp == cdata.len() && eq_bytes(cdata, sdb)
+
+        // 4. Fail-closed corruption rejection on raw COL_TEXT_AST payload!
+        let rcap = cdata.len() + 1_024
+        let raw_c = Vec.filled(rcap, 0u8)
+        let rcm = raw_c.items.slice_mut(0, rcap)
+        let rsz = coltext_compress_seq(cdata, 2, mut rcm, 0, rcap, true)
+        assert rsz > 16
+        let rdb = Vec.filled(cdata.len(), 0u8)
+        let rdm = rdb.items.slice_mut(0, cdata.len())
+        assert coltext_decompress_seq(raw_c, 0, rsz, mut rdm, 0, cdata.len())
+        assert eq_bytes(cdata, rdb)
+        // Corrupt magic, reserved kf bits, and truncate
+        let b1 = raw_c.slice(0, rsz); b1[0] = 0x99
+        let rdm1 = rdb.items.slice_mut(0, cdata.len())
+        assert !coltext_decompress_seq(b1, 0, rsz, mut rdm1, 0, cdata.len())
+        let b2 = raw_c.slice(0, rsz); b2[1] |= 0x40
+        let rdm2 = rdb.items.slice_mut(0, cdata.len())
+        assert !coltext_decompress_seq(b2, 0, rsz, mut rdm2, 0, cdata.len())
+        let rdm3 = rdb.items.slice_mut(0, cdata.len())
+        assert !coltext_decompress_seq(raw_c, 0, rsz - 3, mut rdm3, 0, cdata.len())
+
+        // 5. Zero false positives on non-tabular corpora (English prose, C code, XML, telemetry, random, 16b image)!
+        let prose = std.bytes.Bytes.new()
+        let csrc = std.bytes.Bytes.new()
+        let xmls = std.bytes.Bytes.new()
+        for i in 0..300u64 {
+            prose.push_str("It was the best of times, it was the worst of times; a tale of two cities, chapter "); prose.push_u64(i); prose.push_str(".\n")
+            csrc.push_str("static inline int add_val(int a, int b) { return a + b + "); csrc.push_u64(i); csrc.push_str("; }\n")
+            xmls.push_str("<record id=\""); xmls.push_u64(i); xmls.push_str("\"><val>hello, world</val></record>\n")
+        }
+        assert detect_coltext(prose.view_of()) == 0
+        assert detect_coltext(csrc.view_of()) == 0
+        assert detect_coltext(xmls.view_of()) == 0
+        assert detect_coltext(gen_telemetry(32_768, 32)) == 0
+        assert detect_coltext(gen_random(32_768, 9)) == 0
+        assert detect_coltext(gen_img16(128, 128)) == 0
+    }
+}

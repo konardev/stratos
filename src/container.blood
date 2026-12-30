@@ -2271,6 +2271,8 @@ priv fn decompress_par_sharded(
             flt_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == 12 {
             pcm_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_COLTEXT {
+            coltext_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2574,7 +2576,50 @@ pub fn Engine.decompress(
             let h_xor = std.sync.Atomic.new<u64>(0)
             let wave_start_u = wave[0].out_off
             let inner_p = req_t >= 2
-            if !any_arch_max {
+            let all_bwt_free = for wi in 0..wcnt {
+                let fr = wave[wi]
+                if fr.ctf == CODEC_RAW { continue }
+                if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
+                    let tf0 = src[fr.pay_at]
+                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT { continue }
+                }
+                break false
+            } else { true }
+            if all_bwt_free {
+                let col_p = wcnt <= 16 && inner_p
+                std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], first_ulen, |wi, mut out_chunk| {
+                    let fr = wave[wi]
+                    let ulen = fr.ulen.to_u64()
+                    let ok: bool = if fr.ctf == CODEC_RAW {
+                        if fr.clen != fr.ulen { false }
+                        else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, ulen); true }
+                    } else {
+                        let tf0 = src[fr.pay_at]
+                        if tf0 == ARCH_TF_RAW {
+                            if fr.clen.to_u64() != 1 + ulen { false }
+                            else { copy_bytes(mut out_chunk, 0, src, fr.pay_at + 1, ulen); true }
+                        } else if tf0 == ARCH_TF_FLOAT {
+                            flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else if tf0 == ARCH_TF_PCM {
+                            pcm_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else {
+                            coltext_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
+                        }
+                    }
+                    if !ok { err_a.store(1, .Relaxed) }
+                    else if (fr.ffl & 2) != 0 || stream_dig {
+                        let h64 = frame_hash64(out_chunk[0..ulen], (base_i + wi).to_u32())
+                        if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
+                        if stream_dig && h64 != 0 {
+                            loop {
+                                let cur = h_xor.load(.Relaxed)
+                                let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
+                                if won { break }
+                            }
+                        }
+                    }
+                })
+            } else if !any_arch_max {
                 // Zero-Starvation Super-Chunk Archival Decoder (ARCH-FAST):
                 // Spawns AT MOST `max_ent_w` outer lanes (4 for ARCH-FAST, 0 threads parked on `esem`!),
                 // leaving ALL 28 remaining PoolTasks worker threads 100% awake for inner 32-tile rANS + 32-chunk InvBWT!
@@ -2605,6 +2650,8 @@ pub fn Engine.decompress(
                                 flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else if tf0 == ARCH_TF_PCM {
                                 pcm_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
+                            } else if tf0 == ARCH_TF_COLTEXT {
+                                coltext_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt < 8 && inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -2652,6 +2699,8 @@ pub fn Engine.decompress(
                             flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_PCM {
                             pcm_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else if tf0 == ARCH_TF_COLTEXT {
+                            coltext_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt < 8 && inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })

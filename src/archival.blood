@@ -4574,6 +4574,18 @@ priv fn arch_compress_block_inner(
                 }
             }
         }
+        if n >= 16_384 {
+            let ctk = detect_coltext(src)
+            if ctk > 0 {
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let ct_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+                let csz = coltext_compress_par(src, ctk, mut dst, d_at + 1, max_out, ct_pf)
+                if csz > 0 && (1 + csz) * 100 < n * 85 {
+                    dst[d_at] = ARCH_TF_COLTEXT
+                    return 1 + csz
+                }
+            }
+        }
     }
 
     if allow_split && force_stride == 0 && n >= 2_097_152 {
@@ -4996,6 +5008,13 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_PCM {
         if !pcm_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_COLTEXT {
+        if !coltext_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
             return .None
         }
         h.done = true
