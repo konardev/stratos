@@ -1221,9 +1221,22 @@ priv fn bwt_encode_anchored(
 }
 
 // ============================================================================
-// 2. PARALLEL 3-PASS TILED LF + 8-WAY INTERLEAVED ANCHORED INV-BWT
+// 2. PARALLEL 3-PASS TILED PRE-ADJUSTED LF + 64B-BUFFERED 8-WAY ANCHORED INV-BWT
 // ============================================================================
-/// Call-free, ZERO-TRAP 8-way interleaved anchored inverse BWT leaf (hides LLC latency via 8 independent chains!).
+@inline(always)
+@overflow(wrap)
+priv fn bwt_row_to_u(row: u32, p0: u32, n32: u32) -> u64 {
+    if row == p0 || row > n32 {
+        n32.to_u64()
+    } else if row > p0 {
+        (row - 1).to_u64()
+    } else {
+        row.to_u64()
+    }
+}
+
+/// Call-free, ZERO-TRAP, ZERO-SPILL 8-way interleaved anchored inverse BWT leaf!
+///   - `lf_in` stores pre-adjusted `next_u` -> ZERO `p0` branches/subs per byte, only 13 live GPRs (0 stack spills)!
 @inline(never)
 @overflow(wrap)
 priv fn inv_bwt_8way_chunk(
@@ -1235,26 +1248,21 @@ priv fn inv_bwt_8way_chunk(
     let gbytes = r * 8
     if dst_in.len() < gbytes || lf_in.len() < n || a0 + 8 > n_anc || anchors.len() < n_anc { return false }
     let lf = lf_in[0..n]
-    let c0 = anchors[a0 + 1]; let c1 = anchors[a0 + 2]; let c2 = anchors[a0 + 3]; let c3 = anchors[a0 + 4]
-    let c4 = anchors[a0 + 5]; let c5 = anchors[a0 + 6]; let c6 = anchors[a0 + 7]
-    let c7 = if a0 + 8 < n_anc { anchors[a0 + 8] } else { 0u32 }
+    let n32 = n.to_u32()
+    let u0 = bwt_row_to_u(anchors[a0 + 1], p0, n32)
+    let u1 = bwt_row_to_u(anchors[a0 + 2], p0, n32)
+    let u2 = bwt_row_to_u(anchors[a0 + 3], p0, n32)
+    let u3 = bwt_row_to_u(anchors[a0 + 4], p0, n32)
+    let u4 = bwt_row_to_u(anchors[a0 + 5], p0, n32)
+    let u5 = bwt_row_to_u(anchors[a0 + 6], p0, n32)
+    let u6 = bwt_row_to_u(anchors[a0 + 7], p0, n32)
+    let u7 = bwt_row_to_u(if a0 + 8 < n_anc { anchors[a0 + 8] } else { 0u32 }, p0, n32)
     let r2 = r * 2; let r3 = r * 3; let r4 = r * 4; let r5 = r * 5; let r6 = r * 6; let r7 = r * 7
 
     let base = r
     while base > 0 {
         base -= 1
         if base >= r { break }
-        if c0 == p0 || c1 == p0 || c2 == p0 || c3 == p0 || c4 == p0 || c5 == p0 || c6 == p0 || c7 == p0 {
-            return false
-        }
-        let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-        let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
-        let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
-        let u3 = (c3 - (if c3 > p0 { 1 } else { 0 })).to_u64()
-        let u4 = (c4 - (if c4 > p0 { 1 } else { 0 })).to_u64()
-        let u5 = (c5 - (if c5 > p0 { 1 } else { 0 })).to_u64()
-        let u6 = (c6 - (if c6 > p0 { 1 } else { 0 })).to_u64()
-        let u7 = (c7 - (if c7 > p0 { 1 } else { 0 })).to_u64()
         if u0 >= n || u1 >= n || u2 >= n || u3 >= n || u4 >= n || u5 >= n || u6 >= n || u7 >= n {
             return false
         }
@@ -1266,13 +1274,15 @@ priv fn inv_bwt_8way_chunk(
         dst_in[base + r4] = e4.to_u8(); dst_in[base + r5] = e5.to_u8()
         dst_in[base + r6] = e6.to_u8(); dst_in[base + r7] = e7.to_u8()
 
-        c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8; c3 = e3 >> 8
-        c4 = e4 >> 8; c5 = e5 >> 8; c6 = e6 >> 8; c7 = e7 >> 8
+        u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64()
+        u2 = (e2 >> 8).to_u64(); u3 = (e3 >> 8).to_u64()
+        u4 = (e4 >> 8).to_u64(); u5 = (e5 >> 8).to_u64()
+        u6 = (e6 >> 8).to_u64(); u7 = (e7 >> 8).to_u64()
     }
     true
 }
 
-/// Call-free, ZERO-TRAP 4-way interleaved anchored inverse BWT leaf (used for tail chunks and small blocks).
+/// Call-free, ZERO-TRAP, ZERO-SPILL 4-way interleaved anchored inverse BWT leaf.
 @inline(never)
 @overflow(wrap)
 priv fn inv_bwt_4way_chunk(
@@ -1284,42 +1294,39 @@ priv fn inv_bwt_4way_chunk(
     let gbytes = r * 4
     if dst_in.len() < gbytes || lf_in.len() < n || a0 + 4 > n_anc || anchors.len() < n_anc { return false }
     let lf = lf_in[0..n]
-    let c0 = anchors[a0 + 1]; let c1 = anchors[a0 + 2]; let c2 = anchors[a0 + 3]
-    let c3 = if a0 + 4 < n_anc { anchors[a0 + 4] } else { 0u32 }
+    let n32 = n.to_u32()
+    let u0 = bwt_row_to_u(anchors[a0 + 1], p0, n32)
+    let u1 = bwt_row_to_u(anchors[a0 + 2], p0, n32)
+    let u2 = bwt_row_to_u(anchors[a0 + 3], p0, n32)
+    let u3 = bwt_row_to_u(if a0 + 4 < n_anc { anchors[a0 + 4] } else { 0u32 }, p0, n32)
     let r2 = r * 2; let r3 = r * 3
 
     let base = r
     while base > 0 {
         base -= 1
         if base >= r { break }
-        if c0 == p0 || c1 == p0 || c2 == p0 || c3 == p0 { return false }
-        let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-        let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
-        let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
-        let u3 = (c3 - (if c3 > p0 { 1 } else { 0 })).to_u64()
         if u0 >= n || u1 >= n || u2 >= n || u3 >= n { return false }
         let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]; let e3 = lf[u3]
         dst_in[base] = e0.to_u8(); dst_in[base + r] = e1.to_u8()
         dst_in[base + r2] = e2.to_u8(); dst_in[base + r3] = e3.to_u8()
-        c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8; c3 = e3 >> 8
+        u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64()
+        u2 = (e2 >> 8).to_u64(); u3 = (e3 >> 8).to_u64()
     }
     true
 }
 
 @overflow(wrap)
-priv fn inv_bwt_scalar_span(
-    lf: [u32], n: u64, p0: u32, row_in: u32, mut dst: [u8], s: u64, e_pos: u64,
+priv fn inv_bwt_scalar_u_span(
+    lf: [u32], n: u64, u_in: u64, mut dst: [u8], s: u64, e_pos: u64,
 ) -> bool {
-    let row = row_in
-    let n32 = n.to_u32()
+    let u = u_in
     let pos = e_pos
     while pos > s {
         pos -= 1
-        if row == p0 || row > n32 { return false }
-        let u_idx = (row - (if row > p0 { 1 } else { 0 })).to_u64()
-        let ev = lf[u_idx]
+        if u >= n { return false }
+        let ev = lf[u]
         dst[pos] = ev.to_u8()
-        row = ev >> 8
+        u = (ev >> 8).to_u64()
     }
     true
 }
@@ -1333,6 +1340,7 @@ priv fn inv_bwt_tail_chunk(
 ) -> bool {
     if lf_in.len() < n || anchors.len() < n_anc || a0 >= n_anc { return false }
     let lf = lf_in[0..n]
+    let n32 = n.to_u32()
     let cur_a = a0
     let off: u64 = 0
     let rem_bytes = chunk.len()
@@ -1349,69 +1357,54 @@ priv fn inv_bwt_tail_chunk(
     let last_len = rem_bytes - (rem_k - 1) * r
     if last_len == 0 || last_len > r { return false }
     if rem_k == 1 {
-        return inv_bwt_scalar_span(lf, n, p0, 0, mut chunk, off, off + last_len)
+        return inv_bwt_scalar_u_span(lf, n, bwt_row_to_u(0, p0, n32), mut chunk, off, off + last_len)
     }
     if rem_k == 2 {
-        let c0 = anchors[cur_a + 1]
-        let c1: u32 = 0
+        let u0 = bwt_row_to_u(anchors[cur_a + 1], p0, n32)
+        let u1 = bwt_row_to_u(0, p0, n32)
         for k in 0..last_len {
-            if c0 == p0 || c1 == p0 { return false }
-            let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-            let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
             if u0 >= n || u1 >= n { return false }
             let e0 = lf[u0]; let e1 = lf[u1]
             chunk[off + r - 1 - k] = e0.to_u8()
             chunk[off + r + last_len - 1 - k] = e1.to_u8()
-            c0 = e0 >> 8; c1 = e1 >> 8
+            u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64()
         }
         if last_len < r {
-            return inv_bwt_scalar_span(lf, n, p0, c0, mut chunk, off, off + r - last_len)
+            return inv_bwt_scalar_u_span(lf, n, u0, mut chunk, off, off + r - last_len)
         }
         return true
     }
     if rem_k == 3 {
-        let c0 = anchors[cur_a + 1]
-        let c1 = anchors[cur_a + 2]
-        let c2: u32 = 0
+        let u0 = bwt_row_to_u(anchors[cur_a + 1], p0, n32)
+        let u1 = bwt_row_to_u(anchors[cur_a + 2], p0, n32)
+        let u2 = bwt_row_to_u(0, p0, n32)
         let r2 = r * 2
         for k in 0..last_len {
-            if c0 == p0 || c1 == p0 || c2 == p0 { return false }
-            let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-            let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
-            let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
             if u0 >= n || u1 >= n || u2 >= n { return false }
             let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]
             let b0 = off + r - 1 - k
             chunk[b0] = e0.to_u8()
             chunk[b0 + r] = e1.to_u8()
             chunk[off + r2 + last_len - 1 - k] = e2.to_u8()
-            c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8
+            u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64(); u2 = (e2 >> 8).to_u64()
         }
         for k in last_len..r {
-            if c0 == p0 || c1 == p0 { return false }
-            let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-            let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
             if u0 >= n || u1 >= n { return false }
             let e0 = lf[u0]; let e1 = lf[u1]
             let b0 = off + r - 1 - k
             chunk[b0] = e0.to_u8()
             chunk[b0 + r] = e1.to_u8()
-            c0 = e0 >> 8; c1 = e1 >> 8
+            u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64()
         }
         return true
     }
-    let c0 = anchors[cur_a + 1]
-    let c1 = anchors[cur_a + 2]
-    let c2 = anchors[cur_a + 3]
-    let c3: u32 = 0
+    let u0 = bwt_row_to_u(anchors[cur_a + 1], p0, n32)
+    let u1 = bwt_row_to_u(anchors[cur_a + 2], p0, n32)
+    let u2 = bwt_row_to_u(anchors[cur_a + 3], p0, n32)
+    let u3 = bwt_row_to_u(0, p0, n32)
     let r2 = r * 2
     let r3 = r * 3
     for k in 0..last_len {
-        if c0 == p0 || c1 == p0 || c2 == p0 || c3 == p0 { return false }
-        let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-        let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
-        let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
-        let u3 = (c3 - (if c3 > p0 { 1 } else { 0 })).to_u64()
         if u0 >= n || u1 >= n || u2 >= n || u3 >= n { return false }
         let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]; let e3 = lf[u3]
         let b0 = off + r - 1 - k
@@ -1419,20 +1412,16 @@ priv fn inv_bwt_tail_chunk(
         chunk[b0 + r] = e1.to_u8()
         chunk[b0 + r2] = e2.to_u8()
         chunk[off + r3 + last_len - 1 - k] = e3.to_u8()
-        c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8; c3 = e3 >> 8
+        u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64(); u2 = (e2 >> 8).to_u64(); u3 = (e3 >> 8).to_u64()
     }
     for k in last_len..r {
-        if c0 == p0 || c1 == p0 || c2 == p0 { return false }
-        let u0 = (c0 - (if c0 > p0 { 1 } else { 0 })).to_u64()
-        let u1 = (c1 - (if c1 > p0 { 1 } else { 0 })).to_u64()
-        let u2 = (c2 - (if c2 > p0 { 1 } else { 0 })).to_u64()
         if u0 >= n || u1 >= n || u2 >= n { return false }
         let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]
         let b0 = off + r - 1 - k
         chunk[b0] = e0.to_u8()
         chunk[b0 + r] = e1.to_u8()
         chunk[b0 + r2] = e2.to_u8()
-        c0 = e0 >> 8; c1 = e1 >> 8; c2 = e2 >> 8
+        u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64(); u2 = (e2 >> 8).to_u64()
     }
     true
 }
@@ -1452,10 +1441,19 @@ priv fn bwt_decode_anchored(
 }
 
 /// Zero-allocation anchored inverse BWT using reusable caller-provided `thist_in` & `tbase_in` scratch slices!
-@overflow(wrap)
 pub fn bwt_decode_anchored_ws(
     l_col: [u8], n: u64, r_step: u32, anchors: [u32], n_anc: u32,
     mut dst: [u8], d_at: u64, mut lf_buf: [u32], mut thist_in: [u32], mut tbase_in: [u32], parallel: bool,
+) -> bool needs { std.tasks.Tasks } {
+    bwt_decode_anchored_ws_prehist(l_col, n, r_step, anchors, n_anc, mut dst, d_at, mut lf_buf, mut thist_in, mut tbase_in, [], 0, parallel)
+}
+
+/// Zero-allocation anchored inverse BWT with optional fused precomputed tile histogram (`pre_tile_sz > 0` skips Pass 1 completely!).
+@overflow(wrap)
+pub fn bwt_decode_anchored_ws_prehist(
+    l_col: [u8], n: u64, r_step: u32, anchors: [u32], n_anc: u32,
+    mut dst: [u8], d_at: u64, mut lf_buf: [u32], mut thist_in: [u32], mut tbase_in: [u32],
+    pre_thist: [u32], pre_tile_sz: u64, parallel: bool,
 ) -> bool needs { std.tasks.Tasks } {
     if n == 0 { return true }
     let r = r_step.to_u64()
@@ -1477,10 +1475,11 @@ pub fn bwt_decode_anchored_ws(
     let p0 = anchors[0]
     let use_par = parallel && n >= 131_072 && std.tasks.Tasks.width() > 1
 
-    // Pass 1-3: Tiled LF construction (zero heap allocations when workspace slices provided!)
-    let tile_sz: u64 = 65_536
+    // Pass 1-3: Tiled PRE-ADJUSTED LF construction (`u = v > p0 ? v - 1 : v == p0 ? n32 : v`, zero heap allocs!)
+    let use_pre = pre_tile_sz > 0 && pre_thist.len() >= ((n + pre_tile_sz - 1) / pre_tile_sz) * 256
+    let tile_sz: u64 = if use_pre { pre_tile_sz } else { 65_536 }
     let ntiles = (n + tile_sz - 1) / tile_sz
-    if !use_par || thist_in.len() < ntiles * 256 || tbase_in.len() < ntiles * 256 {
+    if !use_par || (!use_pre && thist_in.len() < ntiles * 256) || tbase_in.len() < ntiles * 256 {
         let cnt = [0u32; 256]
         histogram256(l_col[0..n], mut cnt)
         let cur = [0u32; 256]
@@ -1489,41 +1488,93 @@ pub fn bwt_decode_anchored_ws(
         for i in 0..n {
             let c = l_col[i].to_u64()
             let v = cur[c]; cur[c] = v + 1
-            lf_buf[i] = (v << 8) | c.to_u32()
+            let u = if v > p0 { v - 1 } else if v == p0 { n32 } else { v }
+            lf_buf[i] = (u << 8) | c.to_u32()
         }
     } else {
         let need_t = ntiles * 256
-        std.tasks.par_for_chunks_mut(mut thist_in[0..need_t], 256, |t, mut h_out| {
-            let s = t * tile_sz
-            let e = std.num.min(n, s + tile_sz)
-            let loc = [0u32; 256]
-            histogram256(l_col[s..e], mut loc)
-            for c in 0..256u64 { h_out[c] = loc[c] }
-        })
+        if !use_pre {
+            std.tasks.par_for_chunks_mut(mut thist_in[0..need_t], 256, |t, mut h_out| {
+                let s = t * tile_sz
+                let e = std.num.min(n, s + tile_sz)
+                let loc = [0u32; 256]
+                histogram256(l_col[s..e], mut loc)
+                for c in 0..256u64 { h_out[c] = loc[c] }
+            })
+        }
+        let h_src = if use_pre { pre_thist } else { thist_in }
         let sum: u32 = 1
         for c in 0..256u64 {
             for t in 0..ntiles {
                 tbase_in[t * 256 + c] = sum
-                sum += thist_in[t * 256 + c]
+                sum += h_src[t * 256 + c]
             }
         }
         std.tasks.par_for_chunks_mut(mut lf_buf[0..n], tile_sz, |t, mut lf_tile| {
             let s = t * tile_sz
             let e = std.num.min(n, s + tile_sz)
+            let lc = l_col[s..e]
+            let len_t = e - s
             let cur = [0u32; 256]
             let tb_off = t * 256
-            for c in 0..256u64 { cur[c] = tbase_in[tb_off + c] }
-            let len_t = e - s
-            for k in 0..len_t {
-                let c = l_col[s + k].to_u64()
-                let v = cur[c]; cur[c] = v + 1
-                lf_tile[k] = (v << 8) | c.to_u32()
+            let has_p0 = false
+            for c in 0..256u64 {
+                let b = tbase_in[tb_off + c]
+                let cnt_c = h_src[tb_off + c]
+                if b <= p0 && b + cnt_c > p0 {
+                    has_p0 = true
+                    cur[c] = b
+                } else if b > p0 {
+                    cur[c] = b - 1
+                } else {
+                    cur[c] = b
+                }
+            }
+            if !has_p0 {
+                let k: u64 = 0
+                while k + 8 <= len_t {
+                    let w8 = std.bytes.load_u64_le(lc, k)
+                    let c0 = w8 & 255
+                    if w8 == c0 * 0x0101_0101_0101_0101 {
+                        // BWT run fast-path (50-85% of BWT bytes!): ZERO cur[c] store-forwarding stalls!
+                        let u = cur[c0]; cur[c0] = u + 8
+                        let base_v = (u << 8) | c0.to_u32()
+                        lf_tile[k] = base_v; lf_tile[k + 1] = base_v + 256
+                        lf_tile[k + 2] = base_v + 512; lf_tile[k + 3] = base_v + 768
+                        lf_tile[k + 4] = base_v + 1024; lf_tile[k + 5] = base_v + 1280
+                        lf_tile[k + 6] = base_v + 1536; lf_tile[k + 7] = base_v + 1792
+                        k += 8
+                    } else {
+                        let u0 = cur[c0]; cur[c0] = u0 + 1; lf_tile[k] = (u0 << 8) | c0.to_u32()
+                        let c1 = (w8 >> 8) & 255; let u1 = cur[c1]; cur[c1] = u1 + 1; lf_tile[k + 1] = (u1 << 8) | c1.to_u32()
+                        let c2 = (w8 >> 16) & 255; let u2 = cur[c2]; cur[c2] = u2 + 1; lf_tile[k + 2] = (u2 << 8) | c2.to_u32()
+                        let c3 = (w8 >> 24) & 255; let u3 = cur[c3]; cur[c3] = u3 + 1; lf_tile[k + 3] = (u3 << 8) | c3.to_u32()
+                        let c4 = (w8 >> 32) & 255; let u4 = cur[c4]; cur[c4] = u4 + 1; lf_tile[k + 4] = (u4 << 8) | c4.to_u32()
+                        let c5 = (w8 >> 40) & 255; let u5 = cur[c5]; cur[c5] = u5 + 1; lf_tile[k + 5] = (u5 << 8) | c5.to_u32()
+                        let c6 = (w8 >> 48) & 255; let u6 = cur[c6]; cur[c6] = u6 + 1; lf_tile[k + 6] = (u6 << 8) | c6.to_u32()
+                        let c7 = w8 >> 56; let u7 = cur[c7]; cur[c7] = u7 + 1; lf_tile[k + 7] = (u7 << 8) | c7.to_u32()
+                        k += 8
+                    }
+                }
+                while k < len_t {
+                    let c = lc[k].to_u64(); let u = cur[c]; cur[c] = u + 1
+                    lf_tile[k] = (u << 8) | c.to_u32()
+                    k += 1
+                }
+            } else {
+                for c in 0..256u64 { cur[c] = tbase_in[tb_off + c] }
+                for k in 0..len_t {
+                    let c = lc[k].to_u64()
+                    let v = cur[c]; cur[c] = v + 1
+                    let u = if v > p0 { v - 1 } else if v == p0 { n32 } else { v }
+                    lf_tile[k] = (u << 8) | c.to_u32()
+                }
             }
         })
     }
 
     // Pass 4: Fully parallel interleaved anchored inverse BWT directly into `dst[d_at..d_at+n]`!
-    // Runs BOTH all full 8-way chunks AND the interleaved 1..7-anchor tail concurrently in one `par_for_chunks_mut` (zero serial tail stall!).
+    // Runs BOTH all full chunks AND the interleaved tail concurrently in one `par_for_chunks_mut` (zero serial tail stall!).
     let n_anc_u = n_anc.to_u64()
     let err_flag = std.sync.Atomic.new<u64>(0)
     let anc_per_grp: u64 = if use_par && n_anc_u <= 32 { 4 } else { 8 }

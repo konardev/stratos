@@ -1476,6 +1476,113 @@ test "v19_p9_p10_regression" {
     }
 }
 
+test "v110_archival_p11_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let luts_ws: Vec<u32> = []
+        let hdec = HufDecTable.new()
+
+        // 1. FASTDEC_V2 direct roundtrip + edge cases (small 1-tile, medium 32-tile/4-reg, all-identical m==0,
+        //    >32774 zero-run zsym==31, non-multiple-of-32 len) + corrupt/truncated rejection!
+        let cases_len: [u64; 5] = [4_096, 262_144, 131_072, 131_072, 100_003]
+        for ci in 0..5u64 {
+            let n = cases_len[ci]
+            let src = Vec.filled(n, 0u8)
+            if ci == 0 || ci == 1 {
+                let g = gen_text(n)
+                for i in 0..n { src[i] = g[i] }
+            } else if ci == 2 {
+                // All identical bytes -> m == 0, tail_z == tlen
+                for i in 0..n { src[i] = 0x5Au8 }
+            } else if ci == 3 {
+                // Single 40,000-byte run inside 131,072 -> exercises zsym == 31 (18-bit extra!)
+                for i in 0..n { src[i] = 0x41u8 }
+                src[0] = 0x42u8
+                src[40_001] = 0x43u8
+                src[90_000] = 0x44u8
+            } else {
+                // Non-multiple-of-32 length with all 256 byte values
+                let r = gen_random(n, 1_100)
+                for i in 0..n { src[i] = if i < 256 { i.to_u8() } else { (r[i] & 31) + 48 } }
+            }
+            let cap = n + 32_768
+            let cb = Vec.filled(cap, 0u8)
+            let csz = fastdec_encode_v2(src, n, mut cb.items.slice_mut(0, cap), 0, cap, true)
+            assert csz > 0 && (cb[0] & 0x80) != 0
+            let db = Vec.filled(n, 0u8)
+            assert fastdec_decode(cb, 0, csz, mut db.items.slice_mut(0, n), 0, n, mut luts_ws, mut hdec, true)
+            assert eq_bytes(src, db)
+            // 1T decode path also exact
+            assert fastdec_decode(cb, 0, csz, mut db.items.slice_mut(0, n), 0, n, mut luts_ws, mut hdec, false)
+            assert eq_bytes(src, db)
+            // Truncation must fail closed
+            assert !fastdec_decode(cb, 0, csz - 1, mut db.items.slice_mut(0, n), 0, n, mut luts_ws, mut hdec, true)
+        }
+
+        // 2. Legacy v1 `fastdec_encode` backward-compatibility decode through `fastdec_decode`!
+        let v1_src = gen_text(131_072)
+        let v1_cap: u64 = 163_840
+        let v1_cb = Vec.filled(v1_cap, 0u8)
+        let v1_sz = fastdec_encode(v1_src, v1_src.len(), mut v1_cb.items.slice_mut(0, v1_cap), 0, v1_cap, true)
+        assert v1_sz > 0 && (v1_cb[0] & 0x80) == 0
+        let v1_db = Vec.filled(v1_src.len(), 0u8)
+        assert fastdec_decode(v1_cb, 0, v1_sz, mut v1_db.items.slice_mut(0, v1_src.len()), 0, v1_src.len(), mut luts_ws, mut hdec, true)
+        assert eq_bytes(v1_src, v1_db)
+
+        // 3. Multi-block ARCH-FAST (5 MiB -> super-chunk lanes + anc_r=16384 + pre-adjusted LF + 8-way InvBWT)
+        let n_af: u64 = 5_000_000
+        let af_src = gen_text(n_af)
+        let paf = Params.default_for(.ArchivalFast)
+        let af_cb = Vec.filled(compress_bound(n_af, paf), 0u8)
+        let .Ok(af_sz) = eng.compress(af_src, mut af_cb.items.slice_mut(0, af_cb.len()), paf, Dict.empty()) else { assert false; return }
+        assert af_sz < n_af
+        let af_db = Vec.filled(n_af, 0u8)
+        let .Ok(af_dsz) = eng.decompress(af_cb[0..af_sz], mut af_db.items.slice_mut(0, n_af), Dict.empty(), 0) else { assert false; return }
+        assert af_dsz == n_af && eq_bytes(af_src, af_db)
+
+        // 4. Synthetic mixed-modality 3 MiB block (text + 16-bit smooth image) -> Neyman-Pearson ML 2B-aligned split + QLFC-v9!
+        let n_left: u64 = 1_400_002
+        let w_img: u64 = 512
+        let rows_img: u64 = 1_600
+        let n_right = w_img * rows_img * 2
+        let n_mix = n_left + n_right
+        let mix = Vec.filled(n_mix, 0u8)
+        let txt_l = gen_text(n_left)
+        for i in 0..n_left { mix[i] = txt_l[i] }
+        for r in 0..rows_img {
+            for c in 0..w_img {
+                let v = ((r * 13 + c * 9 + ((r ^ c) & 15)) & 0x0FFF).to_u16()
+                let o = n_left + (r * w_img + c) * 2
+                mix[o] = (v >> 8).to_u8(); mix[o + 1] = (v & 255).to_u8()
+            }
+        }
+        let pam = Params.default_for(.ArchivalMax)
+        let am_cb = Vec.filled(compress_bound(n_mix, pam), 0u8)
+        let .Ok(am_sz) = eng.compress(mix, mut am_cb.items.slice_mut(0, am_cb.len()), pam, Dict.empty()) else { assert false; return }
+        assert am_sz < n_mix
+        // Verify first frame triggered ARCH_TF_SPLIT with 2-byte aligned cut!
+        assert am_cb[STR5_HDR_BYTES + STR5_FRAME_HDR] == ARCH_TF_SPLIT
+        let split_cut = std.bytes.load_u32_le(am_cb, STR5_HDR_BYTES + STR5_FRAME_HDR + 1).to_u64()
+        assert (split_cut & 1) == 0 && split_cut >= n_left - 4_096 && split_cut <= n_left + 4_096
+        let am_db = Vec.filled(n_mix, 0u8)
+        let .Ok(am_dsz) = eng.decompress(am_cb[0..am_sz], mut am_db.items.slice_mut(0, n_mix), Dict.empty(), 0) else { assert false; return }
+        assert am_dsz == n_mix && eq_bytes(mix, am_db)
+
+        // 5. Strict Archival Receiver Memory Ceiling (< 128 MiB for BOTH 4 MiB ARCH-FAST & 8 MiB ARCH-MAX!)
+        let ews_f = ArchEntWs.new(); ews_f.ensure(4_194_304, false)
+        let bws_f = ArchBwtWs.new(); bws_f.ensure_lf(4_194_304); bws_f.ensure_tf(4_194_304)
+        let fast_peak = 4 * (ews_f.allocated_bytes() + bws_f.allocated_bytes())
+        assert fast_peak < 120_000_000
+
+        let ews_m = ArchEntWs.new(); ews_m.ensure(8_388_608, true); ews_m.ensure_lzp()
+        let bws_m = ArchBwtWs.new(); bws_m.ensure_lf(8_388_608); bws_m.ensure_tf(8_388_608)
+        let qm = QlfcModel.new(); qm.ensure()
+        let qm_bytes = qm.bi.len() * 4 + qm.fp.len() * 2 + qm.sse.len() * 2
+        let max_peak = 6 * ews_m.allocated_bytes() + 32 * qm_bytes + bws_m.allocated_bytes()
+        assert max_peak < 120_000_000
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1
