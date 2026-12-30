@@ -6957,3 +6957,331 @@ test "v138_gguf_and_sqldump_ast_regression" {
         }
     }
 }
+
+priv fn t139_push_evr(mut b: std.bytes.Bytes, grp: u16, elem: u16, v0: u8, v1: u8, val: [u8]) {
+    b.push_u16_le(grp); b.push_u16_le(elem); b.push_byte(v0); b.push_byte(v1)
+    let is_long = (v0 == 79u8 && (v1 == 66u8 || v1 == 87u8)) || (v0 == 83u8 && v1 == 81u8) || (v0 == 85u8 && v1 == 78u8)
+    let pad: u64 = if (val.len() & 1) != 0 { 1 } else { 0 }
+    if is_long {
+        b.push_u16_le(0u16); b.push_u32_le((val.len() + pad).to_u32())
+    } else {
+        b.push_u16_le((val.len() + pad).to_u16())
+    }
+    b.push_bytes(val)
+    if pad == 1 { b.push_byte(if v0 == 85u8 && v1 == 73u8 { 0u8 } else { 32u8 }) }
+}
+
+priv fn t139_push_tag(
+    explicit_vr: bool, grp: u16, elem: u16, v0: u8, v1: u8, val: [u8], mut dst_b: std.bytes.Bytes,
+) {
+    if explicit_vr {
+        t139_push_evr(mut dst_b, grp, elem, v0, v1, val)
+    } else {
+        let pad: u64 = if (val.len() & 1) != 0 { 1 } else { 0 }
+        dst_b.push_u16_le(grp); dst_b.push_u16_le(elem); dst_b.push_u32_le((val.len() + pad).to_u32())
+        dst_b.push_bytes(val)
+        if pad == 1 { dst_b.push_byte(32u8) }
+    }
+}
+
+priv fn t139_push_u8(s: str, mut dst_b: std.bytes.Bytes) {
+    dst_b.push_byte(1u8); dst_b.push_u16_be(s.len().to_u16()); dst_b.push_str(s)
+}
+
+priv fn t139_build_dicom_3d(nframes: u64, h: u64, w: u64, signed_px: bool, explicit_vr: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..128u64 { b.push_byte(0u8) }
+    b.push_str("DICM")
+    let meta = std.bytes.Bytes.new()
+    t139_push_evr(mut meta, 0x0002u16, 0x0001u16, 79u8, 66u8, [0u8, 1u8])
+    let ts_str = if explicit_vr { "1.2.840.10008.1.2.1" } else { "1.2.840.10008.1.2" }
+    t139_push_evr(mut meta, 0x0002u16, 0x0010u16, 85u8, 73u8, std.bytes.of_str(ts_str))
+    let mlen_b = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut mlen_b, 0, meta.len().to_u32())
+    t139_push_evr(mut b, 0x0002u16, 0x0000u16, 85u8, 76u8, mlen_b)
+    b.push_bytes(meta.view_of())
+
+    let u2 = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut u2, 0, 1u16); t139_push_tag(explicit_vr, 0x0028u16, 0x0002u16, 85u8, 83u8, u2, mut b)
+    let nf_s = std.bytes.Bytes.new(); nf_s.push_u64(nframes)
+    t139_push_tag(explicit_vr, 0x0028u16, 0x0008u16, 73u8, 83u8, nf_s.view_of(), mut b)
+    std.bytes.store_u16_le_slice(mut u2, 0, h.to_u16()); t139_push_tag(explicit_vr, 0x0028u16, 0x0010u16, 85u8, 83u8, u2, mut b)
+    std.bytes.store_u16_le_slice(mut u2, 0, w.to_u16()); t139_push_tag(explicit_vr, 0x0028u16, 0x0011u16, 85u8, 83u8, u2, mut b)
+    std.bytes.store_u16_le_slice(mut u2, 0, 16u16); t139_push_tag(explicit_vr, 0x0028u16, 0x0100u16, 85u8, 83u8, u2, mut b)
+    std.bytes.store_u16_le_slice(mut u2, 0, if signed_px { 1u16 } else { 0u16 }); t139_push_tag(explicit_vr, 0x0028u16, 0x0103u16, 85u8, 83u8, u2, mut b)
+
+    let px_n = nframes * h * w * 2
+    if explicit_vr {
+        b.push_u16_le(0x7FE0u16); b.push_u16_le(0x0010u16); b.push_str("OW"); b.push_u16_le(0u16); b.push_u32_le(px_n.to_u32())
+    } else {
+        b.push_u16_le(0x7FE0u16); b.push_u16_le(0x0010u16); b.push_u32_le(px_n.to_u32())
+    }
+    for z in 0..nframes {
+        for r in 0..h {
+            for x in 0..w {
+                let base: i32 = if r < 8 || r + 8 >= h || x < 8 || x + 8 >= w {
+                    if signed_px { -1024 } else { 16 }
+                } else {
+                    let v = (r * 3 + x * 5 + z * 7).to_i32()
+                    if signed_px { (v % 600) - 200 } else { 400 + (v % 800) }
+                }
+                b.push_u16_le((base & 0xFFFF).to_u16())
+            }
+        }
+    }
+    // Trailing DICOM private tag after PixelData!
+    t139_push_tag(explicit_vr, 0xFFFAu16, 0xFFFAu16, 85u8, 78u8, std.bytes.of_str("TRAILER_OK"), mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t139_build_dex() -> Vec<u8> {
+    let n_str: u64 = 64
+    let n_typ: u64 = 32
+    let n_pro: u64 = 24
+    let n_fld: u64 = 64
+    let n_mtd: u64 = 96
+    let n_cls: u64 = 24
+    let n_code: u64 = 80
+
+    let code_b = std.bytes.Bytes.new()
+    for mi in 0..n_code {
+        while (code_b.len() & 3) != 0 { code_b.push_byte(0u8) }
+        let has_try: u16 = if (mi & 7) == 0 { 1u16 } else { 0u16 }
+        let isz: u32 = if (mi % 19) == 0 { 16u32 } else { 14u32 }
+        code_b.push_u16_le(6u16); code_b.push_u16_le(2u16); code_b.push_u16_le(2u16); code_b.push_u16_le(has_try)
+        code_b.push_u32_le(0u32); code_b.push_u32_le(isz)
+        // iget-object(2), invoke-virtual(3), move-result-object(1), if-eqz(2), const-string(2), add-int/lit8(2), return(1), nop(1) = 14 units
+        code_b.push_u16_le(0x1254u16); code_b.push_u16_le((mi % n_fld).to_u16())
+        code_b.push_u16_le(0x206Eu16); code_b.push_u16_le((mi % n_mtd).to_u16()); code_b.push_u16_le(0x0010u16)
+        code_b.push_u16_le(0x000Cu16)
+        code_b.push_u16_le(0x0038u16); code_b.push_u16_le(4u16)
+        code_b.push_u16_le(0x011Au16); code_b.push_u16_le((mi % n_str).to_u16())
+        code_b.push_u16_le(0x02D8u16); code_b.push_u16_le(0x0502u16)
+        code_b.push_u16_le(0x000Eu16)
+        if isz == 16u32 {
+            // Exercise unknown-opcode fallback (`0xE5`) on one item!
+            code_b.push_u16_le(0x00E5u16); code_b.push_u16_le(0x1234u16); code_b.push_u16_le(0x5678u16)
+        } else {
+            code_b.push_u16_le(0x0000u16)
+        }
+        if has_try > 0u16 {
+            code_b.push_u32_le(0u32); code_b.push_u16_le(10u16); code_b.push_u16_le(1u16)
+            code_b.push_byte(1u8); code_b.push_byte(0u8); code_b.push_byte(12u8)
+        }
+    }
+    let str_b = std.bytes.Bytes.new()
+    let str_rel: Vec<u64> = []
+    for i in 0..n_str {
+        str_rel.push(str_b.len())
+        let s = std.bytes.Bytes.new()
+        s.push_str("Lcom/stratos/TestClass"); s.push_u64(i); s.push_str(";")
+        str_b.push_byte(s.len().to_u8()); str_b.push_bytes(s.view_of()); str_b.push_byte(0u8)
+    }
+
+    let off: u64 = 112
+    let str_o = off; off += n_str * 4
+    let typ_o = off; off += n_typ * 4
+    let pro_o = off; off += n_pro * 12
+    let fld_o = off; off += n_fld * 8
+    let mtd_o = off; off += n_mtd * 8
+    let cls_o = off; off += n_cls * 32
+    let data_o = off
+    let code_o = off; off += code_b.len()
+    while (off & 3) != 0 { off += 1 }
+    let sdata_o = off; off += str_b.len()
+    while (off & 3) != 0 { off += 1 }
+    let map_o = off
+    let fsz = map_o + 4 + 9 * 12
+
+    let buf = Vec.filled(fsz, 0u8)
+    let bm = buf.items.slice_mut(0, fsz)
+    bm[0] = 0x64u8; bm[1] = 0x65u8; bm[2] = 0x78u8; bm[3] = 0x0Au8
+    bm[4] = 0x30u8; bm[5] = 0x33u8; bm[6] = 0x39u8; bm[7] = 0u8
+    std.bytes.store_u32_le_slice(mut bm, 32, fsz.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 36, 112u32)
+    std.bytes.store_u32_le_slice(mut bm, 40, 0x1234_5678u32)
+    std.bytes.store_u32_le_slice(mut bm, 52, map_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 56, n_str.to_u32()); std.bytes.store_u32_le_slice(mut bm, 60, str_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 64, n_typ.to_u32()); std.bytes.store_u32_le_slice(mut bm, 68, typ_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 72, n_pro.to_u32()); std.bytes.store_u32_le_slice(mut bm, 76, pro_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 80, n_fld.to_u32()); std.bytes.store_u32_le_slice(mut bm, 84, fld_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 88, n_mtd.to_u32()); std.bytes.store_u32_le_slice(mut bm, 92, mtd_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 96, n_cls.to_u32()); std.bytes.store_u32_le_slice(mut bm, 100, cls_o.to_u32())
+    std.bytes.store_u32_le_slice(mut bm, 104, (fsz - data_o).to_u32()); std.bytes.store_u32_le_slice(mut bm, 108, data_o.to_u32())
+
+    for i in 0..n_str { std.bytes.store_u32_le_slice(mut bm, str_o + i * 4, (sdata_o + str_rel[i]).to_u32()) }
+    for i in 0..n_typ { std.bytes.store_u32_le_slice(mut bm, typ_o + i * 4, i.to_u32()) }
+    for i in 0..n_pro {
+        let o = pro_o + i * 12
+        std.bytes.store_u32_le_slice(mut bm, o, 0u32); std.bytes.store_u32_le_slice(mut bm, o + 4, (i % n_typ).to_u32()); std.bytes.store_u32_le_slice(mut bm, o + 8, 0u32)
+    }
+    for i in 0..n_fld {
+        let o = fld_o + i * 8
+        std.bytes.store_u16_le_slice(mut bm, o, (i / 4).to_u16()); std.bytes.store_u16_le_slice(mut bm, o + 2, (i % n_typ).to_u16()); std.bytes.store_u32_le_slice(mut bm, o + 4, (i % n_str).to_u32())
+    }
+    for i in 0..n_mtd {
+        let o = mtd_o + i * 8
+        std.bytes.store_u16_le_slice(mut bm, o, (i / 4).to_u16()); std.bytes.store_u16_le_slice(mut bm, o + 2, (i % n_pro).to_u16()); std.bytes.store_u32_le_slice(mut bm, o + 4, (i % n_str).to_u32())
+    }
+    for i in 0..n_cls {
+        std.bytes.store_u32_le_slice(mut bm, cls_o + i * 32, i.to_u32())
+        std.bytes.store_u32_le_slice(mut bm, cls_o + i * 32 + 4, 1u32)
+    }
+    copy_bytes(mut bm, code_o, code_b.view_of(), 0, code_b.len())
+    copy_bytes(mut bm, sdata_o, str_b.view_of(), 0, str_b.len())
+
+    // Write map_list (9 entries)
+    std.bytes.store_u32_le_slice(mut bm, map_o, 9u32)
+    let m_t: [u16; 9] = [0x0000u16, 0x0001u16, 0x0002u16, 0x0003u16, 0x0004u16, 0x0005u16, 0x0006u16, 0x2001u16, 0x2002u16]
+    let m_c: [u64; 9] = [1, n_str, n_typ, n_pro, n_fld, n_mtd, n_cls, n_code, n_str]
+    let m_o: [u64; 9] = [0, str_o, typ_o, pro_o, fld_o, mtd_o, cls_o, code_o, sdata_o]
+    for i in 0..9u64 {
+        let eo = map_o + 4 + i * 12
+        std.bytes.store_u16_le_slice(mut bm, eo, m_t[i])
+        std.bytes.store_u32_le_slice(mut bm, eo + 4, m_c[i].to_u32())
+        std.bytes.store_u32_le_slice(mut bm, eo + 8, m_o[i].to_u32())
+    }
+    buf
+}
+
+priv fn t139_build_class_bundle(n_cls: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for ci in 0..n_cls {
+        b.push_u32_be(0xCAFE_BABEu32); b.push_u16_be(0u16); b.push_u16_be(61u16) // Java 17
+        b.push_u16_be(10u16) // cp_count = 10 (entries 1..9)
+        // #1 Utf8 "Code", #2 Utf8 "LineNumberTable", #3 Utf8 "LocalVariableTable"
+        // #4 Utf8 "com/stratos/ClsN", #5 Class(#4), #6 Utf8 "java/lang/Object", #7 Class(#6)
+        // #8 Long (2 slots: #8 and #9)
+        t139_push_u8("Code", mut b)
+        t139_push_u8("LineNumberTable", mut b)
+        t139_push_u8("LocalVariableTable", mut b)
+        let cnm = std.bytes.Bytes.new(); cnm.push_str("com/stratos/Cls"); cnm.push_u64(ci)
+        b.push_byte(1u8); b.push_u16_be(cnm.len().to_u16()); b.push_bytes(cnm.view_of())
+        b.push_byte(7u8); b.push_u16_be(4u16)
+        t139_push_u8("java/lang/Object", mut b)
+        b.push_byte(7u8); b.push_u16_be(6u16)
+        b.push_byte(5u8); b.push_u64_be(0x0102_0304_0506_0708u64 + ci)
+        // access, this=#5, super=#7, ifaces=0, fields=0, methods=1
+        b.push_u16_be(0x0021u16); b.push_u16_be(5u16); b.push_u16_be(7u16)
+        b.push_u16_be(0u16); b.push_u16_be(0u16); b.push_u16_be(1u16)
+        // Method 0: access, name=#4, desc=#6, attrs=1 ("Code" #1)
+        b.push_u16_be(0x0001u16); b.push_u16_be(4u16); b.push_u16_be(6u16); b.push_u16_be(1u16)
+        // Bytecode: aload_0(0x2A), getfield #5(0xB4 00 05), ifeq +3(0x99 00 03), bipush 7(0x10 07), iinc 1 2(0x84 01 02), return(0xB1) = 13B
+        let bc: [u8; 13] = [0x2Au8, 0xB4u8, 0u8, 5u8, 0x99u8, 0u8, 3u8, 0x10u8, 7u8, 0x84u8, 1u8, 2u8, 0xB1u8]
+        // LNT: 2 entries (10B) + LVT: 1 entry (12B)
+        let code_attr_len: u32 = 59u32
+        b.push_u16_be(1u16); b.push_u32_be(code_attr_len)
+        b.push_u16_be(2u16); b.push_u16_be(3u16); b.push_u32_be(13u32)
+        b.push_bytes(bc)
+        b.push_u16_be(0u16); b.push_u16_be(2u16) // 0 exc, 2 sub-attrs
+        // Sub-attr 0: LineNumberTable (#2)
+        b.push_u16_be(2u16); b.push_u32_be(10u32); b.push_u16_be(2u16)
+        b.push_u16_be(0u16); b.push_u16_be((10 + ci).to_u16())
+        b.push_u16_be(7u16); b.push_u16_be((12 + ci).to_u16())
+        // Sub-attr 1: LocalVariableTable (#3)
+        b.push_u16_be(3u16); b.push_u32_be(12u32); b.push_u16_be(1u16)
+        b.push_u16_be(0u16); b.push_u16_be(13u16); b.push_u16_be(4u16); b.push_u16_be(6u16); b.push_u16_be(0u16)
+        // Class attrs = 0
+        b.push_u16_be(0u16)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v139_dicom_and_dexclass_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let dcm_3d = t139_build_dicom_3d(4, 64, 64, true, true)
+        let dcm_2d = t139_build_dicom_3d(1, 128, 128, false, false)
+        let dex_b = t139_build_dex()
+        let cls_b = t139_build_class_bundle(48)
+
+        assert detect_dicom_stream(dcm_3d, dcm_3d.len()) > 132
+        assert detect_dicom_stream(dcm_2d, dcm_2d.len()) > 132
+        assert detect_dexclass_stream(dex_b, dex_b.len()) == 1u8
+        assert detect_dexclass_stream(cls_b, cls_b.len()) == 2u8
+
+        // 1. Roundtrip all 4 formats across ALL 5 profiles + STSK random-access seek!
+        let cases = [dcm_3d, dcm_2d, dex_b, cls_b]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for ci in 0..4u64 {
+            let src_c = cases[ci]
+            for pi in 0..5u64 {
+                let p = Params.default_for(profs[pi])
+                p.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+                let bnd = compress_bound(src_c.len(), p)
+                let dst = Vec.filled(bnd, 0u8)
+                let .Ok(csz) = eng.compress(src_c, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+                assert csz < src_c.len()
+                let dec = Vec.filled(src_c.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == src_c.len() && eq_bytes(src_c, dec)
+                if profs[pi] == .Fast {
+                    let .Ok(idx) = seek_index_load(dst[0..csz]) else { assert false; return }
+                    let sl_off: u64 = 1_024
+                    let sl_len: u64 = 1_024
+                    let slice = Vec.filled(sl_len, 0u8)
+                    let .Ok(got) = seek_read_range(dst[0..csz], idx, sl_off, sl_len, mut slice.items.slice_mut(0, sl_len), Dict.empty()) else { assert false; return }
+                    assert got == sl_len && eq_bytes(src_c[sl_off..sl_off + sl_len], slice)
+                }
+            }
+        }
+
+        // 2. Bounded-RAM live CStream/DStream pipes on all 4 formats!
+        for ci in 0..4u64 {
+            let src_p = cases[ci]
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 16_384
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_119)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 3. Adversarial fail-closed corruption & Mach-O fat binary 0-false-positive check!
+        let dws = DcEncWs.new()
+        let ddec = DcDecWs.new()
+        let d3v = cases[0].view_of()
+        let dcap = d3v.len() + 4_096
+        let dbuf = Vec.filled(dcap, 0u8)
+        let dsz = dicom_compress_frame_arch(d3v, 0, d3v, mut dbuf.items.slice_mut(0, dcap), 0, dcap, false, mut dws)
+        assert dsz > 16
+        let dout = Vec.filled(d3v.len(), 0u8)
+        assert !dicom_decompress_frame_arch(dbuf, 0, dsz - 4, mut dout.items.slice_mut(0, d3v.len()), 0, d3v.len(), false)
+        let dbad = dbuf.slice(0, dsz); dbad[0] = 0xFFu8
+        assert !dicom_decompress_frame_arch(dbad, 0, dsz, mut dout.items.slice_mut(0, d3v.len()), 0, d3v.len(), false)
+
+        let clv = cases[3].view_of()
+        let ccap = clv.len() + 4_096
+        let cbuf = Vec.filled(ccap, 0u8)
+        let csz = class_compress_frame(clv, mut cbuf.items.slice_mut(0, ccap), 0, ccap, .Fast, false, mut dws)
+        assert csz > 16
+        let cout = Vec.filled(clv.len(), 0u8)
+        assert !dexclass_decompress_frame_dc(cbuf, 0, csz - 3, mut cout.items.slice_mut(0, clv.len()), 0, clv.len(), mut ddec)
+        let cbad = cbuf.slice(0, csz); cbad[1] = 99u8
+        assert !dexclass_decompress_frame_dc(cbad, 0, csz, mut cout.items.slice_mut(0, clv.len()), 0, clv.len(), mut ddec)
+
+        // Mach-O universal fat binary (`0xCAFEBABE`, nfat_arch=2) MUST NOT trigger Java `.class`!
+        let macho = Vec.filled(1_024, 0u8)
+        macho[0] = 0xCAu8; macho[1] = 0xFEu8; macho[2] = 0xBAu8; macho[3] = 0xBEu8; macho[7] = 2u8
+        assert detect_dexclass_stream(macho, macho.len()) == 0u8
+        let rnd = gen_random(16_384, 149)
+        assert detect_dicom_stream(rnd, rnd.len()) == 0u32
+        assert detect_dexclass_stream(rnd, rnd.len()) == 0u8
+    }
+}

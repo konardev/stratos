@@ -1600,6 +1600,120 @@ priv fn stpk_plan_ggufsql_fd(
     (0u8, 0u32, empty_h, empty_l)
 }
 
+/// Bounded-RAM `STPK` planner for `.dcm`, `.dex`, and `.class`/`.bin` (`DICOM_AST` & `DEXCLASS_AST`)!
+@overflow(wrap)
+priv fn stpk_plan_dicomjvm_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u32, u8, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 160 { return (0u32, 0u8, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u32, 0u8, empty_h, empty_l)
+    }
+    // 1. DICOM Part 10 ("DICM" at offset 128)
+    if head_len >= 160 && head[128] == 68u8 && head[129] == 73u8 && head[130] == 67u8 && head[131] == 77u8 {
+        let dbuf = head
+        let dpo = detect_dicom_stream(dbuf, file_size)
+        if dpo == 0 && file_size > head_len {
+            let need2 = std.num.min(file_size, 2_097_152)
+            dbuf = match try std.sys.Fs.read_exact_at(fd, 0, need2) {
+                .Ok(v) => v
+                .Err(_) => return (0u32, 0u8, empty_h, empty_l)
+            }
+            dpo = detect_dicom_stream(dbuf, file_size)
+        }
+        if dpo > 0 {
+            let lens = dicom_plan_stream_lens(dbuf, file_size, max_blk)
+            if lens.len() > 0 {
+                let htake = std.num.min(dpo.to_u64(), dbuf.len())
+                return (dpo, 0u8, dbuf.slice(0, htake), move lens)
+            }
+        }
+        return (0u32, 0u8, empty_h, empty_l)
+    }
+    // 2. Android Dalvik `.dex`
+    let djm = detect_dexclass_stream(head, file_size)
+    if djm == 1u8 {
+        let moff = std.bytes.load_u32_le(head, 52).to_u64()
+        let map_b: Vec<u8> = if moff >= 112 && moff + 4 <= file_size {
+            let mlen = std.num.min(file_size - moff, 1_024)
+            match try std.sys.Fs.read_exact_at(fd, moff, mlen) {
+                .Ok(v) => v
+                .Err(_) => Vec.new<u8>()
+            }
+        } else { Vec.new<u8>() }
+        let dxmp = dex_build_compact_map_hdr(head[0..112], map_b, file_size)
+        let (s0, s1, sk, sr) = dex_spans_from_dxmp(dxmp)
+        let target = std.num.min(max_blk, if is_arch { 1_572_864u64 } else { 786_432u64 })
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        for si in 0..s0.len() {
+            if s0[si] < cur { continue }
+            while cur < s0[si] {
+                let tk = std.num.min(target, s0[si] - cur)
+                lens.push(tk); cur += tk
+            }
+            if sk[si] == 5u8 { // DEX_SEC_CODE: walk exact code_item cuts in bounded <= target windows!
+                let p = s0[si]
+                let end_s = s1[si]
+                while p < end_s {
+                    let want = std.num.min(target, end_s - p)
+                    let wbuf = match try std.sys.Fs.read_exact_at(fd, p, want) {
+                        .Ok(v) => v
+                        .Err(_) => return (0u32, 0u8, empty_h, empty_l)
+                    }
+                    let cut = if p + want == end_s { want } else { dex_find_code_window_cut(wbuf) }
+                    lens.push(cut); p += cut
+                }
+                cur = end_s
+            } else if sr[si] > 0 {
+                let p = s0[si]; let end_s = s1[si]
+                let step = std.num.max(sr[si], (target / sr[si]) * sr[si])
+                while p < end_s {
+                    let tk = std.num.min(step, end_s - p)
+                    lens.push(tk); p += tk
+                }
+                cur = end_s
+            } else {
+                let p = s0[si]; let end_s = s1[si]
+                while p < end_s {
+                    let tk = std.num.min(target, end_s - p)
+                    lens.push(tk); p += tk
+                }
+                cur = end_s
+            }
+        }
+        while cur < file_size {
+            let tk = std.num.min(target, file_size - cur)
+            lens.push(tk); cur += tk
+        }
+        return (0u32, 1u8, move dxmp, move lens)
+    }
+    // 3. Java `.class` / `.class` bundle (`0xCAFEBABE`)
+    if djm == 2u8 {
+        let target = std.num.min(max_blk, if is_arch { 1_835_008u64 } else { 1_572_864u64 })
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        while cur < file_size {
+            let want = std.num.min(target, file_size - cur)
+            if cur + want == file_size {
+                lens.push(want); cur = file_size; break
+            }
+            let wbuf = match try std.sys.Fs.read_exact_at(fd, cur, want) {
+                .Ok(v) => v
+                .Err(_) => return (0u32, 0u8, empty_h, empty_l)
+            }
+            let cut = class_find_pipe_cut(wbuf)
+            lens.push(cut); cur += cut
+        }
+        return (0u32, 2u8, empty_h, move lens)
+    }
+    (0u32, 0u8, empty_h, empty_l)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -1915,6 +2029,9 @@ pub fn stpk_pack(
                 } else if it.ext == "gguf" || it.ext == "sql" {
                     let (gm, ghe, ghdr, gl) = stpk_plan_ggufsql_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if gm > 0 && gl.len() > 0 { plan_h.ggufsql_mode = gm; plan_h.gguf_hdr_end = ghe; plan_avro_hdr = move ghdr; plan_lens = move gl }
+                } else if it.ext == "dcm" || it.ext == "dicom" || it.ext == "dex" || it.ext == "class" || it.ext == "bin" {
+                    let (dhe, djm, djhdr, djl) = stpk_plan_dicomjvm_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if (dhe > 0 || djm > 0) && djl.len() > 0 { plan_h.dicom_hdr_end = dhe; plan_h.dexcls_mode = djm; plan_avro_hdr = move djhdr; plan_lens = move djl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
