@@ -2524,3 +2524,191 @@ test "v116_coltext_ndjson_csv_regression" {
         assert detect_coltext(gen_img16(128, 128)) == 0
     }
 }
+
+test "v117_img8_and_dna_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Synthetic 24-bit RGB PPM P6 (smooth photographic gradient + edges, 160x120)
+        let pw: u64 = 160; let ph: u64 = 120
+        let ppm = std.bytes.Bytes.new()
+        ppm.push_str("P6\n# test comment\n160 120\n255\n")
+        for r in 0..ph {
+            for c in 0..pw {
+                let g = ((r * 2 + c) & 255).to_u8()
+                let rv = (g.to_u32() + 18 + ((c >> 4) & 7).to_u32()).to_u8()
+                let bv = (g.to_u32() + 240 + ((r >> 4) & 7).to_u32()).to_u8()
+                ppm.push_byte(rv); ppm.push_byte(g); ppm.push_byte(bv)
+            }
+        }
+        let ppm_d = ppm.view_of()
+        let ih_ppm = detect_img8_header(ppm_d)
+        assert ih_ppm.w == 160 && ih_ppm.ch == 3 && ih_ppm.row_bytes == 480
+
+        // 2. Synthetic 24-bit BMP with odd width (101x96 -> row_bytes = 304, 1 pad byte/row!) + 32-bit UI RGBA BMP (128x96)
+        let bw: u64 = 101; let bh: u64 = 96; let brb: u64 = 304
+        let b24_len = 54 + bh * brb
+        let bmp24 = Vec.filled(b24_len, 0u8)
+        let b24m = bmp24.items.slice_mut(0, b24_len)
+        b24m[0] = 66u8; b24m[1] = 77u8
+        std.bytes.store_u32_le_slice(mut b24m, 2, b24_len.to_u32())
+        std.bytes.store_u32_le_slice(mut b24m, 10, 54u32)
+        std.bytes.store_u32_le_slice(mut b24m, 14, 40u32)
+        std.bytes.store_u32_le_slice(mut b24m, 18, bw.to_u32())
+        std.bytes.store_u32_le_slice(mut b24m, 22, bh.to_u32())
+        std.bytes.store_u16_le_slice(mut b24m, 26, 1u16)
+        std.bytes.store_u16_le_slice(mut b24m, 28, 24u16)
+        for r in 0..bh {
+            let rs = 54 + r * brb
+            for c in 0..bw {
+                let g = ((r * 3 + c * 2) & 255).to_u8()
+                b24m[rs + c * 3] = ((g.to_u32() + 5) & 255).to_u8()
+                b24m[rs + c * 3 + 1] = g
+                b24m[rs + c * 3 + 2] = ((g.to_u32() + 250) & 255).to_u8()
+            }
+            b24m[rs + bw * 3] = (r & 15).to_u8() // non-zero row pad byte -> verifies exact row_pad preservation!
+        }
+        let ih_b24 = detect_img8_header(bmp24)
+        assert ih_b24.w == 101 && ih_b24.ch == 3 && ih_b24.row_bytes == 304 && ih_b24.hdr_len == 54
+
+        let uw: u64 = 128; let uh: u64 = 96
+        let b32_len = 54 + uh * uw * 4
+        let bmp32 = Vec.filled(b32_len, 0u8)
+        let b32m = bmp32.items.slice_mut(0, b32_len)
+        b32m[0] = 66u8; b32m[1] = 77u8
+        std.bytes.store_u32_le_slice(mut b32m, 2, b32_len.to_u32())
+        std.bytes.store_u32_le_slice(mut b32m, 10, 54u32)
+        std.bytes.store_u32_le_slice(mut b32m, 14, 40u32)
+        std.bytes.store_u32_le_slice(mut b32m, 18, uw.to_u32())
+        std.bytes.store_u32_le_slice(mut b32m, 22, uh.to_u32())
+        std.bytes.store_u16_le_slice(mut b32m, 26, 1u16)
+        std.bytes.store_u16_le_slice(mut b32m, 28, 32u16)
+        for r in 0..uh {
+            let rs = 54 + r * uw * 4
+            for c in 0..uw {
+                let is_box = (r >= 20 && r < 60 && c >= 20 && c < 90)
+                let p = rs + (c << 2)
+                b32m[p] = if is_box { 38u8 } else { 248u8 }
+                b32m[p + 1] = if is_box { 38u8 } else { 250u8 }
+                b32m[p + 2] = if is_box { 220u8 } else { 252u8 }
+                b32m[p + 3] = 255u8
+            }
+        }
+        let ih_b32 = detect_img8_header(bmp32)
+        assert ih_b32.w == 128 && ih_b32.ch == 4 && ih_b32.row_bytes == 512
+
+        // Roundtrip PPM, BMP24 (with row_pad), and UI BMP32 across Turbo, Fast, ArchFast, ArchMax + STSK seek!
+        let profs = [Profile.Turbo, Profile.Fast, Profile.ArchivalFast, Profile.ArchivalMax]
+        for di in 0..3u64 {
+            let d = if di == 0 { ppm_d } else if di == 1 { bmp24.view_of() } else { bmp32.view_of() }
+            for pi in 0..4u64 {
+                let pr = Params.default_for(profs[pi])
+                pr.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+                let cap = compress_bound(d.len(), pr)
+                let cb = Vec.filled(cap, 0u8)
+                let cm = cb.items.slice_mut(0, cap)
+                let .Ok(csz) = eng.compress(d, mut cm, pr, Dict.empty()) else { assert false; return }
+                assert csz * 100 < d.len() * 45
+                let db = Vec.filled(d.len(), 0u8)
+                let dm = db.items.slice_mut(0, d.len())
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+                assert dsz == d.len() && eq_bytes(d, db)
+                if pi == 1 {
+                    let .Ok(idx) = seek_index_load(cb[0..csz]) else { assert false; return }
+                    let sbuf = Vec.filled(1_024, 0u8)
+                    let sm = sbuf.items.slice_mut(0, 1_024)
+                    let .Ok(got) = seek_read_range(cb[0..csz], idx, 2_000, 1_024, mut sm, Dict.empty()) else { assert false; return }
+                    assert got == 1_024 && eq_bytes(d[2_000..3_024], sbuf)
+                }
+            }
+        }
+
+        // 3. Genomic FASTQ (Illumina headers + 150bp reads + N/lowercase exceptions + Phred Q-scores)
+        let fq = std.bytes.Bytes.new()
+        let bchars = "ACGT"
+        let qchars = "FFFFFFFFFF::FF,,FF##"
+        for i in 0..160u64 {
+            fq.push_str("@LH00214:112:22GH7YLT3:1:1101:")
+            fq.push_u64(1000 + i * 7)
+            fq.push_str(":")
+            fq.push_u64(2000 + (i >> 3) * 19)
+            fq.push_str(" 1:N:0:")
+            fq.push_str(if (i & 1) == 0 { "ATTACTCG" } else { "TCCGGAGA" })
+            fq.push_str("\n")
+            for k in 0..150u64 {
+                if i == 5 && k == 20 { fq.push_byte(78u8) } // 'N'
+                else if i == 9 && k == 40 { fq.push_byte(97u8) } // lowercase 'a'
+                else { fq.push_byte(bchars.byte((i * 3 + k * 7 + (k >> 2)) & 3)) }
+            }
+            fq.push_str("\n+\n")
+            for k in 0..150u64 { fq.push_byte(qchars.byte((k + (i & 3)) % 20)) }
+            fq.push_str("\n")
+        }
+        let fqd = fq.view_of()
+        assert detect_dna(fqd) == 1
+        for pi in 1..4u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(fqd.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let cm = cb.items.slice_mut(0, cap)
+            let .Ok(csz) = eng.compress(fqd, mut cm, pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < fqd.len() * 30
+            let db = Vec.filled(fqd.len(), 0u8)
+            let dm = db.items.slice_mut(0, fqd.len())
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+            assert dsz == fqd.len() && eq_bytes(fqd, db)
+        }
+
+        // 4. Genomic FASTA (80-col wrapped + >chr headers + RepeatMasker lowercase + N-gaps + IUPAC 'R')
+        let fa = std.bytes.Bytes.new()
+        fa.push_str(">chr1 test_assembly\n")
+        for ln in 0..420u64 {
+            if ln == 210 { fa.push_str(">chr2 second_contig\n") }
+            for k in 0..80u64 {
+                if ln >= 50 && ln < 54 { fa.push_byte(78u8) } // N-gap!
+                else if ln == 100 && k == 10 { fa.push_byte(82u8) } // IUPAC 'R'
+                else {
+                    let b = bchars.byte((ln * 5 + k * 3) & 3)
+                    fa.push_byte(if ln >= 120 && ln < 160 { b | 32u8 } else { b })
+                }
+            }
+            fa.push_str("\n")
+        }
+        let fad = fa.view_of()
+        assert detect_dna(fad) == 2
+        for pi in 1..4u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(fad.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let cm = cb.items.slice_mut(0, cap)
+            let .Ok(csz) = eng.compress(fad, mut cm, pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < fad.len() * 32
+            let db = Vec.filled(fad.len(), 0u8)
+            let dm = db.items.slice_mut(0, fad.len())
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dm, Dict.empty(), 0) else { assert false; return }
+            assert dsz == fad.len() && eq_bytes(fad, db)
+        }
+
+        // 5. Fail-closed corruption rejection on IMG8_FAST, IMG8_V3, DNA_FASTQ, DNA_FASTA + zero false positives!
+        let rcap = ppm_d.len() + 2_048
+        let rbuf = Vec.filled(rcap, 0u8)
+        let rbm = rbuf.items.slice_mut(0, rcap)
+        let sz_v3 = img8_compress_arch(ppm_d, ih_ppm, 0, mut rbm, 0, rcap, true)
+        assert sz_v3 > 32
+        let out_v3 = Vec.filled(ppm_d.len(), 0u8)
+        let om_v3 = out_v3.items.slice_mut(0, ppm_d.len())
+        assert img8_decompress_arch(rbuf, 0, sz_v3, mut om_v3, 0, ppm_d.len(), true)
+        assert eq_bytes(ppm_d, out_v3)
+        let bad_v3 = rbuf.slice(0, sz_v3); bad_v3[0] = 0x77
+        let om_bad = out_v3.items.slice_mut(0, ppm_d.len())
+        assert !img8_decompress_arch(bad_v3, 0, sz_v3, mut om_bad, 0, ppm_d.len(), false)
+        let om_tr = out_v3.items.slice_mut(0, ppm_d.len())
+        assert !img8_decompress_arch(rbuf, 0, sz_v3 - 5, mut om_tr, 0, ppm_d.len(), false)
+
+        assert detect_dna(gen_telemetry(32_768, 32)) == 0
+        assert detect_dna(gen_random(32_768, 17)) == 0
+        assert detect_img8_header(gen_random(32_768, 19)).w == 0
+        assert detect_img8_raw(gen_random(65_536, 23)).w == 0
+        assert detect_img8_raw(gen_img16(128, 128)).w == 0
+    }
+}

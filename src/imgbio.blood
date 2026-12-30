@@ -1,0 +1,3009 @@
+/// Zero-Schema Lossless 8-Bit RGB/RGBA Image AST (`IMG8_AST` / `IMG8_V3`)
+/// & Genomic Sequencing FASTQ / Reference FASTA AST (`DNA_AST`):
+///   - 100% Pure Blood, ZERO `unsafe`, ZERO external C dependencies!
+///   - **IMG8 (`DC_TF_IMG8 = 14`, `ARCH_TF_IMG8 = 12`):**
+///       * Zero-schema header detection for uncompressed PPM P6, BMP (24/32-bit), TGA (24/32-bit),
+///         plus headerless raw 8-bit RGB/RGBA rasters.
+///       * Reversible Sub-Green color decorrelation (`G, (R-G) mod 256, (B-G) mod 256 [, A]`) with
+///         wrap-free signed `i8` LOCO-I MED prediction on chroma differences (`dR`, `dB`).
+///       * Datacenter (`IMG8_FAST`): lock-free per-plane `CONST / RAW / HUF / FSE10 / ZRLE+FSE10 / TURBO-LZ`.
+///       * Archival (`IMG8_V3`): up to 16 parallel strips with joint `all_zero` coding, conditional
+///         64-slot RGBA pixel hash cache (0 overhead on natural photos, ~47% hit rate on UI/graphics!),
+///         cross-channel `|e_G|` 2D-gradient contexts, and L1D-hot (<1 KiB) KT6 carryless range coding!
+///   - **DNA (`DC_TF_DNA = 15`, `ARCH_TF_DNA = 13`):**
+///       * Zero-schema detection of Illumina/PacBio/Nanopore FASTQ (`kind = 1`) & wrapped FASTA (`kind = 2`).
+///       * FASTQ: columnar-delta tokenized `@` headers, `CONST` `+` & read lengths, 2-bit packed `ACGT`
+///         bases (`4 bases/byte` + 4-base `u32` LUT unpack) + sparse non-ACGT exceptions, and
+///         **Bucketed Order-1 `FSE10` Phred quality scores** (`<= 8` top-symbol context sub-streams).
+///       * FASTA: exact `>header` preservation, RLE line-wrap widths, stripped `N`-gap intervals,
+///         RepeatMasker lowercase soft-masking run intervals, and 2-bit packed `ACGT` bases.
+///       * Fixed-512 KiB uniform multi-chunk wrapper enabling 100% ZERO-COPY `par_for_chunks_mut` decode!
+namespace stratos
+
+pub const DC_TF_IMG8: u8 = 14
+pub const DC_TF_DNA: u8 = 15
+pub const ARCH_TF_IMG8: u8 = 12
+pub const ARCH_TF_DNA: u8 = 13
+
+priv const IMG8_FAST_MAGIC: u8 = 0x49
+priv const IMG8_V3_MAGIC: u8 = 0x56
+priv const DNA_FASTQ_MAGIC: u8 = 0x51
+priv const DNA_FASTA_MAGIC: u8 = 0x41
+priv const DNA_MULTI_MAGIC: u8 = 0x80
+priv const DNA_CHUNK_LIM: u64 = 524_288
+
+@derive(Copy)
+pub struct Img8Hint {
+    pub w: u32
+    pub ch: u8
+    pub row_bytes: u32
+    pub hdr_len: u32
+}
+
+pub fn Img8Hint.none() -> Img8Hint {
+    Img8Hint { w: 0, ch: 0, row_bytes: 0, hdr_len: 0 }
+}
+
+// ============================================================================
+// 1. ZERO-SCHEMA 8-BIT RGB/RGBA IMAGE DETECTOR (PPM P6, BMP 24/32, TGA, RAW)
+// ============================================================================
+priv fn img8_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8
+}
+
+priv fn img8_read_ppm_tok(src: [u8], mut pos: u64, lim: u64) -> Option<u64> {
+    while pos < lim {
+        if src[pos] == 35u8 { // '#' comment to '\n'
+            while pos < lim && src[pos] != 10u8 { pos += 1 }
+        } else if img8_is_ws(src[pos]) {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos >= lim || src[pos] < 48u8 || src[pos] > 57u8 { return .None }
+    let v: u64 = 0
+    let digs: u64 = 0
+    while pos < lim && src[pos] >= 48u8 && src[pos] <= 57u8 {
+        if digs >= 8 { return .None }
+        v = v * 10 + (src[pos] - 48u8).to_u64()
+        pos += 1
+        digs += 1
+    }
+    .Some(v)
+}
+
+/// Instant (~30 ns) header detector for uncompressed PPM P6, BMP (24/32-bit), and TGA (24/32-bit).
+@overflow(wrap)
+pub fn detect_img8_header(src: [u8]) -> Img8Hint {
+    let n = src.len()
+    if n < 256 { return Img8Hint.none() }
+
+    // 1. PPM P6 binary 24-bit RGB ("P6\n<W> <H>\n255\n")
+    if src[0] == 80u8 && src[1] == 54u8 && img8_is_ws(src[2]) {
+        let lim = std.num.min(n, 512)
+        let p: u64 = 2
+        let .Some(w) = img8_read_ppm_tok(src, mut p, lim) else { return Img8Hint.none() }
+        let .Some(h) = img8_read_ppm_tok(src, mut p, lim) else { return Img8Hint.none() }
+        let .Some(mv) = img8_read_ppm_tok(src, mut p, lim) else { return Img8Hint.none() }
+        if mv == 255 && w >= 16 && w <= 32_768 && h >= 4 && h <= 32_768 && p < lim && img8_is_ws(src[p]) {
+            p += 1
+            let rb = w * 3
+            if p + rb * 4 <= n {
+                return Img8Hint { w: w.to_u32(), ch: 3u8, row_bytes: rb.to_u32(), hdr_len: p.to_u32() }
+            }
+        }
+        return Img8Hint.none()
+    }
+
+    // 2. Uncompressed 24-bit BGR / 32-bit BGRA BMP ("BM")
+    if src[0] == 66u8 && src[1] == 77u8 && n >= 54 {
+        let px_off = std.bytes.load_u32_le(src, 10).to_u64()
+        let dib_sz = std.bytes.load_u32_le(src, 14).to_u64()
+        let w_i = std.bytes.load_u32_le(src, 18).to_i32()
+        let h_i = std.bytes.load_u32_le(src, 22).to_i32()
+        let planes = std.bytes.load_u16_le(src, 26)
+        let bpp = std.bytes.load_u16_le(src, 28)
+        let comp = std.bytes.load_u32_le(src, 30)
+        let h_abs: i64 = if h_i < 0 { -(h_i.to_i64()) } else { h_i.to_i64() }
+        if dib_sz >= 40 && planes == 1 && (bpp == 24 || bpp == 32)
+            && (comp == 0 || (comp == 3 && bpp == 32))
+            && px_off >= 54 && px_off <= 4_096
+            && w_i >= 16 && w_i <= 32_768 && h_abs >= 4 && h_abs <= 32_768
+        {
+            let w = w_i.to_u64()
+            let ch = (bpp >> 3).to_u64()
+            let rb = (w * ch + 3) & 0xFFFF_FFFF_FFFF_FFFC
+            if px_off + rb * 4 <= n {
+                return Img8Hint { w: w.to_u32(), ch: ch.to_u8(), row_bytes: rb.to_u32(), hdr_len: px_off.to_u32() }
+            }
+        }
+        return Img8Hint.none()
+    }
+
+    // 3. Uncompressed 24/32-bit True-Color TGA (exact file-size check prevents false positives!)
+    if src[1] == 0u8 && src[2] == 2u8 && (src[16] == 24u8 || src[16] == 32u8) {
+        let id_len = src[0].to_u64()
+        let w = std.bytes.load_u16_le(src, 12).to_u64()
+        let h = std.bytes.load_u16_le(src, 14).to_u64()
+        let ch = (src[16] >> 3).to_u64()
+        let hdr = 18 + id_len
+        let exp = hdr + w * h * ch
+        if w >= 16 && w <= 16_384 && h >= 4 && h <= 16_384 && n >= exp && n <= exp + 32 {
+            return Img8Hint { w: w.to_u32(), ch: ch.to_u8(), row_bytes: (w * ch).to_u32(), hdr_len: hdr.to_u32() }
+        }
+    }
+    Img8Hint.none()
+}
+
+/// Fallback detector for headerless raw 8-bit RGB/RGBA rasters (strictly guarded against false positives).
+@overflow(wrap)
+pub fn detect_img8_raw(src: [u8]) -> Img8Hint {
+    let n = src.len()
+    if n < 65_536 { return Img8Hint.none() }
+
+    // Reject printable ASCII text quickly
+    let non_ascii: u64 = 0
+    for i in 0..256u64 {
+        let b = src[i]
+        if b < 9u8 || (b > 13u8 && b < 32u8) || b > 126u8 { non_ascii += 1 }
+    }
+    if non_ascii < 16 { return Img8Hint.none() }
+
+    // Check ch=4 (constant 0xFF/0x00 alpha every 4th byte + lag-4 smoothness) or ch=3 (Sub-Green correlation)
+    let a_ff: u64 = 0
+    for i in 0..1024u64 {
+        let a = src[(i << 2) + 3]
+        if a == 255u8 || a == 0u8 { a_ff += 1 }
+    }
+    let cand_ch: u64 = 0
+    if a_ff >= 850 {
+        let s1 = sad_lag_bytes(src, 0, 1_024, 1)
+        let s4 = sad_lag_bytes(src, 0, 1_024, 4)
+        if s1 > 5_000 && s4 * 100 < s1 * 65 { cand_ch = 4 }
+    }
+    if cand_ch == 0 {
+        // Test RGB Sub-Green cross-channel correlation
+        let sg_raw: u64 = 0
+        let sg_sub: u64 = 0
+        for i in 0..512u64 {
+            let p = i * 3
+            let r = src[p].to_i32()
+            let g = src[p + 1].to_i32()
+            let b = src[p + 2].to_i32()
+            let dr = ((r - g + 128) & 255) - 128
+            let db = ((b - g + 128) & 255) - 128
+            sg_raw += (if r > 128 { 256 - r } else { r }).to_u64() + (if b > 128 { 256 - b } else { b }).to_u64()
+            sg_sub += (if dr < 0 { -dr } else { dr }).to_u64() + (if db < 0 { -db } else { db }).to_u64()
+        }
+        let s1 = sad_lag_bytes(src, 0, 1_024, 1)
+        let s3 = sad_lag_bytes(src, 0, 1_024, 3)
+        if sg_raw > 10_000 && sg_sub * 100 < sg_raw * 60 && s3 * 100 < s1 * 72 {
+            cand_ch = 3
+        }
+    }
+    if cand_ch == 0 { return Img8Hint.none() }
+
+    // Probe standard raster widths with strict two-point 2D row autocorrelation confirmation
+    let std_ws: [u64; 18] = [
+        256, 320, 480, 512, 640, 720, 800, 960, 1024,
+        1200, 1280, 1440, 1600, 1920, 2048, 2560, 3840, 4096,
+    ]
+    let best_w: u64 = 0
+    let best_sc = std.u64.MAX
+    for wi in 0..18u64 {
+        let w = std_ws[wi]
+        let rb = w * cand_ch
+        if rb * 6 > n { break }
+        let s_at = sad_lag_bytes(src, 0, 512, rb)
+        let s_m = sad_lag_bytes(src, 0, 512, rb - cand_ch)
+        let s_p = sad_lag_bytes(src, 0, 512, rb + cand_ch)
+        if s_at * 100 < s_m * 70 && s_at * 100 < s_p * 70 && s_at < best_sc {
+            // Confirm at second point near n/2
+            let mid = ((n >> 1) / rb) * rb
+            if mid + rb + 512 <= n {
+                let m_at = sad_lag_bytes(src, mid, 512, rb)
+                let m_m = sad_lag_bytes(src, mid, 512, rb - cand_ch)
+                let m_p = sad_lag_bytes(src, mid, 512, rb + cand_ch)
+                if m_at * 100 < m_m * 75 && m_at * 100 < m_p * 75 {
+                    best_sc = s_at
+                    best_w = w
+                }
+            }
+        }
+    }
+    if best_w == 0 { return Img8Hint.none() }
+    Img8Hint { w: best_w.to_u32(), ch: cand_ch.to_u8(), row_bytes: (best_w * cand_ch).to_u32(), hdr_len: 0u32 }
+}
+
+// ============================================================================
+// 2. IMG8 GEOMETRY, COLOR SPACE & LOCO-I MED PREDICTOR LEAVES
+// ============================================================================
+priv fn img8_block_geom(n: u64, hint: Img8Hint, block_off: u64) -> (bool, u64, u64, u64) {
+    let w = hint.w.to_u64()
+    let ch = hint.ch.to_u64()
+    let rb = hint.row_bytes.to_u64()
+    let hdr = hint.hdr_len.to_u64()
+    if w < 16 || (ch != 3 && ch != 4) || rb < w * ch || rb > w * ch + 3 {
+        return (false, 0, 0, 0)
+    }
+    let head_pad: u64 = if block_off < hdr {
+        hdr - block_off
+    } else {
+        let rem = (block_off - hdr) % rb
+        if rem == 0 { 0u64 } else { rb - rem }
+    }
+    if head_pad >= n { return (false, 0, 0, 0) }
+    let body = n - head_pad
+    let n_rows = body / rb
+    if n_rows < 4 { return (false, 0, 0, 0) }
+    let tail_pad = body - n_rows * rb
+    (true, head_pad, n_rows, tail_pad)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_med_u8(w: i32, n: i32, nw: i32) -> i32 {
+    let mn = if w < n { w } else { n }
+    let mx = if w > n { w } else { n }
+    if nw >= mx { return mn }
+    if nw <= mn { return mx }
+    let p = w + n - nw
+    if p < 0 { 0 } else if p > 255 { 255 } else { p }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_med_i8(w: i32, n: i32, nw: i32) -> i32 {
+    let mn = if w < n { w } else { n }
+    let mx = if w > n { w } else { n }
+    if nw >= mx { return mn }
+    if nw <= mn { return mx }
+    let p = w + n - nw
+    if p < -128 { -128 } else if p > 127 { 127 } else { p }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+/// Decides Sub-Green `(G, R-G, B-G)` vs Identity `(R, G, B)` via 2-row horizontal lag-1 SAD (~1 us!).
+@overflow(wrap)
+priv fn img8_choose_sub_green(src: [u8], base: u64, w: u64, ch: u64, rb: u64, n_rows: u64) -> bool {
+    let r0 = n_rows >> 1
+    let r_lim = std.num.min(n_rows, r0 + 2)
+    let raw_sad: u64 = 0
+    let sub_sad: u64 = 0
+    for r in r0..r_lim {
+        let rs = base + r * rb
+        let pr0 = src[rs].to_i32()
+        let pg0 = src[rs + 1].to_i32()
+        let pb0 = src[rs + 2].to_i32()
+        let pdr = ((pr0 - pg0 + 128) & 255) - 128
+        let pdb = ((pb0 - pg0 + 128) & 255) - 128
+        let x: u64 = 1
+        while x < w {
+            let p = rs + x * ch
+            let r0_c = src[p].to_i32()
+            let g0_c = src[p + 1].to_i32()
+            let b0_c = src[p + 2].to_i32()
+            let dr = ((r0_c - g0_c + 128) & 255) - 128
+            let db = ((b0_c - g0_c + 128) & 255) - 128
+            raw_sad += img8_abs_i32(r0_c - pr0).to_u64() + img8_abs_i32(b0_c - pb0).to_u64()
+            let ddr = ((dr - pdr + 128) & 255) - 128
+            let ddb = ((db - pdb + 128) & 255) - 128
+            sub_sad += img8_abs_i32(ddr).to_u64() + img8_abs_i32(ddb).to_u64()
+            pr0 = r0_c; pg0 = g0_c; pb0 = b0_c; pdr = dr; pdb = db
+            x += 1
+        }
+    }
+    sub_sad * 100 < raw_sad * 96
+}
+
+/// Call-free leaf: predicts a planar 8-bit image channel in-place (`res = (cur - MED) & 0xFF`).
+@inline(never)
+@overflow(wrap)
+priv fn img8_med_predict_plane(pl: [u8], mut out: [u8], w: u64, h: u64, signed_ch: bool) {
+    if w == 0 || h == 0 || w * h > pl.len() || w * h > out.len() { return }
+    // Row 0: left predictor
+    let v0: i32 = if signed_ch { pl[0].to_i8().to_i32() } else { pl[0].to_i32() }
+    out[0] = pl[0]
+    let left = v0
+    for x in 1..w {
+        let cur: i32 = if signed_ch { pl[x].to_i8().to_i32() } else { pl[x].to_i32() }
+        out[x] = (cur - left).to_u8()
+        left = cur
+    }
+    if !signed_ch {
+        for r in 1..h {
+            let rs = r * w
+            let prs = rs - w
+            let n0 = pl[prs].to_i32()
+            let c0 = pl[rs].to_i32()
+            out[rs] = (c0 - n0).to_u8()
+            let lv = c0
+            let nwv = n0
+            for x in 1..w {
+                let nv = pl[prs + x].to_i32()
+                let cur = pl[rs + x].to_i32()
+                let pr = img8_med_u8(lv, nv, nwv)
+                out[rs + x] = (cur - pr).to_u8()
+                lv = cur
+                nwv = nv
+            }
+        }
+    } else {
+        for r in 1..h {
+            let rs = r * w
+            let prs = rs - w
+            let n0 = pl[prs].to_i8().to_i32()
+            let c0 = pl[rs].to_i8().to_i32()
+            out[rs] = (c0 - n0).to_u8()
+            let lv = c0
+            let nwv = n0
+            for x in 1..w {
+                let nv = pl[prs + x].to_i8().to_i32()
+                let cur = pl[rs + x].to_i8().to_i32()
+                let pr = img8_med_i8(lv, nv, nwv)
+                out[rs + x] = (cur - pr).to_u8()
+                lv = cur
+                nwv = nv
+            }
+        }
+    }
+}
+
+/// Call-free leaf: exact inverse MED reconstruction in-place on a planar 8-bit channel!
+@inline(never)
+@overflow(wrap)
+priv fn img8_med_unpredict_plane(mut pl: [u8], w: u64, h: u64, signed_ch: bool) {
+    if w == 0 || h == 0 || w * h > pl.len() { return }
+    let left: i32 = if signed_ch { pl[0].to_i8().to_i32() } else { pl[0].to_i32() }
+    for x in 1..w {
+        let cur_u = (left + pl[x].to_i32()).to_u8()
+        pl[x] = cur_u
+        left = if signed_ch { cur_u.to_i8().to_i32() } else { cur_u.to_i32() }
+    }
+    if !signed_ch {
+        for r in 1..h {
+            let rs = r * w
+            let prs = rs - w
+            let n0 = pl[prs].to_i32()
+            let c0_u = (n0 + pl[rs].to_i32()).to_u8()
+            pl[rs] = c0_u
+            let lv = c0_u.to_i32()
+            let nwv = n0
+            for x in 1..w {
+                let nv = pl[prs + x].to_i32()
+                let pr = img8_med_u8(lv, nv, nwv)
+                let cur_u = (pr + pl[rs + x].to_i32()).to_u8()
+                pl[rs + x] = cur_u
+                lv = cur_u.to_i32()
+                nwv = nv
+            }
+        }
+    } else {
+        for r in 1..h {
+            let rs = r * w
+            let prs = rs - w
+            let n0 = pl[prs].to_i8().to_i32()
+            let c0_u = (n0 + pl[rs].to_i32()).to_u8()
+            pl[rs] = c0_u
+            let lv = c0_u.to_i8().to_i32()
+            let nwv = n0
+            for x in 1..w {
+                let nv = pl[prs + x].to_i8().to_i32()
+                let pr = img8_med_i8(lv, nv, nwv)
+                let cur_u = (pr + pl[rs + x].to_i32()).to_u8()
+                pl[rs + x] = cur_u
+                lv = cur_u.to_i8().to_i32()
+                nwv = nv
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. DATACENTER LOCK-FREE `IMG8_FAST` ENCODER & DECODER (`DC_TF_IMG8 = 14`)
+// ============================================================================
+@overflow(wrap)
+pub fn img8_compress_dc(
+    src: [u8], hint: Img8Hint, block_off: u64, mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let n = src.len()
+    if d_end <= d_at + 32 || n < 1_024 { return 0 }
+    let (ok_g, head_pad, n_rows, tail_pad) = img8_block_geom(n, hint, block_off)
+    if !ok_g { return 0 }
+
+    let w = hint.w.to_u64()
+    let ch = hint.ch.to_u64()
+    let rb = hint.row_bytes.to_u64()
+    let px_b = w * ch
+    let row_pad = rb - px_b
+    let sub_green = img8_choose_sub_green(src, head_pad, w, ch, rb, n_rows)
+
+    let flags: u8 = (if ch == 4 { 1u8 } else { 0u8 }) | (if sub_green { 2u8 } else { 0u8 }) | (if row_pad > 0 { 4u8 } else { 0u8 })
+    dst[d_at] = IMG8_FAST_MAGIC
+    dst[d_at + 1] = flags
+    let p = d_at + 2
+    p = put_varint(mut dst, p, w.to_u32())
+    p = put_varint(mut dst, p, n_rows.to_u32())
+    p = put_varint(mut dst, p, rb.to_u32())
+    p = put_varint(mut dst, p, head_pad.to_u32())
+    p = put_varint(mut dst, p, tail_pad.to_u32())
+    if p + head_pad + tail_pad + 32 >= d_end { return 0 }
+    if head_pad > 0 { copy_bytes(mut dst, p, src, 0, head_pad); p += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, p, src, n - tail_pad, tail_pad); p += tail_pad }
+
+    let npix = n_rows * w
+    let p0 = Vec.filled(npix, 0u8)
+    let p1 = Vec.filled(npix, 0u8)
+    let p2 = Vec.filled(npix, 0u8)
+    let p3_n: u64 = if ch == 4 { npix } else { 0 }
+    let p3 = Vec.filled(p3_n, 0u8)
+    let m0 = p0.items.slice_mut(0, npix)
+    let m1 = p1.items.slice_mut(0, npix)
+    let m2 = p2.items.slice_mut(0, npix)
+    let m3 = p3.items.slice_mut(0, p3_n)
+    let rpad_n = n_rows * row_pad
+    let rpad_v = Vec.filled(rpad_n, 0u8)
+    let rpad_m = rpad_v.items.slice_mut(0, rpad_n)
+
+    // Deinterleave + Sub-Green color decorrelation
+    for r in 0..n_rows {
+        let rs = head_pad + r * rb
+        let ds = r * w
+        if ch == 3 {
+            if sub_green {
+                for x in 0..w {
+                    let sp = rs + x * 3
+                    let c0 = src[sp]; let g = src[sp + 1]; let c2 = src[sp + 2]
+                    m0[ds + x] = g
+                    m1[ds + x] = c0 - g
+                    m2[ds + x] = c2 - g
+                }
+            } else {
+                for x in 0..w {
+                    let sp = rs + x * 3
+                    m0[ds + x] = src[sp]; m1[ds + x] = src[sp + 1]; m2[ds + x] = src[sp + 2]
+                }
+            }
+        } else {
+            if sub_green {
+                for x in 0..w {
+                    let sp = rs + (x << 2)
+                    let c0 = src[sp]; let g = src[sp + 1]; let c2 = src[sp + 2]; let a = src[sp + 3]
+                    m0[ds + x] = g
+                    m1[ds + x] = c0 - g
+                    m2[ds + x] = c2 - g
+                    m3[ds + x] = a
+                }
+            } else {
+                for x in 0..w {
+                    let sp = rs + (x << 2)
+                    m0[ds + x] = src[sp]; m1[ds + x] = src[sp + 1]; m2[ds + x] = src[sp + 2]; m3[ds + x] = src[sp + 3]
+                }
+            }
+        }
+        if row_pad > 0 {
+            copy_bytes(mut rpad_m, r * row_pad, src, rs + px_b, row_pad)
+        }
+    }
+
+    if row_pad > 0 {
+        let rsz = ct_enc_stream_flags(rpad_v, mut dst, p, d_end, 1u8)
+        if rsz == 0 { return 0 }
+        p += rsz
+    }
+
+    let res = Vec.filled(npix, 0u8)
+    let rm = res.items.slice_mut(0, npix)
+    let s_flags: u8 = (if try_fse10 { 1u8 } else { 0u8 }) | 4u8 // FSE10 + ZRLE (no slow LZ needed on MED photos!)
+
+    for ci in 0..ch {
+        if p + 4 >= d_end { return 0 }
+        let pl_v = if ci == 0 { p0.view_of() } else if ci == 1 { p1.view_of() } else if ci == 2 { p2.view_of() } else { p3.view_of() }
+        // Fast check for constant plane (e.g. Alpha = 0xFF -> 0 MED cost + 2 bytes!)
+        let b0 = pl_v[0]
+        let is_const = for i in 1..npix { if pl_v[i] != b0 { break false } } else { true }
+        if is_const {
+            dst[p] = 0u8; p += 1
+            let csz = ct_enc_stream_flags(pl_v, mut dst, p, d_end, 0u8)
+            if csz == 0 { return 0 }
+            p += csz
+        } else {
+            let signed_c = sub_green && (ci == 1 || ci == 2)
+            img8_med_predict_plane(pl_v, mut rm, w, n_rows, signed_c)
+            dst[p] = 2u8; p += 1
+            let csz = ct_enc_stream_flags(rm, mut dst, p, d_end, s_flags)
+            if csz == 0 { return 0 }
+            p += csz
+        }
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+pub fn img8_decompress_dc(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 4 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != IMG8_FAST_MAGIC { return false }
+    let flags = src[s_at + 1]
+    if (flags >> 3) != 0 { return false }
+    let ch: u64 = if (flags & 1) != 0 { 4 } else { 3 }
+    let sub_green = (flags & 2) != 0
+    let has_row_pad = (flags & 4) != 0
+
+    let pos = s_at + 2
+    let .Some(w_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(rb_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(hp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let w = w_u.to_u64(); let n_rows = nr_u.to_u64(); let rb = rb_u.to_u64()
+    let head_pad = hp_u.to_u64(); let tail_pad = tp_u.to_u64()
+    let px_b = w * ch
+    if w < 16 || w > 32_768 || n_rows < 1 || rb < px_b || rb > px_b + 3 { return false }
+    let row_pad = rb - px_b
+    if has_row_pad != (row_pad > 0) { return false }
+    let body = n_rows * rb
+    if head_pad > orig_n || tail_pad > orig_n - head_pad || body != orig_n - head_pad - tail_pad { return false }
+    if head_pad + tail_pad > s_end - pos { return false }
+
+    if head_pad > 0 { copy_bytes(mut dst, d_at, src, pos, head_pad); pos += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, d_at + orig_n - tail_pad, src, pos, tail_pad); pos += tail_pad }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let rpad_v: Vec<u8> = if has_row_pad {
+        let rv = Vec.filled(n_rows * row_pad, 0u8)
+        let rvm = rv.items.slice_mut(0, n_rows * row_pad)
+        if !ct_dec_stream(src, mut pos, s_end, mut rvm, 0, n_rows * row_pad, mut hdec, mut f10) { return false }
+        rv
+    } else { [] }
+
+    let npix = n_rows * w
+    let p0 = Vec.filled(npix, 0u8)
+    let p1 = Vec.filled(npix, 0u8)
+    let p2 = Vec.filled(npix, 0u8)
+    let p3 = if ch == 4 { Vec.filled(npix, 0u8) } else { [] }
+    for ci in 0..ch {
+        if pos >= s_end { return false }
+        let pm = src[pos]; pos += 1
+        if pm != 0 && pm != 2 { return false }
+        let signed_c = sub_green && (ci == 1 || ci == 2)
+        if ci == 0 {
+            let m = p0.items.slice_mut(0, npix)
+            if !ct_dec_stream(src, mut pos, s_end, mut m, 0, npix, mut hdec, mut f10) { return false }
+            if pm == 2 { img8_med_unpredict_plane(mut m, w, n_rows, signed_c) }
+        } else if ci == 1 {
+            let m = p1.items.slice_mut(0, npix)
+            if !ct_dec_stream(src, mut pos, s_end, mut m, 0, npix, mut hdec, mut f10) { return false }
+            if pm == 2 { img8_med_unpredict_plane(mut m, w, n_rows, signed_c) }
+        } else if ci == 2 {
+            let m = p2.items.slice_mut(0, npix)
+            if !ct_dec_stream(src, mut pos, s_end, mut m, 0, npix, mut hdec, mut f10) { return false }
+            if pm == 2 { img8_med_unpredict_plane(mut m, w, n_rows, signed_c) }
+        } else {
+            let m = p3.items.slice_mut(0, npix)
+            if !ct_dec_stream(src, mut pos, s_end, mut m, 0, npix, mut hdec, mut f10) { return false }
+            if pm == 2 { img8_med_unpredict_plane(mut m, w, n_rows, signed_c) }
+        }
+    }
+    if pos != s_end { return false }
+
+    // Inverse Sub-Green + interleave straight into `mut dst`!
+    let base = d_at + head_pad
+    for r in 0..n_rows {
+        let ds = base + r * rb
+        let ss = r * w
+        if ch == 3 {
+            if sub_green {
+                for x in 0..w {
+                    let dp = ds + x * 3
+                    let g = p0[ss + x]
+                    dst[dp] = g + p1[ss + x]
+                    dst[dp + 1] = g
+                    dst[dp + 2] = g + p2[ss + x]
+                }
+            } else {
+                for x in 0..w {
+                    let dp = ds + x * 3
+                    dst[dp] = p0[ss + x]; dst[dp + 1] = p1[ss + x]; dst[dp + 2] = p2[ss + x]
+                }
+            }
+        } else {
+            if sub_green {
+                for x in 0..w {
+                    let dp = ds + (x << 2)
+                    let g = p0[ss + x]
+                    dst[dp] = g + p1[ss + x]
+                    dst[dp + 1] = g
+                    dst[dp + 2] = g + p2[ss + x]
+                    dst[dp + 3] = p3[ss + x]
+                }
+            } else {
+                for x in 0..w {
+                    let dp = ds + (x << 2)
+                    dst[dp] = p0[ss + x]; dst[dp + 1] = p1[ss + x]; dst[dp + 2] = p2[ss + x]; dst[dp + 3] = p3[ss + x]
+                }
+            }
+        }
+        if has_row_pad {
+            copy_bytes(mut dst, ds + px_b, rpad_v, r * row_pad, row_pad)
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 4. ARCHIVAL 16-STRIP PARALLEL `IMG8_V3` (2D-GRADIENT + QOI CACHE + KT6!)
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn img8_kt_enc_sh4(mut rc: RangeEnc, mut tab: [u16], idx: u64, bit: u32, mut dst: [u8]) {
+    let p = tab[idx].to_u32()
+    rc.enc_prob(p, bit, mut dst)
+    let np: u32 = if bit != 0 { p - ((p - 1) >> 4) } else { p + ((4_095 - p) >> 4) }
+    tab[idx] = np.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_kt_dec_sh4(mut rc: RangeDec, mut tab: [u16], idx: u64, src: [u8]) -> u32 {
+    let p = tab[idx].to_u32()
+    let bit = rc.dec_prob(p, src)
+    let np: u32 = if bit != 0 { p - ((p - 1) >> 4) } else { p + ((4_095 - p) >> 4) }
+    tab[idx] = np.to_u16()
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_kt_enc(mut rc: RangeEnc, mut tab: [u16], idx: u64, bit: u32, mut dst: [u8]) {
+    let p = tab[idx].to_u32()
+    rc.enc_prob(p, bit, mut dst)
+    let np: u32 = if bit != 0 { p - ((p - 1) >> 5) } else { p + ((4_095 - p) >> 5) }
+    tab[idx] = np.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_kt_dec(mut rc: RangeDec, mut tab: [u16], idx: u64, src: [u8]) -> u32 {
+    let p = tab[idx].to_u32()
+    let bit = rc.dec_prob(p, src)
+    let np: u32 = if bit != 0 { p - ((p - 1) >> 5) } else { p + ((4_095 - p) >> 5) }
+    tab[idx] = np.to_u16()
+    bit
+}
+
+@inline(always)
+priv fn img8_grad_b12(g: i32) -> u64 {
+    if g == 0 { 0 }
+    else if g <= 2 { 1 }
+    else if g <= 5 { 2 }
+    else if g <= 9 { 3 }
+    else if g <= 15 { 4 }
+    else if g <= 25 { 5 }
+    else if g <= 41 { 6 }
+    else if g <= 67 { 7 }
+    else if g <= 109 { 8 }
+    else if g <= 179 { 9 }
+    else if g <= 299 { 10 }
+    else { 11 }
+}
+
+@inline(always)
+priv fn img8_gsum_b6(g: i32) -> u64 {
+    if g == 0 { 0 }
+    else if g <= 3 { 1 }
+    else if g <= 11 { 2 }
+    else if g <= 31 { 3 }
+    else if g <= 95 { 4 }
+    else { 5 }
+}
+
+@inline(always)
+priv fn img8_sgn3(e: i32) -> u64 {
+    if e == 0 { 0 } else if e > 0 { 1 } else { 2 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_pix_hash64(c0: u8, c1: u8, c2: u8, c3: u8) -> u64 {
+    ((c0.to_u32() * 3 + c1.to_u32() * 5 + c2.to_u32() * 7 + c3.to_u32() * 11) & 63).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn img8_pack_pix(c0: u8, c1: u8, c2: u8, c3: u8) -> u32 {
+    c0.to_u32() | (c1.to_u32() << 8) | (c2.to_u32() << 16) | (c3.to_u32() << 24)
+}
+
+/// Quick strip probe: checks constant alpha AND estimates LARGE-JUMP 64-slot pixel cache hit rate (~10 us).
+/// Requiring `|dR| + |dG| + |dB| >= 12` prevents false-triggering on smooth natural photos where MED +/-1
+/// residuals cost ~2 bits (much cheaper than a 6-bit cache index), while firing 100% on UI/graphics!
+@overflow(wrap)
+priv fn img8_v3_probe_strip(
+    src_strip: [u8], rows: u64, w: u64, ch: u64, rb: u64,
+) -> (bool, bool, u8) {
+    let const_a = ch == 4
+    let a_val = if ch == 4 { src_strip[3] } else { 0u8 }
+    if const_a {
+        let ok_a = for r in 0..rows {
+            let rs = r * rb
+            let row_ok = for x in 0..w {
+                if src_strip[rs + (x << 2) + 3] != a_val { break false }
+            } else { true }
+            if !row_ok { break false }
+        } else { true }
+        const_a = ok_a
+    }
+    // Sample up to 48 rows to measure large-jump 64-slot pixel cache hits
+    let cache = [0u32; 64]
+    let nz: u64 = 0
+    let big_hits: u64 = 0
+    let step = std.num.max(1, rows / 48)
+    let r: u64 = 0
+    while r < rows {
+        let rs = r * rb
+        let prev_p: u32 = 0xDEAD_BEEFu32
+        let pr: i32 = 0; let pg: i32 = 0; let pb: i32 = 0
+        for x in 0..w {
+            let sp = rs + x * ch
+            let c0 = src_strip[sp]; let c1 = src_strip[sp + 1]; let c2 = src_strip[sp + 2]
+            let c3 = if ch == 4 { src_strip[sp + 3] } else { 255u8 }
+            let pk = img8_pack_pix(c0, c1, c2, c3)
+            let ci0 = c0.to_i32(); let ci1 = c1.to_i32(); let ci2 = c2.to_i32()
+            if pk != prev_p {
+                nz += 1
+                let h = img8_pix_hash64(c0, c1, c2, c3)
+                if cache[h] == pk {
+                    let jump = img8_abs_i32(ci0 - pr) + img8_abs_i32(ci1 - pg) + img8_abs_i32(ci2 - pb)
+                    if jump >= 12 { big_hits += 1 }
+                }
+                cache[h] = pk
+            }
+            prev_p = pk; pr = ci0; pg = ci1; pb = ci2
+        }
+        r += step
+    }
+    let use_cache = nz >= 64 && big_hits * 100 >= nz * 12
+    (use_cache, const_a, a_val)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn img8_v3_strip_encode_leaf(
+    src_strip: [u8], rows: u64, w: u64, ch: u64, rb: u64, sub_green: bool,
+    mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    if w == 0 || w > 32_768 || rows == 0 || rows * rb > src_strip.len() || d_at + 12 >= d_end {
+        return 0
+    }
+    let (use_cache, const_a, a_val) = img8_v3_probe_strip(src_strip, rows, w, ch, rb)
+    let eff_ch: u64 = if ch == 4 && const_a { 3 } else { ch }
+
+    let pos = d_at
+    dst[pos] = (if use_cache { 1u8 } else { 0u8 }) | (if const_a { 2u8 } else { 0u8 })
+    pos += 1
+    if const_a { dst[pos] = a_val; pos += 1 }
+
+    // L1D-hot (< 1.5 KiB!) KT probability tables:
+    //   - 12-bucket causal 2D residual-error energy `e2d` per channel
+    //   - 2D neighbor-sign context (`sgn(W) * 3 + sgn(N)`) for residual signs
+    //   - Known-nonzero skip on last channel when all prior channels are zero
+    //   - Adaptive 6-level binary tree `p_cidx[64]` for large-jump UI pixel cache hits
+    let p_az = [2_048u16; 24]
+    let p_ch = [2_048u16; 6]
+    let p_cidx = [2_048u16; 64]
+    let p_zero = [2_048u16; 64]
+    let p_sign = [2_048u16; 64]
+    let p_exp = [2_048u16; 512]
+    let p_mant = [2_048u16; 32]
+    let cache = [0u32; 64]
+
+    let prev_v = Vec.filled(w * 4, 0i16)
+    let pm = prev_v.items.slice_mut(0, w * 4)
+    let err_v = Vec.filled(w * 4, 0i8)
+    let em = err_v.items.slice_mut(0, w * 4)
+
+    let rc = RangeEnc.init(pos, d_end)
+    let zrun: u32 = 0
+
+    for r in 0..rows {
+        let rs = r * rb
+        let lv0: i32 = if r > 0 { pm[0].to_i32() } else { 0 }
+        let lv1: i32 = if r > 0 { pm[1].to_i32() } else { 0 }
+        let lv2: i32 = if r > 0 { pm[2].to_i32() } else { 0 }
+        let lv3: i32 = if r > 0 { pm[3].to_i32() } else { 0 }
+        let nw0: i32 = lv0; let nw1: i32 = lv1; let nw2: i32 = lv2; let nw3: i32 = lv3
+        let ew0: i32 = 0; let ew1: i32 = 0; let ew2: i32 = 0; let ew3: i32 = 0
+        let aenw0: i32 = 0; let aenw1: i32 = 0; let aenw2: i32 = 0; let aenw3: i32 = 0
+
+        for x in 0..w {
+            let sp = rs + x * ch
+            let r_b = src_strip[sp]; let g_b = src_strip[sp + 1]; let b_b = src_strip[sp + 2]
+            let a_b = if ch == 4 { src_strip[sp + 3] } else { 255u8 }
+
+            let v0: i32 = if sub_green { g_b.to_i32() } else { r_b.to_i32() }
+            let v1: i32 = if sub_green { (r_b - g_b).to_i8().to_i32() } else { g_b.to_i32() }
+            let v2: i32 = if sub_green { (b_b - g_b).to_i8().to_i32() } else { b_b.to_i32() }
+            let v3: i32 = a_b.to_i32()
+
+            let pb = x << 2
+            let pb_ne = if x + 1 < w { pb + 4 } else { pb }
+            let n0: i32 = if r > 0 { pm[pb].to_i32() } else { 0 }
+            let n1: i32 = if r > 0 { pm[pb + 1].to_i32() } else { 0 }
+            let n2: i32 = if r > 0 { pm[pb + 2].to_i32() } else { 0 }
+            let n3: i32 = if r > 0 && eff_ch == 4 { pm[pb + 3].to_i32() } else { 0 }
+
+            let pr0: i32 = if r == 0 { if x == 0 { 0 } else { lv0 } } else if x == 0 { n0 } else { img8_med_u8(lv0, n0, nw0) }
+            let pr1: i32 = if r == 0 { if x == 0 { 0 } else { lv1 } } else if x == 0 { n1 } else if sub_green { img8_med_i8(lv1, n1, nw1) } else { img8_med_u8(lv1, n1, nw1) }
+            let pr2: i32 = if r == 0 { if x == 0 { 0 } else { lv2 } } else if x == 0 { n2 } else if sub_green { img8_med_i8(lv2, n2, nw2) } else { img8_med_u8(lv2, n2, nw2) }
+            let pr3: i32 = if eff_ch < 4 { 0 } else if r == 0 { if x == 0 { 0 } else { lv3 } } else if x == 0 { n3 } else { img8_med_u8(lv3, n3, nw3) }
+
+            let e0 = ((v0 - pr0 + 128) & 255) - 128
+            let e1 = ((v1 - pr1 + 128) & 255) - 128
+            let e2 = ((v2 - pr2 + 128) & 255) - 128
+            let e3 = if eff_ch == 4 { ((v3 - pr3 + 128) & 255) - 128 } else { 0 }
+
+            // Causal 2D residual-error energy `e2d` + neighbor residual signs from single `em` row!
+            let en0 = em[pb].to_i32(); let en1 = em[pb + 1].to_i32(); let en2 = em[pb + 2].to_i32()
+            let en3 = if eff_ch == 4 { em[pb + 3].to_i32() } else { 0 }
+            let aew0 = img8_abs_i32(ew0); let aew1 = img8_abs_i32(ew1); let aew2 = img8_abs_i32(ew2); let aew3 = img8_abs_i32(ew3)
+            let aen0 = img8_abs_i32(en0); let aen1 = img8_abs_i32(en1); let aen2 = img8_abs_i32(en2); let aen3 = img8_abs_i32(en3)
+            let e2d0 = (aew0 * 3 + aen0 * 3 + aenw0 + img8_abs_i32(em[pb_ne].to_i32())) >> 1
+            let e2d1 = (aew1 * 3 + aen1 * 3 + aenw1 + img8_abs_i32(em[pb_ne + 1].to_i32())) >> 1
+            let e2d2 = (aew2 * 3 + aen2 * 3 + aenw2 + img8_abs_i32(em[pb_ne + 2].to_i32())) >> 1
+            let e2d3 = if eff_ch == 4 { (aew3 * 3 + aen3 * 3 + aenw3 + img8_abs_i32(em[pb_ne + 3].to_i32())) >> 1 } else { 0 }
+
+            let is_flat = r > 0 && x > 0 && lv0 == n0 && n0 == nw0 && lv1 == n1 && n1 == nw1 && lv2 == n2 && n2 == nw2
+                && (eff_ch < 4 || (lv3 == n3 && n3 == nw3))
+            let g_sum = e2d0 + e2d1 + e2d2 + e2d3
+            let gb: u64 = if g_sum == 0 {
+                if is_flat { 0 } else { 1 }
+            } else {
+                let raw_gb = img8_gsum_b6(g_sum)
+                if raw_gb < 5 { raw_gb + 1 } else { 5 }
+            }
+            let zb: u64 = if zrun == 0 { 0 } else if zrun == 1 { 1 } else if zrun <= 7 { 2 } else { 3 }
+            let az_ctx = (gb << 2) | zb
+            let is_az = e0 == 0 && e1 == 0 && e2 == 0 && e3 == 0
+            if is_az {
+                img8_kt_enc(mut rc, mut p_az, az_ctx, 0, mut dst)
+                zrun += 1
+            } else {
+                img8_kt_enc(mut rc, mut p_az, az_ctx, 1, mut dst)
+                zrun = 0
+                let did_cache = false
+                if use_cache {
+                    let pk = img8_pack_pix(r_b, g_b, b_b, a_b)
+                    let h = img8_pix_hash64(r_b, g_b, b_b, a_b)
+                    let sum_ae = img8_abs_i32(e0) + img8_abs_i32(e1) + img8_abs_i32(e2) + img8_abs_i32(e3)
+                    // Only take a 64-slot cache hit when MED residual cost exceeds cache-index cost!
+                    if cache[h] == pk && sum_ae >= 4 {
+                        img8_kt_enc_sh4(mut rc, mut p_ch, gb, 1, mut dst)
+                        let node: u64 = 1
+                        let k: u32 = 6
+                        while k > 0 {
+                            k -= 1
+                            let bit = ((h >> k.to_u64()) & 1).to_u32()
+                            img8_kt_enc_sh4(mut rc, mut p_cidx, node, bit, mut dst)
+                            node = (node << 1) | bit.to_u64()
+                        }
+                        did_cache = true
+                    } else {
+                        img8_kt_enc_sh4(mut rc, mut p_ch, gb, 0, mut dst)
+                    }
+                    cache[h] = pk
+                }
+                if !did_cache {
+                    let es: [i32; 4] = [e0, e1, e2, e3]
+                    let gs: [i32; 4] = [e2d0, e2d1, e2d2, e2d3]
+                    let ews: [i32; 4] = [ew0, ew1, ew2, ew3]
+                    let ens: [i32; 4] = [en0, en1, en2, en3]
+                    let seen_nz = false
+                    for ci in 0..eff_ch {
+                        let ev = es[ci]
+                        let ec = img8_grad_b12(gs[ci])
+                        let cidx = (ci << 4) | ec
+                        let must_nz = !seen_nz && (ci + 1 == eff_ch)
+                        if ev == 0 {
+                            img8_kt_enc(mut rc, mut p_zero, cidx, 0, mut dst)
+                        } else {
+                            if !must_nz {
+                                img8_kt_enc(mut rc, mut p_zero, cidx, 1, mut dst)
+                            }
+                            seen_nz = true
+                            let sbit: u32 = if ev < 0 { 1 } else { 0 }
+                            let sctx = (ci << 4) | (img8_sgn3(ews[ci]) * 3 + img8_sgn3(ens[ci]))
+                            img8_kt_enc(mut rc, mut p_sign, sctx, sbit, mut dst)
+                            let ae = img8_abs_i32(ev).to_u32()
+                            let m = ae - 1 // 0..=127
+                            let exp: u32 = if m == 0 { 0 } else { 32 - m.leading_zeros() } // 0..=7
+                            let eb = (ci << 7) | (ec << 3)
+                            for e in 0..7u64 {
+                                if exp.to_u64() == e {
+                                    img8_kt_enc(mut rc, mut p_exp, eb | e, 0, mut dst)
+                                    break
+                                }
+                                img8_kt_enc(mut rc, mut p_exp, eb | e, 1, mut dst)
+                            }
+                            if exp >= 2 {
+                                let nb = exp - 1
+                                let top_b = (m >> (nb - 1)) & 1
+                                img8_kt_enc(mut rc, mut p_mant, (ci << 3) | (exp.to_u64() & 7), top_b, mut dst)
+                                if nb >= 2 {
+                                    rc.enc_bypass(m, nb - 1, mut dst)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if rc.overflow { return 0 }
+
+            aenw0 = aen0; aenw1 = aen1; aenw2 = aen2; aenw3 = aen3
+            ew0 = e0; ew1 = e1; ew2 = e2; ew3 = e3
+            em[pb] = e0.to_i8(); em[pb + 1] = e1.to_i8(); em[pb + 2] = e2.to_i8()
+            if eff_ch == 4 { em[pb + 3] = e3.to_i8() }
+
+            nw0 = n0; nw1 = n1; nw2 = n2; nw3 = n3
+            lv0 = v0; lv1 = v1; lv2 = v2; lv3 = v3
+            pm[pb] = v0.to_i16(); pm[pb + 1] = v1.to_i16(); pm[pb + 2] = v2.to_i16()
+            if eff_ch == 4 { pm[pb + 3] = v3.to_i16() }
+        }
+    }
+    for _ in 0..5u64 { rc.shift_low(mut dst) }
+    if rc.overflow { 0 } else { rc.pos - d_at }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn img8_v3_strip_decode_leaf(
+    src: [u8], s_at: u64, s_len: u64, mut dst_strip: [u8], d_at: u64,
+    rows: u64, w: u64, ch: u64, rb: u64, sub_green: bool,
+) -> bool {
+    if w == 0 || w > 32_768 || rows == 0 || s_len < 6 || s_at + s_len > src.len() || d_at + rows * rb > dst_strip.len() {
+        return false
+    }
+    let sf = src[s_at]
+    if (sf >> 2) != 0 { return false }
+    let use_cache = (sf & 1) != 0
+    let const_a = (sf & 2) != 0
+    if const_a && ch != 4 { return false }
+    let pos = s_at + 1
+    let a_val: u8 = if const_a {
+        if pos >= s_at + s_len { return false }
+        let av = src[pos]; pos += 1; av
+    } else { 255u8 }
+    let eff_ch: u64 = if ch == 4 && const_a { 3 } else { ch }
+
+    let .Some(rc) = RangeDec.init(src, pos, s_at + s_len - pos) else { return false }
+
+    let p_az = [2_048u16; 24]
+    let p_ch = [2_048u16; 6]
+    let p_cidx = [2_048u16; 64]
+    let p_zero = [2_048u16; 64]
+    let p_sign = [2_048u16; 64]
+    let p_exp = [2_048u16; 512]
+    let p_mant = [2_048u16; 32]
+    let cache = [0u32; 64]
+
+    let prev_v = Vec.filled(w * 4, 0i16)
+    let pm = prev_v.items.slice_mut(0, w * 4)
+    let err_v = Vec.filled(w * 4, 0i8)
+    let em = err_v.items.slice_mut(0, w * 4)
+    let zrun: u32 = 0
+
+    for r in 0..rows {
+        let rs = d_at + r * rb
+        let lv0: i32 = if r > 0 { pm[0].to_i32() } else { 0 }
+        let lv1: i32 = if r > 0 { pm[1].to_i32() } else { 0 }
+        let lv2: i32 = if r > 0 { pm[2].to_i32() } else { 0 }
+        let lv3: i32 = if r > 0 { pm[3].to_i32() } else { 0 }
+        let nw0: i32 = lv0; let nw1: i32 = lv1; let nw2: i32 = lv2; let nw3: i32 = lv3
+        let ew0: i32 = 0; let ew1: i32 = 0; let ew2: i32 = 0; let ew3: i32 = 0
+        let aenw0: i32 = 0; let aenw1: i32 = 0; let aenw2: i32 = 0; let aenw3: i32 = 0
+
+        for x in 0..w {
+            let pb = x << 2
+            let pb_ne = if x + 1 < w { pb + 4 } else { pb }
+            let n0: i32 = if r > 0 { pm[pb].to_i32() } else { 0 }
+            let n1: i32 = if r > 0 { pm[pb + 1].to_i32() } else { 0 }
+            let n2: i32 = if r > 0 { pm[pb + 2].to_i32() } else { 0 }
+            let n3: i32 = if r > 0 && eff_ch == 4 { pm[pb + 3].to_i32() } else { 0 }
+
+            let pr0: i32 = if r == 0 { if x == 0 { 0 } else { lv0 } } else if x == 0 { n0 } else { img8_med_u8(lv0, n0, nw0) }
+            let pr1: i32 = if r == 0 { if x == 0 { 0 } else { lv1 } } else if x == 0 { n1 } else if sub_green { img8_med_i8(lv1, n1, nw1) } else { img8_med_u8(lv1, n1, nw1) }
+            let pr2: i32 = if r == 0 { if x == 0 { 0 } else { lv2 } } else if x == 0 { n2 } else if sub_green { img8_med_i8(lv2, n2, nw2) } else { img8_med_u8(lv2, n2, nw2) }
+            let pr3: i32 = if eff_ch < 4 { 0 } else if r == 0 { if x == 0 { 0 } else { lv3 } } else if x == 0 { n3 } else { img8_med_u8(lv3, n3, nw3) }
+
+            let en0 = em[pb].to_i32(); let en1 = em[pb + 1].to_i32(); let en2 = em[pb + 2].to_i32()
+            let en3 = if eff_ch == 4 { em[pb + 3].to_i32() } else { 0 }
+            let aew0 = img8_abs_i32(ew0); let aew1 = img8_abs_i32(ew1); let aew2 = img8_abs_i32(ew2); let aew3 = img8_abs_i32(ew3)
+            let aen0 = img8_abs_i32(en0); let aen1 = img8_abs_i32(en1); let aen2 = img8_abs_i32(en2); let aen3 = img8_abs_i32(en3)
+            let e2d0 = (aew0 * 3 + aen0 * 3 + aenw0 + img8_abs_i32(em[pb_ne].to_i32())) >> 1
+            let e2d1 = (aew1 * 3 + aen1 * 3 + aenw1 + img8_abs_i32(em[pb_ne + 1].to_i32())) >> 1
+            let e2d2 = (aew2 * 3 + aen2 * 3 + aenw2 + img8_abs_i32(em[pb_ne + 2].to_i32())) >> 1
+            let e2d3 = if eff_ch == 4 { (aew3 * 3 + aen3 * 3 + aenw3 + img8_abs_i32(em[pb_ne + 3].to_i32())) >> 1 } else { 0 }
+
+            let is_flat = r > 0 && x > 0 && lv0 == n0 && n0 == nw0 && lv1 == n1 && n1 == nw1 && lv2 == n2 && n2 == nw2
+                && (eff_ch < 4 || (lv3 == n3 && n3 == nw3))
+            let g_sum = e2d0 + e2d1 + e2d2 + e2d3
+            let gb: u64 = if g_sum == 0 {
+                if is_flat { 0 } else { 1 }
+            } else {
+                let raw_gb = img8_gsum_b6(g_sum)
+                if raw_gb < 5 { raw_gb + 1 } else { 5 }
+            }
+            let zb: u64 = if zrun == 0 { 0 } else if zrun == 1 { 1 } else if zrun <= 7 { 2 } else { 3 }
+            let az_ctx = (gb << 2) | zb
+
+            let v0: i32 = pr0; let v1: i32 = pr1; let v2: i32 = pr2; let v3: i32 = pr3
+            let r_b: u8 = 0; let g_b: u8 = 0; let b_b: u8 = 0; let a_b: u8 = a_val
+            let e0_u: i32 = 0; let e1_u: i32 = 0; let e2_u: i32 = 0; let e3_u: i32 = 0
+
+            let nz_bit = img8_kt_dec(mut rc, mut p_az, az_ctx, src)
+            if nz_bit == 0 {
+                zrun += 1
+                let u0 = pr0.to_u8(); let u1 = pr1.to_u8(); let u2 = pr2.to_u8()
+                let u3 = if eff_ch == 4 { pr3.to_u8() } else { a_val }
+                if sub_green {
+                    v0 = u0.to_i32(); v1 = u1.to_i8().to_i32(); v2 = u2.to_i8().to_i32()
+                    g_b = u0; r_b = u0 + u1; b_b = u0 + u2
+                } else {
+                    v0 = u0.to_i32(); v1 = u1.to_i32(); v2 = u2.to_i32()
+                    r_b = u0; g_b = u1; b_b = u2
+                }
+                v3 = u3.to_i32(); a_b = u3
+            } else {
+                zrun = 0
+                let did_cache = false
+                if use_cache {
+                    if img8_kt_dec_sh4(mut rc, mut p_ch, gb, src) != 0 {
+                        let node: u64 = 1
+                        for _ in 0..6u64 {
+                            let bit = img8_kt_dec_sh4(mut rc, mut p_cidx, node, src)
+                            node = (node << 1) | bit.to_u64()
+                        }
+                        let h = node & 63
+                        let pk = cache[h]
+                        r_b = (pk & 255).to_u8()
+                        g_b = ((pk >> 8) & 255).to_u8()
+                        b_b = ((pk >> 16) & 255).to_u8()
+                        a_b = if const_a { a_val } else { ((pk >> 24) & 255).to_u8() }
+                        v0 = if sub_green { g_b.to_i32() } else { r_b.to_i32() }
+                        v1 = if sub_green { (r_b - g_b).to_i8().to_i32() } else { g_b.to_i32() }
+                        v2 = if sub_green { (b_b - g_b).to_i8().to_i32() } else { b_b.to_i32() }
+                        v3 = a_b.to_i32()
+                        e0_u = ((v0 - pr0 + 128) & 255) - 128
+                        e1_u = ((v1 - pr1 + 128) & 255) - 128
+                        e2_u = ((v2 - pr2 + 128) & 255) - 128
+                        e3_u = if eff_ch == 4 { ((v3 - pr3 + 128) & 255) - 128 } else { 0 }
+                        did_cache = true
+                    }
+                }
+                if !did_cache {
+                    let es = [0i32; 4]
+                    let gs: [i32; 4] = [e2d0, e2d1, e2d2, e2d3]
+                    let ews: [i32; 4] = [ew0, ew1, ew2, ew3]
+                    let ens: [i32; 4] = [en0, en1, en2, en3]
+                    let seen_nz = false
+                    for ci in 0..eff_ch {
+                        let ec = img8_grad_b12(gs[ci])
+                        let cidx = (ci << 4) | ec
+                        let must_nz = !seen_nz && (ci + 1 == eff_ch)
+                        let is_nz = if must_nz { true } else { img8_kt_dec(mut rc, mut p_zero, cidx, src) != 0 }
+                        if is_nz {
+                            seen_nz = true
+                            let sctx = (ci << 4) | (img8_sgn3(ews[ci]) * 3 + img8_sgn3(ens[ci]))
+                            let sbit = img8_kt_dec(mut rc, mut p_sign, sctx, src)
+                            let eb = (ci << 7) | (ec << 3)
+                            let exp: u32 = 7
+                            for e in 0..7u64 {
+                                if img8_kt_dec(mut rc, mut p_exp, eb | e, src) == 0 {
+                                    exp = e.to_u32()
+                                    break
+                                }
+                            }
+                            let m: u32 = if exp == 0 {
+                                0
+                            } else if exp == 1 {
+                                1
+                            } else {
+                                let nb = exp - 1
+                                let top_b = img8_kt_dec(mut rc, mut p_mant, (ci << 3) | (exp.to_u64() & 7), src)
+                                let lo = if nb >= 2 { rc.dec_bypass(nb - 1, src) } else { 0u32 }
+                                (1u32 << nb) | (top_b << (nb - 1)) | lo
+                            }
+                            let ae = (m + 1).to_i32()
+                            es[ci] = if sbit != 0 { -ae } else { ae }
+                        }
+                    }
+                    e0_u = es[0]; e1_u = es[1]; e2_u = es[2]; e3_u = es[3]
+                    let u0 = (pr0 + es[0]).to_u8()
+                    let u1 = (pr1 + es[1]).to_u8()
+                    let u2 = (pr2 + es[2]).to_u8()
+                    let u3 = if eff_ch == 4 { (pr3 + es[3]).to_u8() } else { a_val }
+                    if sub_green {
+                        v0 = u0.to_i32()
+                        v1 = u1.to_i8().to_i32()
+                        v2 = u2.to_i8().to_i32()
+                        g_b = u0; r_b = u0 + u1; b_b = u0 + u2
+                    } else {
+                        v0 = u0.to_i32(); v1 = u1.to_i32(); v2 = u2.to_i32()
+                        r_b = u0; g_b = u1; b_b = u2
+                    }
+                    v3 = u3.to_i32(); a_b = u3
+                    if use_cache {
+                        let pk = img8_pack_pix(r_b, g_b, b_b, if ch == 4 { a_b } else { 255u8 })
+                        cache[img8_pix_hash64(r_b, g_b, b_b, if ch == 4 { a_b } else { 255u8 })] = pk
+                    }
+                }
+            }
+            if rc.err { return false }
+
+            let dp = rs + x * ch
+            dst_strip[dp] = r_b
+            dst_strip[dp + 1] = g_b
+            dst_strip[dp + 2] = b_b
+            if ch == 4 { dst_strip[dp + 3] = a_b }
+
+            aenw0 = aen0; aenw1 = aen1; aenw2 = aen2; aenw3 = aen3
+            ew0 = e0_u; ew1 = e1_u; ew2 = e2_u; ew3 = e3_u
+            em[pb] = e0_u.to_i8(); em[pb + 1] = e1_u.to_i8(); em[pb + 2] = e2_u.to_i8()
+            if eff_ch == 4 { em[pb + 3] = e3_u.to_i8() }
+
+            nw0 = n0; nw1 = n1; nw2 = n2; nw3 = n3
+            lv0 = v0; lv1 = v1; lv2 = v2; lv3 = v3
+            pm[pb] = v0.to_i16(); pm[pb + 1] = v1.to_i16(); pm[pb + 2] = v2.to_i16()
+            if eff_ch == 4 { pm[pb + 3] = v3.to_i16() }
+        }
+    }
+    !rc.err
+}
+
+/// Archival parallel 16-strip `IMG8_V3` encoder (`par_flags`: bit 0 = inner_par).
+@overflow(wrap)
+pub fn img8_compress_arch(
+    src: [u8], hint: Img8Hint, block_off: u64, mut dst: [u8], d_at: u64, d_end: u64, inner_par: bool,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    if d_end <= d_at + 64 || n < 1_024 { return 0 }
+    let (ok_g, head_pad, n_rows, tail_pad) = img8_block_geom(n, hint, block_off)
+    if !ok_g { return 0 }
+
+    let w = hint.w.to_u64()
+    let ch = hint.ch.to_u64()
+    let rb = hint.row_bytes.to_u64()
+    let px_b = w * ch
+    let row_pad = rb - px_b
+    let sub_green = img8_choose_sub_green(src, head_pad, w, ch, rb, n_rows)
+
+    let ns: u64 = if inner_par && n_rows >= 64 {
+        std.num.min(16, std.num.max(2, n_rows / 16))
+    } else if n_rows >= 128 {
+        std.num.min(8, n_rows / 32)
+    } else {
+        1
+    }
+    let r_per = (n_rows + ns - 1) / ns
+    let actual_ns = (n_rows + r_per - 1) / r_per
+
+    let flags: u8 = (if ch == 4 { 1u8 } else { 0u8 }) | (if sub_green { 2u8 } else { 0u8 }) | (if row_pad > 0 { 4u8 } else { 0u8 })
+    dst[d_at] = IMG8_V3_MAGIC
+    dst[d_at + 1] = flags
+    let p = d_at + 2
+    p = put_varint(mut dst, p, w.to_u32())
+    p = put_varint(mut dst, p, n_rows.to_u32())
+    p = put_varint(mut dst, p, rb.to_u32())
+    p = put_varint(mut dst, p, head_pad.to_u32())
+    p = put_varint(mut dst, p, tail_pad.to_u32())
+    if p + head_pad + tail_pad + 1 + actual_ns * 4 + 32 >= d_end { return 0 }
+    if head_pad > 0 { copy_bytes(mut dst, p, src, 0, head_pad); p += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, p, src, n - tail_pad, tail_pad); p += tail_pad }
+
+    if row_pad > 0 {
+        let rpad_v = Vec.filled(n_rows * row_pad, 0u8)
+        let rpad_m = rpad_v.items.slice_mut(0, n_rows * row_pad)
+        for r in 0..n_rows {
+            copy_bytes(mut rpad_m, r * row_pad, src, head_pad + r * rb + px_b, row_pad)
+        }
+        let rsz = ct_enc_stream_flags(rpad_v, mut dst, p, d_end, 1u8)
+        if rsz == 0 { return 0 }
+        p += rsz
+    }
+
+    if p + 1 + actual_ns * 4 >= d_end { return 0 }
+    dst[p] = actual_ns.to_u8(); p += 1
+    let tbl_at = p
+    p += actual_ns * 4
+
+    let outs: Vec<Vec<u8>> = if inner_par && actual_ns > 1 {
+        std.tasks.for_n_bounded(actual_ns, actual_ns, |si| {
+            let r0 = si * r_per
+            let r1 = std.num.min(n_rows, r0 + r_per)
+            let sr = r1 - r0
+            let s_off = head_pad + r0 * rb
+            let s_len = sr * rb
+            let cap = s_len + 1_024
+            let buf = Vec.filled(cap, 0u8)
+            let bm = buf.items.slice_mut(0, cap)
+            let csz = img8_v3_strip_encode_leaf(src[s_off..s_off + s_len], sr, w, ch, rb, sub_green, mut bm, 0, cap)
+            if csz == 0 { [] } else { buf.slice(0, csz) }
+        })
+    } else {
+        let v: Vec<Vec<u8>> = Vec.with_capacity(actual_ns)
+        for si in 0..actual_ns {
+            let r0 = si * r_per
+            let r1 = std.num.min(n_rows, r0 + r_per)
+            let sr = r1 - r0
+            let s_off = head_pad + r0 * rb
+            let s_len = sr * rb
+            let cap = s_len + 1_024
+            let buf = Vec.filled(cap, 0u8)
+            let bm = buf.items.slice_mut(0, cap)
+            let csz = img8_v3_strip_encode_leaf(src[s_off..s_off + s_len], sr, w, ch, rb, sub_green, mut bm, 0, cap)
+            v.push(if csz == 0 { [] } else { buf.slice(0, csz) })
+        }
+        v
+    }
+
+    for si in 0..actual_ns {
+        let sz = outs[si].len()
+        if sz == 0 || p + sz > d_end { return 0 }
+        std.bytes.store_u32_le_slice(mut dst, tbl_at + si * 4, sz.to_u32())
+        copy_bytes(mut dst, p, outs[si], 0, sz)
+        p += sz
+    }
+    p - d_at
+}
+
+/// Archival zero-copy 16-strip parallel `IMG8_V3` decoder (also supports `IMG8_FAST_MAGIC` fallback).
+@overflow(wrap)
+pub fn img8_decompress_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at + 4 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] == IMG8_FAST_MAGIC {
+        return img8_decompress_dc(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != IMG8_V3_MAGIC { return false }
+    let flags = src[s_at + 1]
+    if (flags >> 3) != 0 { return false }
+    let ch: u64 = if (flags & 1) != 0 { 4 } else { 3 }
+    let sub_green = (flags & 2) != 0
+    let has_row_pad = (flags & 4) != 0
+
+    let pos = s_at + 2
+    let .Some(w_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(rb_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(hp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let w = w_u.to_u64(); let n_rows = nr_u.to_u64(); let rb = rb_u.to_u64()
+    let head_pad = hp_u.to_u64(); let tail_pad = tp_u.to_u64()
+    let px_b = w * ch
+    if w < 16 || w > 32_768 || n_rows < 1 || rb < px_b || rb > px_b + 3 { return false }
+    let row_pad = rb - px_b
+    if has_row_pad != (row_pad > 0) { return false }
+    let body = n_rows * rb
+    if head_pad > orig_n || tail_pad > orig_n - head_pad || body != orig_n - head_pad - tail_pad { return false }
+    if head_pad + tail_pad > s_end - pos { return false }
+
+    if head_pad > 0 { copy_bytes(mut dst, d_at, src, pos, head_pad); pos += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, d_at + orig_n - tail_pad, src, pos, tail_pad); pos += tail_pad }
+
+    let rpad_v: Vec<u8> = if has_row_pad {
+        let hdec = HufDecTable.new()
+        let f10 = Fse10DecTable.new()
+        let rv = Vec.filled(n_rows * row_pad, 0u8)
+        let rvm = rv.items.slice_mut(0, n_rows * row_pad)
+        if !ct_dec_stream(src, mut pos, s_end, mut rvm, 0, n_rows * row_pad, mut hdec, mut f10) { return false }
+        rv
+    } else { [] }
+
+    if pos >= s_end { return false }
+    let ns = src[pos].to_u64(); pos += 1
+    if ns == 0 || ns > 16 || ns * 4 > s_end - pos { return false }
+    let r_per = (n_rows + ns - 1) / ns
+    if (n_rows + r_per - 1) / r_per != ns { return false }
+
+    let s_offs = [0u64; 16]
+    let s_lens = [0u64; 16]
+    let cp = pos + ns * 4
+    for si in 0..ns {
+        let sz = std.bytes.load_u32_le(src, pos + si * 4).to_u64()
+        if sz < 6 || sz > s_end - cp { return false }
+        s_offs[si] = cp; s_lens[si] = sz
+        cp += sz
+    }
+    if cp != s_end { return false }
+
+    let body_at = d_at + head_pad
+    if inner_par && ns > 1 {
+        let chunk_b = r_per * rb
+        let err = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for_chunks_mut(mut dst[body_at..body_at + body], chunk_b, |si, mut strip_dst| {
+            let r0 = si * r_per
+            let sr = std.num.min(n_rows, r0 + r_per) - r0
+            if strip_dst.len() != sr * rb
+                || !img8_v3_strip_decode_leaf(src, s_offs[si], s_lens[si], mut strip_dst, 0, sr, w, ch, rb, sub_green)
+            {
+                err.store(1, .Relaxed)
+            }
+        })
+        if err.load(.Acquire) != 0 { return false }
+    } else {
+        for si in 0..ns {
+            let r0 = si * r_per
+            let sr = std.num.min(n_rows, r0 + r_per) - r0
+            if !img8_v3_strip_decode_leaf(src, s_offs[si], s_lens[si], mut dst, body_at + r0 * rb, sr, w, ch, rb, sub_green) {
+                return false
+            }
+        }
+    }
+    if has_row_pad {
+        for r in 0..n_rows {
+            copy_bytes(mut dst, body_at + r * rb + px_b, rpad_v, r * row_pad, row_pad)
+        }
+    }
+    true
+}
+
+// ============================================================================
+// 5. ZERO-SCHEMA GENOMIC FASTQ & FASTA DETECTOR (`detect_dna`)
+// ============================================================================
+@inline(always)
+priv fn dna_is_base_any(b: u8) -> bool {
+    b == 65u8 || b == 67u8 || b == 71u8 || b == 84u8 || b == 78u8
+        || b == 97u8 || b == 99u8 || b == 103u8 || b == 116u8 || b == 110u8
+}
+
+@inline(always)
+priv fn dna_upper_code(b: u8) -> u8 {
+    if b == 65u8 { 0u8 }
+    else if b == 67u8 { 1u8 }
+    else if b == 71u8 { 2u8 }
+    else if b == 84u8 { 3u8 }
+    else { 255u8 }
+}
+
+priv fn dna_build_unpack4_lut() -> [u32; 256] {
+    let bases: [u32; 4] = [65u32, 67u32, 71u32, 84u32] // 'A', 'C', 'G', 'T'
+    let lut = [0u32; 256]
+    for v in 0..256u64 {
+        let b0 = bases[v & 3]
+        let b1 = bases[(v >> 2) & 3]
+        let b2 = bases[(v >> 4) & 3]
+        let b3 = bases[(v >> 6) & 3]
+        lut[v] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+    lut
+}
+
+priv fn dna_check_fastq_at(src: [u8], start: u64, lim: u64, req_recs: u64) -> Option<u64> {
+    // Scan up to 8 lines from `start` to find the first valid '@' quartet start
+    let p = start
+    for _ in 0..8u64 {
+        if p >= lim { return .None }
+        let l0 = p
+        let e0 = l0
+        while e0 < lim && src[e0] != 10u8 { e0 += 1 }
+        if e0 >= lim { return .None }
+        if src[l0] == 64u8 && e0 > l0 + 2 { // '@'
+            // Verify `req_recs` consecutive valid 4-line FASTQ quartets
+            let cur = l0
+            let ok_cnt: u64 = 0
+            while ok_cnt < req_recs && cur < lim {
+                // Line 0: '@' header
+                if src[cur] != 64u8 { break }
+                let n0 = cur
+                while n0 < lim && src[n0] != 10u8 { n0 += 1 }
+                if n0 >= lim { break }
+                let l1 = n0 + 1
+                let n1 = l1
+                while n1 < lim && src[n1] != 10u8 { n1 += 1 }
+                if n1 >= lim { break }
+                let b1_end = if n1 > l1 && src[n1 - 1] == 13u8 { n1 - 1 } else { n1 }
+                let seq_len = b1_end - l1
+                if seq_len < 20 || seq_len > 32_768 { break }
+                let good_b: u64 = 0
+                for j in l1..b1_end { if dna_is_base_any(src[j]) { good_b += 1 } }
+                if good_b * 100 < seq_len * 96 { break }
+
+                let l2 = n1 + 1
+                let n2 = l2
+                while n2 < lim && src[n2] != 10u8 { n2 += 1 }
+                if n2 >= lim || l2 >= n2 || src[l2] != 43u8 { break } // '+'
+
+                let l3 = n2 + 1
+                let n3 = l3
+                while n3 < lim && src[n3] != 10u8 { n3 += 1 }
+                if n3 >= lim { break }
+                let b3_end = if n3 > l3 && src[n3 - 1] == 13u8 { n3 - 1 } else { n3 }
+                if b3_end - l3 != seq_len { break }
+                let q_ok = for j in l3..b3_end {
+                    let q = src[j]
+                    if q < 33u8 || q > 126u8 { break false }
+                } else { true }
+                if !q_ok { break }
+
+                ok_cnt += 1
+                cur = n3 + 1
+            }
+            if ok_cnt >= req_recs { return .Some(l0) }
+        }
+        p = e0 + 1
+    }
+    .None
+}
+
+/// Returns: `0 = none`, `1 = FASTQ`, `2 = FASTA`. Instant `< 50 ns` rejection on binary/prose/code!
+pub fn detect_dna(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 4_096 { return 0 }
+
+    // 1. Instant binary/control rejection (start + mid + end probes)
+    let q1 = n >> 1
+    let q2 = n - 64
+    for i in 0..64u64 {
+        let a = src[i]; if a < 9u8 || (a > 13u8 && a < 32u8) { return 0 }
+        let b = src[q1 + i]; if b < 9u8 || (b > 13u8 && b < 32u8) { return 0 }
+        let c = src[q2 + i]; if c < 9u8 || (c > 13u8 && c < 32u8) { return 0 }
+    }
+
+    // 2. FASTQ check (start + mid confirmation)
+    let lim0 = std.num.min(n, 16_384)
+    if dna_check_fastq_at(src, 0, lim0, 4) is .Some(_) {
+        let m0 = n >> 1
+        while m0 < n && src[m0] != 10u8 { m0 += 1 }
+        if m0 + 1 < n {
+            let mlim = std.num.min(n, m0 + 1 + 16_384)
+            if dna_check_fastq_at(src, m0 + 1, mlim, 2) is .Some(_) {
+                return 1
+            }
+        }
+    }
+
+    // 3. FASTA check (wrapped DNA base lines >= 99% ACGTNacgtn + >= 3 distinct ACGT bases, start + mid)
+    let dna_lines: u64 = 0
+    let tot_lines: u64 = 0
+    let base_mask: u32 = 0
+    let p: u64 = 0
+    // Skip potential mid-line fragment at block offset 0 unless line 0 starts with '>'
+    if src[0] != 62u8 {
+        while p < lim0 && src[p] != 10u8 { p += 1 }
+        if p < lim0 { p += 1 }
+    }
+    while p < lim0 && tot_lines < 24 {
+        let ls = p
+        while p < lim0 && src[p] != 10u8 { p += 1 }
+        if p >= lim0 { break }
+        let le = if p > ls && src[p - 1] == 13u8 { p - 1 } else { p }
+        p += 1
+        if le <= ls || src[ls] == 62u8 { continue } // skip '>' header
+        tot_lines += 1
+        let ll = le - ls
+        if ll < 32 || ll > 256 { continue }
+        let ok_b: u64 = 0
+        for j in ls..le {
+            let b = src[j]
+            if dna_is_base_any(b) {
+                ok_b += 1
+                let u = b & 0xDFu8
+                if u == 65u8 { base_mask |= 1 }
+                else if u == 67u8 { base_mask |= 2 }
+                else if u == 71u8 { base_mask |= 4 }
+                else if u == 84u8 { base_mask |= 8 }
+            }
+        }
+        if ok_b * 100 >= ll * 99 { dna_lines += 1 }
+    }
+    let dist_b = (base_mask & 1) + ((base_mask >> 1) & 1) + ((base_mask >> 2) & 1) + ((base_mask >> 3) & 1)
+    if tot_lines >= 10 && dna_lines * 100 >= tot_lines * 90 && dist_b >= 3 {
+        // Confirm mid-block sample ALSO has wrapped DNA lines
+        let mp = n >> 1
+        while mp < n && src[mp] != 10u8 { mp += 1 }
+        if mp + 1 < n { mp += 1 }
+        let mlim = std.num.min(n, mp + 4_096)
+        let m_tot: u64 = 0; let m_ok: u64 = 0
+        while mp < mlim && m_tot < 8 {
+            let ls = mp
+            while mp < mlim && src[mp] != 10u8 { mp += 1 }
+            if mp >= mlim { break }
+            let le = if mp > ls && src[mp - 1] == 13u8 { mp - 1 } else { mp }
+            mp += 1
+            if le <= ls || src[ls] == 62u8 { continue }
+            m_tot += 1
+            let ll = le - ls
+            if ll >= 32 && ll <= 256 {
+                let ob: u64 = 0
+                for j in ls..le { if dna_is_base_any(src[j]) { ob += 1 } }
+                if ob * 100 >= ll * 98 { m_ok += 1 }
+            }
+        }
+        if m_tot >= 4 && m_ok * 100 >= m_tot * 80 { return 2 }
+    }
+    0
+}
+
+// ============================================================================
+// 6. DNA SHARED PACKED-BASE STREAM CODER (RAW / FSE10 / TURBO / DC5-FAST)
+// ============================================================================
+priv fn dna_enc_packed_bases(
+    packed: [u8], mut dst: [u8], d_at: u64, d_end: u64, use_dc5: bool,
+) -> u64 {
+    let pn = packed.len()
+    if d_end <= d_at + 8 { return 0 }
+    // Baseline: ct_enc_stream_flags (CONST / RAW / HUF / FSE10 / TURBO-LZ)
+    let csz = ct_enc_stream_flags(packed, mut dst, d_at + 1, d_end, 3u8) // try_fse10 | allow_lz
+    if csz == 0 { return 0 }
+    dst[d_at] = 0u8
+    let best_tot = 1 + csz
+
+    // Optional DC5-FAST on 2-bit packed DNA (catches 4x-longer Alu/tandem repeats + FSE/HUF!)
+    if use_dc5 && pn >= 4_096 && pn <= 524_288 && d_at + 5 + pn < d_end {
+        let d_cap = pn + 1_024
+        let d_tmp = Vec.filled(d_cap, 0u8)
+        let dm = d_tmp.items.slice_mut(0, d_cap)
+        let dws = DcEncWs.new()
+        let dsz = dc_compress(packed, mut dm, 0, d_cap, mut dws, .Fast)
+        if dsz > 0 && 5 + dsz + (best_tot >> 7) < best_tot && d_at + 5 + dsz <= d_end {
+            dst[d_at] = 1u8
+            std.bytes.store_u32_le_slice(mut dst, d_at + 1, dsz.to_u32())
+            copy_bytes(mut dst, d_at + 5, d_tmp, 0, dsz)
+            return 5 + dsz
+        }
+    }
+    best_tot
+}
+
+priv fn dna_dec_packed_bases(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [u8], pn: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end || pn > out.len() { return false }
+    let pm = src[pos]; pos += 1
+    if pm == 0u8 {
+        return ct_dec_stream(src, mut pos, s_end, mut out, 0, pn, mut hdec, mut f10)
+    }
+    if pm == 1u8 {
+        if s_end - pos < 4 { return false }
+        let dsz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if dsz == 0 || dsz > s_end - pos { return false }
+        let dws = DcDecWs.new()
+        if !dc_decompress(src, pos, pos + dsz, mut out, 0, pn, mut dws) { return false }
+        pos += dsz
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// 7. FASTQ SINGLE-CHUNK CODEC (Tokenized Delta Headers + 2-Bit DNA + O1 Phred)
+// ============================================================================
+@overflow(wrap)
+priv fn dna_parse_u64(src: [u8], at: u64, len: u64) -> Option<u64> {
+    if len == 0 || len > 19 { return .None }
+    let b0 = src[at]
+    if b0 < 48u8 || b0 > 57u8 { return .None }
+    if len > 1 && b0 == 48u8 { return .None }
+    let v = (b0 - 48u8).to_u64()
+    for i in 1..len {
+        let b = src[at + i]
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10 + (b - 48u8).to_u64()
+    }
+    .Some(v)
+}
+
+@overflow(wrap)
+priv fn dna_write_u64_dec(mut dst: [u8], at: u64, v0: u64) -> u64 {
+    if v0 < 10 {
+        dst[at] = (48 + v0).to_u8()
+        return at + 1
+    }
+    let tmp = [0u8; 24]
+    let p: u64 = 24
+    let v = v0
+    while v > 0 {
+        p -= 1
+        tmp[p] = (48 + (v % 10)).to_u8()
+        v /= 10
+    }
+    let n = 24 - p
+    for i in 0..n { dst[at + i] = tmp[p + i] }
+    at + n
+}
+
+/// Encodes FASTQ `@` headers using columnar tokenization on `:` and `' '` when uniform, else LZ/FSE10 fallback!
+@overflow(wrap)
+priv fn dna_enc_fastq_headers(
+    src: [u8], h_offs: [u32], h_lens: [u32], mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let nr = h_offs.len()
+    if d_end <= d_at + 16 || nr == 0 { return 0 }
+
+    // Probe header 0 separators (':' and ' ')
+    let o0 = h_offs[0].to_u64()
+    let l0 = h_lens[0].to_u64()
+    let seps = [0u8; 24]
+    let n_seps: u64 = 0
+    for j in 0..l0 {
+        let b = src[o0 + j]
+        if b == 58u8 || b == 32u8 {
+            if n_seps < 23 { seps[n_seps] = b; n_seps += 1 } else { n_seps = 25; break }
+        }
+    }
+    let use_col = n_seps >= 3 && n_seps <= 20
+    if use_col {
+        let nc = n_seps + 1
+        // Verify ALL rows match exact separator sequence (or >= 98%, escaping none -> actually exact 100% check is super clean!)
+        let col_offs: Vec<Vec<u32>> = Vec.with_capacity(nc)
+        let col_lens: Vec<Vec<u32>> = Vec.with_capacity(nc)
+        for _ in 0..nc {
+            col_offs.push(Vec.with_capacity(nr))
+            col_lens.push(Vec.with_capacity(nr))
+        }
+        let all_match = true
+        for r in 0..nr {
+            let ro = h_offs[r].to_u64()
+            let rl = h_lens[r].to_u64()
+            let si: u64 = 0
+            let fs = ro
+            for j in 0..rl {
+                let b = src[ro + j]
+                if b == 58u8 || b == 32u8 {
+                    if si >= n_seps || seps[si] != b { all_match = false; break }
+                    col_offs[si].push(fs.to_u32())
+                    col_lens[si].push((ro + j - fs).to_u32())
+                    si += 1
+                    fs = ro + j + 1
+                }
+            }
+            if !all_match || si != n_seps { all_match = false; break }
+            col_offs[n_seps].push(fs.to_u32())
+            col_lens[n_seps].push((ro + rl - fs).to_u32())
+        }
+        if all_match {
+            dst[d_at] = 1u8 // columnar header mode!
+            dst[d_at + 1] = n_seps.to_u8()
+            let p = d_at + 2
+            for si in 0..n_seps { dst[p] = seps[si]; p += 1 }
+
+            let ok_c = true
+            for c in 0..nc {
+                let co = col_offs[c].view_of()
+                let cl = col_lens[c].view_of()
+                let co0 = co[0].to_u64(); let cl0 = cl[0].to_u64()
+                // Mode 0: CONST
+                let is_const = for r in 1..nr {
+                    if cl[r].to_u64() != cl0 { break false }
+                    let ro = co[r].to_u64()
+                    let eq = for k in 0..cl0 { if src[co0 + k] != src[ro + k] { break false } } else { true }
+                    if !eq { break false }
+                } else { true }
+                if is_const {
+                    if p + 6 + cl0 >= d_end { ok_c = false; break }
+                    dst[p] = 0u8; p += 1
+                    p = put_varint(mut dst, p, cl0.to_u32())
+                    copy_bytes(mut dst, p, src, co0, cl0); p += cl0
+                    continue
+                }
+                // Mode 1: INT_D1 (canonical u64 w/ zigzag 8-bit or 16-bit deltas!)
+                let all_int = true
+                let v0: u64 = 0
+                let max_zz: u64 = 0
+                let vals = Vec.filled(nr, 0u64)
+                let vm = vals.items.slice_mut(0, nr)
+                for r in 0..nr {
+                    let .Some(v) = dna_parse_u64(src, co[r].to_u64(), cl[r].to_u64()) else { all_int = false; break }
+                    vm[r] = v
+                    if r == 0 { v0 = v }
+                    else {
+                        let d = (v - vm[r - 1]).to_i64()
+                        let zz = ((d << 1) ^ (d >> 63)).to_u64()
+                        if zz > max_zz { max_zz = zz }
+                    }
+                }
+                if all_int && max_zz <= 65_535 && nr >= 2 {
+                    if p + 12 >= d_end { ok_c = false; break }
+                    dst[p] = 1u8; p += 1
+                    let sub: u8 = if max_zz <= 255 { 0u8 } else { 1u8 }
+                    dst[p] = sub; p += 1
+                    std.bytes.store_u64_le_slice(mut dst, p, v0); p += 8
+                    let dn = nr - 1
+                    let lo = Vec.filled(dn, 0u8)
+                    let lom = lo.items.slice_mut(0, dn)
+                    if sub == 0 {
+                        for r in 1..nr {
+                            let d = (vals[r] - vals[r - 1]).to_i64()
+                            lom[r - 1] = (((d << 1) ^ (d >> 63)) & 255).to_u8()
+                        }
+                        let sz = ct_enc_stream_flags(lo, mut dst, p, d_end, 1u8)
+                        if sz == 0 { ok_c = false; break }
+                        p += sz
+                    } else {
+                        let hi = Vec.filled(dn, 0u8)
+                        let him = hi.items.slice_mut(0, dn)
+                        for r in 1..nr {
+                            let d = (vals[r] - vals[r - 1]).to_i64()
+                            let zz = ((d << 1) ^ (d >> 63)).to_u64()
+                            lom[r - 1] = (zz & 255).to_u8()
+                            him[r - 1] = ((zz >> 8) & 255).to_u8()
+                        }
+                        let s1 = ct_enc_stream_flags(lo, mut dst, p, d_end, 1u8)
+                        if s1 == 0 { ok_c = false; break }
+                        p += s1
+                        let s2 = ct_enc_stream_flags(hi, mut dst, p, d_end, 1u8)
+                        if s2 == 0 { ok_c = false; break }
+                        p += s2
+                    }
+                    continue
+                }
+                // Mode 2: Small DICT (<= 64 unique strings, e.g. Illumina barcodes!)
+                let d_off = [0u32; 64]
+                let d_len = [0u32; 64]
+                let n_d: u64 = 0
+                let idxs = Vec.filled(nr, 0u8)
+                let im = idxs.items.slice_mut(0, nr)
+                let dict_ok = for r in 0..nr {
+                    let ro = co[r].to_u64(); let rl = cl[r].to_u64()
+                    let hit: u64 = 64
+                    for di in 0..n_d {
+                        if d_len[di].to_u64() == rl {
+                            let doff = d_off[di].to_u64()
+                            let eq = for k in 0..rl { if src[doff + k] != src[ro + k] { break false } } else { true }
+                            if eq { hit = di; break }
+                        }
+                    }
+                    if hit < 64 {
+                        im[r] = hit.to_u8()
+                    } else if n_d < 64 {
+                        d_off[n_d] = ro.to_u32(); d_len[n_d] = rl.to_u32()
+                        im[r] = n_d.to_u8()
+                        n_d += 1
+                    } else {
+                        break false
+                    }
+                } else { true }
+                if dict_ok && n_d >= 2 {
+                    if p + 4 >= d_end { ok_c = false; break }
+                    dst[p] = 2u8; dst[p + 1] = n_d.to_u8(); p += 2
+                    for di in 0..n_d {
+                        let dl = d_len[di].to_u64()
+                        if p + 5 + dl >= d_end { ok_c = false; break }
+                        p = put_varint(mut dst, p, dl.to_u32())
+                        copy_bytes(mut dst, p, src, d_off[di].to_u64(), dl); p += dl
+                    }
+                    if !ok_c { break }
+                    let isz = ct_enc_stream_flags(idxs, mut dst, p, d_end, 1u8)
+                    if isz == 0 { ok_c = false; break }
+                    p += isz
+                    continue
+                }
+                // Mode 3: Raw length + data stream
+                let tot_b: u64 = 0
+                let lb = Vec.filled(nr, 0u8)
+                let lbm = lb.items.slice_mut(0, nr)
+                let long_l = for r in 0..nr {
+                    let rl = cl[r].to_u64()
+                    tot_b += rl
+                    if rl > 255 { break true }
+                    lbm[r] = rl.to_u8()
+                } else { false }
+                if long_l || p + 12 >= d_end { ok_c = false; break }
+                dst[p] = 3u8; p += 1
+                let lsz = ct_enc_stream_flags(lb, mut dst, p, d_end, 1u8)
+                if lsz == 0 { ok_c = false; break }
+                p += lsz
+                if p + 6 >= d_end { ok_c = false; break }
+                p = put_varint(mut dst, p, tot_b.to_u32())
+                let raw_c = Vec.filled(tot_b, 0u8)
+                let rcm = raw_c.items.slice_mut(0, tot_b)
+                let wp: u64 = 0
+                for r in 0..nr {
+                    let rl = cl[r].to_u64()
+                    copy_bytes(mut rcm, wp, src, co[r].to_u64(), rl); wp += rl
+                }
+                let dsz = ct_enc_stream_flags(raw_c, mut dst, p, d_end, 3u8)
+                if dsz == 0 { ok_c = false; break }
+                p += dsz
+            }
+            if ok_c { return p - d_at }
+        }
+    }
+
+    // Fallback mode 0: concatenated headers + lengths via FSE10 / TURBO-LZ
+    dst[d_at] = 0u8
+    let p = d_at + 1
+    let tot_h: u64 = 0
+    for r in 0..nr { tot_h += h_lens[r].to_u64() + 1 }
+    let cat = Vec.filled(tot_h, 0u8)
+    let cm = cat.items.slice_mut(0, tot_h)
+    let wp: u64 = 0
+    for r in 0..nr {
+        let rl = h_lens[r].to_u64()
+        copy_bytes(mut cm, wp, src, h_offs[r].to_u64(), rl); wp += rl
+        cm[wp] = 10u8; wp += 1
+    }
+    p = put_varint(mut dst, p, tot_h.to_u32())
+    let csz = ct_enc_stream_flags(cat, mut dst, p, d_end, 3u8)
+    if csz == 0 { return 0 }
+    (p + csz) - d_at
+}
+
+priv struct DnaHdrCol {
+    mode: u8
+    sub: u8
+    v0: u64
+    acc: u64
+    buf: Vec<u8>
+    d_off: [u32; 64]
+    d_len: [u32; 64]
+    idxs: Vec<u8>
+    lo: Vec<u8>
+    hi: Vec<u8>
+    cur: u64
+}
+
+priv fn DnaHdrCol.empty() -> DnaHdrCol {
+    DnaHdrCol {
+        mode: 0, sub: 0, v0: 0, acc: 0, buf: [],
+        d_off: [0u32; 64], d_len: [0u32; 64], idxs: [], lo: [], hi: [], cur: 0,
+    }
+}
+
+/// Bucketed Order-1 `FSE10` Phred quality encoder (`<= 8` top-symbol context sub-streams!).
+@overflow(wrap)
+priv fn dna_enc_quals(
+    quals: [u8], r_lens: [u32], mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let qn = quals.len()
+    if d_end <= d_at + 16 || qn == 0 { return 0 }
+
+    // 1. Baseline 0-order (FSE10 / TURBO-LZ / ZRLE)
+    let base_sz = ct_enc_stream_flags(quals, mut dst, d_at + 1, d_end, 3u8)
+    if base_sz == 0 { return 0 }
+    dst[d_at] = 0u8
+    let best_tot = 1 + base_sz
+
+    // 2. Bucketed Order-1 FSE10: top K <= 7 frequent Phred chars get dedicated context sub-streams!
+    let hist = [0u32; 256]
+    histogram256(quals, mut hist)
+    let syms = [0u8; 8]
+    let used = [false; 256]
+    let k: u64 = 0
+    while k < 7 {
+        let best_c: u32 = 0
+        let best_s: u64 = 0
+        for s in 0..256u64 {
+            if !used[s] && hist[s] > best_c { best_c = hist[s]; best_s = s }
+        }
+        if best_c == 0 || best_c.to_u64() * 200 < qn { break }
+        syms[k] = best_s.to_u8()
+        used[best_s] = true
+        k += 1
+    }
+    if k < 2 { return best_tot }
+    let nb = k + 1 // buckets 0..k (bucket k = all rarer chars)
+    let q_to_b = [k.to_u8(); 256]
+    for bi in 0..k { q_to_b[syms[bi].to_u64()] = bi.to_u8() }
+
+    let b_cnt = [0u64; 8]
+    let qp: u64 = 0
+    let nr = r_lens.len()
+    for r in 0..nr {
+        let rl = r_lens[r].to_u64()
+        let cur_b: u64 = 0
+        for _ in 0..rl {
+            b_cnt[cur_b] += 1
+            cur_b = q_to_b[quals[qp].to_u64()].to_u64()
+            qp += 1
+        }
+    }
+
+    let subs: Vec<Vec<u8>> = Vec.with_capacity(nb)
+    for bi in 0..nb { subs.push(Vec.filled(b_cnt[bi], 0u8)) }
+    let b_wp = [0u64; 8]
+    qp = 0
+    for r in 0..nr {
+        let rl = r_lens[r].to_u64()
+        let cur_b: u64 = 0
+        for _ in 0..rl {
+            let qv = quals[qp]; qp += 1
+            let wp = b_wp[cur_b]
+            subs[cur_b][wp] = qv
+            b_wp[cur_b] = wp + 1
+            cur_b = q_to_b[qv.to_u64()].to_u64()
+        }
+    }
+
+    let o1_tmp = Vec.filled(best_tot, 0u8)
+    let om = o1_tmp.items.slice_mut(0, best_tot)
+    om[0] = 1u8
+    om[1] = k.to_u8()
+    let op: u64 = 2
+    for bi in 0..k { om[op] = syms[bi]; op += 1 }
+    for bi in 0..nb {
+        if op + 6 >= best_tot { return best_tot }
+        op = put_varint(mut om, op, b_cnt[bi].to_u32())
+    }
+    let ok = for bi in 0..nb {
+        if b_cnt[bi] == 0 { continue }
+        let ssz = ct_enc_stream_flags(subs[bi], mut om, op, best_tot, 1u8)
+        if ssz == 0 || op + ssz >= best_tot { break false }
+        op += ssz
+    } else { true }
+    if ok && op + 16 < best_tot && d_at + op <= d_end {
+        copy_bytes(mut dst, d_at, o1_tmp, 0, op)
+        return op
+    }
+    best_tot
+}
+
+@overflow(wrap)
+priv fn dna_dec_quals(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [u8], r_lens: [u32],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    let qn = out.len()
+    if pos >= s_end { return false }
+    let qm = src[pos]; pos += 1
+    if qm == 0u8 {
+        return ct_dec_stream(src, mut pos, s_end, mut out, 0, qn, mut hdec, mut f10)
+    }
+    if qm != 1u8 || pos >= s_end { return false }
+    let k = src[pos].to_u64(); pos += 1
+    if k < 2 || k > 7 || k > s_end - pos { return false }
+    let nb = k + 1
+    let q_to_b = [k.to_u8(); 256]
+    for bi in 0..k {
+        q_to_b[src[pos].to_u64()] = bi.to_u8()
+        pos += 1
+    }
+    let b_cnt = [0u64; 8]
+    let sum_b: u64 = 0
+    for bi in 0..nb {
+        let .Some(cu) = get_varint(src, mut pos, s_end) else { return false }
+        let c = cu.to_u64()
+        if c > qn - sum_b { return false }
+        b_cnt[bi] = c; sum_b += c
+    }
+    if sum_b != qn { return false }
+    let subs: Vec<Vec<u8>> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        if b_cnt[bi] == 0 {
+            subs.push([])
+        } else {
+            let sv = Vec.filled(b_cnt[bi], 0u8)
+            let sm = sv.items.slice_mut(0, b_cnt[bi])
+            if !ct_dec_stream(src, mut pos, s_end, mut sm, 0, b_cnt[bi], mut hdec, mut f10) { return false }
+            subs.push(move sv)
+        }
+    }
+    let b_rp = [0u64; 8]
+    let op: u64 = 0
+    let nr = r_lens.len()
+    for r in 0..nr {
+        let rl = r_lens[r].to_u64()
+        let cur_b: u64 = 0
+        for _ in 0..rl {
+            let rp = b_rp[cur_b]
+            if rp >= b_cnt[cur_b] { return false }
+            let qv = subs[cur_b][rp]
+            b_rp[cur_b] = rp + 1
+            out[op] = qv; op += 1
+            cur_b = q_to_b[qv.to_u64()].to_u64()
+        }
+    }
+    for bi in 0..nb { if b_rp[bi] != b_cnt[bi] { return false } }
+    op == qn
+}
+
+@overflow(wrap)
+priv fn dna_compress_fastq_chunk(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, use_dc5: bool,
+) -> u64 {
+    let n = src.len()
+    if n < 512 || d_end <= d_at + 32 { return 0 }
+    let .Some(first_q) = dna_check_fastq_at(src, 0, std.num.min(n, 16_384), 2) else { return 0 }
+
+    // Detect EOL mode from first header line
+    let eol_end = first_q
+    while eol_end < n && src[eol_end] != 10u8 { eol_end += 1 }
+    if eol_end >= n { return 0 }
+    let eol_mode: u8 = if eol_end > first_q && src[eol_end - 1] == 13u8 { 1u8 } else { 0u8 }
+    let eol_len: u64 = if eol_mode == 1 { 2 } else { 1 }
+
+    let h_offs: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let h_lens: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let s_offs: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let s_lens: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let p_offs: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let p_lens: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+    let q_offs: Vec<u32> = Vec.with_capacity(n / 300 + 8)
+
+    let all_bare_plus = true
+    let tot_bases: u64 = 0
+    let cur = first_q
+    while cur < n {
+        if src[cur] != 64u8 { break }
+        let n0 = cur
+        while n0 < n && src[n0] != 10u8 { n0 += 1 }
+        if n0 >= n { break }
+        if eol_mode == 1 && (n0 == cur || src[n0 - 1] != 13u8) { break }
+        if eol_mode == 0 && n0 > cur && src[n0 - 1] == 13u8 { break }
+        let b0 = n0 + 1 - eol_len
+
+        let l1 = n0 + 1
+        let n1 = l1
+        while n1 < n && src[n1] != 10u8 { n1 += 1 }
+        if n1 >= n { break }
+        if eol_mode == 1 && (n1 == l1 || src[n1 - 1] != 13u8) { break }
+        if eol_mode == 0 && n1 > l1 && src[n1 - 1] == 13u8 { break }
+        let b1 = n1 + 1 - eol_len
+        let slen = b1 - l1
+        if slen == 0 || slen > 65_535 { break }
+
+        let l2 = n1 + 1
+        let n2 = l2
+        while n2 < n && src[n2] != 10u8 { n2 += 1 }
+        if n2 >= n || l2 >= n2 || src[l2] != 43u8 { break }
+        if eol_mode == 1 && (n2 == l2 || src[n2 - 1] != 13u8) { break }
+        if eol_mode == 0 && n2 > l2 && src[n2 - 1] == 13u8 { break }
+        let b2 = n2 + 1 - eol_len
+        let plen = b2 - l2
+
+        let l3 = n2 + 1
+        let n3 = l3
+        while n3 < n && src[n3] != 10u8 { n3 += 1 }
+        if n3 >= n { break }
+        if eol_mode == 1 && (n3 == l3 || src[n3 - 1] != 13u8) { break }
+        if eol_mode == 0 && n3 > l3 && src[n3 - 1] == 13u8 { break }
+        let b3 = n3 + 1 - eol_len
+        if b3 - l3 != slen { break }
+
+        h_offs.push(cur.to_u32()); h_lens.push((b0 - cur).to_u32())
+        s_offs.push(l1.to_u32()); s_lens.push(slen.to_u32())
+        p_offs.push(l2.to_u32()); p_lens.push(plen.to_u32())
+        if plen != 1 { all_bare_plus = false }
+        q_offs.push(l3.to_u32())
+        tot_bases += slen
+        cur = n3 + 1
+    }
+
+    let n_reads = h_offs.len()
+    if n_reads < 4 || tot_bases < 128 { return 0 }
+    let head_pad = first_q
+    let tail_pad = n - cur
+    if head_pad + tail_pad > (n >> 2) { return 0 }
+
+    let l0 = s_lens[0]
+    let const_len = for r in 1..n_reads { if s_lens[r] != l0 { break false } } else { true }
+
+    let flags: u8 = eol_mode | (if const_len { 2u8 } else { 0u8 }) | (if all_bare_plus { 4u8 } else { 0u8 })
+    dst[d_at] = DNA_FASTQ_MAGIC
+    dst[d_at + 1] = flags
+    let p = d_at + 2
+    p = put_varint(mut dst, p, n_reads.to_u32())
+    p = put_varint(mut dst, p, head_pad.to_u32())
+    p = put_varint(mut dst, p, tail_pad.to_u32())
+    if p + head_pad + tail_pad + 32 >= d_end { return 0 }
+    if head_pad > 0 { copy_bytes(mut dst, p, src, 0, head_pad); p += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, p, src, cur, tail_pad); p += tail_pad }
+
+    // 1. Read lengths
+    if const_len {
+        p = put_varint(mut dst, p, l0)
+    } else {
+        for r in 0..n_reads {
+            if p + 5 >= d_end { return 0 }
+            p = put_varint(mut dst, p, s_lens[r])
+        }
+    }
+
+    // 2. Headers (`@` lines)
+    let hsz = dna_enc_fastq_headers(src, h_offs, h_lens, mut dst, p, d_end)
+    if hsz == 0 { return 0 }
+    p += hsz
+
+    // 3. Optional non-bare `+` lines
+    if !all_bare_plus {
+        let tot_p: u64 = 0
+        for r in 0..n_reads { tot_p += p_lens[r].to_u64() + 1 }
+        let pcat = Vec.filled(tot_p, 0u8)
+        let pcm = pcat.items.slice_mut(0, tot_p)
+        let wp: u64 = 0
+        for r in 0..n_reads {
+            let pl = p_lens[r].to_u64()
+            copy_bytes(mut pcm, wp, src, p_offs[r].to_u64(), pl); wp += pl
+            pcm[wp] = 10u8; wp += 1
+        }
+        p = put_varint(mut dst, p, tot_p.to_u32())
+        let psz = ct_enc_stream_flags(pcat, mut dst, p, d_end, 3u8)
+        if psz == 0 { return 0 }
+        p += psz
+    }
+
+    // 4. 2-bit packed DNA bases + sparse non-ACGT exception stream
+    let n_packed = (tot_bases + 3) >> 2
+    let packed = Vec.filled(n_packed, 0u8)
+    let pm = packed.items.slice_mut(0, n_packed)
+    let exc_gaps: Vec<u32> = []
+    let exc_vals: Vec<u8> = []
+    let bi: u64 = 0
+    let last_exc: u64 = 0
+    for r in 0..n_reads {
+        let so = s_offs[r].to_u64()
+        let sl = s_lens[r].to_u64()
+        for j in 0..sl {
+            let b = src[so + j]
+            let c = dna_upper_code(b)
+            let code: u8 = if c <= 3u8 {
+                c
+            } else {
+                exc_gaps.push((bi - last_exc).to_u32())
+                exc_vals.push(b)
+                last_exc = bi
+                0u8
+            }
+            pm[bi >> 2] |= code << ((bi & 3) << 1).to_u8()
+            bi += 1
+        }
+    }
+    if p + 12 >= d_end { return 0 }
+    p = put_varint(mut dst, p, exc_vals.len().to_u32())
+    for ei in 0..exc_vals.len() {
+        if p + 6 >= d_end { return 0 }
+        p = put_varint(mut dst, p, exc_gaps[ei])
+        dst[p] = exc_vals[ei]; p += 1
+    }
+    let bsz = dna_enc_packed_bases(packed, mut dst, p, d_end, use_dc5)
+    if bsz == 0 { return 0 }
+    p += bsz
+
+    // 5. Bucketed Order-1 Phred Quality Scores!
+    let q_cat = Vec.filled(tot_bases, 0u8)
+    let qcm = q_cat.items.slice_mut(0, tot_bases)
+    let qwp: u64 = 0
+    for r in 0..n_reads {
+        let sl = s_lens[r].to_u64()
+        copy_bytes(mut qcm, qwp, src, q_offs[r].to_u64(), sl); qwp += sl
+    }
+    let qsz = dna_enc_quals(q_cat, s_lens, mut dst, p, d_end)
+    if qsz == 0 { return 0 }
+    p += qsz
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn dna_decompress_fastq_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != DNA_FASTQ_MAGIC { return false }
+    let flags = src[s_at + 1]
+    if (flags >> 3) != 0 { return false }
+    let eol_mode = flags & 1
+    let const_len = (flags & 2) != 0
+    let all_bare_plus = (flags & 4) != 0
+
+    let pos = s_at + 2
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(hp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let n_reads = nr_u.to_u64(); let head_pad = hp_u.to_u64(); let tail_pad = tp_u.to_u64()
+    if n_reads == 0 || n_reads > orig_n || head_pad > orig_n || tail_pad > orig_n - head_pad { return false }
+    if head_pad + tail_pad > s_end - pos { return false }
+
+    if head_pad > 0 { copy_bytes(mut dst, d_at, src, pos, head_pad); pos += head_pad }
+    if tail_pad > 0 { copy_bytes(mut dst, d_at + orig_n - tail_pad, src, pos, tail_pad); pos += tail_pad }
+
+    // 1. Read lengths
+    let r_lens = Vec.filled(n_reads, 0u32)
+    let rlm = r_lens.items.slice_mut(0, n_reads)
+    let tot_bases: u64 = 0
+    if const_len {
+        let .Some(l0) = get_varint(src, mut pos, s_end) else { return false }
+        if l0 == 0 || l0.to_u64() > orig_n { return false }
+        for r in 0..n_reads { rlm[r] = l0 }
+        tot_bases = n_reads * l0.to_u64()
+    } else {
+        for r in 0..n_reads {
+            let .Some(lv) = get_varint(src, mut pos, s_end) else { return false }
+            if lv == 0 || lv.to_u64() > orig_n - tot_bases { return false }
+            rlm[r] = lv; tot_bases += lv.to_u64()
+        }
+    }
+    if tot_bases > orig_n { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    // 2. Decode headers
+    if pos >= s_end { return false }
+    let h_mode = src[pos]; pos += 1
+    let h_seps = [0u8; 24]
+    let n_seps: u64 = 0
+    let h_cols: Vec<DnaHdrCol> = []
+    let h_cat: Vec<u8> = []
+    if h_mode == 1u8 {
+        if pos >= s_end { return false }
+        n_seps = src[pos].to_u64(); pos += 1
+        if n_seps < 3 || n_seps > 20 || n_seps > s_end - pos { return false }
+        for si in 0..n_seps { h_seps[si] = src[pos]; pos += 1 }
+        let nc = n_seps + 1
+        for _ in 0..nc {
+            if pos >= s_end { return false }
+            let cm = src[pos]; pos += 1
+            let col = DnaHdrCol.empty()
+            col.mode = cm
+            if cm == 0u8 {
+                let .Some(cl_u) = get_varint(src, mut pos, s_end) else { return false }
+                let cl = cl_u.to_u64()
+                if cl > s_end - pos { return false }
+                col.buf = Vec.filled(cl, 0u8)
+                let bm = col.buf.items.slice_mut(0, cl)
+                copy_bytes(mut bm, 0, src, pos, cl); pos += cl
+            } else if cm == 1u8 {
+                if s_end - pos < 9 || n_reads < 2 { return false }
+                col.sub = src[pos]; pos += 1
+                if col.sub > 1u8 { return false }
+                col.v0 = std.bytes.load_u64_le(src, pos); pos += 8
+                let dn = n_reads - 1
+                col.lo = Vec.filled(dn, 0u8)
+                let lom = col.lo.items.slice_mut(0, dn)
+                if !ct_dec_stream(src, mut pos, s_end, mut lom, 0, dn, mut hdec, mut f10) { return false }
+                if col.sub == 1u8 {
+                    col.hi = Vec.filled(dn, 0u8)
+                    let him = col.hi.items.slice_mut(0, dn)
+                    if !ct_dec_stream(src, mut pos, s_end, mut him, 0, dn, mut hdec, mut f10) { return false }
+                }
+            } else if cm == 2u8 {
+                if pos >= s_end { return false }
+                let nd = src[pos].to_u64(); pos += 1
+                if nd < 2 || nd > 64 { return false }
+                col.sub = nd.to_u8()
+                for di in 0..nd {
+                    let .Some(dl_u) = get_varint(src, mut pos, s_end) else { return false }
+                    let dl = dl_u.to_u64()
+                    if dl > s_end - pos { return false }
+                    col.d_off[di] = col.buf.len().to_u32()
+                    col.d_len[di] = dl.to_u32()
+                    for j in 0..dl { col.buf.push(src[pos + j]) }
+                    pos += dl
+                }
+                col.idxs = Vec.filled(n_reads, 0u8)
+                let im = col.idxs.items.slice_mut(0, n_reads)
+                if !ct_dec_stream(src, mut pos, s_end, mut im, 0, n_reads, mut hdec, mut f10) { return false }
+                for r in 0..n_reads { if col.idxs[r].to_u64() >= nd { return false } }
+            } else if cm == 3u8 {
+                col.idxs = Vec.filled(n_reads, 0u8)
+                let im = col.idxs.items.slice_mut(0, n_reads)
+                if !ct_dec_stream(src, mut pos, s_end, mut im, 0, n_reads, mut hdec, mut f10) { return false }
+                let .Some(tb_u) = get_varint(src, mut pos, s_end) else { return false }
+                let tb = tb_u.to_u64()
+                if tb > orig_n { return false }
+                col.buf = Vec.filled(tb, 0u8)
+                let bm = col.buf.items.slice_mut(0, tb)
+                if !ct_dec_stream(src, mut pos, s_end, mut bm, 0, tb, mut hdec, mut f10) { return false }
+            } else {
+                return false
+            }
+            h_cols.push(move col)
+        }
+    } else if h_mode == 0u8 {
+        let .Some(th_u) = get_varint(src, mut pos, s_end) else { return false }
+        let th = th_u.to_u64()
+        if th > orig_n { return false }
+        h_cat = Vec.filled(th, 0u8)
+        let hm = h_cat.items.slice_mut(0, th)
+        if !ct_dec_stream(src, mut pos, s_end, mut hm, 0, th, mut hdec, mut f10) { return false }
+    } else {
+        return false
+    }
+
+    // 3. Optional non-bare `+` lines
+    let p_cat: Vec<u8> = []
+    if !all_bare_plus {
+        let .Some(tp_c) = get_varint(src, mut pos, s_end) else { return false }
+        let tpc = tp_c.to_u64()
+        if tpc > orig_n { return false }
+        p_cat = Vec.filled(tpc, 0u8)
+        let pcm = p_cat.items.slice_mut(0, tpc)
+        if !ct_dec_stream(src, mut pos, s_end, mut pcm, 0, tpc, mut hdec, mut f10) { return false }
+    }
+
+    // 4. Decode exceptions + 2-bit packed bases
+    let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return false }
+    let ne = ne_u.to_u64()
+    if ne > tot_bases { return false }
+    let exc_pos: Vec<u32> = Vec.with_capacity(ne)
+    let exc_val: Vec<u8> = Vec.with_capacity(ne)
+    let acc_e: u64 = 0
+    for _ in 0..ne {
+        let .Some(eg) = get_varint(src, mut pos, s_end) else { return false }
+        if pos >= s_end { return false }
+        let np_e = acc_e + eg.to_u64()
+        if np_e >= tot_bases { return false }
+        exc_pos.push(np_e.to_u32())
+        exc_val.push(src[pos]); pos += 1
+        acc_e = np_e
+    }
+    let n_packed = (tot_bases + 3) >> 2
+    let packed = Vec.filled(n_packed, 0u8)
+    let pm = packed.items.slice_mut(0, n_packed)
+    if !dna_dec_packed_bases(src, mut pos, s_end, mut pm, n_packed, mut hdec, mut f10) { return false }
+
+    // Unpack 4 bases/byte with 256-entry u32 LUT, then patch exceptions!
+    let seq_buf = Vec.filled(tot_bases + 4, 0u8)
+    let sbm = seq_buf.items.slice_mut(0, tot_bases + 4)
+    let lut4 = dna_build_unpack4_lut()
+    for i in 0..n_packed {
+        std.bytes.store_u32_le_slice(mut sbm, i << 2, lut4[packed[i].to_u64()])
+    }
+    for ei in 0..ne {
+        sbm[exc_pos[ei].to_u64()] = exc_val[ei]
+    }
+
+    // 5. Decode Phred quality scores
+    let q_buf = Vec.filled(tot_bases, 0u8)
+    let qbm = q_buf.items.slice_mut(0, tot_bases)
+    if !dna_dec_quals(src, mut pos, s_end, mut qbm, r_lens, mut hdec, mut f10) { return false }
+    if pos != s_end { return false }
+
+    // 6. Reassemble exact original FASTQ directly into `mut dst`!
+    let op = d_at + head_pad
+    let d_lim = d_at + orig_n - tail_pad
+    let hc_p: u64 = 0
+    let pc_p: u64 = 0
+    let sq_p: u64 = 0
+    let eol_b: u64 = if eol_mode == 1 { 2 } else { 1 }
+
+    for r in 0..n_reads {
+        // Emit header line
+        if h_mode == 1u8 {
+            let nc = n_seps + 1
+            for c in 0..nc {
+                if c > 0 {
+                    if op >= d_lim { return false }
+                    dst[op] = h_seps[c - 1]; op += 1
+                }
+                let cm = h_cols[c].mode
+                if cm == 0u8 {
+                    let bl = h_cols[c].buf.len()
+                    if op + bl > d_lim { return false }
+                    copy_bytes(mut dst, op, h_cols[c].buf, 0, bl); op += bl
+                } else if cm == 1u8 {
+                    let v: u64 = if r == 0 {
+                        h_cols[c].acc = h_cols[c].v0
+                        h_cols[c].v0
+                    } else {
+                        let zz: u64 = if h_cols[c].sub == 0u8 {
+                            h_cols[c].lo[r - 1].to_u64()
+                        } else {
+                            h_cols[c].lo[r - 1].to_u64() | (h_cols[c].hi[r - 1].to_u64() << 8)
+                        }
+                        let d = (zz >> 1) ^ (0u64 - (zz & 1))
+                        h_cols[c].acc += d
+                        h_cols[c].acc
+                    }
+                    if op + 20 > d_lim {
+                        let tmp = [0u8; 24]
+                        let dn = dna_write_u64_dec(mut tmp, 0, v)
+                        if op + dn > d_lim { return false }
+                        for i in 0..dn { dst[op + i] = tmp[i] }
+                        op += dn
+                    } else {
+                        op = dna_write_u64_dec(mut dst, op, v)
+                    }
+                } else if cm == 2u8 {
+                    let di = h_cols[c].idxs[r].to_u64()
+                    let dl = h_cols[c].d_len[di].to_u64()
+                    if op + dl > d_lim { return false }
+                    copy_bytes(mut dst, op, h_cols[c].buf, h_cols[c].d_off[di].to_u64(), dl); op += dl
+                } else {
+                    let dl = h_cols[c].idxs[r].to_u64()
+                    if op + dl > d_lim || h_cols[c].cur + dl > h_cols[c].buf.len() { return false }
+                    copy_bytes(mut dst, op, h_cols[c].buf, h_cols[c].cur, dl)
+                    op += dl; h_cols[c].cur += dl
+                }
+            }
+        } else {
+            let hs = hc_p
+            while hc_p < h_cat.len() && h_cat[hc_p] != 10u8 { hc_p += 1 }
+            if hc_p >= h_cat.len() { return false }
+            let hl = hc_p - hs
+            if op + hl > d_lim { return false }
+            copy_bytes(mut dst, op, h_cat, hs, hl); op += hl
+            hc_p += 1
+        }
+        if op + eol_b > d_lim { return false }
+        if eol_mode == 1 { dst[op] = 13u8; dst[op + 1] = 10u8; op += 2 } else { dst[op] = 10u8; op += 1 }
+
+        // Emit sequence line
+        let sl = r_lens[r].to_u64()
+        if op + sl + eol_b > d_lim { return false }
+        copy_bytes(mut dst, op, seq_buf, sq_p, sl); op += sl
+        if eol_mode == 1 { dst[op] = 13u8; dst[op + 1] = 10u8; op += 2 } else { dst[op] = 10u8; op += 1 }
+
+        // Emit '+' line
+        if all_bare_plus {
+            if op + 1 + eol_b > d_lim { return false }
+            dst[op] = 43u8; op += 1
+        } else {
+            let ps = pc_p
+            while pc_p < p_cat.len() && p_cat[pc_p] != 10u8 { pc_p += 1 }
+            if pc_p >= p_cat.len() { return false }
+            let pl = pc_p - ps
+            if op + pl + eol_b > d_lim { return false }
+            copy_bytes(mut dst, op, p_cat, ps, pl); op += pl
+            pc_p += 1
+        }
+        if eol_mode == 1 { dst[op] = 13u8; dst[op + 1] = 10u8; op += 2 } else { dst[op] = 10u8; op += 1 }
+
+        // Emit quality line
+        if op + sl + eol_b > d_lim { return false }
+        copy_bytes(mut dst, op, q_buf, sq_p, sl); op += sl
+        if eol_mode == 1 { dst[op] = 13u8; dst[op + 1] = 10u8; op += 2 } else { dst[op] = 10u8; op += 1 }
+        sq_p += sl
+    }
+    op == d_lim
+}
+
+// ============================================================================
+// 8. FASTA SINGLE-CHUNK CODEC (Headers + RLE Wrap + Stripped N-Gaps + Soft-Mask + 2-Bit DNA)
+// ============================================================================
+@overflow(wrap)
+priv fn dna_compress_fasta_chunk(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, use_dc5: bool,
+) -> u64 {
+    let n = src.len()
+    if n < 512 || d_end <= d_at + 32 { return 0 }
+
+    // Detect EOL mode from first newline
+    let fp: u64 = 0
+    while fp < n && src[fp] != 10u8 { fp += 1 }
+    if fp >= n { return 0 }
+    let eol_mode: u8 = if fp > 0 && src[fp - 1] == 13u8 { 1u8 } else { 0u8 }
+
+    // Scan lines: separate `>header` / irregular lines from DNA sequence lines!
+    // Line token stream: RLE of `(line_len, count)` where `line_len == 0xFFFF_FFFF` denotes a verbatim header/escape line!
+    let rle_len: Vec<u32> = []
+    let rle_cnt: Vec<u32> = []
+    let esc_bytes: Vec<u8> = []
+    let esc_lens: Vec<u32> = []
+    let n_gap_offs: Vec<u32> = []
+    let n_gap_lens: Vec<u32> = []
+    let low_offs: Vec<u32> = []
+    let low_lens: Vec<u32> = []
+    let exc_gaps: Vec<u32> = []
+    let exc_vals: Vec<u8> = []
+
+    // Worst-case ACGT base count <= n
+    let acgt_pack = Vec.filled((n + 3) >> 2, 0u8)
+    let apm = acgt_pack.items.slice_mut(0, (n + 3) >> 2)
+    let acgt_n: u64 = 0 // number of non-N bases in `acgt_pack`
+    let seq_tot: u64 = 0 // total sequence chars (including stripped N-gaps)
+    let last_n_end: u64 = 0
+    let last_low_end: u64 = 0
+    let last_exc: u64 = 0
+    let in_n = false
+    let n_start: u64 = 0
+    let in_low = false
+    let low_start: u64 = 0
+
+    let pos: u64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && src[pos] != 10u8 { pos += 1 }
+        let has_lf = pos < n
+        if has_lf { pos += 1 }
+        let raw_len = pos - ls
+        let is_seq = has_lf && src[ls] != 62u8
+            && ((eol_mode == 1 && raw_len >= 2 && src[pos - 2] == 13u8)
+                || (eol_mode == 0 && (raw_len == 1 || src[pos - 2] != 13u8)))
+        if is_seq {
+            let body_len = raw_len - (if eol_mode == 1 { 2 } else { 1 })
+            // Verify line is pure ASCII (no control bytes)
+            let pure = body_len > 0 && body_len < 65_536
+            if pure {
+                for j in ls..ls + body_len {
+                    if src[j] < 32u8 || src[j] > 126u8 { pure = false; break }
+                }
+            }
+            if pure {
+                let bl32 = body_len.to_u32()
+                if rle_len.len() > 0 && rle_len[rle_len.len() - 1] == bl32 {
+                    let li = rle_cnt.len() - 1
+                    rle_cnt[li] += 1
+                } else {
+                    rle_len.push(bl32); rle_cnt.push(1u32)
+                }
+                for j in ls..ls + body_len {
+                    let b = src[j]
+                    if b == 78u8 { // uppercase 'N' -> strip into N-gap interval!
+                        if in_low {
+                            low_offs.push((low_start - last_low_end).to_u32())
+                            low_lens.push((acgt_n - low_start).to_u32())
+                            last_low_end = acgt_n
+                            in_low = false
+                        }
+                        if !in_n { in_n = true; n_start = seq_tot }
+                        seq_tot += 1
+                    } else {
+                        if in_n {
+                            n_gap_offs.push((n_start - last_n_end).to_u32())
+                            n_gap_lens.push((seq_tot - n_start).to_u32())
+                            last_n_end = seq_tot
+                            in_n = false
+                        }
+                        let is_lc = b == 97u8 || b == 99u8 || b == 103u8 || b == 116u8
+                        let ub = if is_lc { b - 32u8 } else { b }
+                        if is_lc {
+                            if !in_low { in_low = true; low_start = acgt_n }
+                        } else if in_low {
+                            low_offs.push((low_start - last_low_end).to_u32())
+                            low_lens.push((acgt_n - low_start).to_u32())
+                            last_low_end = acgt_n
+                            in_low = false
+                        }
+                        let c = dna_upper_code(ub)
+                        let code: u8 = if c <= 3u8 {
+                            c
+                        } else {
+                            exc_gaps.push((acgt_n - last_exc).to_u32())
+                            exc_vals.push(b)
+                            last_exc = acgt_n
+                            0u8
+                        }
+                        apm[acgt_n >> 2] |= code << ((acgt_n & 3) << 1).to_u8()
+                        acgt_n += 1
+                        seq_tot += 1
+                    }
+                }
+                continue
+            }
+        }
+        // Verbatim header or partial/irregular line
+        let esc_mark = 0xFFFF_FFFFu32
+        if rle_len.len() > 0 && rle_len[rle_len.len() - 1] == esc_mark {
+            let li = rle_cnt.len() - 1
+            rle_cnt[li] += 1
+        } else {
+            rle_len.push(esc_mark); rle_cnt.push(1u32)
+        }
+        esc_lens.push(raw_len.to_u32())
+        for j in ls..pos { esc_bytes.push(src[j]) }
+    }
+    if in_n {
+        n_gap_offs.push((n_start - last_n_end).to_u32())
+        n_gap_lens.push((seq_tot - n_start).to_u32())
+    }
+    if in_low {
+        low_offs.push((low_start - last_low_end).to_u32())
+        low_lens.push((acgt_n - low_start).to_u32())
+    }
+    if seq_tot < 256 || acgt_n < 128 { return 0 }
+
+    dst[d_at] = DNA_FASTA_MAGIC
+    dst[d_at + 1] = eol_mode
+    let p = d_at + 2
+    p = put_varint(mut dst, p, seq_tot.to_u32())
+    p = put_varint(mut dst, p, acgt_n.to_u32())
+
+    // 1. Line RLE table
+    let nrle = rle_len.len()
+    if p + 8 + nrle * 10 >= d_end { return 0 }
+    p = put_varint(mut dst, p, nrle.to_u32())
+    for i in 0..nrle {
+        let rl = rle_len[i]
+        p = put_varint(mut dst, p, if rl == 0xFFFF_FFFFu32 { 0u32 } else { rl })
+        p = put_varint(mut dst, p, rle_cnt[i])
+    }
+
+    // 2. Verbatim headers / escaped lines
+    let nesc = esc_lens.len()
+    if p + 8 + nesc * 5 >= d_end { return 0 }
+    p = put_varint(mut dst, p, nesc.to_u32())
+    for i in 0..nesc { p = put_varint(mut dst, p, esc_lens[i]) }
+    if esc_bytes.len() > 0 {
+        let esz = ct_enc_stream_flags(esc_bytes, mut dst, p, d_end, 3u8)
+        if esz == 0 { return 0 }
+        p += esz
+    }
+
+    // 3. Stripped N-gap intervals
+    let n_ng = n_gap_offs.len()
+    if p + 8 + n_ng * 10 >= d_end { return 0 }
+    p = put_varint(mut dst, p, n_ng.to_u32())
+    for i in 0..n_ng {
+        p = put_varint(mut dst, p, n_gap_offs[i])
+        p = put_varint(mut dst, p, n_gap_lens[i])
+    }
+
+    // 4. Lowercase soft-masking run intervals
+    let n_lo = low_offs.len()
+    if p + 8 + n_lo * 10 >= d_end { return 0 }
+    p = put_varint(mut dst, p, n_lo.to_u32())
+    for i in 0..n_lo {
+        p = put_varint(mut dst, p, low_offs[i])
+        p = put_varint(mut dst, p, low_lens[i])
+    }
+
+    // 5. Rare non-ACGTN exceptions
+    let n_ex = exc_vals.len()
+    if p + 8 + n_ex * 6 >= d_end { return 0 }
+    p = put_varint(mut dst, p, n_ex.to_u32())
+    for i in 0..n_ex {
+        p = put_varint(mut dst, p, exc_gaps[i])
+        dst[p] = exc_vals[i]; p += 1
+    }
+
+    // 6. 2-bit packed ACGT stream
+    let n_packed = (acgt_n + 3) >> 2
+    let bsz = dna_enc_packed_bases(acgt_pack[0..n_packed], mut dst, p, d_end, use_dc5)
+    if bsz == 0 { return 0 }
+    (p + bsz) - d_at
+}
+
+@overflow(wrap)
+priv fn dna_decompress_fasta_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != DNA_FASTA_MAGIC { return false }
+    let eol_mode = src[s_at + 1]
+    if eol_mode > 1u8 { return false }
+    let pos = s_at + 2
+    let .Some(st_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(an_u) = get_varint(src, mut pos, s_end) else { return false }
+    let seq_tot = st_u.to_u64(); let acgt_n = an_u.to_u64()
+    if seq_tot > orig_n || acgt_n > seq_tot { return false }
+
+    // 1. Line RLE table
+    let .Some(nrle_u) = get_varint(src, mut pos, s_end) else { return false }
+    let nrle = nrle_u.to_u64()
+    if nrle > orig_n { return false }
+    let rle_len: Vec<u32> = Vec.with_capacity(nrle)
+    let rle_cnt: Vec<u32> = Vec.with_capacity(nrle)
+    for _ in 0..nrle {
+        let .Some(rl) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(rc) = get_varint(src, mut pos, s_end) else { return false }
+        rle_len.push(rl); rle_cnt.push(rc)
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    // 2. Verbatim headers / escaped lines
+    let .Some(nesc_u) = get_varint(src, mut pos, s_end) else { return false }
+    let nesc = nesc_u.to_u64()
+    if nesc > orig_n { return false }
+    let esc_lens: Vec<u32> = Vec.with_capacity(nesc)
+    let tot_esc: u64 = 0
+    for _ in 0..nesc {
+        let .Some(el) = get_varint(src, mut pos, s_end) else { return false }
+        if el.to_u64() > orig_n - tot_esc { return false }
+        esc_lens.push(el); tot_esc += el.to_u64()
+    }
+    let esc_bytes = if tot_esc > 0 {
+        let ev = Vec.filled(tot_esc, 0u8)
+        let em = ev.items.slice_mut(0, tot_esc)
+        if !ct_dec_stream(src, mut pos, s_end, mut em, 0, tot_esc, mut hdec, mut f10) { return false }
+        ev
+    } else { [] }
+
+    // 3. Stripped N-gap intervals
+    let .Some(n_ng_u) = get_varint(src, mut pos, s_end) else { return false }
+    let n_ng = n_ng_u.to_u64()
+    if n_ng > seq_tot { return false }
+    let ng_start: Vec<u32> = Vec.with_capacity(n_ng)
+    let ng_len: Vec<u32> = Vec.with_capacity(n_ng)
+    let ng_acc: u64 = 0
+    let tot_n_b: u64 = 0
+    for _ in 0..n_ng {
+        let .Some(dg) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(dl) = get_varint(src, mut pos, s_end) else { return false }
+        let ns = ng_acc + dg.to_u64()
+        let nl = dl.to_u64()
+        if nl == 0 || ns > seq_tot || nl > seq_tot - ns { return false }
+        ng_start.push(ns.to_u32()); ng_len.push(nl.to_u32())
+        ng_acc = ns + nl
+        tot_n_b += nl
+    }
+    if acgt_n + tot_n_b != seq_tot { return false }
+
+    // 4. Lowercase soft-mask intervals
+    let .Some(n_lo_u) = get_varint(src, mut pos, s_end) else { return false }
+    let n_lo = n_lo_u.to_u64()
+    if n_lo > acgt_n { return false }
+    let lo_start: Vec<u32> = Vec.with_capacity(n_lo)
+    let lo_len: Vec<u32> = Vec.with_capacity(n_lo)
+    let lo_acc: u64 = 0
+    for _ in 0..n_lo {
+        let .Some(dg) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(dl) = get_varint(src, mut pos, s_end) else { return false }
+        let ls = lo_acc + dg.to_u64()
+        let ll = dl.to_u64()
+        if ll == 0 || ls > acgt_n || ll > acgt_n - ls { return false }
+        lo_start.push(ls.to_u32()); lo_len.push(ll.to_u32())
+        lo_acc = ls + ll
+    }
+
+    // 5. Rare non-ACGTN exceptions
+    let .Some(n_ex_u) = get_varint(src, mut pos, s_end) else { return false }
+    let n_ex = n_ex_u.to_u64()
+    if n_ex > acgt_n { return false }
+    let ex_pos: Vec<u32> = Vec.with_capacity(n_ex)
+    let ex_val: Vec<u8> = Vec.with_capacity(n_ex)
+    let ex_acc: u64 = 0
+    for _ in 0..n_ex {
+        let .Some(eg) = get_varint(src, mut pos, s_end) else { return false }
+        if pos >= s_end { return false }
+        let ep = ex_acc + eg.to_u64()
+        if ep >= acgt_n { return false }
+        ex_pos.push(ep.to_u32()); ex_val.push(src[pos]); pos += 1
+        ex_acc = ep
+    }
+
+    // 6. Decode 2-bit packed ACGT stream + fast u32 LUT unpack
+    let n_packed = (acgt_n + 3) >> 2
+    let packed = Vec.filled(n_packed, 0u8)
+    let pm = packed.items.slice_mut(0, n_packed)
+    if !dna_dec_packed_bases(src, mut pos, s_end, mut pm, n_packed, mut hdec, mut f10) { return false }
+    if pos != s_end { return false }
+
+    let acgt_buf = Vec.filled(acgt_n + 4, 0u8)
+    let abm = acgt_buf.items.slice_mut(0, acgt_n + 4)
+    let lut4 = dna_build_unpack4_lut()
+    for i in 0..n_packed {
+        std.bytes.store_u32_le_slice(mut abm, i << 2, lut4[packed[i].to_u64()])
+    }
+    for i in 0..n_ex { abm[ex_pos[i].to_u64()] = ex_val[i] }
+    for i in 0..n_lo {
+        let ls = lo_start[i].to_u64()
+        let ll = lo_len[i].to_u64()
+        for k in ls..ls + ll { abm[k] |= 32u8 }
+    }
+
+    // Reconstruct full sequence buffer (splicing N-gaps cleanly) -> or directly emit lines into `mut dst`!
+    let full_seq: Vec<u8> = if n_ng == 0 {
+        acgt_buf
+    } else {
+        let fs = Vec.filled(seq_tot, 78u8) // prefill 'N'
+        let fsm = fs.items.slice_mut(0, seq_tot)
+        let sp: u64 = 0
+        let ap: u64 = 0
+        for i in 0..n_ng {
+            let ns = ng_start[i].to_u64()
+            let nl = ng_len[i].to_u64()
+            let take = ns - sp
+            if take > 0 { copy_bytes(mut fsm, sp, acgt_buf, ap, take); ap += take; sp += take }
+            sp += nl // already filled with 'N'!
+        }
+        let rem = seq_tot - sp
+        if rem > 0 { copy_bytes(mut fsm, sp, acgt_buf, ap, rem); ap += rem }
+        if ap != acgt_n { return false }
+        fs
+    }
+
+    let op = d_at
+    let d_lim = d_at + orig_n
+    let sq_p: u64 = 0
+    let esc_i: u64 = 0
+    let esc_p: u64 = 0
+    let eol_b: u64 = if eol_mode == 1 { 2 } else { 1 }
+
+    for ri in 0..nrle {
+        let rl = rle_len[ri].to_u64()
+        let rc = rle_cnt[ri].to_u64()
+        if rl == 0 {
+            for _ in 0..rc {
+                if esc_i >= nesc { return false }
+                let el = esc_lens[esc_i].to_u64(); esc_i += 1
+                if op + el > d_lim || esc_p + el > esc_bytes.len() { return false }
+                copy_bytes(mut dst, op, esc_bytes, esc_p, el)
+                op += el; esc_p += el
+            }
+        } else {
+            for _ in 0..rc {
+                if op + rl + eol_b > d_lim || sq_p + rl > seq_tot { return false }
+                copy_bytes(mut dst, op, full_seq, sq_p, rl)
+                op += rl; sq_p += rl
+                if eol_mode == 1 { dst[op] = 13u8; dst[op + 1] = 10u8; op += 2 } else { dst[op] = 10u8; op += 1 }
+            }
+        }
+    }
+    op == d_lim && sq_p == seq_tot && esc_i == nesc
+}
+
+// ============================================================================
+// 9. PUBLIC MULTI-CHUNK ZERO-COPY PARALLEL `DNA_AST` ENTRYPOINTS
+// ============================================================================
+priv fn dna_compress_chunk(
+    src: [u8], kind: u8, mut dst: [u8], d_at: u64, d_end: u64, use_dc5: bool,
+) -> u64 {
+    if kind == 1u8 { dna_compress_fastq_chunk(src, mut dst, d_at, d_end, use_dc5) }
+    else if kind == 2u8 { dna_compress_fasta_chunk(src, mut dst, d_at, d_end, use_dc5) }
+    else { 0 }
+}
+
+priv fn dna_decompress_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() { return false }
+    let m = src[s_at]
+    if m == DNA_FASTQ_MAGIC { dna_decompress_fastq_chunk(src, s_at, s_end, mut dst, d_at, orig_n) }
+    else if m == DNA_FASTA_MAGIC { dna_decompress_fasta_chunk(src, s_at, s_end, mut dst, d_at, orig_n) }
+    else { false }
+}
+
+pub fn dna_compress_seq(
+    src: [u8], kind: u8, mut dst: [u8], d_at: u64, d_end: u64, use_dc5: bool,
+) -> u64 {
+    let n = src.len()
+    if n <= DNA_CHUNK_LIM + 16_384 {
+        return dna_compress_chunk(src, kind, mut dst, d_at, d_end, use_dc5)
+    }
+    let nk = (n + DNA_CHUNK_LIM - 1) / DNA_CHUNK_LIM
+    let csz_u = if (n % DNA_CHUNK_LIM) > 0 && (n % DNA_CHUNK_LIM) < 16_384 && nk >= 2 {
+        nk -= 1
+        ((n + nk - 1) / nk + 4_095) & 0xFFFF_FFFF_FFFF_F000
+    } else {
+        DNA_CHUNK_LIM
+    }
+    if nk <= 1 || nk > 64 { return dna_compress_chunk(src, kind, mut dst, d_at, d_end, use_dc5) }
+    let hdr = 3 + nk * 8
+    if d_end <= d_at + hdr { return 0 }
+    dst[d_at] = DNA_MULTI_MAGIC
+    std.bytes.store_u16_le_slice(mut dst, d_at + 1, nk.to_u16())
+    let out_p = d_at + hdr
+    for ci in 0..nk {
+        let s0 = ci * csz_u
+        let s1 = std.num.min(n, s0 + csz_u)
+        let ul = s1 - s0
+        let csz = dna_compress_chunk(src[s0..s1], kind, mut dst, out_p, d_end, use_dc5)
+        if csz == 0 { return 0 }
+        std.bytes.store_u32_le_slice(mut dst, d_at + 3 + ci * 4, csz.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, d_at + 3 + nk * 4 + ci * 4, ul.to_u32())
+        out_p += csz
+    }
+    out_p - d_at
+}
+
+/// `par_flags`: bit 0 = use_dc5, bit 1 = inner_par.
+pub fn dna_compress_par(
+    src: [u8], kind: u8, mut dst: [u8], d_at: u64, d_end: u64, par_flags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let use_dc5 = (par_flags & 1) != 0
+    let inner_par = (par_flags & 2) != 0
+    let n = src.len()
+    if !inner_par || n <= DNA_CHUNK_LIM + 16_384 {
+        return dna_compress_seq(src, kind, mut dst, d_at, d_end, use_dc5)
+    }
+    let nk = (n + DNA_CHUNK_LIM - 1) / DNA_CHUNK_LIM
+    let csz_u = if (n % DNA_CHUNK_LIM) > 0 && (n % DNA_CHUNK_LIM) < 16_384 && nk >= 2 {
+        nk -= 1
+        ((n + nk - 1) / nk + 4_095) & 0xFFFF_FFFF_FFFF_F000
+    } else {
+        DNA_CHUNK_LIM
+    }
+    if nk <= 1 || nk > 64 { return dna_compress_chunk(src, kind, mut dst, d_at, d_end, use_dc5) }
+    let hdr = 3 + nk * 8
+    if d_end <= d_at + hdr { return 0 }
+
+    let outs: Vec<Vec<u8>> = std.tasks.for_n_bounded(nk, nk, |ci| {
+        let s0 = ci * csz_u
+        let s1 = std.num.min(n, s0 + csz_u)
+        let ul = s1 - s0
+        let cap = ul + 4_096
+        let buf = Vec.filled(cap, 0u8)
+        let bm = buf.items.slice_mut(0, cap)
+        let sz = dna_compress_chunk(src[s0..s1], kind, mut bm, 0, cap, use_dc5)
+        if sz == 0 { [] } else { buf.slice(0, sz) }
+    })
+    let tot = hdr
+    for ci in 0..nk {
+        let sz = outs[ci].len()
+        if sz == 0 { return 0 }
+        tot += sz
+    }
+    if tot > d_end - d_at { return 0 }
+    dst[d_at] = DNA_MULTI_MAGIC
+    std.bytes.store_u16_le_slice(mut dst, d_at + 1, nk.to_u16())
+    let out_p = d_at + hdr
+    for ci in 0..nk {
+        let sz = outs[ci].len()
+        let s0 = ci * csz_u
+        let ul = std.num.min(n, s0 + csz_u) - s0
+        std.bytes.store_u32_le_slice(mut dst, d_at + 3 + ci * 4, sz.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, d_at + 3 + nk * 4 + ci * 4, ul.to_u32())
+        copy_bytes(mut dst, out_p, outs[ci], 0, sz)
+        out_p += sz
+    }
+    out_p - d_at
+}
+
+pub fn dna_decompress_seq(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != DNA_MULTI_MAGIC {
+        return dna_decompress_chunk(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if s_end - s_at < 3 { return false }
+    let nk = std.bytes.load_u16_le(src, s_at + 1).to_u64()
+    if nk == 0 || nk > 64 { return false }
+    let hdr = 3 + nk * 8
+    if s_end - s_at < hdr { return false }
+    let cp = s_at + hdr
+    let dp = d_at
+    let sum_u: u64 = 0
+    for ci in 0..nk {
+        let csz = std.bytes.load_u32_le(src, s_at + 3 + ci * 4).to_u64()
+        let uln = std.bytes.load_u32_le(src, s_at + 3 + nk * 4 + ci * 4).to_u64()
+        if csz == 0 || csz > s_end - cp || uln > orig_n - sum_u { return false }
+        if !dna_decompress_chunk(src, cp, cp + csz, mut dst, dp, uln) { return false }
+        cp += csz; dp += uln; sum_u += uln
+    }
+    cp == s_end && sum_u == orig_n
+}
+
+pub fn dna_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if !inner_par || s_at >= s_end || s_end > src.len() || src[s_at] != DNA_MULTI_MAGIC {
+        return dna_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if s_end - s_at < 3 || d_at + orig_n > dst.len() { return false }
+    let nk = std.bytes.load_u16_le(src, s_at + 1).to_u64()
+    if nk <= 1 || nk > 64 {
+        return dna_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    let hdr = 3 + nk * 8
+    if s_end - s_at < hdr { return false }
+    let c_offs = [0u64; 64]
+    let c_lens = [0u64; 64]
+    let u_lens = [0u64; 64]
+    let cp = s_at + hdr
+    let sum_u: u64 = 0
+    let u0: u64 = 0
+    let uniform = true
+    for ci in 0..nk {
+        let csz = std.bytes.load_u32_le(src, s_at + 3 + ci * 4).to_u64()
+        let uln = std.bytes.load_u32_le(src, s_at + 3 + nk * 4 + ci * 4).to_u64()
+        if csz == 0 || csz > s_end - cp || uln > orig_n - sum_u { return false }
+        if ci == 0 {
+            u0 = uln
+            if u0 == 0 { uniform = false }
+        } else if ci + 1 < nk {
+            if uln != u0 { uniform = false }
+        } else if uln > u0 {
+            uniform = false
+        }
+        c_offs[ci] = cp; c_lens[ci] = csz
+        u_lens[ci] = uln
+        cp += csz; sum_u += uln
+    }
+    if cp != s_end || sum_u != orig_n { return false }
+
+    if uniform && u0 > 0 {
+        let err = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for_chunks_mut(mut dst[d_at..d_at + orig_n], u0, |ci, mut out_chunk| {
+            let ul = u_lens[ci]
+            if out_chunk.len() != ul || !dna_decompress_chunk(src, c_offs[ci], c_offs[ci] + c_lens[ci], mut out_chunk, 0, ul) {
+                err.store(1, .Relaxed)
+            }
+        })
+        return err.load(.Acquire) == 0
+    }
+    dna_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+}

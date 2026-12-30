@@ -36,6 +36,7 @@ priv const CT_ENC_RAW: u8 = 1
 priv const CT_ENC_HUF: u8 = 2
 priv const CT_ENC_FSE10: u8 = 3
 priv const CT_ENC_TURBO: u8 = 4
+priv const CT_ENC_ZRLE: u8 = 5
 
 // 2-digit ASCII decimal lookup table (`00..99` packed as LE `u16`: low byte = tens, high byte = ones)
 priv const DEC_PAIR_U16: [u16; 100] = [
@@ -207,11 +208,24 @@ priv fn ct_hash_slice(src: [u8], at: u64, n: u64) -> u64 {
 }
 
 // ============================================================================
-// 2. UNIVERSAL ENTROPY STREAM CODER (CONST / RAW / HUF / FSE10 / TURBO-LZ)
+// 2. UNIVERSAL ENTROPY STREAM CODER (CONST / RAW / HUF / FSE10 / TURBO-LZ / ZRLE)
 // ============================================================================
-@overflow(wrap)
+/// Public flag-driven stream coder (`flags`: bit 0 = try_fse10, bit 1 = allow_lz, bit 2 = allow_zrle).
+pub fn ct_enc_stream_flags(
+    pl: [u8], mut dst: [u8], d_at: u64, d_end: u64, flags: u8,
+) -> u64 {
+    ct_enc_stream_ext(pl, mut dst, d_at, d_end, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0)
+}
+
 priv fn ct_enc_stream(
     pl: [u8], mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool, allow_lz: bool,
+) -> u64 {
+    ct_enc_stream_ext(pl, mut dst, d_at, d_end, try_fse10, allow_lz, false)
+}
+
+@overflow(wrap)
+priv fn ct_enc_stream_ext(
+    pl: [u8], mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool, allow_lz: bool, allow_zrle: bool,
 ) -> u64 {
     let pn = pl.len()
     if d_end <= d_at { return 0 }
@@ -259,8 +273,8 @@ priv fn ct_enc_stream(
         }
     }
 
-    // 2. Compact 4-stream 10-bit FSE10 (near-exact Shannon H0 on skewed indices/deltas/digits!)
-    if try_fse10 && hq < 1_996 && pn >= 256 && pn <= 240_000 {
+    // 2. Compact 4-stream 10-bit FSE10 (near-exact Shannon H0 on skewed indices/deltas/digits/MED residuals!)
+    if try_fse10 && hq < 1_996 && pn >= 256 && pn <= 400_000 {
         let f_budget = if best_mode != CT_ENC_RAW { best_sz } else { pn }
         let min_save = (f_budget >> 8) + 4
         if f_budget > min_save + 16 {
@@ -293,6 +307,65 @@ priv fn ct_enc_stream(
         }
     }
 
+    // 4. Optional lock-free Zero-Run-RLE + FSE10/HUF for sparse zero-heavy residual planes (>= 45% zeros)
+    if allow_zrle && pn >= 512 && hist[0].to_u64() * 100 >= pn * 45 {
+        let nz_cnt = pn - hist[0].to_u64()
+        let z_budget = if best_mode != CT_ENC_RAW { best_sz } else { pn }
+        if nz_cnt > 0 && z_budget > 64 {
+            let nz_vals = Vec.filled(nz_cnt, 0u8)
+            let nzm = nz_vals.items.slice_mut(0, nz_cnt)
+            let gap_codes = Vec.filled(nz_cnt + 1, 0u8)
+            let gcm = gap_codes.items.slice_mut(0, nz_cnt + 1)
+            let extra_gaps: Vec<u32> = []
+            let wi: u64 = 0
+            let run: u64 = 0
+            for i in 0..pn {
+                let b = pl[i]
+                if b == 0u8 {
+                    run += 1
+                } else {
+                    if run < 248 {
+                        gcm[wi] = run.to_u8()
+                    } else {
+                        gcm[wi] = 248u8
+                        extra_gaps.push((run - 248).to_u32())
+                    }
+                    nzm[wi] = b
+                    wi += 1
+                    run = 0
+                }
+            }
+            if run < 248 {
+                gcm[wi] = run.to_u8()
+            } else {
+                gcm[wi] = 248u8
+                extra_gaps.push((run - 248).to_u32())
+            }
+            let z_cap = z_budget
+            let z_tmp = Vec.filled(z_cap, 0u8)
+            let zm = z_tmp.items.slice_mut(0, z_cap)
+            let zp = put_varint(mut zm, 0, nz_cnt.to_u32())
+            let ne = extra_gaps.len()
+            zp = put_varint(mut zm, zp, ne.to_u32())
+            let ok_eg = for ei in 0..ne {
+                if zp + 5 >= z_cap { break false }
+                zp = put_varint(mut zm, zp, extra_gaps[ei])
+            } else { true }
+            if ok_eg && zp + 16 < z_cap {
+                let s1 = ct_enc_stream_ext(nz_vals, mut zm, zp, z_cap, try_fse10, false, false)
+                if s1 > 0 && zp + s1 + 8 < z_cap {
+                    let s2 = ct_enc_stream_ext(gap_codes, mut zm, zp + s1, z_cap, try_fse10, false, false)
+                    let tot_z = zp + s1 + s2
+                    if s2 > 0 && tot_z + 16 < z_budget && d_at + 5 + tot_z <= d_end {
+                        best_mode = CT_ENC_ZRLE
+                        best_sz = tot_z
+                        copy_bytes(mut dst, d_at + 5, z_tmp, 0, tot_z)
+                    }
+                }
+            }
+        }
+    }
+
     if best_mode != CT_ENC_RAW {
         dst[d_at] = best_mode
         std.bytes.store_u32_le_slice(mut dst, d_at + 1, best_sz.to_u32())
@@ -304,7 +377,7 @@ priv fn ct_enc_stream(
     1 + pn
 }
 
-priv fn ct_dec_stream(
+pub fn ct_dec_stream(
     src: [u8], mut pos: u64, s_end: u64, mut out: [u8], out_at: u64, pn: u64,
     mut hdec: HufDecTable, mut f10: Fse10DecTable,
 ) -> bool {
@@ -347,6 +420,61 @@ priv fn ct_dec_stream(
         if csz > s_end - pos { return false }
         if !turbo_lz_decompress(src, pos, pos + csz, mut out, out_at, pn) { return false }
         pos += csz
+        return true
+    }
+    if em == CT_ENC_ZRLE {
+        if s_end - pos < 4 { return false }
+        let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if csz > s_end - pos { return false }
+        let zp = pos
+        let zend = pos + csz
+        let .Some(nz_u) = get_varint(src, mut zp, zend) else { return false }
+        let nz = nz_u.to_u64()
+        if nz == 0 || nz > pn { return false }
+        let .Some(ne_u) = get_varint(src, mut zp, zend) else { return false }
+        let ne = ne_u.to_u64()
+        if ne > nz + 1 { return false }
+        let extra_gaps: Vec<u32> = Vec.with_capacity(ne)
+        for _ in 0..ne {
+            let .Some(gv) = get_varint(src, mut zp, zend) else { return false }
+            extra_gaps.push(gv)
+        }
+        let nz_vals = Vec.filled(nz, 0u8)
+        let nzm = nz_vals.items.slice_mut(0, nz)
+        if !ct_dec_stream(src, mut zp, zend, mut nzm, 0, nz, mut hdec, mut f10) { return false }
+        let gap_codes = Vec.filled(nz + 1, 0u8)
+        let gcm = gap_codes.items.slice_mut(0, nz + 1)
+        if !ct_dec_stream(src, mut zp, zend, mut gcm, 0, nz + 1, mut hdec, mut f10) { return false }
+        if zp != zend { return false }
+
+        fill_bytes(mut out, out_at, pn, 0u8)
+        let op: u64 = 0
+        let ei: u64 = 0
+        for i in 0..nz {
+            let gc = gap_codes[i].to_u64()
+            let g = if gc < 248 {
+                gc
+            } else if gc == 248 && ei < ne {
+                let v = 248u64 + extra_gaps[ei].to_u64()
+                ei += 1
+                v
+            } else { return false }
+            if g > pn - op { return false }
+            op += g
+            if op >= pn { return false }
+            out[out_at + op] = nz_vals[i]
+            op += 1
+        }
+        let tgc = gap_codes[nz].to_u64()
+        let tg = if tgc < 248 {
+            tgc
+        } else if tgc == 248 && ei < ne {
+            let v = 248u64 + extra_gaps[ei].to_u64()
+            ei += 1
+            v
+        } else { return false }
+        if op + tg != pn || ei != ne { return false }
+        pos = zend
         return true
     }
     false

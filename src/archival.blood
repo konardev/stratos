@@ -476,24 +476,24 @@ priv fn qlfc_fast_mix2(pa: u32, pb: u32) -> u32 {
 }
 
 @derive(Copy)
-priv struct RangeEnc {
-    low: u64
-    range: u32
-    cache_size: u32
-    cache: u8
-    pos: u64
-    start: u64
-    end: u64
-    overflow: bool
+pub struct RangeEnc {
+    pub low: u64
+    pub range: u32
+    pub cache_size: u32
+    pub cache: u8
+    pub pos: u64
+    pub start: u64
+    pub end: u64
+    pub overflow: bool
 }
 
-priv fn RangeEnc.init(start: u64, end: u64) -> RangeEnc {
+pub fn RangeEnc.init(start: u64, end: u64) -> RangeEnc {
     RangeEnc { low: 0, range: 0xFFFF_FFFF, cache_size: 1, cache: 0, pos: start, start, end, overflow: false }
 }
 
 @inline(never)
 @overflow(wrap)
-priv fn RangeEnc.shift_low(mut rc: RangeEnc, mut dst: [u8]) {
+pub fn RangeEnc.shift_low(mut rc: RangeEnc, mut dst: [u8]) {
     let low_hi = (rc.low >> 32).to_u32()
     let low32 = rc.low.to_u32()
     if low32 < 0xFF00_0000 || low_hi != 0 {
@@ -523,7 +523,7 @@ priv fn RangeEnc.renorm_cold(mut rc: RangeEnc, mut dst: [u8]) {
 
 @inline(always)
 @overflow(wrap)
-priv fn RangeEnc.enc_prob(mut rc: RangeEnc, p12: u32, bit: u32, mut dst: [u8]) {
+pub fn RangeEnc.enc_prob(mut rc: RangeEnc, p12: u32, bit: u32, mut dst: [u8]) {
     let bound = (rc.range >> 12) * p12
     let nz = bit != 0
     rc.low += if nz { bound.to_u64() } else { 0u64 }
@@ -546,7 +546,7 @@ priv fn RangeEnc.enc_prob(mut rc: RangeEnc, p12: u32, bit: u32, mut dst: [u8]) {
 
 @inline(always)
 @overflow(wrap)
-priv fn RangeEnc.enc_bypass(mut rc: RangeEnc, val: u32, nbits: u32, mut dst: [u8]) {
+pub fn RangeEnc.enc_bypass(mut rc: RangeEnc, val: u32, nbits: u32, mut dst: [u8]) {
     let i = nbits
     while i > 0 {
         i -= 1
@@ -670,17 +670,17 @@ priv fn rc_enc_mix4_sse(
 }
 
 @derive(Copy)
-priv struct RangeDec {
-    range: u32
-    code: u32
-    pos: u64
-    end: u64
-    overread: u32
-    err: bool
+pub struct RangeDec {
+    pub range: u32
+    pub code: u32
+    pub pos: u64
+    pub end: u64
+    pub overread: u32
+    pub err: bool
 }
 
 @overflow(wrap)
-priv fn RangeDec.init(src: [u8], start: u64, len: u64) -> Option<RangeDec> {
+pub fn RangeDec.init(src: [u8], start: u64, len: u64) -> Option<RangeDec> {
     if len < 5 || start > src.len() || len > src.len() - start { return .None }
     if src[start] != 0 { return .None }
     let code: u32 = (src[start + 1].to_u32() << 24)
@@ -709,7 +709,7 @@ priv fn RangeDec.renorm_cold(mut rc: RangeDec, src: [u8]) {
 
 @inline(always)
 @overflow(wrap)
-priv fn RangeDec.dec_prob(mut rc: RangeDec, p12: u32, src: [u8]) -> u32 {
+pub fn RangeDec.dec_prob(mut rc: RangeDec, p12: u32, src: [u8]) -> u32 {
     let bound = (rc.range >> 12) * p12
     let ge = rc.code >= bound
     let bit: u32 = if ge { 1u32 } else { 0u32 }
@@ -730,7 +730,7 @@ priv fn RangeDec.dec_prob(mut rc: RangeDec, p12: u32, src: [u8]) -> u32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn RangeDec.dec_bypass(mut rc: RangeDec, nbits: u32, src: [u8]) -> u32 {
+pub fn RangeDec.dec_bypass(mut rc: RangeDec, nbits: u32, src: [u8]) -> u32 {
     let v: u32 = 0
     for _ in 0..nbits.to_u64() {
         rc.range >>= 1
@@ -4585,6 +4585,26 @@ priv fn arch_compress_block_inner(
                     return 1 + csz
                 }
             }
+            let dnak = detect_dna(src)
+            if dnak > 0 {
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let dna_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+                let dsz = dna_compress_par(src, dnak, mut dst, d_at + 1, max_out, dna_pf)
+                if dsz > 0 && (1 + dsz) * 100 < n * 88 {
+                    dst[d_at] = ARCH_TF_DNA
+                    return 1 + dsz
+                }
+            }
+            let ih = detect_img8_header(src)
+            let ih = if ih.w > 0 { ih } else { detect_img8_raw(src) }
+            if ih.w > 0 {
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let isz = img8_compress_arch(src, ih, 0, mut dst, d_at + 1, max_out, inner_par)
+                if isz > 0 && (1 + isz) * 100 < n * 92 {
+                    dst[d_at] = ARCH_TF_IMG8
+                    return 1 + isz
+                }
+            }
         }
     }
 
@@ -5015,6 +5035,20 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_COLTEXT {
         if !coltext_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_IMG8 {
+        if !img8_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_DNA {
+        if !dna_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
             return .None
         }
         h.done = true
