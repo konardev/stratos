@@ -7967,3 +7967,197 @@ test "v142_font_and_svg_ast_regression" {
         assert !detect_svg_stream(txt)
     }
 }
+
+priv fn t51_build_glb(interleaved: bool) -> Vec<u8> {
+    let nv: u64 = 2_048
+    let nt: u64 = 1_024
+    let bin = std.bytes.Bytes.new()
+    // Region 0: Vertex buffer (planar VEC3 f32 OR interleaved stride=24 with 2B padding + VEC3 f32 + VEC2 u16 + VEC4 u8!)
+    let v_len: u64 = if interleaved { nv * 24 } else { nv * 12 }
+    for i in 0..nv {
+        let fx = (i.to_f64() * 0.0125).to_f32()
+        let fy = ((i % 64).to_f64() * 0.025).to_f32()
+        let fz = ((i / 64).to_f64() * 0.05).to_f32()
+        bin.push_u32_le(std.f32.to_bits(fx))
+        bin.push_u32_le(std.f32.to_bits(fy))
+        bin.push_u32_le(std.f32.to_bits(fz))
+        if interleaved {
+            // 2 uncovered padding bytes (non-zero so exact preservation is verified!)
+            bin.push_byte(((i * 7 + 3) & 255).to_u8())
+            bin.push_byte(((i * 11 + 5) & 255).to_u8())
+            bin.push_u16_le(((i * 13) & 65_535).to_u16())
+            bin.push_u16_le(((i * 17) & 65_535).to_u16())
+            bin.push_byte(128u8); bin.push_byte(200u8); bin.push_byte((i & 255).to_u8()); bin.push_byte(255u8)
+            bin.push_u16_le(0u16) // 2 more uncovered padding bytes
+        }
+    }
+    // Region 1: Triangle u32 indices (6-lane quad strip)
+    let idx_off = bin.len()
+    let idx_cnt = nt * 3
+    let idx_len = idx_cnt * 4
+    for q in 0..(nt / 2) {
+        let a = (q * 2).to_u32()
+        bin.push_u32_le(a); bin.push_u32_le(a + 1); bin.push_u32_le(a + 64)
+        bin.push_u32_le(a + 1); bin.push_u32_le(a + 65); bin.push_u32_le(a + 64)
+    }
+    // Region 2: Embedded incompressible image bufferView (verified verbatim bypass!)
+    let img_off = bin.len()
+    let img_len: u64 = 4_096
+    let rng = gen_random(img_len, 143)
+    bin.push_bytes(rng)
+    while (bin.len() & 3) != 0 { bin.push_byte(0u8) }
+
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":")
+    jb.push_u64(bin.len())
+    jb.push_str("}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":")
+    jb.push_u64(v_len)
+    if interleaved {
+        jb.push_str(",\"byteStride\":24,\"target\":34962},{\"buffer\":0,\"byteOffset\":")
+        jb.push_u64(idx_off); jb.push_str(",\"byteLength\":"); jb.push_u64(idx_len)
+        jb.push_str(",\"target\":34963},{\"buffer\":0,\"byteOffset\":"); jb.push_u64(img_off)
+        jb.push_str(",\"byteLength\":"); jb.push_u64(img_len)
+        jb.push_str("}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":0,\"componentType\":5126,\"count\":")
+        jb.push_u64(nv); jb.push_str(",\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":14,\"componentType\":5123,\"count\":")
+        jb.push_u64(nv); jb.push_str(",\"type\":\"VEC2\"},{\"bufferView\":0,\"byteOffset\":18,\"componentType\":5121,\"count\":")
+        jb.push_u64(nv); jb.push_str(",\"type\":\"VEC4\"},{\"bufferView\":1,\"componentType\":5125,\"count\":")
+        jb.push_u64(idx_cnt); jb.push_str(",\"type\":\"SCALAR\"}],\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"}]}")
+    } else {
+        jb.push_str(",\"target\":34962},{\"buffer\":0,\"byteOffset\":")
+        jb.push_u64(idx_off); jb.push_str(",\"byteLength\":"); jb.push_u64(idx_len)
+        jb.push_str(",\"target\":34963},{\"buffer\":0,\"byteOffset\":"); jb.push_u64(img_off)
+        jb.push_str(",\"byteLength\":"); jb.push_u64(img_len)
+        jb.push_str("}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":")
+        jb.push_u64(nv); jb.push_str(",\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5125,\"count\":")
+        jb.push_u64(idx_cnt); jb.push_str(",\"type\":\"SCALAR\"}],\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"}]}")
+    }
+    while (jb.len() & 3) != 0 { jb.push_byte(32u8) }
+    let tot = 12 + 8 + jb.len() + 8 + bin.len()
+    let out = std.bytes.Bytes.with_capacity(tot)
+    out.push_str("glTF"); out.push_u32_le(2u32); out.push_u32_le(tot.to_u32())
+    out.push_u32_le(jb.len().to_u32()); out.push_u32_le(0x4E4F_534Au32); out.push_bytes(jb.view_of())
+    out.push_u32_le(bin.len().to_u32()); out.push_u32_le(0x004E_4942u32); out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t51_build_gcode(cnc: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    if cnc {
+        b.push_str("%\nO1042 (5-AXIS TEST)\nG90 G17 G21\n")
+        let nnum: u64 = 10
+        for i in 0..1_200u64 {
+            b.push_byte(78u8); b.push_u64(nnum); nnum += 10
+            if (i % 15) == 0 {
+                b.push_str(" G02 X"); b.push_i64(i.to_i64() - 10); b.push_str(".125 Y-0.000 I1.250 J-0.750 F2400.0\n")
+            } else {
+                let x = (i.to_i64() * 3) / 2
+                let y = ((i % 40).to_i64() * 5) - 100
+                let z = 12 - (i / 100).to_i64()
+                b.push_str(" G01 X"); b.push_i64(x); b.push_str(".250 Y"); b.push_i64(y); b.push_str(".500 Z")
+                b.push_i64(z); b.push_str(".125 A15.250 B-8.500 F3200.0\n")
+            }
+        }
+        b.push_str("M30\n%\n")
+    } else {
+        b.push_str("; generated by PrusaSlicer\nG21\nG90\nM83\n")
+        for lay in 0..12u64 {
+            b.push_str(";LAYER_CHANGE\n;Z:"); b.push_u64(lay); b.push_str(".20\nG1 Z"); b.push_u64(lay); b.push_str(".200 F9000\n")
+            b.push_str("G1 X10.000 Y10.000 F7200\n")
+            for s in 1..120u64 {
+                let x = 10 + s
+                let y = 10 + (s * 2) / 3
+                b.push_str("G1 X"); b.push_u64(x); b.push_str(".000 Y"); b.push_u64(y); b.push_str(".000 E0.04125\n")
+            }
+        }
+        b.push_str("G1 X-0.000 Y-0.000 E0.00000 ; neg-zero escape test\nM84\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v143_glb_and_gcode_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let glb_pl = t51_build_glb(false)
+        let glb_il = t51_build_glb(true)
+        let gc_fdm = t51_build_gcode(false)
+        let gc_cnc = t51_build_gcode(true)
+        assert detect_glb_stream(glb_pl, glb_pl.len()) > 0u32
+        assert detect_glb_stream(glb_il, glb_il.len()) > 0u32
+        assert detect_gcode_stream(gc_fdm)
+        assert detect_gcode_stream(gc_cnc)
+
+        let eng = Engine.new()
+        let cases = [glb_pl, glb_il, gc_fdm, gc_cnc]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for ci in 0..cases.len() {
+            let inp = cases[ci].view_of()
+            for pi in 0..profs.len() {
+                let p = Params.default_for(profs[pi])
+                p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+                let cap = compress_bound(inp.len(), p)
+                let comp = Vec.filled(cap, 0u8)
+                let .Ok(csz) = eng.compress(inp, mut comp.items.slice_mut(0, cap), p, Dict.empty()) else { assert false; return }
+                assert csz < inp.len()
+                let dec = Vec.filled(inp.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(comp[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == inp.len() && eq_bytes(inp, dec)
+                let mid = inp.len() / 2
+                let .Ok(idx) = seek_index_load(comp[0..csz]) else { assert false; return }
+                let rbuf = Vec.filled(1_024, 0u8)
+                let .Ok(rr) = seek_read_range(comp[0..csz], idx, mid, 1_024, mut rbuf.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+                assert rr == 1_024 && eq_bytes(inp[mid..mid + 1_024], rbuf)
+            }
+            // Bounded-RAM live CStream pipe
+            let cs = CStream.new()
+            let sp = Params.default_for(.High)
+            sp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(sp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(inp.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0; let sip: u64 = 0
+            while sip < inp.len() {
+                let se = std.num.min(inp.len(), sip + 4_096)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, inp[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []; let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec2 = Vec.filled(inp.len(), 0u8)
+            let .Ok(ds2) = eng.decompress(sout[0..sop], mut dec2.items.slice_mut(0, dec2.len()), Dict.empty(), 0) else { assert false; return }
+            assert ds2 == inp.len() && eq_bytes(inp, dec2)
+        }
+
+        // Fail-closed corruption rejection & 0-false-positive check!
+        let dws = DcEncWs.new()
+        let gcv = cases[2].view_of()
+        let gcap = gcv.len() + 4_096
+        let gcb = Vec.filled(gcap, 0u8)
+        let gcsz = gcode_compress_frame(gcv, mut gcb.items.slice_mut(0, gcap), 0, gcap, .Fast, mut dws)
+        assert gcsz > 16 && gcsz < gcv.len()
+        let gdout = Vec.filled(gcv.len(), 0u8)
+        assert !gcode_decompress_frame(gcb, 0, gcsz - 2, mut gdout.items.slice_mut(0, gcv.len()), 0, gcv.len())
+        let gbad = gcb.slice(0, gcsz); gbad[0] = 0x99u8
+        assert !gcode_decompress_frame(gbad, 0, gcsz, mut gdout.items.slice_mut(0, gcv.len()), 0, gcv.len())
+
+        let gv = cases[1].view_of()
+        let (goffs, glens) = glb_plan_frames(gv, 1_048_576, false)
+        assert goffs.len() >= 3
+        let r0_o = goffs[1]; let r0_l = glens[1]
+        let bcap = r0_l + 4_096
+        let bcb = Vec.filled(bcap, 0u8)
+        let bcsz = glb_compress_frame(gv[r0_o..r0_o + r0_l], r0_o, gv, mut bcb.items.slice_mut(0, bcap), 0, bcap, .Fast, mut dws)
+        assert bcsz > 16 && bcsz < r0_l
+        let bdout = Vec.filled(r0_l, 0u8)
+        assert !glb_decompress_frame(bcb, 0, bcsz - 2, mut bdout.items.slice_mut(0, r0_l), 0, r0_l)
+        let bbad = bcb.slice(0, bcsz); bbad[0] = 0x99u8
+        assert !glb_decompress_frame(bbad, 0, bcsz, mut bdout.items.slice_mut(0, r0_l), 0, r0_l)
+
+        let rnd = gen_random(16_384, 143)
+        let txt = gen_text(16_384)
+        assert detect_glb_stream(rnd, 16_384) == 0u32
+        assert detect_glb_stream(txt, 16_384) == 0u32
+        assert !detect_gcode_stream(rnd)
+        assert !detect_gcode_stream(txt)
+    }
+}
