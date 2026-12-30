@@ -1,0 +1,2434 @@
+/// STRATOS `APPFMT` — 17th Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+/// 1. **`SQLITE_AST` (`DC_TF_SQLITE = 18`, `ARCH_TF_SQLITE = 15`)**: Zero-schema SQLite 3 Leaf B-Tree
+///    (`0x0D`) page columnarizer with deterministic pointer-array omission, `CONST`/`DICT`/`INT` (D1/D2),
+///    SIGMOD-2024 exact bit-identical **`ALP-F64`** decimal scaling with sparse exception patching,
+///    order-preserving `F64` D1/D2/XOR, and uniform zero-copy `par_for_chunks_mut` parallel decode.
+/// 2. **`WASM_AST` (`DC_TF_WASM = 19`, `ARCH_TF_WASM = 16`)**: Zero-schema WebAssembly (`\0asm\x01\x00\x00\x00`)
+///    Code-Section (ID 10) bijective 9-stream instruction/operand splitter with per-function verbatim
+///    fallback for unknown future opcodes or non-canonical LEB128 encodings.
+namespace stratos
+
+pub const DC_TF_SQLITE: u8 = 18
+pub const DC_TF_WASM: u8 = 19
+pub const ARCH_TF_SQLITE: u8 = 15
+pub const ARCH_TF_WASM: u8 = 16
+
+priv const SQL_MULTI_MAGIC: u8 = 0x82
+priv const SQL_CHUNK_MAGIC: u8 = 0x83
+priv const SQL_CHUNK_SEQ_TARGET: u64 = 1_048_576
+priv const SQL_CHUNK_PAR_TARGET: u64 = 1_048_576
+priv const SQL_MAX_COLS: u64 = 32
+priv const SQL_MAX_DICT: u64 = 255
+
+priv const SQL_COL_CONST: u8 = 0
+priv const SQL_COL_DICT: u8 = 1
+priv const SQL_COL_INT: u8 = 2
+priv const SQL_COL_F64_ALP: u8 = 3
+priv const SQL_COL_F64_ORD: u8 = 4
+priv const SQL_COL_RAW: u8 = 5
+
+priv const WASM_AST_MAGIC: u8 = 0x85
+
+/// Compact 8-byte Copy stream hint propagated across `Engine.compress`, `CStream`, and `STPK`.
+@derive(Copy)
+pub struct SqliteHint {
+    pub page_size: u32
+    pub usable_size: u32
+}
+
+pub fn SqliteHint.none() -> SqliteHint {
+    SqliteHint { page_size: 0, usable_size: 0 }
+}
+
+// ============================================================================
+// 1. SQLITE 3 PRIMITIVES: VARINTS, BIG-ENDIAN INT/FLOAT, HEADER DETECTOR
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn sql_load_u16_be(src: [u8], at: u64) -> u16 {
+    (src[at].to_u16() << 8) | src[at + 1].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v >> 8).to_u8()
+    dst[at + 1] = (v & 255).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_varint_len(v: u64) -> u64 {
+    if v <= 0x7Fu64 { 1 }
+    else if v <= 0x3FFFu64 { 2 }
+    else if v <= 0x1F_FFFFu64 { 3 }
+    else if v <= 0x0FFF_FFFFu64 { 4 }
+    else if v <= 0x07_FFFF_FFFFu64 { 5 }
+    else if v <= 0x03FF_FFFF_FFFFu64 { 6 }
+    else if v <= 0x01_FFFF_FFFF_FFFFu64 { 7 }
+    else if v <= 0x00FF_FFFF_FFFF_FFFFu64 { 8 }
+    else { 9 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_get_varint(src: [u8], mut pos: u64, end: u64) -> Option<(u64, bool)> {
+    if pos >= end { return .None }
+    let start = pos
+    let v: u64 = 0
+    for i in 0..8u64 {
+        if pos >= end { return .None }
+        let b = src[pos]; pos += 1
+        v = (v << 7) | (b & 0x7Fu8).to_u64()
+        if b < 0x80u8 {
+            return .Some((v, (pos - start) == sql_varint_len(v)))
+        }
+    }
+    if pos >= end { return .None }
+    let b8 = src[pos]; pos += 1
+    v = (v << 8) | b8.to_u64()
+    .Some((v, (pos - start) == sql_varint_len(v)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_put_varint(mut dst: [u8], at: u64, v: u64) -> u64 {
+    let ln = sql_varint_len(v)
+    if ln == 9 {
+        dst[at + 8] = (v & 0xFFu64).to_u8()
+        let t = v >> 8
+        let i: u64 = 8
+        while i > 0 {
+            i -= 1
+            dst[at + i] = ((t & 0x7Fu64) | 0x80u64).to_u8()
+            t >>= 7
+        }
+        return at + 9
+    }
+    let t = v
+    let i = ln
+    while i > 0 {
+        i -= 1
+        let b = (t & 0x7Fu64).to_u8()
+        dst[at + i] = if i + 1 < ln { b | 0x80u8 } else { b }
+        t >>= 7
+    }
+    at + ln
+}
+
+@inline(always)
+priv fn sql_st_bytes(st: u64) -> u64 {
+    if st == 0 || st == 8 || st == 9 { 0 }
+    else if st <= 4 { st }
+    else if st == 5 { 6 }
+    else if st == 6 || st == 7 { 8 }
+    else if st >= 12 { (st - 12) >> 1 }
+    else { 0xFFFF_FFFFu64 } // invalid reserved 10/11
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_load_be_i64(src: [u8], at: u64, nb: u64) -> i64 {
+    if nb == 0 { return 0 }
+    let v: u64 = if (src[at] & 0x80u8) != 0 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0u64 }
+    for i in 0..nb { v = (v << 8) | src[at + i].to_u64() }
+    v.to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_store_be_i64(mut dst: [u8], at: u64, val: i64, nb: u64) {
+    let u = val.to_u64()
+    let i = nb
+    while i > 0 {
+        i -= 1
+        dst[at + i] = (u & 0xFFu64).to_u8()
+        u >>= 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_load_u64_be(src: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = (v << 8) | src[at + i].to_u64() }
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    let u = v
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        dst[at + i] = (u & 0xFFu64).to_u8()
+        u >>= 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_zz64(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_unzz64(z: u64) -> i64 {
+    ((z >> 1) ^ (0u64 - (z & 1))).to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_bits_i64(v: i64) -> u64 {
+    let a = if v < 0 { (0i64 - v).to_u64() } else { v.to_u64() }
+    if a >= 0x7FFF_FFFF_FFFF_FFFFu64 { 64u64 } else { 64u64 - (a + 1).leading_zeros() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_bits_u64(u: u64) -> u64 {
+    if u >= 0x7FFF_FFFF_FFFF_FFFFu64 { 64u64 } else { 64u64 - (u + 1).leading_zeros() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_f64_to_ord(u: u64) -> u64 {
+    if (u & 0x8000_0000_0000_0000u64) != 0 { ~u } else { u ^ 0x8000_0000_0000_0000u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_ord_to_f64(o: u64) -> u64 {
+    if (o & 0x8000_0000_0000_0000u64) != 0 { o ^ 0x8000_0000_0000_0000u64 } else { ~o }
+}
+
+/// Zero-schema SQLite 3 database header detector (`"SQLite format 3\0"` + valid power-of-two `page_size`).
+pub fn detect_sqlite_header(src: [u8]) -> SqliteHint {
+    let n = src.len()
+    if n < 8_192 { return SqliteHint.none() }
+    // Exact 16-byte magic "SQLite format 3\0"
+    let mag: [u8; 16] = [83, 81, 76, 105, 116, 101, 32, 102, 111, 114, 109, 97, 116, 32, 51, 0]
+    for i in 0..16u64 {
+        if src[i] != mag[i] { return SqliteHint.none() }
+    }
+    let ps_raw = sql_load_u16_be(src, 16).to_u64()
+    let psz: u64 = if ps_raw == 1 { 65_536 } else { ps_raw }
+    if psz < 512 || psz > 65_536 || (psz & (psz - 1)) != 0 { return SqliteHint.none() }
+    let wv = src[18]; let rv = src[19]
+    if (wv != 1 && wv != 2) || (rv != 1 && rv != 2) { return SqliteHint.none() }
+    let rsv = src[20].to_u64()
+    if rsv >= psz || psz - rsv < 480 { return SqliteHint.none() }
+    if n < psz * 2 { return SqliteHint.none() }
+    SqliteHint { page_size: psz.to_u32(), usable_size: (psz - rsv).to_u32() }
+}
+
+// ============================================================================
+// 2. SQLITE 3 LEAF B-TREE PAGE VALIDATION & COLUMNAR CHUNK ENCODER
+// ============================================================================
+/// Verifies a page is a clean contiguous `0x0D` Leaf Table B-Tree page with canonical varints,
+/// no freeblocks/fragments/overflows, and uniform column count `out_k`.
+/// Returns `(cell_count, n_cols, gap_is_zero, cell_area)` or `(0, 0, false, 0)` if fallback needed.
+@overflow(wrap)
+priv fn sql_inspect_leaf_page(
+    page: [u8], usable: u64, is_page0: bool,
+) -> (u64, u64, bool, u64) {
+    let ho: u64 = if is_page0 { 100 } else { 0 }
+    if ho + 8 > usable || page[ho] != 0x0Du8 { return (0, 0, false, 0) }
+    let freeblk = sql_load_u16_be(page, ho + 1)
+    let ncell = sql_load_u16_be(page, ho + 3).to_u64()
+    let carea_r = sql_load_u16_be(page, ho + 5).to_u64()
+    let carea: u64 = if carea_r == 0 { 65_536 } else { carea_r }
+    let frag = page[ho + 7]
+    if freeblk != 0 || frag != 0 || ncell < 2 || ncell > 2_048 { return (0, 0, false, 0) }
+    let ptr_end = ho + 8 + ncell * 2
+    if ptr_end > carea || carea > usable { return (0, 0, false, 0) }
+    let max_local = usable - 35
+
+    let cur_end = usable
+    let exp_k: u64 = 0
+    for ci in 0..ncell {
+        let coff = sql_load_u16_be(page, ho + 8 + ci * 2).to_u64()
+        if coff < carea || coff >= cur_end { return (0, 0, false, 0) }
+        let q = coff
+        let .Some((plen, c_pl)) = sql_get_varint(page, mut q, cur_end) else { return (0, 0, false, 0) }
+        if !c_pl || plen == 0 || plen > max_local { return (0, 0, false, 0) }
+        let .Some((_, c_rid)) = sql_get_varint(page, mut q, cur_end) else { return (0, 0, false, 0) }
+        if !c_rid || q + plen != cur_end { return (0, 0, false, 0) }
+
+        // Parse record header & verify exact payload length + canonical varints + uniform column count
+        let r = q
+        let .Some((hlen, c_hl)) = sql_get_varint(page, mut r, cur_end) else { return (0, 0, false, 0) }
+        if !c_hl || hlen < 2 || hlen > plen { return (0, 0, false, 0) }
+        let hend = q + hlen
+        let k: u64 = 0
+        let d_sum: u64 = 0
+        while r < hend {
+            let .Some((st, c_st)) = sql_get_varint(page, mut r, hend) else { return (0, 0, false, 0) }
+            if !c_st || k >= SQL_MAX_COLS { return (0, 0, false, 0) }
+            let sb = sql_st_bytes(st)
+            if sb > plen { return (0, 0, false, 0) }
+            d_sum += sb
+            k += 1
+        }
+        if r != hend || hlen + d_sum != plen { return (0, 0, false, 0) }
+        if ci == 0 {
+            if k < 2 || k > SQL_MAX_COLS { return (0, 0, false, 0) }
+            exp_k = k
+        } else if k != exp_k {
+            return (0, 0, false, 0)
+        }
+        cur_end = coff
+    }
+    if cur_end != carea { return (0, 0, false, 0) }
+
+    let gap_zero = for i in ptr_end..carea {
+        if page[i] != 0 { break false }
+    } else { true }
+    (ncell, exp_k, gap_zero, carea)
+}
+
+/// Encodes an array of signed `i64` values using exact `LZCNT` bit-cost selection over:
+///   - `0`: Frame-of-Reference (`min_v` in header, unsigned `x - min_v`!)
+///   - `1`: `D1` (`v0` in header, zigzag `x[i] - x[i-1]` for `i >= 1`)
+///   - `2`: `D2` (`v0, v1` in header, zigzag `x[i] - (2*x[i-1] - x[i-2])` for `i >= 2`)
+///   - `3`: `D1-Step` (`v0, step` in header, zigzag `x[i] - x[i-1] - step` for `i >= 1` -> 0 bytes on counters!)
+@overflow(wrap)
+priv fn sql_encode_i64_col(
+    vals: [i64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = vals.len()
+    if n == 0 || d_at + 24 >= d_end { return 0 }
+    let min_v = vals[0]
+    for i in 1..n {
+        if vals[i] < min_v { min_v = vals[i] }
+    }
+    let samp = std.num.min(n, 512)
+    let step: i64 = if samp >= 2 {
+        (vals[samp - 1] - vals[0]) / (samp - 1).to_i64()
+    } else { 0 }
+    let s0: u64 = 0; let s1: u64 = 0; let s2: u64 = 0; let s3: u64 = 0
+    for i in 2..samp {
+        let x0 = vals[i]; let x1 = vals[i - 1]; let x2 = vals[i - 2]
+        let for_u = x0.to_u64() - min_v.to_u64()
+        s0 += sql_bits_u64(for_u)
+        s1 += 1 + sql_bits_i64(x0 - x1)
+        s2 += 1 + sql_bits_i64(x0 - (x1 * 2 - x2))
+        s3 += 1 + sql_bits_i64(x0 - x1 - step)
+    }
+    let pred: u8 = 0
+    let best = s0
+    if s1 < best { best = s1; pred = 1 }
+    if s2 < best { best = s2; pred = 2 }
+    if s3 < best { pred = 3 }
+    if n < 2 && pred != 0 { pred = 0 }
+    if n < 3 && pred == 2 { pred = 1 }
+
+    let m = if pred == 0 { n } else if pred == 2 { n - 2 } else { n - 1 }
+    let zz = Vec.filled(m, 0u64)
+    let zm = zz.items.slice_mut(0, m)
+    let max_z: u64 = 0
+    if pred == 0 {
+        let mu = min_v.to_u64()
+        for i in 0..n {
+            let z = vals[i].to_u64() - mu
+            zm[i] = z
+            max_z |= z
+        }
+    } else if pred == 1 {
+        let p1 = vals[0]
+        for i in 1..n {
+            let x = vals[i]
+            let z = sql_zz64(x - p1)
+            zm[i - 1] = z
+            max_z |= z
+            p1 = x
+        }
+    } else if pred == 2 {
+        let p2 = vals[0]; let p1 = vals[1]
+        for i in 2..n {
+            let x = vals[i]
+            let z = sql_zz64(x - (p1 * 2 - p2))
+            zm[i - 2] = z
+            max_z |= z
+            p2 = p1; p1 = x
+        }
+    } else {
+        let p1 = vals[0]
+        for i in 1..n {
+            let x = vals[i]
+            let z = sql_zz64(x - p1 - step)
+            zm[i - 1] = z
+            max_z |= z
+            p1 = x
+        }
+    }
+    let nbytes: u64 = if max_z == 0 {
+        0
+    } else {
+        let nb: u64 = 1
+        while nb < 8 && (max_z >> (nb * 8)) != 0 { nb += 1 }
+        nb
+    }
+    dst[d_at] = pred
+    dst[d_at + 1] = nbytes.to_u8()
+    let p = d_at + 2
+    if pred == 0 {
+        p = sql_put_varint(mut dst, p, sql_zz64(min_v))
+    } else if pred == 1 {
+        p = sql_put_varint(mut dst, p, sql_zz64(vals[0]))
+    } else if pred == 2 {
+        p = sql_put_varint(mut dst, p, sql_zz64(vals[0]))
+        p = sql_put_varint(mut dst, p, sql_zz64(vals[1]))
+    } else {
+        p = sql_put_varint(mut dst, p, sql_zz64(vals[0]))
+        p = sql_put_varint(mut dst, p, sql_zz64(step))
+    }
+    if nbytes == 0 || m == 0 { return p - d_at }
+    let pl = Vec.filled(m, 0u8)
+    for b in 0..nbytes {
+        let sh = b * 8
+        let pm = pl.items.slice_mut(0, m)
+        for i in 0..m { pm[i] = ((zz[i] >> sh) & 255).to_u8() }
+        let sz = ct_enc_stream_flags(pl, mut dst, p, d_end, sflags)
+        if sz == 0 { return 0 }
+        p += sz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn sql_decode_i64_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [i64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos + 2 > s_end || n == 0 || n > out.len() { return false }
+    let pred = src[pos]; let nbytes = src[pos + 1].to_u64(); pos += 2
+    if pred > 3 || nbytes > 8 { return false }
+    if (pred == 1 || pred == 3) && n < 2 { return false }
+    if pred == 2 && n < 3 { return false }
+    let .Some((h0_z, _)) = sql_get_varint(src, mut pos, s_end) else { return false }
+    let h0 = sql_unzz64(h0_z)
+    let h1: i64 = 0
+    if pred == 2 || pred == 3 {
+        let .Some((h1_z, _)) = sql_get_varint(src, mut pos, s_end) else { return false }
+        h1 = sql_unzz64(h1_z)
+    }
+    let m = if pred == 0 { n } else if pred == 2 { n - 2 } else { n - 1 }
+    let zz = Vec.filled(m, 0u64)
+    if nbytes > 0 && m > 0 {
+        let zm = zz.items.slice_mut(0, m)
+        let pl = Vec.filled(m, 0u8)
+        for b in 0..nbytes {
+            let pm = pl.items.slice_mut(0, m)
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, m, mut hdec, mut f10) { return false }
+            let sh = b * 8
+            for i in 0..m { zm[i] |= pl[i].to_u64() << sh }
+        }
+    }
+    if pred == 0 {
+        let mu = h0.to_u64()
+        for i in 0..n { out[i] = (mu + zz[i]).to_i64() }
+    } else if pred == 1 {
+        out[0] = h0
+        let a1 = h0
+        for i in 1..n {
+            let x = a1 + sql_unzz64(zz[i - 1])
+            out[i] = x; a1 = x
+        }
+    } else if pred == 2 {
+        out[0] = h0; out[1] = h1
+        let a2 = h0; let a1 = h1
+        for i in 2..n {
+            let x = (a1 * 2 - a2) + sql_unzz64(zz[i - 2])
+            out[i] = x; a2 = a1; a1 = x
+        }
+    } else {
+        out[0] = h0
+        let a1 = h0
+        for i in 1..n {
+            let x = a1 + h1 + sql_unzz64(zz[i - 1])
+            out[i] = x; a1 = x
+        }
+    }
+    true
+}
+
+/// Encodes per-row `serial_type` values compactly (`u8` plane + rare `>= 255` varint escapes).
+@overflow(wrap)
+priv fn sql_encode_st_stream(
+    sts: [u64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = sts.len()
+    let b8 = Vec.filled(n, 0u8)
+    let bm = b8.items.slice_mut(0, n)
+    let esc: Vec<u64> = []
+    for i in 0..n {
+        if sts[i] < 255 {
+            bm[i] = sts[i].to_u8()
+        } else {
+            bm[i] = 255u8
+            esc.push(sts[i])
+        }
+    }
+    let sz = ct_enc_stream_flags(b8, mut dst, d_at, d_end, sflags)
+    if sz == 0 { return 0 }
+    let p = d_at + sz
+    if p + 8 >= d_end { return 0 }
+    p = put_varint(mut dst, p, esc.len().to_u32())
+    for i in 0..esc.len() {
+        if p + 10 >= d_end { return 0 }
+        p = sql_put_varint(mut dst, p, esc[i])
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn sql_decode_st_stream(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out_st: [u64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if n > out_st.len() { return false }
+    let b8 = Vec.filled(n, 0u8)
+    let bm = b8.items.slice_mut(0, n)
+    if !ct_dec_stream(src, mut pos, s_end, mut bm, 0, n, mut hdec, mut f10) { return false }
+    let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return false }
+    let ne = ne_u.to_u64()
+    let ei: u64 = 0
+    for i in 0..n {
+        if b8[i] < 255 {
+            out_st[i] = b8[i].to_u64()
+        } else {
+            if ei >= ne { return false }
+            let .Some((sv, _)) = sql_get_varint(src, mut pos, s_end) else { return false }
+            if sql_st_bytes(sv) == 0xFFFF_FFFFu64 { return false }
+            out_st[i] = sv
+            ei += 1
+        }
+    }
+    ei == ne
+}
+
+/// ALP decimal scale powers `10^0 .. 10^6`.
+priv fn sql_pow10_f64(exp: u64) -> f64 {
+    if exp == 0 { 1.0 }
+    else if exp == 1 { 10.0 }
+    else if exp == 2 { 100.0 }
+    else if exp == 3 { 1_000.0 }
+    else if exp == 4 { 10_000.0 }
+    else if exp == 5 { 100_000.0 }
+    else { 1_000_000.0 }
+}
+
+/// Exact bit-identical ALP rounding test for IEEE-754 `f64` at `10^exp`.
+@inline(always)
+priv fn sql_alp_try_round(u_bits: u64, mult: f64) -> (bool, i64) {
+    let exp_bits = (u_bits >> 52) & 0x7FFu64
+    if exp_bits == 0x7FFu64 { return (false, 0) } // NaN/Inf -> exception
+    if u_bits == 0x8000_0000_0000_0000u64 { return (false, 0) } // -0.0 -> exception
+    let fv = f64.from_bits(u_bits)
+    let scaled = fv * mult
+    if scaled >= 4_503_599_627_370_495.0 || scaled <= -4_503_599_627_370_495.0 { return (false, 0) }
+    let iv = (if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }).to_i64()
+    let rec = iv.to_f64() / mult
+    (rec.to_bits() == u_bits, iv)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sql_eq_slice(src: [u8], a: u64, b: u64, len: u64) -> bool {
+    if a == b { return true }
+    for i in 0..len {
+        if src[a + i] != src[b + i] { return false }
+    }
+    true
+}
+
+/// Encodes one SQLite column (`R` rows) using the optimal bijective typed codec:
+/// `CONST`, `DICT` (`<=255` unique `(st, val)`), `INT` (`D1`/`D2`), `F64_ALP` (exact `10^e` + sparse
+/// exceptions), `F64_ORD` (`D1`/`D2`/`XOR`), or `RAW` (`FSE10`/`HUF`/`Turbo-LZ`).
+@overflow(wrap)
+priv fn sql_encode_column(
+    src: [u8], sts: [u64], offs: [u32], lens: [u32],
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let nr = sts.len()
+    if nr == 0 || d_at + 16 >= d_end { return 0 }
+
+    // 1. Check CONST (all rows identical `(st, bytes)`)
+    let st0 = sts[0]; let o0 = offs[0].to_u64(); let l0 = lens[0].to_u64()
+    let all_const = for r in 1..nr {
+        if sts[r] != st0 || lens[r].to_u64() != l0 { break false }
+        if l0 > 0 && !sql_eq_slice(src, o0, offs[r].to_u64(), l0) { break false }
+    } else { true }
+    if all_const {
+        if d_at + 12 + l0 >= d_end { return 0 }
+        dst[d_at] = SQL_COL_CONST
+        let p = sql_put_varint(mut dst, d_at + 1, st0)
+        if l0 > 0 { copy_bytes(mut dst, p, src, o0, l0); p += l0 }
+        return p - d_at
+    }
+
+    // 2. Check DICT (<= 255 unique `(st, bytes)` pairs via tiny open-addressed hash table!)
+    let d_st: Vec<u64> = []
+    let d_off: Vec<u32> = []
+    let d_len: Vec<u32> = []
+    let htab = [0xFFFFu16; 1024]
+    let idxs = Vec.filled(nr, 0u8)
+    let im = idxs.items.slice_mut(0, nr)
+    let dict_ok = true
+    let dict_bytes: u64 = 0
+    for r in 0..nr {
+        let st = sts[r]; let ro = offs[r].to_u64(); let rl = lens[r].to_u64()
+        let h = (st * 0x9E37_79B9_7F4A_7C15u64) ^ (rl * 0x517C_C1B7_2722_0A95u64)
+        if rl > 0 { h ^= hash64(src[ro..ro + rl], 0x51C0u64) }
+        let slot = (h ^ (h >> 10)) & 1023u64
+        let found: u64 = 0xFFFF
+        loop {
+            let e = htab[slot].to_u64()
+            if e == 0xFFFF { break }
+            if d_st[e] == st && d_len[e].to_u64() == rl {
+                if rl == 0 || sql_eq_slice(src, ro, d_off[e].to_u64(), rl) {
+                    found = e; break
+                }
+            }
+            slot = (slot + 1) & 1023u64
+        }
+        if found == 0xFFFF {
+            if d_st.len() >= SQL_MAX_DICT || dict_bytes + rl + 4 > 32_768 {
+                dict_ok = false; break
+            }
+            let nid = d_st.len()
+            htab[slot] = nid.to_u16()
+            d_st.push(st); d_off.push(offs[r]); d_len.push(lens[r])
+            dict_bytes += rl + 4
+            im[r] = nid.to_u8()
+        } else {
+            im[r] = found.to_u8()
+        }
+    }
+    // Use DICT when unique entries <= min(255, nr / 4) (categorical text, small-card ints & prices!)
+    if dict_ok && d_st.len() * 4 <= nr {
+        let p = d_at
+        dst[p] = SQL_COL_DICT; p += 1
+        dst[p] = d_st.len().to_u8(); p += 1
+        for di in 0..d_st.len() {
+            let dl = d_len[di].to_u64()
+            if p + 12 + dl >= d_end { return 0 }
+            p = sql_put_varint(mut dst, p, d_st[di])
+            if dl > 0 { copy_bytes(mut dst, p, src, d_off[di].to_u64(), dl); p += dl }
+        }
+        let isz = ct_enc_stream_flags(idxs, mut dst, p, d_end, sflags | 2u8)
+        if isz == 0 { return 0 }
+        return (p + isz) - d_at
+    }
+
+    // 3. Classify dominant numeric type (INT st in {1..6, 8, 9} vs F64 st == 7)
+    let int_cnt: u64 = 0
+    let f64_cnt: u64 = 0
+    for r in 0..nr {
+        let s = sts[r]
+        if (s >= 1 && s <= 6) || s == 8 || s == 9 { int_cnt += 1 }
+        else if s == 7 { f64_cnt += 1 }
+    }
+
+    // 3A. Signed Integer Column (`SQL_COL_INT`)
+    if int_cnt * 100 >= nr * 95 {
+        let ivals = Vec.filled(nr, 0i64)
+        let ivm = ivals.items.slice_mut(0, nr)
+        let exc_r: Vec<u32> = []
+        let last_v: i64 = 0
+        for r in 0..nr {
+            let s = sts[r]
+            if s >= 1 && s <= 6 {
+                let v = sql_load_be_i64(src, offs[r].to_u64(), lens[r].to_u64())
+                ivm[r] = v; last_v = v
+            } else if s == 8 {
+                ivm[r] = 0; last_v = 0
+            } else if s == 9 {
+                ivm[r] = 1; last_v = 1
+            } else {
+                ivm[r] = last_v
+                exc_r.push(r.to_u32())
+            }
+        }
+        let p = d_at
+        dst[p] = SQL_COL_INT; p += 1
+        let st_sz = sql_encode_st_stream(sts, mut dst, p, d_end, sflags)
+        if st_sz == 0 { return 0 }
+        p += st_sz
+        let isz = sql_encode_i64_col(ivals, mut dst, p, d_end, sflags)
+        if isz == 0 { return 0 }
+        p += isz
+        if p + 8 >= d_end { return 0 }
+        p = put_varint(mut dst, p, exc_r.len().to_u32())
+        let prev_er: u32 = 0
+        for ei in 0..exc_r.len() {
+            let r = exc_r[ei]
+            let el = lens[r.to_u64()].to_u64()
+            if p + 8 + el >= d_end { return 0 }
+            p = put_varint(mut dst, p, r - prev_er)
+            prev_er = r
+            if el > 0 { copy_bytes(mut dst, p, src, offs[r.to_u64()].to_u64(), el); p += el }
+        }
+        return p - d_at
+    }
+
+    // 3B. IEEE-754 Big-Endian `f64` Column (`SQL_COL_F64_ALP` or `SQL_COL_F64_ORD`)
+    if f64_cnt * 100 >= nr * 95 {
+        // Probe SIGMOD-2024 ALP exact decimal scaling (`10^0 .. 10^6`) on first 256 `f64` values
+        let samp_u: Vec<u64> = Vec.with_capacity(256)
+        for r in 0..nr {
+            if sts[r] == 7 {
+                samp_u.push(sql_load_u64_be(src, offs[r].to_u64()))
+                if samp_u.len() >= 256 { break }
+            }
+        }
+        let best_exp: u64 = 99
+        let best_hits: u64 = 0
+        if samp_u.len() >= 16 {
+            for e in 0..7u64 {
+                let mult = sql_pow10_f64(e)
+                let hits: u64 = 0
+                for si in 0..samp_u.len() {
+                    let (ok, _) = sql_alp_try_round(samp_u[si], mult)
+                    if ok { hits += 1 }
+                }
+                if hits * 100 >= samp_u.len() * 88 && hits > best_hits {
+                    best_hits = hits
+                    best_exp = e
+                    if hits == samp_u.len() { break }
+                }
+            }
+        }
+
+        if best_exp < 7 {
+            let mult = sql_pow10_f64(best_exp)
+            let ivals = Vec.filled(nr, 0i64)
+            let ivm = ivals.items.slice_mut(0, nr)
+            let exc_r: Vec<u32> = []
+            let last_v: i64 = 0
+            for r in 0..nr {
+                if sts[r] == 7 {
+                    let u = sql_load_u64_be(src, offs[r].to_u64())
+                    let (ok, iv) = sql_alp_try_round(u, mult)
+                    if ok {
+                        ivm[r] = iv; last_v = iv
+                    } else {
+                        ivm[r] = last_v
+                        exc_r.push(r.to_u32())
+                    }
+                } else {
+                    ivm[r] = last_v
+                    exc_r.push(r.to_u32())
+                }
+            }
+            // Only commit ALP if overall exception rate <= 15%
+            if exc_r.len() * 100 <= nr * 15 {
+                let p = d_at
+                dst[p] = SQL_COL_F64_ALP; p += 1
+                dst[p] = best_exp.to_u8(); p += 1
+                let st_sz = sql_encode_st_stream(sts, mut dst, p, d_end, sflags)
+                if st_sz == 0 { return 0 }
+                p += st_sz
+                let isz = sql_encode_i64_col(ivals, mut dst, p, d_end, sflags)
+                if isz == 0 { return 0 }
+                p += isz
+                if p + 8 >= d_end { return 0 }
+                p = put_varint(mut dst, p, exc_r.len().to_u32())
+                let prev_er: u32 = 0
+                for ei in 0..exc_r.len() {
+                    let r = exc_r[ei]
+                    let el = lens[r.to_u64()].to_u64()
+                    if p + 8 + el >= d_end { return 0 }
+                    p = put_varint(mut dst, p, r - prev_er)
+                    prev_er = r
+                    if el > 0 { copy_bytes(mut dst, p, src, offs[r.to_u64()].to_u64(), el); p += el }
+                }
+                return p - d_at
+            }
+        }
+
+        // Continuous IEEE-754 fallback: order-preserving D1 / D2 / XOR + 8 byte planes!
+        let ords = Vec.filled(nr, 0u64)
+        let om = ords.items.slice_mut(0, nr)
+        let exc_r: Vec<u32> = []
+        let last_o: u64 = 0
+        for r in 0..nr {
+            if sts[r] == 7 {
+                let o = sql_f64_to_ord(sql_load_u64_be(src, offs[r].to_u64()))
+                om[r] = o; last_o = o
+            } else {
+                om[r] = last_o
+                exc_r.push(r.to_u32())
+            }
+        }
+        let samp = std.num.min(nr, 512)
+        let sd1: u64 = 0; let sd2: u64 = 0; let sxor: u64 = 0
+        for i in 2..samp {
+            let o0 = ords[i]; let o1 = ords[i - 1]; let o2 = ords[i - 2]
+            sd1 += sql_bits_u64(sql_zz64((o0 - o1).to_i64()))
+            sd2 += sql_bits_u64(sql_zz64((o0 - (o1 * 2 - o2)).to_i64()))
+            sxor += sql_bits_u64(o0 ^ o1)
+        }
+        let pred: u8 = if sxor <= sd1 && sxor <= sd2 { 3 } else if sd2 < sd1 { 2 } else { 1 }
+        let p = d_at
+        dst[p] = SQL_COL_F64_ORD; p += 1
+        dst[p] = pred; p += 1
+        let st_sz = sql_encode_st_stream(sts, mut dst, p, d_end, sflags)
+        if st_sz == 0 { return 0 }
+        p += st_sz
+        let tr = Vec.filled(nr, 0u64)
+        let tm = tr.items.slice_mut(0, nr)
+        if pred == 1 {
+            for i in 0..nr { tm[i] = if i == 0 { ords[0] } else { sql_zz64((ords[i] - ords[i - 1]).to_i64()) } }
+        } else if pred == 2 {
+            for i in 0..nr {
+                tm[i] = if i == 0 { ords[0] }
+                    else if i == 1 { sql_zz64((ords[1] - ords[0]).to_i64()) }
+                    else { sql_zz64((ords[i] - (ords[i - 1] * 2 - ords[i - 2])).to_i64()) }
+            }
+        } else {
+            for i in 0..nr { tm[i] = if i == 0 { ords[0] } else { ords[i] ^ ords[i - 1] } }
+        }
+        let pl = Vec.filled(nr, 0u8)
+        for b in 0..8u64 {
+            let sh = b * 8
+            let pm = pl.items.slice_mut(0, nr)
+            for i in 0..nr { pm[i] = ((tr[i] >> sh) & 255).to_u8() }
+            let sz = ct_enc_stream_flags(pl, mut dst, p, d_end, sflags)
+            if sz == 0 { return 0 }
+            p += sz
+        }
+        if p + 8 >= d_end { return 0 }
+        p = put_varint(mut dst, p, exc_r.len().to_u32())
+        let prev_er: u32 = 0
+        for ei in 0..exc_r.len() {
+            let r = exc_r[ei]
+            let el = lens[r.to_u64()].to_u64()
+            if p + 8 + el >= d_end { return 0 }
+            p = put_varint(mut dst, p, r - prev_er)
+            prev_er = r
+            if el > 0 { copy_bytes(mut dst, p, src, offs[r.to_u64()].to_u64(), el); p += el }
+        }
+        return p - d_at
+    }
+
+    // 4. High-cardinality TEXT/BLOB column (`SQL_COL_RAW` with Turbo-LZ + FSE10 + HUF)
+    let tot_b: u64 = 0
+    for r in 0..nr { tot_b += lens[r].to_u64() }
+    let cat = Vec.filled(tot_b, 0u8)
+    let cm = cat.items.slice_mut(0, tot_b)
+    let cp: u64 = 0
+    for r in 0..nr {
+        let rl = lens[r].to_u64()
+        if rl > 0 { copy_bytes(mut cm, cp, src, offs[r].to_u64(), rl); cp += rl }
+    }
+    let p = d_at
+    dst[p] = SQL_COL_RAW; p += 1
+    let st_sz = sql_encode_st_stream(sts, mut dst, p, d_end, sflags)
+    if st_sz == 0 { return 0 }
+    p += st_sz
+    let csz = ct_enc_stream_flags(cat, mut dst, p, d_end, sflags | 2u8)
+    if csz == 0 { return 0 }
+    (p + csz) - d_at
+}
+
+priv struct SqlDecCol {
+    sts: Vec<u64>
+    data: Vec<u8>
+    offs: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn sql_decode_column(
+    src: [u8], mut pos: u64, s_end: u64, nr: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> Option<SqlDecCol> {
+    if pos >= s_end || nr == 0 { return .None }
+    let mode = src[pos]; pos += 1
+    let sts = Vec.filled(nr, 0u64)
+    let stm = sts.items.slice_mut(0, nr)
+    let offs = Vec.filled(nr, 0u32)
+    let om = offs.items.slice_mut(0, nr)
+
+    if mode == SQL_COL_CONST {
+        let .Some((st0, _)) = sql_get_varint(src, mut pos, s_end) else { return .None }
+        let blen = sql_st_bytes(st0)
+        if blen == 0xFFFF_FFFFu64 || blen > s_end - pos { return .None }
+        let data = Vec.filled(blen, 0u8)
+        if blen > 0 { copy_bytes(mut data.items.slice_mut(0, blen), 0, src, pos, blen); pos += blen }
+        for r in 0..nr { stm[r] = st0; om[r] = 0u32 }
+        return .Some(SqlDecCol { sts, data, offs })
+    }
+
+    if mode == SQL_COL_DICT {
+        if pos >= s_end { return .None }
+        let nd = src[pos].to_u64(); pos += 1
+        if nd == 0 || nd > SQL_MAX_DICT { return .None }
+        let d_st = Vec.filled(nd, 0u64)
+        let dsm = d_st.items.slice_mut(0, nd)
+        let d_off = Vec.filled(nd, 0u32)
+        let dom = d_off.items.slice_mut(0, nd)
+        let pool = std.bytes.Bytes.new()
+        for di in 0..nd {
+            let .Some((sv, _)) = sql_get_varint(src, mut pos, s_end) else { return .None }
+            let bl = sql_st_bytes(sv)
+            if bl == 0xFFFF_FFFFu64 || bl > s_end - pos || pool.len() + bl > 16_777_216 { return .None }
+            dsm[di] = sv
+            dom[di] = pool.len().to_u32()
+            if bl > 0 { pool.push_bytes(src[pos..pos + bl]); pos += bl }
+        }
+        let idxs = Vec.filled(nr, 0u8)
+        let im = idxs.items.slice_mut(0, nr)
+        if !ct_dec_stream(src, mut pos, s_end, mut im, 0, nr, mut hdec, mut f10) { return .None }
+        for r in 0..nr {
+            let di = idxs[r].to_u64()
+            if di >= nd { return .None }
+            stm[r] = d_st[di]
+            om[r] = d_off[di]
+        }
+        return .Some(SqlDecCol { sts, data: std.bytes.Bytes.into_vec(move pool), offs })
+    }
+
+    if mode == SQL_COL_INT {
+        if !sql_decode_st_stream(src, mut pos, s_end, nr, mut stm, mut hdec, mut f10) { return .None }
+        let ivals = Vec.filled(nr, 0i64)
+        let ivm = ivals.items.slice_mut(0, nr)
+        if !sql_decode_i64_col(src, mut pos, s_end, nr, mut ivm, mut hdec, mut f10) { return .None }
+        let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return .None }
+        let ne = ne_u.to_u64()
+        if ne > nr { return .None }
+        let tot_b: u64 = 0
+        for r in 0..nr {
+            let bl = sql_st_bytes(sts[r])
+            if bl > 1_048_576 || tot_b + bl > 16_777_216 { return .None }
+            om[r] = tot_b.to_u32()
+            tot_b += bl
+        }
+        let data = Vec.filled(tot_b, 0u8)
+        let dm = data.items.slice_mut(0, tot_b)
+        for r in 0..nr {
+            let s = sts[r]
+            if s >= 1 && s <= 6 {
+                sql_store_be_i64(mut dm, offs[r].to_u64(), ivals[r], sql_st_bytes(s))
+            }
+        }
+        let cur_r: u64 = 0
+        for _ in 0..ne {
+            let .Some(dr) = get_varint(src, mut pos, s_end) else { return .None }
+            cur_r += dr.to_u64()
+            if cur_r >= nr { return .None }
+            let bl = sql_st_bytes(sts[cur_r])
+            if bl > s_end - pos { return .None }
+            if bl > 0 { copy_bytes(mut dm, offs[cur_r].to_u64(), src, pos, bl); pos += bl }
+        }
+        return .Some(SqlDecCol { sts, data, offs })
+    }
+
+    if mode == SQL_COL_F64_ALP {
+        if pos >= s_end { return .None }
+        let exp = src[pos].to_u64(); pos += 1
+        if exp > 6 { return .None }
+        let mult = sql_pow10_f64(exp)
+        if !sql_decode_st_stream(src, mut pos, s_end, nr, mut stm, mut hdec, mut f10) { return .None }
+        let ivals = Vec.filled(nr, 0i64)
+        let ivm = ivals.items.slice_mut(0, nr)
+        if !sql_decode_i64_col(src, mut pos, s_end, nr, mut ivm, mut hdec, mut f10) { return .None }
+        let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return .None }
+        let ne = ne_u.to_u64()
+        if ne > nr { return .None }
+        let tot_b: u64 = 0
+        for r in 0..nr {
+            let bl = sql_st_bytes(sts[r])
+            if bl > 1_048_576 || tot_b + bl > 16_777_216 { return .None }
+            om[r] = tot_b.to_u32()
+            tot_b += bl
+        }
+        let data = Vec.filled(tot_b, 0u8)
+        let dm = data.items.slice_mut(0, tot_b)
+        for r in 0..nr {
+            if sts[r] == 7 {
+                let u = (ivals[r].to_f64() / mult).to_bits()
+                sql_store_u64_be(mut dm, offs[r].to_u64(), u)
+            }
+        }
+        let cur_r: u64 = 0
+        for _ in 0..ne {
+            let .Some(dr) = get_varint(src, mut pos, s_end) else { return .None }
+            cur_r += dr.to_u64()
+            if cur_r >= nr { return .None }
+            let bl = sql_st_bytes(sts[cur_r])
+            if bl > s_end - pos { return .None }
+            if bl > 0 { copy_bytes(mut dm, offs[cur_r].to_u64(), src, pos, bl); pos += bl }
+        }
+        return .Some(SqlDecCol { sts, data, offs })
+    }
+
+    if mode == SQL_COL_F64_ORD {
+        if pos >= s_end { return .None }
+        let pred = src[pos]; pos += 1
+        if pred < 1 || pred > 3 { return .None }
+        if !sql_decode_st_stream(src, mut pos, s_end, nr, mut stm, mut hdec, mut f10) { return .None }
+        let tr = Vec.filled(nr, 0u64)
+        let tm = tr.items.slice_mut(0, nr)
+        let pl = Vec.filled(nr, 0u8)
+        for b in 0..8u64 {
+            let pm = pl.items.slice_mut(0, nr)
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, nr, mut hdec, mut f10) { return .None }
+            let sh = b * 8
+            for i in 0..nr { tm[i] |= pl[i].to_u64() << sh }
+        }
+        let .Some(ne_u) = get_varint(src, mut pos, s_end) else { return .None }
+        let ne = ne_u.to_u64()
+        if ne > nr { return .None }
+        let tot_b: u64 = 0
+        for r in 0..nr {
+            let bl = sql_st_bytes(sts[r])
+            if bl > 1_048_576 || tot_b + bl > 16_777_216 { return .None }
+            om[r] = tot_b.to_u32()
+            tot_b += bl
+        }
+        let data = Vec.filled(tot_b, 0u8)
+        let dm = data.items.slice_mut(0, tot_b)
+        if pred == 1 {
+            let a1: u64 = 0
+            for r in 0..nr {
+                let o = if r == 0 { tr[0] } else { a1 + sql_unzz64(tr[r]).to_u64() }
+                a1 = o
+                if sts[r] == 7 { sql_store_u64_be(mut dm, offs[r].to_u64(), sql_ord_to_f64(o)) }
+            }
+        } else if pred == 2 {
+            let a1: u64 = 0; let a2: u64 = 0
+            for r in 0..nr {
+                let o = if r == 0 { tr[0] }
+                    else if r == 1 { a1 + sql_unzz64(tr[1]).to_u64() }
+                    else { (a1 * 2 - a2) + sql_unzz64(tr[r]).to_u64() }
+                a2 = a1; a1 = o
+                if sts[r] == 7 { sql_store_u64_be(mut dm, offs[r].to_u64(), sql_ord_to_f64(o)) }
+            }
+        } else {
+            let a1: u64 = 0
+            for r in 0..nr {
+                let o = if r == 0 { tr[0] } else { a1 ^ tr[r] }
+                a1 = o
+                if sts[r] == 7 { sql_store_u64_be(mut dm, offs[r].to_u64(), sql_ord_to_f64(o)) }
+            }
+        }
+        let cur_r: u64 = 0
+        for _ in 0..ne {
+            let .Some(dr) = get_varint(src, mut pos, s_end) else { return .None }
+            cur_r += dr.to_u64()
+            if cur_r >= nr { return .None }
+            let bl = sql_st_bytes(sts[cur_r])
+            if bl > s_end - pos { return .None }
+            if bl > 0 { copy_bytes(mut dm, offs[cur_r].to_u64(), src, pos, bl); pos += bl }
+        }
+        return .Some(SqlDecCol { sts, data, offs })
+    }
+
+    if mode == SQL_COL_RAW {
+        if !sql_decode_st_stream(src, mut pos, s_end, nr, mut stm, mut hdec, mut f10) { return .None }
+        let tot_b: u64 = 0
+        for r in 0..nr {
+            let bl = sql_st_bytes(sts[r])
+            if bl > 1_048_576 || tot_b + bl > 16_777_216 { return .None }
+            om[r] = tot_b.to_u32()
+            tot_b += bl
+        }
+        let data = Vec.filled(tot_b, 0u8)
+        let dm = data.items.slice_mut(0, tot_b)
+        if !ct_dec_stream(src, mut pos, s_end, mut dm, 0, tot_b, mut hdec, mut f10) { return .None }
+        return .Some(SqlDecCol { sts, data, offs })
+    }
+
+    .None
+}
+
+// ============================================================================
+// 3. SINGLE-CHUNK & MULTI-CHUNK PARALLEL SQLITE ENGINE
+// ============================================================================
+@overflow(wrap)
+priv fn sqlite_compress_chunk(
+    src: [u8], hint: SqliteHint, has_page0: bool,
+    mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let n = src.len()
+    let psz = hint.page_size.to_u64()
+    let usable = hint.usable_size.to_u64()
+    if psz < 512 || usable < 480 || usable > psz || n < psz || (n % psz) != 0 { return 0 }
+    let npages = n / psz
+    if d_at + 16 >= d_end { return 0 }
+
+    // 1. Inspect every page & pick dominant column count `dom_k` among valid 0x0D leaf pages
+    let pg_nc = Vec.filled(npages, 0u16)
+    let pg_k = Vec.filled(npages, 0u8)
+    let pg_gz = Vec.filled(npages, 0u8)
+    let pg_ca = Vec.filled(npages, 0u32)
+    let k_counts = [0u32; 33]
+    for pg in 0..npages {
+        let p0 = pg * psz
+        let (nc, k, gz, ca) = sql_inspect_leaf_page(src[p0..p0 + psz], usable, has_page0 && pg == 0)
+        if nc >= 2 && k >= 2 && k <= SQL_MAX_COLS {
+            pg_nc[pg] = nc.to_u16()
+            pg_k[pg] = k.to_u8()
+            pg_gz[pg] = if gz { 1u8 } else { 0u8 }
+            pg_ca[pg] = ca.to_u32()
+            k_counts[k] += nc.to_u32()
+        }
+    }
+    let dom_k: u64 = 0
+    let best_rows: u32 = 0
+    for k in 2..=SQL_MAX_COLS {
+        if k_counts[k] > best_rows { best_rows = k_counts[k]; dom_k = k }
+    }
+    if dom_k < 2 || best_rows < 32 { return 0 }
+
+    // 2. Partition pages into columnar (`pg_kind == 1` or `2` if non-zero gap/rsv) vs raw (`pg_kind == 0`)
+    let pg_kind = Vec.filled(npages, 0u8)
+    let pkm = pg_kind.items.slice_mut(0, npages)
+    let leaf_nc: Vec<u16> = []
+    let raw_pages = std.bytes.Bytes.new()
+    let raw_gaps = std.bytes.Bytes.new()
+    let rowids: Vec<i64> = Vec.with_capacity(best_rows.to_u64())
+    let col_st: Vec<Vec<u64>> = Vec.with_capacity(dom_k)
+    let col_off: Vec<Vec<u32>> = Vec.with_capacity(dom_k)
+    let col_len: Vec<Vec<u32>> = Vec.with_capacity(dom_k)
+    for _ in 0..dom_k {
+        col_st.push(Vec.with_capacity(best_rows.to_u64()))
+        col_off.push(Vec.with_capacity(best_rows.to_u64()))
+        col_len.push(Vec.with_capacity(best_rows.to_u64()))
+    }
+
+    for pg in 0..npages {
+        let p0 = pg * psz
+        let is_p0 = has_page0 && pg == 0
+        if pg_k[pg].to_u64() != dom_k || is_p0 {
+            pkm[pg] = 0u8
+            raw_pages.push_bytes(src[p0..p0 + psz])
+            continue
+        }
+        let nc = pg_nc[pg].to_u64()
+        let ca = pg_ca[pg].to_u64()
+        let ptr_end = 8 + nc * 2
+        let has_extra = pg_gz[pg] == 0 || usable < psz
+        pkm[pg] = if has_extra { 2u8 } else { 1u8 }
+        leaf_nc.push(nc.to_u16())
+        if pg_gz[pg] == 0 {
+            raw_gaps.push_bytes(src[p0 + ptr_end..p0 + ca])
+        }
+        if usable < psz {
+            raw_gaps.push_bytes(src[p0 + usable..p0 + psz])
+        }
+        let page = src[p0..p0 + psz]
+        for ci in 0..nc {
+            let coff = sql_load_u16_be(page, 8 + ci * 2).to_u64()
+            let q = coff
+            let .Some((_, _)) = sql_get_varint(page, mut q, usable) else { return 0 }
+            let .Some((rid, _)) = sql_get_varint(page, mut q, usable) else { return 0 }
+            rowids.push(rid.to_i64())
+            let r = q
+            let .Some((hlen, _)) = sql_get_varint(page, mut r, usable) else { return 0 }
+            let hend = q + hlen
+            let dp = hend
+            for col_i in 0..dom_k {
+                let .Some((st, _)) = sql_get_varint(page, mut r, hend) else { return 0 }
+                let bl = sql_st_bytes(st)
+                col_st[col_i].push(st)
+                col_off[col_i].push((p0 + dp).to_u32())
+                col_len[col_i].push(bl.to_u32())
+                dp += bl
+            }
+        }
+    }
+
+    let tot_rows = rowids.len()
+    if tot_rows == 0 { return 0 }
+    let sflags: u8 = (if try_fse10 { 1u8 } else { 0u8 }) | 4u8 // FSE10 + ZRLE
+
+    // 3. Emit chunk header + metadata + raw pages + raw gaps + rowids + K columns!
+    let p = d_at
+    dst[p] = SQL_CHUNK_MAGIC; p += 1
+    dst[p] = dom_k.to_u8(); p += 1
+    std.bytes.store_u16_le_slice(mut dst, p, if psz == 65_536 { 1u16 } else { psz.to_u16() }); p += 2
+    std.bytes.store_u16_le_slice(mut dst, p, (psz - usable).to_u16()); p += 2
+    p = put_varint(mut dst, p, npages.to_u32())
+    p = put_varint(mut dst, p, tot_rows.to_u32())
+    p = put_varint(mut dst, p, raw_pages.len().to_u32())
+    p = put_varint(mut dst, p, raw_gaps.len().to_u32())
+
+    // Page kind map
+    let ksz = ct_enc_stream_flags(pg_kind, mut dst, p, d_end, sflags)
+    if ksz == 0 { return 0 }
+    p += ksz
+
+    // Leaf page cell counts (2 byte planes)
+    let nl = leaf_nc.len()
+    let nc_lo = Vec.filled(nl, 0u8); let nc_hi = Vec.filled(nl, 0u8)
+    let nlm = nc_lo.items.slice_mut(0, nl); let nhm = nc_hi.items.slice_mut(0, nl)
+    for i in 0..nl {
+        nlm[i] = (leaf_nc[i] & 255).to_u8()
+        nhm[i] = (leaf_nc[i] >> 8).to_u8()
+    }
+    let s_lo = ct_enc_stream_flags(nc_lo, mut dst, p, d_end, sflags)
+    if s_lo == 0 { return 0 }
+    p += s_lo
+    let s_hi = ct_enc_stream_flags(nc_hi, mut dst, p, d_end, sflags)
+    if s_hi == 0 { return 0 }
+    p += s_hi
+
+    // Raw fallback pages & non-zero gaps (Turbo-LZ + FSE10)
+    if raw_pages.len() > 0 {
+        let rsz = ct_enc_stream_flags(raw_pages.view_of(), mut dst, p, d_end, sflags | 2u8)
+        if rsz == 0 { return 0 }
+        p += rsz
+    }
+    if raw_gaps.len() > 0 {
+        let gsz = ct_enc_stream_flags(raw_gaps.view_of(), mut dst, p, d_end, sflags | 2u8)
+        if gsz == 0 { return 0 }
+        p += gsz
+    }
+
+    // RowIDs
+    let rid_sz = sql_encode_i64_col(rowids, mut dst, p, d_end, sflags)
+    if rid_sz == 0 { return 0 }
+    p += rid_sz
+
+    // K typed columns
+    for col_i in 0..dom_k {
+        let csz = sql_encode_column(src, col_st[col_i], col_off[col_i], col_len[col_i], mut dst, p, d_end, sflags)
+        if csz == 0 { return 0 }
+        p += csz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn sqlite_decompress_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 8 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != SQL_CHUNK_MAGIC { return false }
+    let dom_k = src[s_at + 1].to_u64()
+    let ps_raw = std.bytes.load_u16_le(src, s_at + 2).to_u64()
+    let psz: u64 = if ps_raw == 1 { 65_536 } else { ps_raw }
+    let rsv = std.bytes.load_u16_le(src, s_at + 4).to_u64()
+    if dom_k < 2 || dom_k > SQL_MAX_COLS || psz < 512 || psz > 65_536 || rsv >= psz { return false }
+    let usable = psz - rsv
+    let pos = s_at + 6
+    let .Some(np_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nr_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(rp_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(rg_u) = get_varint(src, mut pos, s_end) else { return false }
+    let npages = np_u.to_u64(); let nr = nr_u.to_u64()
+    let rp_len = rp_u.to_u64(); let rg_len = rg_u.to_u64()
+    if npages == 0 || npages * psz != orig_n || nr == 0 || nr > orig_n || rp_len > orig_n || rg_len > orig_n { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let pg_kind = Vec.filled(npages, 0u8)
+    let pkm = pg_kind.items.slice_mut(0, npages)
+    if !ct_dec_stream(src, mut pos, s_end, mut pkm, 0, npages, mut hdec, mut f10) { return false }
+
+    let n_leaf: u64 = 0
+    let n_raw_pg: u64 = 0
+    for pg in 0..npages {
+        if pg_kind[pg] == 0 { n_raw_pg += 1 }
+        else if pg_kind[pg] <= 2 { n_leaf += 1 }
+        else { return false }
+    }
+    if n_raw_pg * psz != rp_len { return false }
+
+    let nc_lo = Vec.filled(n_leaf, 0u8); let nc_hi = Vec.filled(n_leaf, 0u8)
+    if !ct_dec_stream(src, mut pos, s_end, mut nc_lo.items.slice_mut(0, n_leaf), 0, n_leaf, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut nc_hi.items.slice_mut(0, n_leaf), 0, n_leaf, mut hdec, mut f10) { return false }
+    let sum_cells: u64 = 0
+    for i in 0..n_leaf { sum_cells += nc_lo[i].to_u64() | (nc_hi[i].to_u64() << 8) }
+    if sum_cells != nr { return false }
+
+    let raw_pages = Vec.filled(rp_len, 0u8)
+    if rp_len > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut raw_pages.items.slice_mut(0, rp_len), 0, rp_len, mut hdec, mut f10) { return false }
+    }
+    let raw_gaps = Vec.filled(rg_len, 0u8)
+    if rg_len > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut raw_gaps.items.slice_mut(0, rg_len), 0, rg_len, mut hdec, mut f10) { return false }
+    }
+
+    let rowids = Vec.filled(nr, 0i64)
+    if !sql_decode_i64_col(src, mut pos, s_end, nr, mut rowids.items.slice_mut(0, nr), mut hdec, mut f10) { return false }
+
+    let cols: Vec<SqlDecCol> = Vec.with_capacity(dom_k)
+    for _ in 0..dom_k {
+        let .Some(c) = sql_decode_column(src, mut pos, s_end, nr, mut hdec, mut f10) else { return false }
+        cols.push(move c)
+    }
+    if pos != s_end { return false }
+
+    // Reconstruct every single page bit-for-bit identically!
+    let rp_pos: u64 = 0
+    let rg_pos: u64 = 0
+    let lf_idx: u64 = 0
+    let row_i: u64 = 0
+    for pg in 0..npages {
+        let p0 = d_at + pg * psz
+        if pg_kind[pg] == 0 {
+            copy_bytes(mut dst, p0, raw_pages, rp_pos, psz)
+            rp_pos += psz
+            continue
+        }
+        let nc = nc_lo[lf_idx].to_u64() | (nc_hi[lf_idx].to_u64() << 8)
+        lf_idx += 1
+        let ptr_end = 8 + nc * 2
+        if ptr_end > usable { return false }
+        let cur_end = usable
+        for ci in 0..nc {
+            let r = row_i; row_i += 1
+            // Compute exact record header length & data length
+            let st_bytes_len: u64 = 0
+            let data_len: u64 = 0
+            for col_i in 0..dom_k {
+                let st = cols[col_i].sts[r]
+                st_bytes_len += sql_varint_len(st)
+                data_len += sql_st_bytes(st)
+            }
+            let hlen = 1 + st_bytes_len
+            let hl_vlen = sql_varint_len(hlen)
+            if hl_vlen > 1 {
+                hlen = hl_vlen + st_bytes_len
+                let hl_vlen2 = sql_varint_len(hlen)
+                if hl_vlen2 != hl_vlen { hlen = hl_vlen2 + st_bytes_len }
+            }
+            let plen = hlen + data_len
+            let rid_u = rowids[r].to_u64()
+            let cell_len = sql_varint_len(plen) + sql_varint_len(rid_u) + plen
+            if cell_len > cur_end || cur_end - cell_len < ptr_end { return false }
+            let coff = cur_end - cell_len
+            sql_store_u16_be(mut dst, p0 + 8 + ci * 2, coff.to_u16())
+            let wp = p0 + coff
+            wp = sql_put_varint(mut dst, wp, plen)
+            wp = sql_put_varint(mut dst, wp, rid_u)
+            wp = sql_put_varint(mut dst, wp, hlen)
+            for col_i in 0..dom_k {
+                wp = sql_put_varint(mut dst, wp, cols[col_i].sts[r])
+            }
+            for col_i in 0..dom_k {
+                let st = cols[col_i].sts[r]
+                let bl = sql_st_bytes(st)
+                if bl > 0 {
+                    copy_bytes(mut dst, wp, cols[col_i].data, cols[col_i].offs[r].to_u64(), bl)
+                    wp += bl
+                }
+            }
+            cur_end = coff
+        }
+        // Page header (8 bytes)
+        dst[p0] = 0x0Du8
+        dst[p0 + 1] = 0; dst[p0 + 2] = 0
+        sql_store_u16_be(mut dst, p0 + 3, nc.to_u16())
+        sql_store_u16_be(mut dst, p0 + 5, if cur_end == 65_536 { 0u16 } else { cur_end.to_u16() })
+        dst[p0 + 7] = 0
+        // Unallocated gap + optional reserved bytes
+        let gap_len = cur_end - ptr_end
+        if pg_kind[pg] == 1 {
+            if gap_len > 0 { fill_bytes(mut dst, p0 + ptr_end, gap_len, 0u8) }
+        } else {
+            if gap_len > 0 {
+                if rg_pos + gap_len > rg_len { return false }
+                copy_bytes(mut dst, p0 + ptr_end, raw_gaps, rg_pos, gap_len)
+                rg_pos += gap_len
+            }
+            if rsv > 0 {
+                if rg_pos + rsv > rg_len { return false }
+                copy_bytes(mut dst, p0 + usable, raw_gaps, rg_pos, rsv)
+                rg_pos += rsv
+            }
+        }
+    }
+    rp_pos == rp_len && rg_pos == rg_len && row_i == nr
+}
+
+@overflow(wrap)
+pub fn sqlite_compress_seq(
+    src: [u8], hint: SqliteHint, blk_off: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let n = src.len()
+    let psz = hint.page_size.to_u64()
+    if psz < 512 || (blk_off % psz) != 0 || n < psz * 2 || d_end <= d_at + 16 { return 0 }
+    let body = (n / psz) * psz
+    let sfx = n - body
+    let chunk_pgs = std.num.max(8, SQL_CHUNK_SEQ_TARGET / psz)
+    let chunk_b = chunk_pgs * psz
+    let nk = (body + chunk_b - 1) / chunk_b
+    if nk == 0 || nk > 64 { return 0 }
+
+    let p = d_at
+    dst[p] = SQL_MULTI_MAGIC; p += 1
+    p = put_varint(mut dst, p, sfx.to_u32())
+    if sfx > 0 {
+        let ssz = ct_enc_stream_flags(src[body..n], mut dst, p, d_end, 3u8)
+        if ssz == 0 { return 0 }
+        p += ssz
+    }
+    let hdr_chunks = 2 + nk * 8
+    if p + hdr_chunks >= d_end { return 0 }
+    std.bytes.store_u16_le_slice(mut dst, p, nk.to_u16())
+    let tbl = p + 2
+    let out_p = p + hdr_chunks
+    for ci in 0..nk {
+        let s0 = ci * chunk_b
+        let s1 = std.num.min(body, s0 + chunk_b)
+        let ul = s1 - s0
+        let csz = sqlite_compress_chunk(src[s0..s1], hint, blk_off == 0 && ci == 0, mut dst, out_p, d_end, try_fse10)
+        if csz == 0 { return 0 }
+        std.bytes.store_u32_le_slice(mut dst, tbl + ci * 4, csz.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, tbl + nk * 4 + ci * 4, ul.to_u32())
+        out_p += csz
+    }
+    let tot = out_p - d_at
+    if tot * 100 >= n * 95 { return 0 }
+    tot
+}
+
+@overflow(wrap)
+pub fn sqlite_compress_par(
+    src: [u8], hint: SqliteHint, blk_off: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, par_flags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let try_fse10 = (par_flags & 1) != 0
+    let inner_par = (par_flags & 2) != 0
+    let n = src.len()
+    let psz = hint.page_size.to_u64()
+    if !inner_par || psz < 512 || (blk_off % psz) != 0 || n < psz * 2 || d_end <= d_at + 16 {
+        return sqlite_compress_seq(src, hint, blk_off, mut dst, d_at, d_end, try_fse10)
+    }
+    let body = (n / psz) * psz
+    let sfx = n - body
+    let chunk_pgs = std.num.max(8, SQL_CHUNK_PAR_TARGET / psz)
+    let chunk_b = chunk_pgs * psz
+    let nk = (body + chunk_b - 1) / chunk_b
+    if nk <= 1 || nk > 64 {
+        return sqlite_compress_seq(src, hint, blk_off, mut dst, d_at, d_end, try_fse10)
+    }
+    let p = d_at
+    dst[p] = SQL_MULTI_MAGIC; p += 1
+    p = put_varint(mut dst, p, sfx.to_u32())
+    if sfx > 0 {
+        let ssz = ct_enc_stream_flags(src[body..n], mut dst, p, d_end, 3u8)
+        if ssz == 0 { return 0 }
+        p += ssz
+    }
+    let outs: Vec<Vec<u8>> = std.tasks.for_n_bounded(nk, nk, |ci| {
+        let s0 = ci * chunk_b
+        let s1 = std.num.min(body, s0 + chunk_b)
+        let ul = s1 - s0
+        let cap = ul + 8_192
+        let buf = Vec.filled(cap, 0u8)
+        let bm = buf.items.slice_mut(0, cap)
+        let sz = sqlite_compress_chunk(src[s0..s1], hint, blk_off == 0 && ci == 0, mut bm, 0, cap, try_fse10)
+        if sz == 0 { [] } else { buf.slice(0, sz) }
+    })
+    let hdr_chunks = 2 + nk * 8
+    let tot_c = hdr_chunks
+    for ci in 0..nk {
+        if outs[ci].len() == 0 { return 0 }
+        tot_c += outs[ci].len()
+    }
+    if p + tot_c > d_end { return 0 }
+    std.bytes.store_u16_le_slice(mut dst, p, nk.to_u16())
+    let tbl = p + 2
+    let out_p = p + hdr_chunks
+    for ci in 0..nk {
+        let sz = outs[ci].len()
+        let s0 = ci * chunk_b
+        let ul = std.num.min(body, s0 + chunk_b) - s0
+        std.bytes.store_u32_le_slice(mut dst, tbl + ci * 4, sz.to_u32())
+        std.bytes.store_u32_le_slice(mut dst, tbl + nk * 4 + ci * 4, ul.to_u32())
+        copy_bytes(mut dst, out_p, outs[ci], 0, sz)
+        out_p += sz
+    }
+    let tot = out_p - d_at
+    if tot * 100 >= n * 95 { return 0 }
+    tot
+}
+
+@overflow(wrap)
+pub fn sqlite_decompress_seq(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != SQL_MULTI_MAGIC { return false }
+    let pos = s_at + 1
+    let .Some(sfx_u) = get_varint(src, mut pos, s_end) else { return false }
+    let sfx = sfx_u.to_u64()
+    if sfx > orig_n { return false }
+    let body = orig_n - sfx
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    if sfx > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at + body, sfx, mut hdec, mut f10) { return false }
+    }
+    if s_end - pos < 2 { return false }
+    let nk = std.bytes.load_u16_le(src, pos).to_u64(); pos += 2
+    if nk == 0 || nk > 64 || nk * 8 > s_end - pos { return false }
+    let tbl = pos
+    let cp = pos + nk * 8
+    let dp = d_at
+    let sum_u: u64 = 0
+    for ci in 0..nk {
+        let csz = std.bytes.load_u32_le(src, tbl + ci * 4).to_u64()
+        let uln = std.bytes.load_u32_le(src, tbl + nk * 4 + ci * 4).to_u64()
+        if csz == 0 || csz > s_end - cp || uln > body - sum_u { return false }
+        if !sqlite_decompress_chunk(src, cp, cp + csz, mut dst, dp, uln) { return false }
+        cp += csz; dp += uln; sum_u += uln
+    }
+    cp == s_end && sum_u == body
+}
+
+@overflow(wrap)
+pub fn sqlite_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if !inner_par || s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() {
+        return sqlite_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != SQL_MULTI_MAGIC { return false }
+    let pos = s_at + 1
+    let .Some(sfx_u) = get_varint(src, mut pos, s_end) else { return false }
+    let sfx = sfx_u.to_u64()
+    if sfx > orig_n { return false }
+    let body = orig_n - sfx
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    if sfx > 0 {
+        if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at + body, sfx, mut hdec, mut f10) { return false }
+    }
+    if s_end - pos < 2 { return false }
+    let nk = std.bytes.load_u16_le(src, pos).to_u64(); pos += 2
+    if nk <= 1 || nk > 64 {
+        return sqlite_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if nk * 8 > s_end - pos { return false }
+    let tbl = pos
+    let cp = pos + nk * 8
+    let c_offs = [0u64; 64]; let c_lens = [0u64; 64]
+    let u_offs = [0u64; 64]; let u_lens = [0u64; 64]
+    let sum_u: u64 = 0
+    let u0: u64 = 0
+    let uniform = true
+    for ci in 0..nk {
+        let csz = std.bytes.load_u32_le(src, tbl + ci * 4).to_u64()
+        let uln = std.bytes.load_u32_le(src, tbl + nk * 4 + ci * 4).to_u64()
+        if csz == 0 || csz > s_end - cp || uln > body - sum_u { return false }
+        if ci == 0 { u0 = uln; if u0 == 0 { uniform = false } }
+        else if ci + 1 < nk { if uln != u0 { uniform = false } }
+        else if uln > u0 { uniform = false }
+        c_offs[ci] = cp; c_lens[ci] = csz
+        u_offs[ci] = sum_u; u_lens[ci] = uln
+        cp += csz; sum_u += uln
+    }
+    if cp != s_end || sum_u != body { return false }
+
+    if uniform && u0 > 0 {
+        let err = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for_chunks_mut(mut dst[d_at..d_at + body], u0, |ci, mut out_chunk| {
+            let ul = u_lens[ci]
+            if out_chunk.len() != ul || !sqlite_decompress_chunk(src, c_offs[ci], c_offs[ci] + c_lens[ci], mut out_chunk, 0, ul) {
+                err.store(1, .Relaxed)
+            }
+        })
+        return err.load(.Acquire) == 0
+    }
+
+    let err = std.sync.Atomic.new<u64>(0)
+    let dec_chunks: Vec<Vec<u8>> = std.tasks.for_n_bounded(nk, nk, |ci| {
+        let ul = u_lens[ci]
+        let buf = Vec.filled(ul, 0u8)
+        let bm = buf.items.slice_mut(0, ul)
+        if !sqlite_decompress_chunk(src, c_offs[ci], c_offs[ci] + c_lens[ci], mut bm, 0, ul) {
+            err.store(1, .Relaxed)
+            []
+        } else { buf }
+    })
+    if err.load(.Acquire) != 0 { return false }
+    for ci in 0..nk {
+        copy_bytes(mut dst, d_at + u_offs[ci], dec_chunks[ci], 0, u_lens[ci])
+    }
+    true
+}
+
+// ============================================================================
+// 4. WEBASSEMBLY (`.wasm`) BIJECTIVE CODE-SECTION 9-STREAM SPLITTER (`WASM_AST`)
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn wasm_get_uleb(src: [u8], mut pos: u64, end: u64) -> Option<(u64, u64)> {
+    let start = pos
+    let v: u64 = 0
+    let sh: u64 = 0
+    for _ in 0..10u64 {
+        if pos >= end { return .None }
+        let b = src[pos]; pos += 1
+        if sh < 63 { v |= (b & 0x7Fu8).to_u64() << sh }
+        if b < 0x80u8 { return .Some((v, pos - start)) }
+        sh += 7
+    }
+    .None
+}
+
+@inline(always)
+priv fn wasm_copy_leb(src: [u8], mut pos: u64, end: u64, mut dst: std.bytes.Bytes) -> bool {
+    for _ in 0..10u64 {
+        if pos >= end { return false }
+        let b = src[pos]; pos += 1
+        dst.push_byte(b)
+        if b < 0x80u8 { return true }
+    }
+    false
+}
+
+/// Zero-schema WebAssembly binary detector (`\0asm\x01\x00\x00\x00` + valid sections + Code section >= 4 KiB).
+/// Returns `(code_sec_data_off, code_sec_data_len)` or `(0, 0)` if not a valid `.wasm` module.
+pub fn detect_wasm_module(src: [u8]) -> (u64, u64) {
+    let n = src.len()
+    if n < 4_096 { return (0, 0) }
+    if src[0] != 0 || src[1] != 97 || src[2] != 115 || src[3] != 109
+        || src[4] != 1 || src[5] != 0 || src[6] != 0 || src[7] != 0
+    {
+        return (0, 0)
+    }
+    let pos: u64 = 8
+    let code_off: u64 = 0
+    let code_len: u64 = 0
+    let n_secs: u64 = 0
+    while pos < n {
+        let sid = src[pos]; pos += 1
+        if sid > 12 { return (0, 0) }
+        let .Some((slen, _)) = wasm_get_uleb(src, mut pos, n) else { return (0, 0) }
+        if slen > n - pos { return (0, 0) }
+        if sid == 10 && code_len == 0 {
+            code_off = pos
+            code_len = slen
+        }
+        pos += slen
+        n_secs += 1
+        if n_secs > 1_024 { return (0, 0) }
+    }
+    if pos != n || code_len < 4_096 { return (0, 0) }
+    (code_off, code_len)
+}
+
+/// Packed 9-stream split of a WebAssembly binary module (`other_secs`, `fn_hdrs`, `ops`,
+/// `loc_i`, `call_i`, `mem_a`, `mem_o`, `imm32`, `rest`) + compact module framing metadata.
+pub struct WasmSplit {
+    pub s0: u64
+    pub slen: u64
+    pub nfunc: u64
+    pub nfunc_hdr: Vec<u8>
+    pub streams: Vec<Vec<u8>> // length == 9
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wasm_uleb_len(v: u64) -> u64 {
+    let x = v
+    let n: u64 = 1
+    while x >= 0x80u64 { x >>= 7; n += 1 }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wasm_push_uleb_bytes(mut b: std.bytes.Bytes, v: u64) {
+    let x = v
+    loop {
+        let lo = (x & 0x7Fu64).to_u8()
+        x >>= 7
+        if x == 0 {
+            b.push_byte(lo)
+            break
+        }
+        b.push_byte(lo | 0x80u8)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wasm_write_uleb_slice(mut dst: [u8], mut dp: u64, dend: u64, v: u64) -> bool {
+    let x = v
+    loop {
+        if dp >= dend { return false }
+        let lo = (x & 0x7Fu64).to_u8()
+        x >>= 7
+        if x == 0 {
+            dst[dp] = lo; dp += 1
+            return true
+        }
+        dst[dp] = lo | 0x80u8; dp += 1
+    }
+}
+
+/// Bijectively splits a WebAssembly module's Code Section (ID 10) into 9 pure typed streams
+/// with canonical `bsz` omission (`fmode = 2`), varint `fn_hdrs`, and per-function verbatim
+/// fallback (`fmode = 0`) for unknown future opcodes or non-canonical LEB128 encodings.
+@overflow(wrap)
+pub fn wasm_forward_split_streams(src: [u8]) -> Option<WasmSplit> {
+    let (s0, slen) = detect_wasm_module(src)
+    if slen == 0 { return .None }
+    let n = src.len()
+    let send = s0 + slen
+    let q = s0
+    let .Some((nfunc, nf_b)) = wasm_get_uleb(src, mut q, send) else { return .None }
+    if nfunc == 0 || nfunc > 250_000 { return .None }
+    let nfunc_hdr = Vec.filled(nf_b, 0u8)
+    copy_bytes(mut nfunc_hdr.items.slice_mut(0, nf_b), 0, src, s0, nf_b)
+
+    let other_secs = std.bytes.Bytes.with_capacity(s0 + (n - send))
+    other_secs.push_bytes(src[0..s0])
+    other_secs.push_bytes(src[send..n])
+
+    let fn_hdrs = std.bytes.Bytes.with_capacity(nfunc * 6)
+    let ops = std.bytes.Bytes.with_capacity(slen / 2)
+    let loc_i = std.bytes.Bytes.with_capacity(slen / 4)
+    let call_i = std.bytes.Bytes.with_capacity(slen / 32 + 64)
+    let mem_a = std.bytes.Bytes.with_capacity(slen / 16 + 64)
+    let mem_o = std.bytes.Bytes.with_capacity(slen / 16 + 64)
+    let imm32 = std.bytes.Bytes.with_capacity(slen / 8 + 64)
+    let rest = std.bytes.Bytes.with_capacity(slen / 8 + 64)
+
+    let parsed_funcs: u64 = 0
+    for _ in 0..nfunc {
+        let bsz_start = q
+        let .Some((bsz, bsz_len)) = wasm_get_uleb(src, mut q, send) else { return .None }
+        if bsz == 0 || bsz > send - q { return .None }
+        let bend = q + bsz
+
+        let snap_ops = ops.len(); let snap_loc = loc_i.len(); let snap_call = call_i.len()
+        let snap_ma = mem_a.len(); let snap_mo = mem_o.len(); let snap_i32 = imm32.len(); let snap_rest = rest.len()
+
+        let body_start = q
+        let ok = true
+        let ldecl_end = body_start
+        match wasm_get_uleb(src, mut q, bend) {
+            .Some((nloc, _)) => {
+                for _ in 0..nloc {
+                    if wasm_get_uleb(src, mut q, bend).is_none() { ok = false; break }
+                    if q >= bend { ok = false; break }
+                    q += 1
+                }
+                ldecl_end = q
+            }
+            .None => { ok = false }
+        }
+
+        let n_ins: u64 = 0
+        while ok && q < bend {
+            let op = src[q]; q += 1
+            ops.push_byte(op)
+            n_ins += 1
+            if op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0B || op == 0x0F || op == 0x1A || op == 0x1B
+                || (op >= 0x45 && op <= 0xC4) || op == 0xD1
+            {
+                // 0-byte immediate!
+            } else if op == 0x02 || op == 0x03 || op == 0x04 {
+                if q >= bend { ok = false; break }
+                let b = src[q]; q += 1; rest.push_byte(b)
+                if b >= 0x80u8 {
+                    if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+                }
+            } else if op == 0x0C || op == 0x0D {
+                if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+            } else if op == 0x0E {
+                let p0 = q
+                match wasm_get_uleb(src, mut q, bend) {
+                    .Some((cnt, _)) => {
+                        rest.push_bytes(src[p0..q])
+                        for _ in 0..(cnt + 1) {
+                            if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+                        }
+                    }
+                    .None => { ok = false }
+                }
+            } else if op == 0x10 {
+                if !wasm_copy_leb(src, mut q, bend, mut call_i) { ok = false; break }
+            } else if op == 0x11 {
+                if !wasm_copy_leb(src, mut q, bend, mut rest) || !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+            } else if op == 0x1C {
+                let p0 = q
+                match wasm_get_uleb(src, mut q, bend) {
+                    .Some((cnt, _)) => {
+                        rest.push_bytes(src[p0..q])
+                        if cnt > bend - q { ok = false; break }
+                        rest.push_bytes(src[q..q + cnt]); q += cnt
+                    }
+                    .None => { ok = false }
+                }
+            } else if op == 0x20 || op == 0x21 || op == 0x22 {
+                if !wasm_copy_leb(src, mut q, bend, mut loc_i) { ok = false; break }
+            } else if op == 0x23 || op == 0x24 || op == 0x25 || op == 0x26 || op == 0xD2 {
+                if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+            } else if op == 0xD0 {
+                if q >= bend { ok = false; break }
+                rest.push_byte(src[q]); q += 1
+            } else if op >= 0x28 && op <= 0x3E {
+                if !wasm_copy_leb(src, mut q, bend, mut mem_a) || !wasm_copy_leb(src, mut q, bend, mut mem_o) { ok = false; break }
+            } else if op == 0x3F || op == 0x40 {
+                if q >= bend { ok = false; break }
+                rest.push_byte(src[q]); q += 1
+            } else if op == 0x41 {
+                if !wasm_copy_leb(src, mut q, bend, mut imm32) { ok = false; break }
+            } else if op == 0x42 {
+                if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+            } else if op == 0x43 {
+                if bend - q < 4 { ok = false; break }
+                rest.push_bytes(src[q..q + 4]); q += 4
+            } else if op == 0x44 {
+                if bend - q < 8 { ok = false; break }
+                rest.push_bytes(src[q..q + 8]); q += 8
+            } else if op == 0xFC {
+                let p0 = q
+                match wasm_get_uleb(src, mut q, bend) {
+                    .Some((sub, _)) => {
+                        rest.push_bytes(src[p0..q])
+                        if sub <= 7 {
+                            // trunc_sat: 0-byte immediate
+                        } else if sub == 8 {
+                            if !wasm_copy_leb(src, mut q, bend, mut rest) || q >= bend { ok = false; break }
+                            rest.push_byte(src[q]); q += 1
+                        } else if sub == 9 || sub == 13 || sub == 15 || sub == 16 || sub == 17 {
+                            if !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+                        } else if sub == 10 {
+                            if bend - q < 2 { ok = false; break }
+                            rest.push_bytes(src[q..q + 2]); q += 2
+                        } else if sub == 11 {
+                            if q >= bend { ok = false; break }
+                            rest.push_byte(src[q]); q += 1
+                        } else if sub == 12 || sub == 14 {
+                            if !wasm_copy_leb(src, mut q, bend, mut rest) || !wasm_copy_leb(src, mut q, bend, mut rest) { ok = false; break }
+                        } else {
+                            ok = false
+                        }
+                    }
+                    .None => { ok = false }
+                }
+            } else {
+                ok = false
+            }
+        }
+
+        if ok && q == bend {
+            parsed_funcs += 1
+            let ldl = ldecl_end - body_start
+            if bsz_len == wasm_uleb_len(bsz) {
+                fn_hdrs.push_byte(2u8)
+            } else {
+                fn_hdrs.push_byte(1u8)
+                fn_hdrs.push_byte(bsz_len.to_u8())
+                fn_hdrs.push_bytes(src[bsz_start..bsz_start + bsz_len])
+            }
+            wasm_push_uleb_bytes(mut fn_hdrs, ldl)
+            fn_hdrs.push_bytes(src[body_start..ldecl_end])
+            wasm_push_uleb_bytes(mut fn_hdrs, n_ins)
+        } else {
+            ops.truncate(snap_ops)
+            loc_i.truncate(snap_loc)
+            call_i.truncate(snap_call)
+            mem_a.truncate(snap_ma)
+            mem_o.truncate(snap_mo)
+            imm32.truncate(snap_i32)
+            rest.truncate(snap_rest)
+            fn_hdrs.push_byte(0u8)
+            fn_hdrs.push_byte(bsz_len.to_u8())
+            fn_hdrs.push_bytes(src[bsz_start..bsz_start + bsz_len])
+            wasm_push_uleb_bytes(mut fn_hdrs, bsz)
+            fn_hdrs.push_bytes(src[body_start..bend])
+            q = bend
+        }
+    }
+    if q != send || parsed_funcs * 4 < nfunc { return .None }
+
+    let streams: Vec<Vec<u8>> = Vec.with_capacity(9)
+    streams.push(std.bytes.Bytes.into_vec(move other_secs))
+    streams.push(std.bytes.Bytes.into_vec(move fn_hdrs))
+    streams.push(std.bytes.Bytes.into_vec(move ops))
+    streams.push(std.bytes.Bytes.into_vec(move loc_i))
+    streams.push(std.bytes.Bytes.into_vec(move call_i))
+    streams.push(std.bytes.Bytes.into_vec(move mem_a))
+    streams.push(std.bytes.Bytes.into_vec(move mem_o))
+    streams.push(std.bytes.Bytes.into_vec(move imm32))
+    streams.push(std.bytes.Bytes.into_vec(move rest))
+    .Some(WasmSplit { s0, slen, nfunc, nfunc_hdr, streams })
+}
+
+@inline(always)
+priv fn wasm_emit_leb(
+    src: [u8], mut s_pos: u64, s_end: u64, mut dst: [u8], mut d_pos: u64, d_end: u64,
+) -> bool {
+    for _ in 0..10u64 {
+        if s_pos >= s_end || d_pos >= d_end { return false }
+        let b = src[s_pos]; s_pos += 1
+        dst[d_pos] = b; d_pos += 1
+        if b < 0x80u8 { return true }
+    }
+    false
+}
+
+/// Bijectively reconstructs the exact original `.wasm` binary from 9 separated typed streams.
+@overflow(wrap)
+priv fn wasm_unsplit_streams(
+    s0: u64, slen: u64, nfunc: u64, nfunc_hdr: [u8], streams: Vec<Vec<u8>>,
+    mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if streams.len() != 9 || s0 > orig_n || slen > orig_n - s0 || d_at + orig_n > dst.len() { return false }
+    let other = streams[0].view_of()
+    let other_len = s0 + (orig_n - s0 - slen)
+    if other.len() != other_len { return false }
+
+    // 1. Restore prefix & suffix sections verbatim
+    let tail_len = other_len - s0
+    if s0 > 0 { copy_bytes(mut dst, d_at, other, 0, s0) }
+    if tail_len > 0 { copy_bytes(mut dst, d_at + s0 + slen, other, s0, tail_len) }
+
+    // 2. Restore Section 10 (Code section)
+    let dp = d_at + s0
+    let dend = d_at + s0 + slen
+    let nf_b = nfunc_hdr.len()
+    if nf_b == 0 || nf_b > 10 || nf_b > dend - dp { return false }
+    copy_bytes(mut dst, dp, nfunc_hdr, 0, nf_b)
+    dp += nf_b
+
+    let fh = streams[1].view_of(); let p_fh: u64 = 0; let e_fh = fh.len()
+    let op_s = streams[2].view_of(); let p_op: u64 = 0; let e_op = op_s.len()
+    let loc_s = streams[3].view_of(); let p_loc: u64 = 0; let e_loc = loc_s.len()
+    let call_s = streams[4].view_of(); let p_call: u64 = 0; let e_call = call_s.len()
+    let ma_s = streams[5].view_of(); let p_ma: u64 = 0; let e_ma = ma_s.len()
+    let mo_s = streams[6].view_of(); let p_mo: u64 = 0; let e_mo = mo_s.len()
+    let i32_s = streams[7].view_of(); let p_i32: u64 = 0; let e_i32 = i32_s.len()
+    let rest_s = streams[8].view_of(); let p_rest: u64 = 0; let e_rest = rest_s.len()
+    let ftmp = Vec.filled(4_096, 0u8)
+
+    for _ in 0..nfunc {
+        if p_fh >= e_fh { return false }
+        let fmode = fh[p_fh]; p_fh += 1
+
+        if fmode == 0 {
+            if p_fh >= e_fh { return false }
+            let bsz_len = fh[p_fh].to_u64(); p_fh += 1
+            if bsz_len == 0 || bsz_len > 10 || bsz_len > e_fh - p_fh || bsz_len > dend - dp { return false }
+            copy_bytes(mut dst, dp, fh, p_fh, bsz_len)
+            dp += bsz_len; p_fh += bsz_len
+            let .Some((blen, _)) = wasm_get_uleb(fh, mut p_fh, e_fh) else { return false }
+            if blen > e_fh - p_fh || blen > dend - dp { return false }
+            copy_bytes(mut dst, dp, fh, p_fh, blen)
+            dp += blen; p_fh += blen
+            continue
+        }
+        if fmode != 1 && fmode != 2 { return false }
+        let need_canon_bsz = fmode == 2
+        if !need_canon_bsz {
+            if p_fh >= e_fh { return false }
+            let bsz_len = fh[p_fh].to_u64(); p_fh += 1
+            if bsz_len == 0 || bsz_len > 10 || bsz_len > e_fh - p_fh || bsz_len > dend - dp { return false }
+            copy_bytes(mut dst, dp, fh, p_fh, bsz_len)
+            dp += bsz_len; p_fh += bsz_len
+        }
+        let .Some((ldl, _)) = wasm_get_uleb(fh, mut p_fh, e_fh) else { return false }
+        if ldl > e_fh - p_fh { return false }
+        let ldl_off = p_fh
+        p_fh += ldl
+        let .Some((n_ins, _)) = wasm_get_uleb(fh, mut p_fh, e_fh) else { return false }
+
+        let bsz_slot = dp
+        let body_start = if need_canon_bsz {
+            if dp >= dend { return false }
+            dp += 1
+            dp
+        } else {
+            dp
+        }
+        if ldl > dend - dp { return false }
+        if ldl > 0 { copy_bytes(mut dst, dp, fh, ldl_off, ldl); dp += ldl }
+
+        for _ in 0..n_ins {
+            if p_op >= e_op || dp >= dend { return false }
+            let op = op_s[p_op]; p_op += 1
+            dst[dp] = op; dp += 1
+
+            if op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0B || op == 0x0F || op == 0x1A || op == 0x1B
+                || (op >= 0x45 && op <= 0xC4) || op == 0xD1
+            {
+                // 0-byte immediate
+            } else if op == 0x02 || op == 0x03 || op == 0x04 {
+                if p_rest >= e_rest || dp >= dend { return false }
+                let b = rest_s[p_rest]; p_rest += 1
+                dst[dp] = b; dp += 1
+                if b >= 0x80u8 {
+                    if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+                }
+            } else if op == 0x0C || op == 0x0D {
+                if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+            } else if op == 0x0E {
+                let p0 = p_rest
+                let .Some((cnt, _)) = wasm_get_uleb(rest_s, mut p_rest, e_rest) else { return false }
+                let cl = p_rest - p0
+                if cl > dend - dp { return false }
+                copy_bytes(mut dst, dp, rest_s, p0, cl); dp += cl
+                for _ in 0..(cnt + 1) {
+                    if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+                }
+            } else if op == 0x10 {
+                if !wasm_emit_leb(call_s, mut p_call, e_call, mut dst, mut dp, dend) { return false }
+            } else if op == 0x11 {
+                if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend)
+                    || !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend)
+                {
+                    return false
+                }
+            } else if op == 0x1C {
+                let p0 = p_rest
+                let .Some((cnt, _)) = wasm_get_uleb(rest_s, mut p_rest, e_rest) else { return false }
+                let cl = p_rest - p0
+                if cl > dend - dp || cnt > e_rest - p_rest || cnt > dend - dp - cl { return false }
+                copy_bytes(mut dst, dp, rest_s, p0, cl); dp += cl
+                copy_bytes(mut dst, dp, rest_s, p_rest, cnt); dp += cnt; p_rest += cnt
+            } else if op == 0x20 || op == 0x21 || op == 0x22 {
+                if !wasm_emit_leb(loc_s, mut p_loc, e_loc, mut dst, mut dp, dend) { return false }
+            } else if op == 0x23 || op == 0x24 || op == 0x25 || op == 0x26 || op == 0xD2 {
+                if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+            } else if op == 0xD0 {
+                if p_rest >= e_rest || dp >= dend { return false }
+                dst[dp] = rest_s[p_rest]; dp += 1; p_rest += 1
+            } else if op >= 0x28 && op <= 0x3E {
+                if !wasm_emit_leb(ma_s, mut p_ma, e_ma, mut dst, mut dp, dend)
+                    || !wasm_emit_leb(mo_s, mut p_mo, e_mo, mut dst, mut dp, dend)
+                {
+                    return false
+                }
+            } else if op == 0x3F || op == 0x40 {
+                if p_rest >= e_rest || dp >= dend { return false }
+                dst[dp] = rest_s[p_rest]; dp += 1; p_rest += 1
+            } else if op == 0x41 {
+                if !wasm_emit_leb(i32_s, mut p_i32, e_i32, mut dst, mut dp, dend) { return false }
+            } else if op == 0x42 {
+                if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+            } else if op == 0x43 {
+                if e_rest - p_rest < 4 || dend - dp < 4 { return false }
+                copy_bytes(mut dst, dp, rest_s, p_rest, 4); dp += 4; p_rest += 4
+            } else if op == 0x44 {
+                if e_rest - p_rest < 8 || dend - dp < 8 { return false }
+                copy_bytes(mut dst, dp, rest_s, p_rest, 8); dp += 8; p_rest += 8
+            } else if op == 0xFC {
+                let p0 = p_rest
+                let .Some((sub, _)) = wasm_get_uleb(rest_s, mut p_rest, e_rest) else { return false }
+                let cl = p_rest - p0
+                if cl > dend - dp { return false }
+                copy_bytes(mut dst, dp, rest_s, p0, cl); dp += cl
+                if sub <= 7 {
+                    // 0-byte immediate
+                } else if sub == 8 {
+                    if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+                    if p_rest >= e_rest || dp >= dend { return false }
+                    dst[dp] = rest_s[p_rest]; dp += 1; p_rest += 1
+                } else if sub == 9 || sub == 13 || sub == 15 || sub == 16 || sub == 17 {
+                    if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend) { return false }
+                } else if sub == 10 {
+                    if e_rest - p_rest < 2 || dend - dp < 2 { return false }
+                    copy_bytes(mut dst, dp, rest_s, p_rest, 2); dp += 2; p_rest += 2
+                } else if sub == 11 {
+                    if p_rest >= e_rest || dp >= dend { return false }
+                    dst[dp] = rest_s[p_rest]; dp += 1; p_rest += 1
+                } else if sub == 12 || sub == 14 {
+                    if !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend)
+                        || !wasm_emit_leb(rest_s, mut p_rest, e_rest, mut dst, mut dp, dend)
+                    {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        if need_canon_bsz {
+            let blen = dp - body_start
+            let ulen_b = wasm_uleb_len(blen)
+            if ulen_b == 1 {
+                dst[bsz_slot] = blen.to_u8()
+            } else {
+                let extra = ulen_b - 1
+                if extra > dend - dp { return false }
+                if ftmp.len() < blen { ftmp = Vec.filled(blen, 0u8) }
+                let fm = ftmp.items.slice_mut(0, blen)
+                copy_bytes(mut fm, 0, dst, body_start, blen)
+                let bp = bsz_slot
+                if !wasm_write_uleb_slice(mut dst, mut bp, dend, blen) { return false }
+                copy_bytes(mut dst, bp, ftmp, 0, blen)
+                dp = bp + blen
+            }
+        }
+    }
+    dp == dend && p_fh == e_fh && p_op == e_op && p_loc == e_loc && p_call == e_call
+        && p_ma == e_ma && p_mo == e_mo && p_i32 == e_i32 && p_rest == e_rest
+}
+
+/// Pure `BWT + QLFC` chunk encoder for `WASM_AST` `ARCH-MAX` streams (zero AST recursion, unbounded-order context!).
+@overflow(wrap)
+priv fn wasm_bwt_qlfc_encode(data: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
+    let n = data.len()
+    if n < 1_024 || n > DC_MAX_BLK.to_u64() || d_at + 64 >= d_end { return 0 }
+    let anc_r: u32 = if n >= 16_384 { ARCH_ANCHOR_R } else { 2_048 }
+    let anchors = [0u32; 2048]
+    let bwt_l = Vec.filled(n, 0u8)
+    let sa = Vec.filled(n, 0i32)
+    let tb = Vec.filled((n >> 2) + 64, 0u8)
+    let aux = Vec.filled(n + 1024, 0u32)
+    let n_anc = bwt_encode_anchored_ws(
+        data, mut bwt_l.items.slice_mut(0, n), mut sa.items.slice_mut(0, n),
+        anc_r, mut anchors, mut tb.items.slice_mut(0, (n >> 2) + 64), mut aux.items.slice_mut(0, n + 1024),
+    )
+    let anc_b = 3 + n_anc.to_u64() * 3
+    if n_anc == 0 || n_anc > 2048 || d_at + anc_b + 4 >= d_end { return 0 }
+    let p = d_at
+    dst[p] = anc_r.trailing_zeros().to_u8()
+    std.bytes.store_u16_le_slice(mut dst, p + 1, n_anc.to_u16())
+    p += 3
+    for a in 0..n_anc.to_u64() {
+        let v = anchors[a]
+        dst[p] = v.to_u8(); dst[p + 1] = (v >> 8).to_u8(); dst[p + 2] = (v >> 16).to_u8()
+        p += 3
+    }
+    let mdl = QlfcModel.new()
+    let rev_r: Vec<u8> = []
+    let qsz = qlfc_encode(bwt_l, n, mut dst, p, d_end, mut mdl, mut rev_r)
+    if qsz == 0 { 0 } else { (p + qsz) - d_at }
+}
+
+@overflow(wrap)
+priv fn wasm_bwt_qlfc_decode(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool needs { std.tasks.Tasks } {
+    if orig_n == 0 || orig_n > DC_MAX_BLK.to_u64() || s_at + 5 > s_end || s_end > src.len() || d_at + orig_n > dst.len() {
+        return false
+    }
+    let r_log = src[s_at].to_u32()
+    let n_anc = std.bytes.load_u16_le(src, s_at + 1).to_u32()
+    let p = s_at + 3
+    if r_log < 1 || r_log > 20 || n_anc == 0 || n_anc > 2048 || n_anc.to_u64() * 3 > s_end - p { return false }
+    let anc_r = 1u32 << r_log
+    let anchors = [0u32; 2048]
+    for a in 0..n_anc.to_u64() {
+        anchors[a] = src[p].to_u32() | (src[p + 1].to_u32() << 8) | (src[p + 2].to_u32() << 16)
+        p += 3
+    }
+    let bwt_l = Vec.filled(orig_n, 0u8)
+    let mdl = QlfcModel.new()
+    if !qlfc_decode(src, p, s_end - p, mut bwt_l.items.slice_mut(0, orig_n), 0, orig_n, mut mdl) {
+        return false
+    }
+    let lf = Vec.filled(orig_n, 0u32)
+    let nt_b = ((orig_n + 65_535) / 65_536) * 256
+    let th = Vec.filled(nt_b, 0u32)
+    let tb = Vec.filled(nt_b, 0u32)
+    bwt_decode_anchored_ws(
+        bwt_l, orig_n, anc_r, anchors, n_anc, mut dst, d_at,
+        mut lf.items.slice_mut(0, orig_n), mut th.items.slice_mut(0, nt_b), mut tb.items.slice_mut(0, nt_b), false,
+    )
+}
+
+/// Compresses one typed WASM stream via chunked `DC5` (and optional `BWT+QLFC` race in `ARCH-MAX`).
+@overflow(wrap)
+priv fn wasm_compress_one_stream(data: [u8], lvl: LzLevel, try_bwt: bool, mut ws: DcEncWs) -> Vec<u8> {
+    let n = data.len()
+    if n == 0 { return [] }
+    let cblk = DC_MAX_BLK.to_u64()
+    let nk = (n + cblk - 1) / cblk
+    let cap = n + nk * 64 + 1_024
+    let out = Vec.filled(cap, 0u8)
+    let om = out.items.slice_mut(0, cap)
+    om[0] = nk.to_u8()
+    let p: u64 = 1
+    let off: u64 = 0
+    for _ in 0..nk {
+        let ul = std.num.min(cblk, n - off)
+        let slice = data[off..off + ul]
+        let csz = dc_compress(slice, mut om, p + 4, cap, mut ws, lvl)
+        let best_sz: u64 = if csz > 0 && csz < ul { csz } else { ul }
+        let best_tag: u32 = if csz > 0 && csz < ul { 0u32 } else { 0x8000_0000u32 }
+
+        if try_bwt && ul >= 1_024 {
+            let btmp = Vec.filled(best_sz + 16, 0u8)
+            let bm = btmp.items.slice_mut(0, best_sz + 16)
+            let bsz = wasm_bwt_qlfc_encode(slice, mut bm, 0, best_sz)
+            if bsz > 0 && bsz < best_sz {
+                copy_bytes(mut om, p + 4, btmp, 0, bsz)
+                best_sz = bsz
+                best_tag = 0x4000_0000u32
+            }
+        }
+        if best_tag == 0x8000_0000u32 {
+            if p + 4 + ul > cap { return [] }
+            copy_bytes(mut om, p + 4, data, off, ul)
+        }
+        std.bytes.store_u32_le_slice(mut om, p, best_sz.to_u32() | best_tag)
+        p += 4 + best_sz
+        off += ul
+    }
+    out.slice(0, p)
+}
+
+@overflow(wrap)
+priv fn wasm_decompress_one_stream_dc(src: [u8], s_at: u64, s_end: u64, ulen: u64, mut ws: DcDecWs) -> Option<Vec<u8>> {
+    if ulen == 0 { return if s_at == s_end { .Some([]) } else { .None } }
+    if s_at >= s_end || s_end > src.len() { return .None }
+    let nk = src[s_at].to_u64()
+    let cblk = DC_MAX_BLK.to_u64()
+    let exp_nk = (ulen + cblk - 1) / cblk
+    if nk == 0 || nk != exp_nk || nk > 16 { return .None }
+    let out = Vec.filled(ulen, 0u8)
+    let om = out.items.slice_mut(0, ulen)
+    let pos = s_at + 1
+    let off: u64 = 0
+    for _ in 0..nk {
+        let ul = std.num.min(cblk, ulen - off)
+        if s_end - pos < 4 { return .None }
+        let tag = std.bytes.load_u32_le(src, pos); pos += 4
+        let mode = tag >> 30
+        let csz = (tag & 0x3FFF_FFFFu32).to_u64()
+        if csz > s_end - pos { return .None }
+        if mode == 2 {
+            if csz != ul { return .None }
+            copy_bytes(mut om, off, src, pos, ul)
+        } else if mode == 0 {
+            if csz == 0 || !dc_decompress(src, pos, pos + csz, mut om, off, ul, mut ws) { return .None }
+        } else {
+            return .None // BWT+QLFC streams require wasm_decompress_one_stream_arch
+        }
+        pos += csz
+        off += ul
+    }
+    if pos != s_end { return .None }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn wasm_decompress_one_stream_arch(src: [u8], s_at: u64, s_end: u64, ulen: u64, mut ws: DcDecWs) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if ulen == 0 { return if s_at == s_end { .Some([]) } else { .None } }
+    if s_at >= s_end || s_end > src.len() { return .None }
+    let nk = src[s_at].to_u64()
+    let cblk = DC_MAX_BLK.to_u64()
+    let exp_nk = (ulen + cblk - 1) / cblk
+    if nk == 0 || nk != exp_nk || nk > 16 { return .None }
+    let out = Vec.filled(ulen, 0u8)
+    let om = out.items.slice_mut(0, ulen)
+    let pos = s_at + 1
+    let off: u64 = 0
+    for _ in 0..nk {
+        let ul = std.num.min(cblk, ulen - off)
+        if s_end - pos < 4 { return .None }
+        let tag = std.bytes.load_u32_le(src, pos); pos += 4
+        let mode = tag >> 30
+        let csz = (tag & 0x3FFF_FFFFu32).to_u64()
+        if csz > s_end - pos { return .None }
+        if mode == 2 {
+            if csz != ul { return .None }
+            copy_bytes(mut om, off, src, pos, ul)
+        } else if mode == 0 {
+            if csz == 0 || !dc_decompress(src, pos, pos + csz, mut om, off, ul, mut ws) { return .None }
+        } else if mode == 1 {
+            if csz == 0 || !wasm_bwt_qlfc_decode(src, pos, pos + csz, mut om, off, ul) { return .None }
+        } else {
+            return .None
+        }
+        pos += csz
+        off += ul
+    }
+    if pos != s_end { return .None }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn wasm_pack_compressed(
+    sp: WasmSplit, comps: Vec<Vec<u8>>, orig_n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    if comps.len() != 9 || d_at + 32 >= d_end { return 0 }
+    let p = d_at
+    dst[p] = WASM_AST_MAGIC; p += 1
+    dst[p] = sp.nfunc_hdr.len().to_u8(); p += 1
+    p = put_varint(mut dst, p, sp.s0.to_u32())
+    p = put_varint(mut dst, p, sp.slen.to_u32())
+    p = put_varint(mut dst, p, sp.nfunc.to_u32())
+    if p + sp.nfunc_hdr.len() >= d_end { return 0 }
+    copy_bytes(mut dst, p, sp.nfunc_hdr, 0, sp.nfunc_hdr.len())
+    p += sp.nfunc_hdr.len()
+    for si in 0..9u64 {
+        let ulen = sp.streams[si].len()
+        let clen = comps[si].len()
+        if ulen > 0 && clen == 0 { return 0 }
+        if p + 12 >= d_end { return 0 }
+        p = put_varint(mut dst, p, ulen.to_u32())
+        p = put_varint(mut dst, p, clen.to_u32())
+    }
+    for si in 0..9u64 {
+        let clen = comps[si].len()
+        if clen > 0 {
+            if clen > d_end - p { return 0 }
+            copy_bytes(mut dst, p, comps[si], 0, clen)
+            p += clen
+        }
+    }
+    let tot = p - d_at
+    if tot >= orig_n { return 0 }
+    tot
+}
+
+/// Sequential per-stream `WASM_AST` v2 compressor (0 extra threads, safe for tight `d_end`).
+@overflow(wrap)
+pub fn wasm_compress_dc(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, mut ws: DcEncWs,
+) -> u64 {
+    let .Some(sp) = wasm_forward_split_streams(src) else { return 0 }
+    let comps: Vec<Vec<u8>> = Vec.with_capacity(9)
+    for si in 0..9u64 {
+        comps.push(wasm_compress_one_stream(sp.streams[si].view_of(), lvl, false, mut ws))
+    }
+    wasm_pack_compressed(sp, comps, src.len(), mut dst, d_at, d_end)
+}
+
+/// Multi-core parallel per-stream `WASM_AST` v2 compressor (`flags`: bit 0 = `try_bwt`, bit 1 = `inner_par`).
+@overflow(wrap)
+pub fn wasm_compress_par(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, flags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let try_bwt = (flags & 1) != 0
+    let inner_par = (flags & 2) != 0
+    let .Some(sp) = wasm_forward_split_streams(src) else { return 0 }
+    let comps: Vec<Vec<u8>> = if inner_par && std.tasks.Tasks.width() > 1 {
+        std.tasks.for_n_bounded(9, 9, |si| {
+            let ws = DcEncWs.new()
+            wasm_compress_one_stream(sp.streams[si].view_of(), lvl, try_bwt, mut ws)
+        })
+    } else {
+        let ws = DcEncWs.new()
+        let v: Vec<Vec<u8>> = Vec.with_capacity(9)
+        for si in 0..9u64 {
+            v.push(wasm_compress_one_stream(sp.streams[si].view_of(), lvl, try_bwt, mut ws))
+        }
+        v
+    }
+    wasm_pack_compressed(sp, comps, src.len(), mut dst, d_at, d_end)
+}
+
+@overflow(wrap)
+pub fn wasm_decompress_dc(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
+) -> bool {
+    if s_at + 16 > s_end || s_end > src.len() || src[s_at] != WASM_AST_MAGIC { return false }
+    let nf_b = src[s_at + 1].to_u64()
+    if nf_b == 0 || nf_b > 10 { return false }
+    let pos = s_at + 2
+    let .Some(s0_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(sl_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nf_u) = get_varint(src, mut pos, s_end) else { return false }
+    if nf_b > s_end - pos { return false }
+    let nfunc_hdr = Vec.filled(nf_b, 0u8)
+    copy_bytes(mut nfunc_hdr.items.slice_mut(0, nf_b), 0, src, pos, nf_b)
+    pos += nf_b
+
+    let ulens = [0u64; 9]
+    let clens = [0u64; 9]
+    let tot_u: u64 = 0
+    for si in 0..9u64 {
+        let .Some(uu) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(cu) = get_varint(src, mut pos, s_end) else { return false }
+        ulens[si] = uu.to_u64()
+        clens[si] = cu.to_u64()
+        tot_u += uu.to_u64()
+        if tot_u > orig_n + 1_048_576 { return false }
+    }
+    let streams: Vec<Vec<u8>> = Vec.with_capacity(9)
+    for si in 0..9u64 {
+        let cl = clens[si]
+        if cl > s_end - pos { return false }
+        let .Some(v) = wasm_decompress_one_stream_dc(src, pos, pos + cl, ulens[si], mut ws) else { return false }
+        pos += cl
+        streams.push(move v)
+    }
+    if pos != s_end { return false }
+    wasm_unsplit_streams(s0_u.to_u64(), sl_u.to_u64(), nf_u.to_u64(), nfunc_hdr, streams, mut dst, d_at, orig_n)
+}
+
+@overflow(wrap)
+pub fn wasm_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at + 16 > s_end || s_end > src.len() || src[s_at] != WASM_AST_MAGIC { return false }
+    let nf_b = src[s_at + 1].to_u64()
+    if nf_b == 0 || nf_b > 10 { return false }
+    let pos = s_at + 2
+    let .Some(s0_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(sl_u) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(nf_u) = get_varint(src, mut pos, s_end) else { return false }
+    if nf_b > s_end - pos { return false }
+    let nfunc_hdr = Vec.filled(nf_b, 0u8)
+    copy_bytes(mut nfunc_hdr.items.slice_mut(0, nf_b), 0, src, pos, nf_b)
+    pos += nf_b
+
+    let ulens = [0u64; 9]
+    let clens = [0u64; 9]
+    let cofs = [0u64; 9]
+    let tot_u: u64 = 0
+    for si in 0..9u64 {
+        let .Some(uu) = get_varint(src, mut pos, s_end) else { return false }
+        let .Some(cu) = get_varint(src, mut pos, s_end) else { return false }
+        ulens[si] = uu.to_u64()
+        clens[si] = cu.to_u64()
+        tot_u += uu.to_u64()
+        if tot_u > orig_n + 1_048_576 { return false }
+    }
+    for si in 0..9u64 {
+        let cl = clens[si]
+        if cl > s_end - pos { return false }
+        cofs[si] = pos
+        pos += cl
+    }
+    if pos != s_end { return false }
+
+    let streams: Vec<Vec<u8>> = if inner_par && std.tasks.Tasks.width() > 1 {
+        let err = std.sync.Atomic.new<u64>(0)
+        let sv: Vec<Vec<u8>> = std.tasks.for_n_bounded(9, 9, |si| {
+            let ws = DcDecWs.new()
+            match wasm_decompress_one_stream_arch(src, cofs[si], cofs[si] + clens[si], ulens[si], mut ws) {
+                .Some(v) => v
+                .None => { err.store(1, .Relaxed); [] }
+            }
+        })
+        if err.load(.Acquire) != 0 { return false }
+        sv
+    } else {
+        let ws = DcDecWs.new()
+        let sv: Vec<Vec<u8>> = Vec.with_capacity(9)
+        for si in 0..9u64 {
+            let .Some(v) = wasm_decompress_one_stream_arch(src, cofs[si], cofs[si] + clens[si], ulens[si], mut ws) else { return false }
+            sv.push(move v)
+        }
+        sv
+    }
+    wasm_unsplit_streams(s0_u.to_u64(), sl_u.to_u64(), nf_u.to_u64(), nfunc_hdr, streams, mut dst, d_at, orig_n)
+}
+
+/// Archival wrapper for `WASM_AST`: `flags` bit 0 = `ARCH-MAX` (`DC5-HIGH` vs `BWT+QLFC` race), bit 1 = `inner_par`.
+pub fn wasm_compress_arch(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, flags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let is_max = (flags & 1) != 0
+    wasm_compress_par(src, mut dst, d_at, d_end, if is_max { LzLevel.High } else { LzLevel.Fast }, flags)
+}
+
+pub fn wasm_decompress_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    wasm_decompress_par(src, s_at, s_end, mut dst, d_at, orig_n, inner_par)
+}

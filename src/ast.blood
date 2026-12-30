@@ -5058,9 +5058,24 @@ priv fn dc_ast_compress_block_ext(
         dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
     }
 
-    // Zero-schema 3D Point-Cloud / LiDAR (`tf = 17`), IEEE-754 float tensor (`tf = 11`),
-    // 16/24-bit PCM audio (`tf = 12`), columnar NDJSON/CSV (`tf = 13`), genomic DNA (`tf = 15`), & 8-bit image (`tf = 14`).
+    // Zero-schema SQLite 3 (`tf = 18`), WebAssembly (`tf = 19`), 3D Point-Cloud / LiDAR (`tf = 17`),
+    // IEEE-754 float tensor (`tf = 11`), 16/24-bit PCM audio (`tf = 12`), columnar NDJSON/CSV (`tf = 13`),
+    // genomic DNA (`tf = 15`), & 8-bit image (`tf = 14`).
     if !structured_bias && ws.hint_stride == 0 {
+        let sql_h = detect_sqlite_header(src)
+        if sql_h.page_size > 0 {
+            dst[d_at] = DC_TF_SQLITE
+            let s = sqlite_compress_seq(src, sql_h, 0, mut dst, d_at + 1, d_end, lvl != .Turbo)
+            if s > 0 && 1 + s < n + 1 { return 1 + s }
+        }
+        if lvl != .Turbo {
+            let (_, wasm_clen) = detect_wasm_module(src)
+            if wasm_clen > 0 {
+                dst[d_at] = DC_TF_WASM
+                let s = wasm_compress_dc(src, mut dst, d_at + 1, d_end, lvl, mut ws)
+                if s > 0 && 1 + s < n + 1 { return 1 + s }
+            }
+        }
         let sp_h = detect_spatial_header(src, n)
         let sp_h = if sp_h.rec_len > 0 { sp_h } else { detect_spatial_raw_f32(src) }
         if sp_h.rec_len > 0 {
@@ -5280,5 +5295,7 @@ pub fn dc_ast_decompress_block_dict(
     if tf == DC_TF_IMG8 { return img8_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     if tf == DC_TF_DNA { return dna_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     if tf == DC_TF_SPATIAL { return spatial_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
+    if tf == DC_TF_SQLITE { return sqlite_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
+    if tf == DC_TF_WASM { return wasm_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
     false
 }

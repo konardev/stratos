@@ -65,6 +65,7 @@ priv struct PackBlock {
     data: Vec<u8>
     img_hint: Img8Hint
     sp_hint: SpatialHint
+    sql_hint: SqliteHint
     blk_off: u64
     seq: u64
     uncomp_off: u64
@@ -216,6 +217,7 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
         if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
             || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
             || ext == "dylib" || ext == "o" || ext == "a" || ext == "wasm"
+            || ext == "sqlite" || ext == "sqlite3" || ext == "db" || ext == "gpkg"
         {
             return (5, false)
         }
@@ -249,10 +251,13 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" {
         return (4, fsize >= 8_192)
     }
-    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry & executables (>= 16 KiB)
+    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs & executables/WASM (>= 8/16 KiB)
+    if ext == "sqlite" || ext == "sqlite3" || ext == "db" || ext == "gpkg" || ext == "wasm" {
+        return (5, fsize >= 4_096)
+    }
     if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
         || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
-        || ext == "dylib" || ext == "o" || ext == "a" || ext == "wasm"
+        || ext == "dylib" || ext == "o" || ext == "a"
     {
         return (5, fsize >= 16_384)
     }
@@ -678,14 +683,16 @@ priv fn stpk_load_seek_index_fd(
 // ============================================================================
 // 5. BOUNDED-RAM 32-CORE PARALLEL WAVE PACKER (`stpk_pack`)
 // ============================================================================
-priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile, force_st: bool) -> (Img8Hint, SpatialHint) {
-    if force_st || is_rpc_profile(prof) || file_size < 16_384 || first_blk.len() < 16_384 {
-        return (Img8Hint.none(), SpatialHint.none())
+priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile, force_st: bool) -> (Img8Hint, SpatialHint, SqliteHint) {
+    if force_st || is_rpc_profile(prof) || file_size < 8_192 || first_blk.len() < 8_192 {
+        return (Img8Hint.none(), SpatialHint.none(), SqliteHint.none())
     }
-    let img_h = detect_img8_header(first_blk)
-    if img_h.w > 0 { return (img_h, SpatialHint.none()) }
-    let sp_h = detect_spatial_header(first_blk, file_size)
-    if sp_h.rec_len > 0 { return (Img8Hint.none(), sp_h) }
+    let img_h = if first_blk.len() >= 16_384 { detect_img8_header(first_blk) } else { Img8Hint.none() }
+    if img_h.w > 0 { return (img_h, SpatialHint.none(), SqliteHint.none()) }
+    let sp_h = if first_blk.len() >= 16_384 { detect_spatial_header(first_blk, file_size) } else { SpatialHint.none() }
+    if sp_h.rec_len > 0 { return (Img8Hint.none(), sp_h, SqliteHint.none()) }
+    let sql_h = detect_sqlite_header(first_blk)
+    if sql_h.page_size > 0 { return (Img8Hint.none(), SpatialHint.none(), sql_h) }
     if file_size >= 65_536 && first_blk.len() >= 65_536 {
         let plen = std.num.min(first_blk.len(), 262_144)
         let b0 = first_blk[0..plen]
@@ -693,7 +700,7 @@ priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile
             let spf = detect_spatial_raw_f32(b0)
             if spf.rec_len > 0 {
                 spf.data_end = file_size
-                return (Img8Hint.none(), spf)
+                return (Img8Hint.none(), spf, SqliteHint.none())
             }
             let (fb, _, _) = detect_float_tensor(b0)
             let (pb, _, _) = if fb == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
@@ -701,12 +708,12 @@ priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile
                 let spi = detect_spatial_raw_int(b0)
                 if spi.rec_len > 0 {
                     spi.data_end = file_size
-                    return (Img8Hint.none(), spi)
+                    return (Img8Hint.none(), spi, SqliteHint.none())
                 }
             }
         }
     }
-    (Img8Hint.none(), SpatialHint.none())
+    (Img8Hint.none(), SpatialHint.none(), SqliteHint.none())
 }
 
 @overflow(wrap)
@@ -738,7 +745,7 @@ priv fn stpk_flush_pack_wave(
                 let sm = scratch.items.slice_mut(0, slen)
                 let (csz, ctf) = compress_one_frame_payload_hints(
                     blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st,
-                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].blk_off,
+                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].sql_hint, pending[wi].blk_off,
                 )
                 let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                     scratch.slice(0, csz)
@@ -767,7 +774,7 @@ priv fn stpk_flush_pack_wave(
                 let sm = scratch.items.slice_mut(0, slen)
                 let (csz, ctf) = compress_one_frame_payload_hints(
                     blk, mut sm, 0, slen, prof, params, dict, mut wm[0], is_arch && nt > 1, !force_st,
-                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].blk_off,
+                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].sql_hint, pending[wi].blk_off,
                 )
                 let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                     scratch.slice(0, csz)
@@ -956,6 +963,7 @@ pub fn stpk_pack(
                 data: move svec,
                 img_hint: Img8Hint.none(),
                 sp_hint: SpatialHint.none(),
+                sql_hint: SqliteHint.none(),
                 blk_off: 0,
                 seq: frame_seq,
                 uncomp_off: solid_start_off,
@@ -978,9 +986,10 @@ pub fn stpk_pack(
         defer std.sys.Fs.close_quiet(move in_fd)
 
         if it.isolated {
-            // Isolated large/structured/media file: dedicated clean STR5 frame sequence w/ Img8Hint & SpatialHint!
+            // Isolated large/structured/media file: dedicated clean STR5 frame sequence w/ Img8Hint, SpatialHint & SqliteHint!
             let img_h = Img8Hint.none()
             let sp_h = SpatialHint.none()
+            let sql_h = SqliteHint.none()
             let rem = it.file_size
             let f_off: u64 = 0
             while rem > 0 {
@@ -992,14 +1001,16 @@ pub fn stpk_pack(
                 if blk.len() != want { return .Err(.IoError) } // file truncated while reading!
                 fhash.update(blk)
                 if f_off == 0 {
-                    let (ih, sh) = stpk_probe_isolated_hints(blk, it.file_size, prof, force_st)
+                    let (ih, sh, sqh) = stpk_probe_isolated_hints(blk, it.file_size, prof, force_st)
                     img_h = ih
                     sp_h = sh
+                    sql_h = sqh
                 }
                 pending.push(PackBlock {
                     data: move blk,
                     img_hint: img_h,
                     sp_hint: sp_h,
+                    sql_hint: sql_h,
                     blk_off: f_off,
                     seq: frame_seq,
                     uncomp_off: logical_off,
@@ -1039,6 +1050,7 @@ pub fn stpk_pack(
                         data: move svec,
                         img_hint: Img8Hint.none(),
                         sp_hint: SpatialHint.none(),
+                        sql_hint: SqliteHint.none(),
                         blk_off: 0,
                         seq: frame_seq,
                         uncomp_off: solid_start_off,
@@ -1070,6 +1082,7 @@ pub fn stpk_pack(
             data: move svec,
             img_hint: Img8Hint.none(),
             sp_hint: SpatialHint.none(),
+            sql_hint: SqliteHint.none(),
             blk_off: 0,
             seq: frame_seq,
             uncomp_off: solid_start_off,

@@ -949,7 +949,7 @@ priv fn compress_one_frame_payload_img(
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     compress_one_frame_payload_hints(
         src, mut dst, d_at, d_end, prof, params, dict, mut w, inner_par, skip_incomp,
-        img_hint, SpatialHint.none(), blk_off,
+        img_hint, SpatialHint.none(), SqliteHint.none(), blk_off,
     )
 }
 
@@ -957,7 +957,7 @@ priv fn compress_one_frame_payload_img(
 priv fn compress_one_frame_payload_hints(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
-    img_hint: Img8Hint, sp_hint: SpatialHint, blk_off: u64,
+    img_hint: Img8Hint, sp_hint: SpatialHint, sql_hint: SqliteHint, blk_off: u64,
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     let n = src.len()
     if n == 0 { return (0, CODEC_RAW) }
@@ -994,6 +994,15 @@ priv fn compress_one_frame_payload_hints(
                 return (1 + ssz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if sql_hint.page_size > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let sql_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+            let ssz = sqlite_compress_par(src, sql_hint, blk_off, mut dst, d_at + 1, max_out, sql_pf)
+            if ssz > 0 && 1 + ssz < n {
+                dst[d_at] = ARCH_TF_SQLITE
+                return (1 + ssz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchEncWs.new() }
         let am = if prof == .ArchivalMax { ArchMode.Max } else { ArchMode.Fast }
         let cs = arch_compress_block(src, mut dst, d_at, d_end, mut aws, am, inner_par, f_stride)
@@ -1021,6 +1030,15 @@ priv fn compress_one_frame_payload_hints(
         let ssz = spatial_compress_seq(src, sp_hint, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
         if ssz > 0 && 1 + ssz < n {
             dst[d_at] = DC_TF_SPATIAL
+            w.dc = .Some(move dws)
+            return (1 + ssz, CODEC_DC_AST)
+        }
+    }
+    if sql_hint.page_size > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let ssz = sqlite_compress_seq(src, sql_hint, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
+        if ssz > 0 && 1 + ssz < n {
+            dst[d_at] = DC_TF_SQLITE
             w.dc = .Some(move dws)
             return (1 + ssz, CODEC_DC_AST)
         }
@@ -1109,6 +1127,14 @@ priv fn compress_one_frame_payload_hints(
         return (n, CODEC_RAW)
     }
     let lvl = match prof { .Balanced => LzLevel.Balanced, .High => LzLevel.High, _ => LzLevel.Fast }
+    if inner_par && f_stride == 0 && prof != .Structured && dp.len() == 0 && detect_wasm_module(src).1 > 0 && d_end > d_at + 16 {
+        let wsz = wasm_compress_par(src, mut dst, d_at + 1, std.num.min(d_end, d_at + n + 1), lvl, 2u8)
+        if wsz > 0 && 1 + wsz < n {
+            dst[d_at] = DC_TF_WASM
+            w.dc = .Some(move dws)
+            return (1 + wsz, CODEC_DC_AST)
+        }
+    }
     let sbias = prof == .Structured
     let cs = if dp.len() == 0 && !skip_incomp {
         dc_ast_compress_block(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias)
@@ -1143,6 +1169,9 @@ priv fn decompress_one_frame_payload(
         return turbo_lz_decompress(src, s_at, s_end, mut dst, d_at, orig_n)
     }
     if ctf == CODEC_DC_AST {
+        if inner_par && s_at < s_end && src[s_at] == DC_TF_WASM {
+            return wasm_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, true)
+        }
         let dws = match std.mem.take(mut w.dc) { .Some(d) => d, .None => DcDecWs.new() }
         let ok = if dict.data.len() == 0 {
             dc_ast_decompress_block(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
@@ -1831,7 +1860,15 @@ pub fn Engine.compress(
     } else {
         SpatialHint.none()
     }
-    if img_hint.w > 0 || sp_hint.rec_len > 0 {
+    let sql_hint = if img_hint.w == 0 && sp_hint.rec_len == 0 && !force_st && !is_rpc_profile(prof) && n >= 8_192 {
+        detect_sqlite_header(src)
+    } else {
+        SqliteHint.none()
+    }
+    let is_wasm_single = img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0
+        && !force_st && !is_rpc_profile(prof) && prof != .Turbo && n >= 4_096 && n <= DC_MAX_BLK.to_u64()
+        && detect_wasm_module(src).1 > 0
+    if img_hint.w > 0 || sp_hint.rec_len > 0 || sql_hint.page_size > 0 || is_wasm_single {
         pre_media = true
     } else if !force_st && !is_rpc_profile(prof) && n >= 65_536 {
         let probe_len = std.num.min(n, 262_144)
@@ -1858,7 +1895,11 @@ pub fn Engine.compress(
             }
         }
     }
-    let req_blk: u32 = if (prof == .Turbo || prof == .Fast) && params.block_size == 0 && (force_st || pre_hint >= 4) && n >= 2_097_152 {
+    let req_blk: u32 = if is_wasm_single && params.block_size == 0 && !is_arch_profile(prof) {
+        let p2: u64 = 4_096
+        while p2 < n && p2 < DC_MAX_BLK.to_u64() { p2 <<= 1 }
+        p2.to_u32()
+    } else if (prof == .Turbo || prof == .Fast) && params.block_size == 0 && (force_st || pre_hint >= 4) && n >= 2_097_152 {
         DC_STD_BLK
     } else {
         params.block_size
@@ -1986,7 +2027,7 @@ pub fn Engine.compress(
     let failed = false
     while base_b < nb && !failed {
         let wcnt = std.num.min(wave_max, nb - base_b)
-        let inner_par = is_arch && wcnt < hw && hw > 1 && params.num_threads != 1
+        let inner_par = (is_arch || (is_wasm_single && nb == 1)) && wcnt < hw && hw > 1 && params.num_threads != 1
 
         if !is_arch && wcnt > 1 && nt > 1 {
             // ZERO-ALLOC PARALLEL WAVE COMPRESS + PARALLEL DST ASSEMBLY!
@@ -2037,7 +2078,7 @@ pub fn Engine.compress(
                         if d0.hint_stride == 0 { d0.hint_stride = sh }
                         wm[0].dc = .Some(move d0)
                     }
-                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
+                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
                     if wm[0].dc is .Some(_) {
                         let d1 = std.mem.take(mut wm[0].dc)
                         if d1 is .Some(d_val) {
@@ -2162,7 +2203,7 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let v = Vec.filled(csz, 0u8)
                         let vm = v.items.slice_mut(0, csz)
@@ -2196,7 +2237,7 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let d2 = Vec.filled(csz, 0u8)
                         let vm = d2.items.slice_mut(0, csz)
@@ -2373,6 +2414,8 @@ priv fn decompress_par_sharded(
             dna_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_SPATIAL {
             spatial_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_SQLITE {
+            sqlite_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2681,7 +2724,7 @@ pub fn Engine.decompress(
                 if fr.ctf == CODEC_RAW { continue }
                 if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
                     let tf0 = src[fr.pay_at]
-                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL { continue }
+                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM { continue }
                 }
                 break false
             } else { true }
@@ -2708,8 +2751,12 @@ pub fn Engine.decompress(
                             img8_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_DNA {
                             dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
-                        } else {
+                        } else if tf0 == ARCH_TF_SPATIAL {
                             spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
+                        } else if tf0 == ARCH_TF_SQLITE {
+                            sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
+                        } else {
+                            wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         }
                     }
                     if !ok { err_a.store(1, .Relaxed) }
@@ -2764,6 +2811,10 @@ pub fn Engine.decompress(
                                 dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
                             } else if tf0 == ARCH_TF_SPATIAL {
                                 spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
+                            } else if tf0 == ARCH_TF_SQLITE {
+                                sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
+                            } else if tf0 == ARCH_TF_WASM {
+                                wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -2819,6 +2870,10 @@ pub fn Engine.decompress(
                             dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
                         } else if tf0 == ARCH_TF_SPATIAL {
                             spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
+                        } else if tf0 == ARCH_TF_SQLITE {
+                            sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
+                        } else if tf0 == ARCH_TF_WASM {
+                            wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -2852,7 +2907,7 @@ pub fn Engine.decompress(
             if chk_a.load(.Acquire) != 0 { return .Err(.ChecksumMismatch) }
             got_stream_hash ^= h_xor.load(.Acquire)
         } else {
-            let inner_p = any_arch && req_t > 1
+            let inner_p = (any_arch || total_frames == 1) && req_t > 1
             let use_qp = inner_p && any_arch_max
             let qpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_qpool))
             let bpool_s = std.sync.Mutex.new(move std.mem.take(mut eng.arch_bwt))
@@ -2944,6 +2999,7 @@ pub struct CStream {
     pub peak_bytes: u64
     pub img_hint: Img8Hint
     pub sp_hint: SpatialHint
+    pub sql_hint: SqliteHint
 }
 
 pub fn CStream.new() -> CStream {
@@ -2977,6 +3033,7 @@ pub fn CStream.new() -> CStream {
         peak_bytes: 0,
         img_hint: Img8Hint.none(),
         sp_hint: SpatialHint.none(),
+        sql_hint: SqliteHint.none(),
     }
 }
 
@@ -3024,6 +3081,7 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
     cs.initialized = true; cs.ended = false
     cs.img_hint = Img8Hint.none()
     cs.sp_hint = SpatialHint.none()
+    cs.sql_hint = SqliteHint.none()
 
     if !cs.pkt_mode {
         let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
@@ -3241,26 +3299,31 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
         return .Ok
     }
 
-    if cs.frame_seq == 0 && !is_rpc_profile(cs.prof) && (cs.params.flags & FLAG_FORCE_STRIDE) == 0 && len >= 16_384 {
+    if cs.frame_seq == 0 && !is_rpc_profile(cs.prof) && (cs.params.flags & FLAG_FORCE_STRIDE) == 0 && len >= 8_192 {
         let bv = cs.in_stage.view_of()
-        cs.img_hint = detect_img8_header(bv)
+        cs.img_hint = if len >= 16_384 { detect_img8_header(bv) } else { Img8Hint.none() }
         if cs.img_hint.w == 0 {
-            let sh = detect_spatial_header(bv, cs.pledged_size)
+            let sh = if len >= 16_384 { detect_spatial_header(bv, cs.pledged_size) } else { SpatialHint.none() }
             if sh.rec_len > 0 {
                 cs.sp_hint = sh
-            } else if !is_block_incompressible(bv) {
-                let spf = detect_spatial_raw_f32(bv)
-                if spf.rec_len > 0 {
-                    cs.sp_hint = spf
-                    cs.sp_hint.data_end = cs.pledged_size
-                } else {
-                    let (fb, _, _) = detect_float_tensor(bv)
-                    let (pb, _, _) = if fb == 0 { detect_pcm_audio(bv) } else { (0u64, 0u64, 0u64) }
-                    if fb == 0 && pb == 0 {
-                        let spi = detect_spatial_raw_int(bv)
-                        if spi.rec_len > 0 {
-                            cs.sp_hint = spi
-                            cs.sp_hint.data_end = cs.pledged_size
+            } else {
+                let sqh = detect_sqlite_header(bv)
+                if sqh.page_size > 0 {
+                    cs.sql_hint = sqh
+                } else if len >= 16_384 && !is_block_incompressible(bv) {
+                    let spf = detect_spatial_raw_f32(bv)
+                    if spf.rec_len > 0 {
+                        cs.sp_hint = spf
+                        cs.sp_hint.data_end = cs.pledged_size
+                    } else {
+                        let (fb, _, _) = detect_float_tensor(bv)
+                        let (pb, _, _) = if fb == 0 { detect_pcm_audio(bv) } else { (0u64, 0u64, 0u64) }
+                        if fb == 0 && pb == 0 {
+                            let spi = detect_spatial_raw_int(bv)
+                            if spi.rec_len > 0 {
+                                cs.sp_hint = spi
+                                cs.sp_hint.data_end = cs.pledged_size
+                            }
                         }
                     }
                 }
@@ -3273,7 +3336,7 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     let (csz, ctf) = compress_one_frame_payload_hints(
         cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
         cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
-        cs.img_hint, cs.sp_hint, cs.total_in,
+        cs.img_hint, cs.sp_hint, cs.sql_hint, cs.total_in,
     )
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)
