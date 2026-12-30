@@ -19,8 +19,46 @@
 namespace stratos
 
 // ============================================================================
-// 1. IEEE-754 FLOAT32 / FLOAT64 BIJECTIONS & ZERO-SCHEMA DETECTOR (`FLT_AST`)
+// 1. IEEE-754 BF16 / FP16 / FLOAT32 / FLOAT64 BIJECTIONS & ZERO-SCHEMA DETECTOR (`FLT_AST`)
 // ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn f16_rot1_enc(v: u16) -> u16 {
+    (v << 1) | (v >> 15)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn f16_rot1_dec(r: u16) -> u16 {
+    (r >> 1) | (r << 15)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn f16_to_ord(v: u16) -> u16 {
+    let m: u16 = if (v >> 15) != 0 { 0xFFFFu16 } else { 0x8000u16 }
+    v ^ m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn f16_from_ord(o: u16) -> u16 {
+    let m: u16 = if (o >> 15) != 0 { 0x8000u16 } else { 0xFFFFu16 }
+    o ^ m
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zz16_enc(d: u16) -> u16 {
+    (d << 1) ^ (0u16 - (d >> 15))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zz16_dec(z: u16) -> u16 {
+    (z >> 1) ^ (0u16 - (z & 1))
+}
 
 @inline(always)
 @overflow(wrap)
@@ -111,6 +149,53 @@ priv fn is_ascii_head64(src: [u8]) -> bool {
         if (b1 >= 32 && b1 <= 126) || b1 == 9 || b1 == 10 || b1 == 13 { asc += 1 }
     }
     asc >= 116
+}
+
+/// Score `(ch, pmode)` on a 512-element sample of `bf16`/`fp16` via sum of byte-plane `fast_h0_q8`.
+@overflow(wrap)
+priv fn score_f16_sample(vals: [u16], m: u64, ch: u64, pmode: u8) -> u64 {
+    let p0 = [0u32; 256]; let p1 = [0u32; 256]
+    let zcnt: u64 = 0
+    for i in 0..m {
+        let v = vals[i]
+        let out: u16 = if pmode == 0 {
+            let r = f16_rot1_enc(v)
+            if (r >> 8) == 0 { zcnt += 1 }
+            r
+        } else if pmode == 1 {
+            let r = f16_rot1_enc(v)
+            if i >= ch { r ^ f16_rot1_enc(vals[i - ch]) } else { r }
+        } else if pmode == 2 {
+            let o = f16_to_ord(v)
+            if i >= ch { zz16_enc(o - f16_to_ord(vals[i - ch])) } else { zz16_enc(o) }
+        } else {
+            let o = f16_to_ord(v)
+            if i >= 2 * ch {
+                let o1 = f16_to_ord(vals[i - ch])
+                let o2 = f16_to_ord(vals[i - 2 * ch])
+                zz16_enc(o - ((o1 << 1) - o2))
+            } else if i >= ch {
+                zz16_enc(o - f16_to_ord(vals[i - ch]))
+            } else {
+                zz16_enc(o)
+            }
+        }
+        if pmode == 0 && (out >> 8) == 0 {
+            p1[0] += 1
+        } else {
+            p0[(out & 255).to_u64()] += 1
+            p1[(out >> 8).to_u64()] += 1
+        }
+    }
+    let m32 = m.to_u32()
+    let nnz = (m - zcnt).to_u32()
+    if pmode == 0 && zcnt * 100 >= m * 3 && nnz > 0 {
+        let b1 = fast_h0_q8_counts(p1, m32).to_u64() * m
+        let b0 = fast_h0_q8_counts(p0, nnz).to_u64() * nnz.to_u64()
+        b0 + b1
+    } else {
+        (fast_h0_q8_counts(p0, m32).to_u64() + fast_h0_q8_counts(p1, m32).to_u64()) * m
+    }
 }
 
 /// Score `(ch, pmode)` on a 512-element sample of `f32` via sum of byte-plane `fast_h0_q8`.
@@ -225,9 +310,13 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
 
     // 1. Check homogeneous IEEE-754 `f32` (4-byte floats) across ALL 4 quarters FIRST!
     // Require BOTH even and odd 32-bit lanes to pass -> strictly rejects `f64` (whose low 32b are raw mantissa!).
+    // Also track low-16-bit exponent band (`(v >> 7) & 255`) so `BF16` pairs (whose low 16b are ALSO `BF16` floats!)
+    // are NEVER hijacked by `f32` and pass cleanly to Step 3 (`elem_bytes = 2`)!
     let q_ok32 = true
     let nz_tot32: u32 = 0
     let exp_h32 = [0u32; 256]
+    let bf_lo_h = [0u32; 256]
+    let bf_lo_ok: u32 = 0
     let lo_nz32: u32 = 0
     let qoffs32: [u64; 4] = [0, (n / 4) & 0xFFFF_FFFF_FFFF_FFFC, (n / 2) & 0xFFFF_FFFF_FFFF_FFFC, ((n * 3) / 4) & 0xFFFF_FFFF_FFFF_FFFC]
     for qi in 0..4u64 {
@@ -252,6 +341,17 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
                     if (v & 0xFFFF) != 0 { lo_nz32 += 1 }
                 }
             }
+            let lo16 = (v & 0xFFFF).to_u16()
+            if (lo16 & 0x7FFFu16) == 0 {
+                bf_lo_ok += 1
+                bf_lo_h[0] += 1
+            } else {
+                let e_lo = ((v >> 7) & 255).to_u64()
+                if e_lo >= 96 && e_lo <= 158 {
+                    bf_lo_ok += 1
+                    bf_lo_h[e_lo] += 1
+                }
+            }
             if ok_v {
                 if (k & 1) == 0 { val_ev += 1 } else { val_od += 1 }
             }
@@ -259,7 +359,8 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
         if val_ev < 118 || val_od < 118 { q_ok32 = false; break }
         nz_tot32 += nz_q
     }
-    if q_ok32 && nz_tot32 >= 128 && lo_nz32 * 100 >= nz_tot32 * 50 {
+    let looks_like_bf16 = bf_lo_ok >= 940 && fast_h0_q8_counts(bf_lo_h, 1_024) <= 1_152
+    if q_ok32 && !looks_like_bf16 && nz_tot32 >= 128 && lo_nz32 * 100 >= nz_tot32 * 50 {
         let eh = fast_h0_q8_counts(exp_h32, 1_024)
         if eh <= 1_152 { // <= 4.5 bpb exponent entropy!
             let m: u64 = 512
@@ -277,7 +378,7 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
                 }
             }
             // Require >= 14% predicted compression over 32 bits/float
-            if best_sc * 100 < m * m * 4 * 2_048 * 86 {
+            if best_sc * 100 < m * 4 * 2_048 * 86 {
                 return (4, best_ch, best_pm)
             }
         }
@@ -329,10 +430,83 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
                         if sc < best_sc { best_sc = sc; best_ch = ch; best_pm = pm }
                     }
                 }
-                if best_sc * 100 < m * m * 8 * 2_048 * 88 {
+                if best_sc * 100 < m * 8 * 2_048 * 88 {
                     return (8, best_ch, best_pm)
                 }
             }
+        }
+    }
+
+    // 3. Check homogeneous `BF16` (1+8+7) or `FP16` (1+5+10) 2-byte LLM/scientific tensors across ALL 4 quarters!
+    // Valid exponent bands (`BF16`: `96..=158`, `FP16`: `exp5 in 4..=24`) are strictly disjoint from
+    // 16-bit signed PCM (`exp8=0..3/252..255`), 12-bit medical imaging (`exp8=0..31`), and UTF-16LE ASCII!
+    let q_bf_ok = true
+    let q_fp_ok = true
+    let nz_bf: u32 = 0
+    let nz_fp: u32 = 0
+    let lo_non_ascii_bf: u32 = 0
+    let lo_non_ascii_fp: u32 = 0
+    let bf_exp_h = [0u32; 256]
+    let fp_exp_h = [0u32; 256]
+    let fp_hi_h = [0u32; 256]
+    let qoffs16: [u64; 4] = [0, (n / 4) & 0xFFFF_FFFF_FFFF_FFFE, (n / 2) & 0xFFFF_FFFF_FFFF_FFFE, ((n * 3) / 4) & 0xFFFF_FFFF_FFFF_FFFE]
+    for qi in 0..4u64 {
+        let base = qoffs16[qi]
+        if base + 256 * 2 > n { q_bf_ok = false; q_fp_ok = false; break }
+        let v_bf: u32 = 0
+        let v_fp: u32 = 0
+        for k in 0..256u64 {
+            let u = std.bytes.load_u16_le(src, base + k * 2)
+            let no_s = u & 0x7FFFu16
+            let r = f16_rot1_enc(u)
+            let rhi = (r >> 8).to_u64()
+            let rlo = (r & 255).to_u8()
+            let non_asc = rlo >= 127 || rlo < 32
+            if no_s == 0 {
+                v_bf += 1; v_fp += 1
+                bf_exp_h[0] += 1; fp_exp_h[0] += 1; fp_hi_h[0] += 1
+            } else {
+                if rhi >= 96 && rhi <= 158 {
+                    v_bf += 1; nz_bf += 1
+                    bf_exp_h[rhi] += 1
+                    if non_asc { lo_non_ascii_bf += 1 }
+                }
+                let e5 = ((u >> 10) & 31).to_u64()
+                if e5 >= 4 && e5 <= 24 {
+                    v_fp += 1; nz_fp += 1
+                    fp_exp_h[e5] += 1
+                    fp_hi_h[rhi] += 1
+                    if non_asc { lo_non_ascii_fp += 1 }
+                }
+            }
+        }
+        if v_bf < 236 { q_bf_ok = false }
+        if v_fp < 236 { q_fp_ok = false }
+        if !q_bf_ok && !q_fp_ok { break }
+    }
+    let is_bf16 = q_bf_ok && nz_bf >= 128 && lo_non_ascii_bf * 100 >= nz_bf * 35
+        && fast_h0_q8_counts(bf_exp_h, 1_024) <= 1_152
+    let is_fp16 = !is_bf16 && q_fp_ok && nz_fp >= 128 && lo_non_ascii_fp * 100 >= nz_fp * 35
+        && fast_h0_q8_counts(fp_exp_h, 1_024) <= 768
+        && fast_h0_q8_counts(fp_hi_h, 1_024) <= 1_536
+    if is_bf16 || is_fp16 {
+        let m: u64 = 512
+        let samp = [0u16; 512]
+        let sbase = (n / 4) & 0xFFFF_FFFF_FFFF_FFFE
+        let sbase = if sbase + m * 2 <= n { sbase } else { 0 }
+        for k in 0..m { samp[k] = std.bytes.load_u16_le(src, sbase + k * 2) }
+        let best_sc = score_f16_sample(samp, m, 1, 0)
+        let best_ch: u64 = 1
+        let best_pm: u8 = 0
+        for ch in 1..=4u64 {
+            for pm in 1..=3u8 {
+                let sc = score_f16_sample(samp, m, ch, pm)
+                if sc < best_sc { best_sc = sc; best_ch = ch; best_pm = pm }
+            }
+        }
+        // Require >= 12% predicted lossless reduction over 16 bits/float
+        if best_sc * 100 < m * 2 * 2_048 * 88 {
+            return (2, best_ch, best_pm)
         }
     }
     (0, 0, 0)
@@ -425,8 +599,8 @@ priv fn flt_encode_plane(
     // 3. Try 4-stream Huffman (`enc = 2`) when RLE_EXC didn't already crush the plane
     if best_mode == 1 {
         let dummy_h = HufEncTable.new()
-        let h_cap = std.num.min(d_end, d_at + 5 + pn)
-        let hsz = if d_at + 5 < h_cap {
+        let h_cap = std.num.min(d_end, d_at + 6 + pn)
+        let hsz = if d_at + 5 + pn + 1 <= h_cap {
             huf_encode_with_counts(pl, hist, mut dst, d_at + 5, h_cap, mut dummy_h, false)
         } else { 0 }
         if hsz > 0 && hsz + 5 < pn {
@@ -527,31 +701,41 @@ priv fn flt_decode_plane(
     false
 }
 
-/// Compress a single `<= 512 KiB` IEEE-754 `f32` (`elem_bytes=4`) or `f64` (`elem_bytes=8`) chunk.
+/// Compress a single `<= 512 KiB` IEEE-754 `bf16`/`fp16` (`elem_bytes=2`), `f32` (`4`), or `f64` (`8`) chunk.
 @overflow(wrap)
 priv fn flt_compress_chunk(
     src: [u8], elem_bytes: u64, ch: u64, pmode: u8,
     mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
 ) -> u64 {
     let n = src.len()
-    if (elem_bytes != 4 && elem_bytes != 8) || ch < 1 || ch > 4 || pmode > 3 { return 0 }
+    if (elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) || ch < 1 || ch > 4 || pmode > 3 { return 0 }
     if d_end <= d_at || d_end - d_at < 8 + elem_bytes { return 0 }
     let nelem = n / elem_bytes
     if nelem == 0 { return 0 }
     let used = nelem * elem_bytes
     let tail = n - used
+    let top_p = elem_bytes - 1
 
     // Check sparse exact-zero skipping eligibility for `pmode == 0` (`ROT1`)!
     let zero_skip = false
     let nnz: u64 = nelem
     let sub_idx: Vec<u32> = []
+    let sub_low16: Vec<u8> = []
     let sub_low32: Vec<u32> = []
     let sub_low64: Vec<u64> = []
 
     if pmode == 0 {
         let z_hi: u64 = 0
         let n_sub: u64 = 0
-        if elem_bytes == 4 {
+        if elem_bytes == 2 {
+            for i in 0..nelem {
+                let r = f16_rot1_enc(std.bytes.load_u16_le(src, i * 2))
+                if (r >> 8) == 0 {
+                    z_hi += 1
+                    if r != 0 { n_sub += 1 }
+                }
+            }
+        } else if elem_bytes == 4 {
             for i in 0..nelem {
                 let r = f32_rot1_enc(std.bytes.load_u32_le(src, i * 4))
                 if (r >> 24) == 0 {
@@ -568,7 +752,7 @@ priv fn flt_compress_chunk(
                 }
             }
         }
-        if z_hi * 100 >= nelem * 3 && n_sub <= 4_096 {
+        if z_hi * 100 >= nelem * 3 && n_sub <= 4_096 && z_hi * top_p > n_sub * (4 + top_p) + 64 {
             zero_skip = true
             nnz = nelem - z_hi
         }
@@ -582,13 +766,83 @@ priv fn flt_compress_chunk(
     let pos = d_at + 4
 
     // Allocate compact transposed plane buffer (`top` plane has `nelem`, low planes have `nnz` if `zero_skip`)
-    let top_p = elem_bytes - 1
     let low_len = if zero_skip { nnz } else { nelem }
     let planes = Vec.filled(top_p * low_len + nelem, 0u8)
     let pm = planes.items.slice_mut(0, planes.len())
     let top_off = top_p * low_len
 
-    if elem_bytes == 4 {
+    if elem_bytes == 2 {
+        if pmode == 0 && !zero_skip {
+            let i: u64 = 0
+            while i + 4 <= nelem {
+                let w = std.bytes.load_u64_le(src, i * 2)
+                let r = ((w << 1) & 0xFFFE_FFFE_FFFE_FFFEu64) | ((w >> 15) & 0x0001_0001_0001_0001u64)
+                pm[i] = (r & 255).to_u8()
+                pm[i + 1] = ((r >> 16) & 255).to_u8()
+                pm[i + 2] = ((r >> 32) & 255).to_u8()
+                pm[i + 3] = ((r >> 48) & 255).to_u8()
+                pm[top_off + i] = ((r >> 8) & 255).to_u8()
+                pm[top_off + i + 1] = ((r >> 24) & 255).to_u8()
+                pm[top_off + i + 2] = ((r >> 40) & 255).to_u8()
+                pm[top_off + i + 3] = ((r >> 56) & 255).to_u8()
+                i += 4
+            }
+            while i < nelem {
+                let r = f16_rot1_enc(std.bytes.load_u16_le(src, i * 2))
+                pm[i] = (r & 255).to_u8()
+                pm[top_off + i] = (r >> 8).to_u8()
+                i += 1
+            }
+        } else {
+            let prev1 = [0u16; 4]
+            let prev2 = [0u16; 4]
+            let wi: u64 = 0
+            for i in 0..nelem {
+                let v = std.bytes.load_u16_le(src, i * 2)
+                let c_idx = if ch == 1 { 0u64 } else { i % ch }
+                let out: u16 = if pmode == 0 {
+                    f16_rot1_enc(v)
+                } else if pmode == 1 {
+                    let r = f16_rot1_enc(v)
+                    let res = if i >= ch { r ^ prev1[c_idx] } else { r }
+                    prev1[c_idx] = r
+                    res
+                } else if pmode == 2 {
+                    let o = f16_to_ord(v)
+                    let res = if i >= ch { zz16_enc(o - prev1[c_idx]) } else { zz16_enc(o) }
+                    prev1[c_idx] = o
+                    res
+                } else {
+                    let o = f16_to_ord(v)
+                    let res = if i >= 2 * ch {
+                        zz16_enc(o - ((prev1[c_idx] << 1) - prev2[c_idx]))
+                    } else if i >= ch {
+                        zz16_enc(o - prev1[c_idx])
+                    } else {
+                        zz16_enc(o)
+                    }
+                    prev2[c_idx] = prev1[c_idx]
+                    prev1[c_idx] = o
+                    res
+                }
+                let hi = (out >> 8).to_u8()
+                pm[top_off + i] = hi
+                if zero_skip {
+                    if hi == 0 {
+                        if out != 0 {
+                            sub_idx.push(i.to_u32())
+                            sub_low16.push((out & 255).to_u8())
+                        }
+                    } else {
+                        pm[wi] = (out & 255).to_u8()
+                        wi += 1
+                    }
+                } else {
+                    pm[i] = (out & 255).to_u8()
+                }
+            }
+        }
+    } else if elem_bytes == 4 {
         let prev1 = [0u32; 4]
         let prev2 = [0u32; 4]
         let wi: u64 = 0
@@ -722,7 +976,13 @@ priv fn flt_compress_chunk(
         if pos + 4 + nsub * per_e > d_end { return 0 }
         std.bytes.store_u32_le_slice(mut dst, pos, nsub.to_u32())
         pos += 4
-        if elem_bytes == 4 {
+        if elem_bytes == 2 {
+            for si in 0..nsub {
+                std.bytes.store_u32_le_slice(mut dst, pos, sub_idx[si])
+                dst[pos + 4] = sub_low16[si]
+                pos += 5
+            }
+        } else if elem_bytes == 4 {
             for si in 0..nsub {
                 std.bytes.store_u32_le_slice(mut dst, pos, sub_idx[si])
                 let lv = sub_low32[si]
@@ -785,7 +1045,7 @@ priv fn flt_decompress_chunk(
     let pmode = src[s_at + 1]
     let ch = src[s_at + 2].to_u64()
     let flags = src[s_at + 3]
-    if (elem_bytes != 4 && elem_bytes != 8) || pmode > 3 || ch < 1 || ch > 4 || (flags >> 1) != 0 { return false }
+    if (elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) || pmode > 3 || ch < 1 || ch > 4 || (flags >> 1) != 0 { return false }
     let zero_skip = (flags & 1) != 0
     if zero_skip && pmode != 0 { return false }
     let nelem = orig_n / elem_bytes
@@ -843,22 +1103,108 @@ priv fn flt_decompress_chunk(
     }
 
     // 3. Reconstruct floats with hoisted pmode + wrap-around `c_idx` (zero `% ch` division!) + zero-copy RAW slices!
-    if elem_bytes == 4 {
+    if elem_bytes == 2 {
+        let p0 = if raw_offs[0] != std.u64.MAX { src[raw_offs[0]..raw_offs[0] + low_len] } else { low_buf[0..low_len] }
+        if zero_skip {
+            let ri: u64 = 0
+            let out_p = d_at
+            let safe_lim = if low_len > 0 { low_len - 1 } else { 0 }
+            for i in 0..nelem {
+                let hi = top_sl[i].to_u16()
+                let is_nz = hi != 0
+                let r_idx = if ri <= safe_lim { ri } else { safe_lim }
+                let lo: u16 = if low_len > 0 { p0[r_idx].to_u16() } else { 0 }
+                let v = if is_nz { f16_rot1_dec(lo | (hi << 8)) } else { 0u16 }
+                std.bytes.store_u16_le_slice(mut dst, out_p, v)
+                ri += if is_nz { 1u64 } else { 0u64 }
+                out_p += 2
+            }
+            if s_end - pos < 4 { return false }
+            let nsub = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+            if nsub > nelem || nsub * 5 > s_end - pos { return false }
+            for _ in 0..nsub {
+                let idx = std.bytes.load_u32_le(src, pos).to_u64()
+                if idx >= nelem || top_sl[idx] != 0 { return false }
+                let lv = src[pos + 4].to_u16()
+                std.bytes.store_u16_le_slice(mut dst, d_at + idx * 2, f16_rot1_dec(lv))
+                pos += 5
+            }
+        } else if pmode == 0 {
+            let i: u64 = 0
+            let out_p = d_at
+            while i + 4 <= nelem {
+                let w = p0[i].to_u64() | (top_sl[i].to_u64() << 8)
+                    | (p0[i + 1].to_u64() << 16) | (top_sl[i + 1].to_u64() << 24)
+                    | (p0[i + 2].to_u64() << 32) | (top_sl[i + 2].to_u64() << 40)
+                    | (p0[i + 3].to_u64() << 48) | (top_sl[i + 3].to_u64() << 56)
+                let v = ((w >> 1) & 0x7FFF_7FFF_7FFF_7FFFu64) | ((w << 15) & 0x8000_8000_8000_8000u64)
+                std.bytes.store_u64_le_slice(mut dst, out_p, v)
+                i += 4; out_p += 8
+            }
+            while i < nelem {
+                let r = p0[i].to_u16() | (top_sl[i].to_u16() << 8)
+                std.bytes.store_u16_le_slice(mut dst, out_p, f16_rot1_dec(r))
+                i += 1; out_p += 2
+            }
+        } else if pmode == 1 {
+            let prev1 = [0u16; 4]
+            let c_idx: u64 = 0
+            let out_p = d_at
+            for i in 0..nelem {
+                let x = p0[i].to_u16() | (top_sl[i].to_u16() << 8)
+                let r = if i >= ch { x ^ prev1[c_idx] } else { x }
+                prev1[c_idx] = r
+                std.bytes.store_u16_le_slice(mut dst, out_p, f16_rot1_dec(r))
+                out_p += 2
+                c_idx += 1; if c_idx == ch { c_idx = 0 }
+            }
+        } else if pmode == 2 {
+            let prev1 = [0u16; 4]
+            let c_idx: u64 = 0
+            let out_p = d_at
+            for i in 0..nelem {
+                let z = p0[i].to_u16() | (top_sl[i].to_u16() << 8)
+                let d = zz16_dec(z)
+                let o = if i >= ch { prev1[c_idx] + d } else { d }
+                prev1[c_idx] = o
+                std.bytes.store_u16_le_slice(mut dst, out_p, f16_from_ord(o))
+                out_p += 2
+                c_idx += 1; if c_idx == ch { c_idx = 0 }
+            }
+        } else {
+            let prev1 = [0u16; 4]
+            let prev2 = [0u16; 4]
+            let c_idx: u64 = 0
+            let out_p = d_at
+            for i in 0..nelem {
+                let z = p0[i].to_u16() | (top_sl[i].to_u16() << 8)
+                let d = zz16_dec(z)
+                let o = if i >= 2 * ch { ((prev1[c_idx] << 1) - prev2[c_idx]) + d }
+                    else if i >= ch { prev1[c_idx] + d } else { d }
+                prev2[c_idx] = prev1[c_idx]; prev1[c_idx] = o
+                std.bytes.store_u16_le_slice(mut dst, out_p, f16_from_ord(o))
+                out_p += 2
+                c_idx += 1; if c_idx == ch { c_idx = 0 }
+            }
+        }
+    } else if elem_bytes == 4 {
         let p0 = if raw_offs[0] != std.u64.MAX { src[raw_offs[0]..raw_offs[0] + low_len] } else { low_buf[0..low_len] }
         let p1 = if raw_offs[1] != std.u64.MAX { src[raw_offs[1]..raw_offs[1] + low_len] } else { low_buf[low_len..2 * low_len] }
         let p2 = if raw_offs[2] != std.u64.MAX { src[raw_offs[2]..raw_offs[2] + low_len] } else { low_buf[2 * low_len..3 * low_len] }
         if zero_skip {
             let ri: u64 = 0
             let out_p = d_at
+            let safe_lim = if low_len > 0 { low_len - 1 } else { 0 }
             for i in 0..nelem {
                 let hi = top_sl[i].to_u32()
-                if hi == 0 {
-                    std.bytes.store_u32_le_slice(mut dst, out_p, 0u32)
-                } else {
-                    let r = p0[ri].to_u32() | (p1[ri].to_u32() << 8) | (p2[ri].to_u32() << 16) | (hi << 24)
-                    ri += 1
-                    std.bytes.store_u32_le_slice(mut dst, out_p, f32_rot1_dec(r))
-                }
+                let is_nz = hi != 0
+                let r_idx = if ri <= safe_lim { ri } else { safe_lim }
+                let r = if low_len > 0 {
+                    p0[r_idx].to_u32() | (p1[r_idx].to_u32() << 8) | (p2[r_idx].to_u32() << 16) | (hi << 24)
+                } else { 0u32 }
+                let v = if is_nz { f32_rot1_dec(r) } else { 0u32 }
+                std.bytes.store_u32_le_slice(mut dst, out_p, v)
+                ri += if is_nz { 1u64 } else { 0u64 }
                 out_p += 4
             }
             if s_end - pos < 4 { return false }
@@ -1030,20 +1376,21 @@ priv fn flt_decompress_chunk(
 
 priv const FLT_CHUNK_MAX: u64 = 524_288 // 512 KiB L2-hot chunks -> FSE10 enabled on 4/8 MiB archival + 32T parallel!
 
-/// Compress an IEEE-754 `f32`/`f64` tensor block sequentially (`DC5` path; zero `Tasks` effect).
+/// Compress an IEEE-754 `bf16`/`fp16`/`f32`/`f64` tensor block sequentially (`DC5` path; zero `Tasks` effect).
 @overflow(wrap)
 pub fn flt_compress(
     src: [u8], elem_bytes: u64, ch: u64, pmode: u8,
     mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
 ) -> u64 {
     let n = src.len()
-    if n <= FLT_CHUNK_MAX {
+    let chunk_lim: u64 = if elem_bytes == 2 { 262_144 } else { FLT_CHUNK_MAX }
+    if n <= chunk_lim {
         return flt_compress_chunk(src, elem_bytes, ch, pmode, mut dst, d_at, d_end, try_fse10)
     }
-    let chunk_u = (FLT_CHUNK_MAX / (elem_bytes * ch)) * (elem_bytes * ch)
+    let chunk_u = (chunk_lim / (elem_bytes * ch)) * (elem_bytes * ch)
     let nc = (n + chunk_u - 1) / chunk_u
     if nc < 2 || nc > 64 || d_end <= d_at || d_end - d_at < 6 + nc * 4 { return 0 }
-    dst[d_at] = 0x80u8 // multi-chunk sentinel (`elem_bytes` in single-chunk is 4 or 8!)
+    dst[d_at] = 0x80u8 // multi-chunk sentinel (`elem_bytes` in single-chunk is 2, 4, or 8!)
     dst[d_at + 1] = nc.to_u8()
     std.bytes.store_u32_le_slice(mut dst, d_at + 2, chunk_u.to_u32())
     let tbl_at = d_at + 6
@@ -1059,17 +1406,18 @@ pub fn flt_compress(
     pos - d_at
 }
 
-/// Parallel `FLT_AST` compress (`Archival` 4/8 MiB blocks -> 8/16 parallel L2-hot chunks!).
+/// Parallel `FLT_AST` compress (`Archival` 4/8 MiB blocks -> 8/16/32 parallel L2-hot chunks!).
 @overflow(wrap)
 priv fn flt_compress_par(
     src: [u8], elem_bytes: u64, ch: u64, pmode: u8,
     mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool, inner_par: bool,
 ) -> u64 needs { std.tasks.Tasks } {
     let n = src.len()
-    if !inner_par || n <= FLT_CHUNK_MAX {
+    let chunk_lim: u64 = if elem_bytes == 2 { 262_144 } else { FLT_CHUNK_MAX }
+    if !inner_par || n <= chunk_lim {
         return flt_compress(src, elem_bytes, ch, pmode, mut dst, d_at, d_end, try_fse10)
     }
-    let chunk_u = (FLT_CHUNK_MAX / (elem_bytes * ch)) * (elem_bytes * ch)
+    let chunk_u = (chunk_lim / (elem_bytes * ch)) * (elem_bytes * ch)
     let nc = (n + chunk_u - 1) / chunk_u
     if nc < 2 || nc > 64 || d_end <= d_at || d_end - d_at < 6 + nc * 4 { return 0 }
     let slot_cap = chunk_u + 1_024

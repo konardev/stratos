@@ -4597,6 +4597,7 @@ priv fn arch_compress_block_inner(
 
     let tf_id = ARCH_TF_NONE
     let bcj_kind: u8 = 0
+    let bcj_phase: u8 = 0
     let tf_meta = [0u8; 80]
     let tf_meta_len: u64 = 0
     let use_tf_buf = false
@@ -4758,19 +4759,22 @@ priv fn arch_compress_block_inner(
             }
             if bcj_mask == 0 {
                 let agreed_rk: u8 = 0
+                let agreed_ph: u8 = 0
                 for s in 0..nsub {
                     let so = s * bcj_sub
                     let sl = std.num.min(bcj_sub, n - so)
-                    let rk = detect_risc_bcj(src[so..so + sl])
+                    let (rk, ph) = detect_risc_bcj_phase(src[so..so + sl])
                     if rk != 0 {
-                        if agreed_rk == 0 { agreed_rk = rk }
-                        if rk == agreed_rk { bcj_mask |= (1u32 << s.to_u32()).to_u16() }
+                        if agreed_rk == 0 { agreed_rk = rk; agreed_ph = ph }
+                        if rk == agreed_rk && ph == agreed_ph { bcj_mask |= (1u32 << s.to_u32()).to_u16() }
                     }
                 }
                 bcj_kind = agreed_rk
+                bcj_phase = agreed_ph
             }
             if bcj_mask != 0 {
                 let tf = ws.tf_buf.items.slice_mut(0, n)
+                let ph_u = bcj_phase.to_u64()
                 for s in 0..nsub {
                     let so = s * bcj_sub
                     let sl = std.num.min(bcj_sub, n - so)
@@ -4778,8 +4782,8 @@ priv fn arch_compress_block_inner(
                     if (bcj_mask & (1u32 << s.to_u32()).to_u16()) != 0 {
                         if bcj_kind == 0 {
                             bcj_encode_inplace_at(mut tf, so, sl, so.to_u32())
-                        } else {
-                            risc_bcj_encode_inplace_at(mut tf, so, sl, so.to_u32(), bcj_kind)
+                        } else if sl > ph_u {
+                            risc_bcj_encode_inplace_at(mut tf, so + ph_u, sl - ph_u, so.to_u32(), bcj_kind)
                         }
                     }
                 }
@@ -4824,7 +4828,9 @@ priv fn arch_compress_block_inner(
 
     let p = d_at
     let use_multi_qlfc = mode == .Max && bwt_n >= 65_536
-    let bk_bits: u8 = if tf_id == ARCH_TF_BCJ || tf_id == ARCH_TF_BCJ_LZP { (bcj_kind & 3) << 2 } else { 0 }
+    let bk_bits: u8 = if tf_id == ARCH_TF_BCJ || tf_id == ARCH_TF_BCJ_LZP {
+        ((bcj_kind & 3) << 2) | (if bcj_kind != 0 { (bcj_phase & 3) << 4 } else { 0 })
+    } else { 0 }
     dst[p] = tf_id
     dst[p + 1] = (if mode == .Max { if use_multi_qlfc { 3u8 } else { 1u8 } } else { 0u8 }) | bk_bits
     std.bytes.store_u32_le_slice(mut dst, p + 2, bwt_n.to_u32())
@@ -4933,6 +4939,7 @@ pub struct ArchParsedHdr {
     pub med_mask: u8
     pub bcj_mask: u16
     pub bcj_kind: u8
+    pub bcj_phase: u8
     pub lzp_esc: u8
     pub lzp_min: u64
 }
@@ -4961,7 +4968,7 @@ priv fn arch_decode_phase1_pooled(
         fast_thist_tsz: 0,
         stride_s: 0, stride_rows: 0, stride_tail: 0, stride_meta_at: 0, tail_src_at: 0,
         s_modes: [0u8; 64], s_pm: [0u8; 64],
-        med_w: 0, med_be: true, med_mask: 0, bcj_mask: 0, bcj_kind: 0, lzp_esc: 0, lzp_min: 128,
+        med_w: 0, med_be: true, med_mask: 0, bcj_mask: 0, bcj_kind: 0, bcj_phase: 0, lzp_esc: 0, lzp_min: 128,
     }
     if orig_n == 0 {
         if h.tf_id == ARCH_TF_RAW && s_end - s_at == 1 { h.done = true; return .Some(h) }
@@ -4996,13 +5003,16 @@ priv fn arch_decode_phase1_pooled(
     }
     if s_end - s_at < 6 { return .None }
     let flags = src[s_at + 1]
-    if (flags >> 4) != 0 { return .None }
+    if (flags >> 6) != 0 { return .None }
     let is_max = (flags & 1) != 0
     let is_multi_qlfc = (flags & 2) != 0
     let bk = (flags >> 2) & 3
+    let bph = (flags >> 4) & 3
     if bk > 2 { return .None }
     if bk != 0 && h.tf_id != ARCH_TF_BCJ && h.tf_id != ARCH_TF_BCJ_LZP { return .None }
+    if bph != 0 && bk == 0 { return .None }
     h.bcj_kind = bk
+    h.bcj_phase = bph
     if is_multi_qlfc && !is_max { return .None }
     h.bwt_n = std.bytes.load_u32_le(src, s_at + 2).to_u64()
     if h.bwt_n > orig_n { return .None }
@@ -5165,8 +5175,9 @@ priv fn arch_decode_phase2_prehist(
                 let sl = std.num.min(bcj_sub, orig_n - so)
                 if h.bcj_kind == 0 {
                     bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
-                } else {
-                    risc_bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32(), h.bcj_kind)
+                } else if sl > h.bcj_phase.to_u64() {
+                    let phu = h.bcj_phase.to_u64()
+                    risc_bcj_decode_inplace_at(mut dst, d_at + so + phu, sl - phu, so.to_u32(), h.bcj_kind)
                 }
             }
         }
@@ -5254,8 +5265,9 @@ pub fn arch_decode_phase3_lzp(
                 let sl = std.num.min(bcj_sub, orig_n - so)
                 if h.bcj_kind == 0 {
                     bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32())
-                } else {
-                    risc_bcj_decode_inplace_at(mut dst, d_at + so, sl, so.to_u32(), h.bcj_kind)
+                } else if sl > h.bcj_phase.to_u64() {
+                    let phu = h.bcj_phase.to_u64()
+                    risc_bcj_decode_inplace_at(mut dst, d_at + so + phu, sl - phu, so.to_u32(), h.bcj_kind)
                 }
             }
         }

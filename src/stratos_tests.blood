@@ -1981,6 +1981,77 @@ test "v113_flt_ast_and_pcm_audio_regression" {
             assert sn == 1_024 && eq_bytes(sk, f64_src[520_000..521_024])
         }
 
+        // 2B. BF16 & FP16 Modern LLM Weight Tensors (`elem_bytes = 2`, sparse zero_skip, -0.0/subnormal/NaN/Inf, multi-chunk, STSK seek!)
+        let nf16: u64 = 150_000 // 300,001 B (> 262 KiB -> exercises multi-chunk + odd 1B tail!)
+        let bf_len = nf16 * 2 + 1
+        let bf_src = Vec.filled(bf_len, 0u8)
+        let bfm = bf_src.items.slice_mut(0, bf_len)
+        let fp_src = Vec.filled(bf_len, 0u8)
+        let fpm = fp_src.items.slice_mut(0, bf_len)
+        let st16: u64 = 0x1234_5678
+        for i in 0..nf16 {
+            st16 = (st16 * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+            let mant = ((st16 >> 8) & 0xFFFF).to_u16()
+            let sign = ((st16 >> 30) & 1).to_u16() << 15
+            let is_z = (i % 9) == 0
+            // BF16: exp in 118..125 + exact +0.0, -0.0, subnormal, NaN, Inf
+            let bf_v: u16 = if i == 17 { 0x8000u16 }
+                else if i == 19 { 0x0013u16 }
+                else if i == 23 { 0x7FC1u16 }
+                else if i == 29 { 0xFF80u16 }
+                else if is_z { 0u16 }
+                else { sign | ((118 + ((st16 >> 20) & 7)).to_u16() << 7) | (mant & 127) }
+            std.bytes.store_u16_le_slice(mut bfm, i * 2, bf_v)
+            // FP16: exp5 in 9..13 + exact +0.0, -0.0, subnormal, NaN, Inf
+            let fp_v: u16 = if i == 17 { 0x8000u16 }
+                else if i == 19 { 0x001Au16 }
+                else if i == 23 { 0x7E01u16 }
+                else if i == 29 { 0xFC00u16 }
+                else if is_z { 0u16 }
+                else { sign | ((9 + ((st16 >> 20) & 3)).to_u16() << 10) | (mant & 1023) }
+            std.bytes.store_u16_le_slice(mut fpm, i * 2, fp_v)
+        }
+        bfm[nf16 * 2] = 0x5Au8
+        fpm[nf16 * 2] = 0xA5u8
+        let (bf_eb, _, _) = detect_float_tensor(bf_src)
+        let (fp_eb, _, _) = detect_float_tensor(fp_src)
+        assert bf_eb == 2 && fp_eb == 2
+        // Direct all-pmode roundtrip + truncation fail-closed for elem_bytes=2
+        let cb16_len = bf_len + 4_096
+        let cb16 = Vec.filled(cb16_len, 0u8)
+        let db16 = Vec.filled(bf_len, 0u8)
+        for pm in 0..4u8 {
+            let sz = flt_compress(bf_src, 2, 2, pm, mut cb16.items.slice_mut(0, cb16_len), 0, cb16_len, true)
+            assert sz > 16 && sz < bf_len
+            assert flt_decompress(cb16, 0, sz, mut db16.items.slice_mut(0, bf_len), 0, bf_len)
+            assert eq_bytes(bf_src, db16)
+            assert !flt_decompress(cb16, 0, sz - 1, mut db16.items.slice_mut(0, bf_len), 0, bf_len)
+        }
+        // Full Engine zero-schema roundtrip + STSK seek on BOTH BF16 & FP16!
+        for ti in 0..2u64 {
+            let cur_s = if ti == 0 { bf_src.view_of() } else { fp_src.view_of() }
+            for prof in [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalMax] {
+                let p = Params.default_for(prof); p.flags |= FLAG_WRITE_SEEK_TBL
+                let bnd = compress_bound(bf_len, p)
+                let bc = Vec.filled(bnd, 0u8)
+                let .Ok(csz) = eng.compress(cur_s, mut bc.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+                assert csz * 100 < bf_len * (if ti == 0 { 72 } else { 86 })
+                let bd = Vec.filled(bf_len, 0u8)
+                let .Ok(dsz) = eng.decompress(bc[0..csz], mut bd.items.slice_mut(0, bf_len), Dict.empty(), 0) else { assert false; return }
+                assert dsz == bf_len && eq_bytes(cur_s, bd)
+                let sk = Vec.filled(512, 0u8)
+                let .Ok(sidx) = seek_index_load(bc[0..csz]) else { assert false; return }
+                let .Ok(sn) = seek_read_range(bc[0..csz], sidx, 12_345, 512, mut sk.items.slice_mut(0, 512), Dict.empty()) else { assert false; return }
+                assert sn == 512 && eq_bytes(sk, cur_s[12_345..12_857])
+            }
+        }
+        // Zero false positives on 16-bit medical raster (0..4095) and 16-bit signed PCM!
+        let m16_chk = Vec.filled(16_384, 0u8)
+        let m16_m = m16_chk.items.slice_mut(0, 16_384)
+        for i in 0..8_192u64 { std.bytes.store_u16_le_slice(mut m16_m, i * 2, ((i * 7) & 4095).to_u16()) }
+        let (m16_fb, _, _) = detect_float_tensor(m16_chk)
+        assert m16_fb == 0
+
         // 3. PCM_AST 16-bit & 24-bit Stereo WAV + Phase-shifted Raw PCM + Extreme Full-Scale Nyquist Step Waves!
         // Build a synthetic 24-bit stereo WAV (`44B` RIFF/WAVE header + 24,000 smooth stereo frames + 3B tail!)
         let nfr24: u64 = 24_000
@@ -2195,5 +2266,106 @@ test "v114_fast_rpc4k_and_stdio_stream_regression" {
             let .Ok((_, dout)) = cli_stream_decompress_stdio(true, empty_s, true, mut dummy_f2, Dict.empty()) else { assert false; return }
             assert dout == 40_000 && eq_bytes(f_in, std.sys.Stdio.Capture.stdout_bytes())
         }
+    }
+}
+
+/// Regression #26 (v1.15.0): Phase-Aware 32-bit RISC BCJ (`ARM64 BL` & `Alpha BSR`, phases 0..3) + fail-closed flags +
+/// `STR5-TURBO` float Huffman fix + BF16/FP16 full-profile roundtrip & corruption rejection!
+test "v115_bf16_fp16_phase_bcj_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let aenc = ArchEncWs.new()
+        let adec = ArchDecWs.new()
+
+        // 1. Phase-shifted ARM64 BL (kind=1) & Alpha BSR (kind=2) at all 4 byte alignments (0, 1, 2, 3)!
+        let targets: [u32; 8] = [100, 350, 900, 1500, 2200, 4100, 6200, 8800]
+        for kind in [1u8, 2u8] {
+            let op_hi: u32 = if kind == 1 { 0x25u32 << 26 } else { 0x34u32 << 26 }
+            let mask: u32 = if kind == 1 { 0x03FF_FFFF } else { 0x001F_FFFF }
+            for ph in 0..4u64 {
+                let n: u64 = 32_768
+                let buf = Vec.filled(n, 0u8)
+                for i in 0..ph { buf[i] = (0xA0 + i).to_u8() }
+                let bm = buf.items.slice_mut(0, n)
+                let off = ph
+                let idx: u64 = 0
+                let prng: u64 = 0x1234_5678u64 + ph * 997 + kind.to_u64() * 31
+                while off + 4 <= n {
+                    prng = (prng * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+                    let w: u32 = if (prng & 15) == 0 {
+                        let ipw = ((off - ph) >> 2).to_u32()
+                        let tgt = targets[((prng >> 4) & 7)]
+                        let rel = ((tgt.to_u64() + 0x1_0000_0000u64 - ipw.to_u64()) & mask.to_u64()).to_u32()
+                        op_hi | rel
+                    } else {
+                        let b0 = ((prng >> 4) & 15) * 13
+                        let b1 = ((prng >> 8) & 15) * 13
+                        let b2 = ((prng >> 12) & 15) * 13
+                        let b3_raw = ((prng >> 16) & 15) * 13
+                        let b3 = if (b3_raw >> 2) == 0x25 || (b3_raw >> 2) == 0x34 { 0x40 } else { b3_raw }
+                        (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+                    }
+                    std.bytes.store_u32_le_slice(mut bm, off, w)
+                    off += 4; idx += 1
+                }
+                let (dk, dph) = detect_risc_bcj_phase(buf)
+                assert dk == kind && dph == ph.to_u8()
+                if ph == 0 { assert detect_risc_bcj(buf) == kind } else { assert detect_risc_bcj(buf) == 0 }
+
+                let ccap = n + 16_384
+                let cbuf = Vec.filled(ccap, 0u8)
+                let dbuf = Vec.filled(n, 0u8)
+                let cm = cbuf.items.slice_mut(0, ccap)
+                let csz = arch_compress_block(buf, mut cm, 0, ccap, mut aenc, .Fast, false, 0)
+                assert csz > 6 && csz < n
+                // Verify encoded header flags carry `(kind << 2) | (ph << 4)`!
+                assert cbuf[0] == ARCH_TF_BCJ || cbuf[0] == ARCH_TF_BCJ_LZP
+                assert ((cbuf[1] >> 2) & 3) == kind
+                assert ((cbuf[1] >> 4) & 3) == ph.to_u8()
+                let dm = dbuf.items.slice_mut(0, n)
+                assert arch_decompress_block(cbuf, 0, csz, mut dm, 0, n, mut adec, false)
+                assert eq_bytes(buf, dbuf)
+
+                // Fail-closed: corrupt reserved high bits `flags |= 0x40` & `flags |= 0x80` must be rejected!
+                let bad = cbuf.slice(0, csz)
+                bad[1] |= 0x40
+                let dm2 = dbuf.items.slice_mut(0, n)
+                assert !arch_decompress_block(bad, 0, csz, mut dm2, 0, n, mut adec, false)
+                let bad2 = cbuf.slice(0, csz)
+                bad2[1] |= 0x80
+                let dm3 = dbuf.items.slice_mut(0, n)
+                assert !arch_decompress_block(bad2, 0, csz, mut dm3, 0, n, mut adec, false)
+                // Fail-closed: `bph != 0 && bk == 0` must be rejected!
+                if ph > 0 {
+                    let bad3 = cbuf.slice(0, csz)
+                    bad3[1] &= 0xF3 // clear bk (bits 3:2) while leaving bph != 0
+                    let dm4 = dbuf.items.slice_mut(0, n)
+                    assert !arch_decompress_block(bad3, 0, csz, mut dm4, 0, n, mut adec, false)
+                }
+            }
+        }
+
+        // 2. STR5-TURBO Huffman plane fix verification on synthetic f32 ML weights (must achieve >= 22% reduction!)
+        let nf: u64 = 16_384
+        let f32_w = Vec.filled(nf * 4, 0u8)
+        let f32m = f32_w.items.slice_mut(0, nf * 4)
+        let seed: u64 = 1337
+        for i in 0..nf {
+            seed = (seed * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+            let exp: u32 = 120 + ((seed >> 24) & 7).to_u32()
+            let sgn: u32 = ((seed >> 23) & 1).to_u32() << 31
+            let mant: u32 = (seed & 0x7F_FFFF).to_u32()
+            std.bytes.store_u32_le_slice(mut f32m, i * 4, sgn | (exp << 23) | mant)
+        }
+        let pt = Params.default_for(.Turbo)
+        let tcb = Vec.filled(compress_bound(f32_w.len(), pt), 0u8)
+        let tcm = tcb.items.slice_mut(0, tcb.len())
+        let .Ok(tcsz) = eng.compress(f32_w, mut tcm, pt, Dict.empty()) else { assert false; return }
+        // Previously ~11% because Huffman failed; with h_cap fix must be > 22% reduction (< 78% size)!
+        assert tcsz * 100 < f32_w.len() * 78
+        let tdb = Vec.filled(f32_w.len(), 0u8)
+        let tdm = tdb.items.slice_mut(0, tdb.len())
+        let .Ok(tdsz) = eng.decompress(tcb[0..tcsz], mut tdm, Dict.empty(), 0) else { assert false; return }
+        assert tdsz == f32_w.len() && eq_bytes(f32_w, tdb)
     }
 }
