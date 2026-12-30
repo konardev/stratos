@@ -121,7 +121,7 @@ Uncompressed 8-bit RGB/RGBA images (PPM/BMP/TGA/raw rasters) and sequencing bioi
 | **Tiny API / RPC + Compact 4K `smode=5` + FASTCOVER Dict + FEC** (4K–64K, 1T) | `rpc` / `rpc-ratio` (`--fec-m 2`) | 4K `rpc-ratio`: **58.91% @ 725 MB/s D (`5 µs`)** Silesia · **70.21% @ 1,297 MB/s D (`3 µs`!)** JSON · **4K Dict JSON: T0 72.74% (`2.61 GB/s`) / T1 81.66% (`5.45×` @ `939 MB/s` D!)** · 64K: **52.1% / 65.4%** (`4.27 / 1.54 GB/s` D), JSON **6.30 GB/s** / **82.55% @ 2.30 GB/s** · `RS(8,2)` **2 µs / 23 µs** | `LZ4`: 51.8% · `Zstd -1`: 63.9% | **7.7×–8.6× faster 4K `rpc-ratio` decode (`3–5 µs`!)** + **5.45×** on 4K Dict JSON via `Sparse3`/`Mask3` HUF + 1-byte predefined FSE + cached dict HUF LUT inside `<256 KiB` RAM! |
 | **Ultra-fast cache / LAN reads** (Silesia / Code / JSON) | `turbo` | **52.89%** (`14.22 / 28.69 GB/s`, **`4.82 GB/s` 1T D**) · **45.9–49.8 GB/s** JSON/Code D | `LZ4`: 52.59% (`13.33 / 26.91 GB/s`) · `Zstd -3`: `28.23 GB/s` D | **3-way sweep over `LZ4`** (ratio, C, and D) + beats `Zstd -3` D (`32.6–49.8 GB/s` on Wiki, code & JSON) |
 | **Everyday fast files + Dict `STR5`** (Silesia / Wiki / Code / JSON) | `fast` | **68.53%** · **7.48 C / 28.36 GB/s CHECKED** (`28.57` raw = **73.3% DDR5!**) · `1T 2.29`, `16T 22.25` · **30.0 / 29.1 / 40.5–44.6 GB/s** Wiki/Code/JSON · **16K Dict JSON: `82.39%` (+3.49 pp) @ `2.81 C / 9.35 GB/s D`** + `STSK` seek! | `Zstd -3`: 68.22% (`7.00 C`, `1T 2.16`, `16T 19.71`, `32T 28.23` raw) | **5-axis sweep over native C `Zstd -3`** (beats raw `Zstd -3` even checked!) + **`0.90 ms`** sub-ms 16 MiB D, **`0.278 ms`** 4 KiB seek & **full-SIMD dict `STR5`**! |
-| **High-throughput ETL / logs** (Silesia / JSON) | `balanced` | **71.42%** (`2.48 / 26.71 GB/s`) · **25.5 / 27.4 / 36.1 GB/s** Wiki/Code/JSON D | `Zstd -12`: 71.00% (`0.85 GB/s` C) | Smaller than `Zstd -12` at **2.9×** compress speed & **26.7–27.4 GB/s** Silesia/Source D (`36.1 GB/s` JSON D!) |
+| **High-throughput ETL / logs** (Silesia / Code / JSON — **3-Way Sweep Over `Zstd -12`!**) | `balanced` | **71.18%** (**2.77 GB/s C / 28.61 GB/s D**) · **25.8 / 28.8 / 40.2 GB/s** Wiki/Code/JSON D | `Zstd -12`: 71.00% (`0.85 GB/s` C / `28.23 GB/s` D) | **3-way sweep over `Zstd -12`** (`+0.18 pp`, **`3.27×` C**, AND faster D even checked! `40.2 GB/s` JSON D!) |
 | **Tight files, fast reads** (all 4 benchmarks) | `high` | **74.08%** (`148 C / 26.07 D`) · **69.48%** (`116 C / 20.66 D`) · **83.70%** (`153 C / 24.77 D`) · **88.31%** (`138 C / 33.46 D`) | `Zstd -19`: 73.01% (`126 C / 25.99 D`) · 69.07% (`114.5 C`) · 83.70% (`85 C / 24.05 D`) · 88.27% (`89 C / 33.29 D`) | **Sweeps `Zstd -19` on 4/4 C speeds, 4/4 ratios (beat/match), AND 3/4 D speeds** (`26.1 / 24.8 / 33.5 GB/s`, `3.94 MiB` stream RAM)! |
 | **Binary telemetry / IoT** (64 MB / 1 GiB) | `turbo` / `fast` | **79.68%** (`36.63 / 42.91 GB/s`) · **81.07%** (`27.55 / 37.72–38.34`, **`1T 7.48 D`**) · 1 GiB **26.4 / 28.9 GB/s** | `C-Blosc2`: 78.66% (`31.34 / 35.53 GB/s`) · `Zstd -19`: 59.0% | **3-way sweep over schema-known `C-Blosc2` with ZERO schema!** (`+1.02 pp`, `+17% C`, `+21% D`; even `fast` beats Blosc2 D!) |
 | **16-bit medical & scientific images** (MRI / X-Ray / SciImg) | `arch-max` / `arch-fast` / `fast` | MRI **80.49%** (`616 C / 704 D`; `arch-fast` **801/783**) · X-Ray **58.02%** (`338/367`; `arch-fast` **567/615**) · SciImg **68.21%** (`708/731`; `arch-fast` **837/857**) · `fast` **18.7–26.6 GB/s** D | `libbsc BWT`: 77.42% (`72 D`) · 55.18% (`36 D`) · 50.85% (`88 D`) | Parallel 8/16-strip zero-schema `MED16_V3` beats `libbsc` by **+2.8–17.4 pp at 9.8–10.2× D** (beats JPEG-LS!); `fast` hits **18.7–26.6 GB/s D**! |
@@ -153,6 +153,13 @@ Grab ready-to-run binaries (CLI + shared library + `stratos.h`) for **Linux (`x8
 # Compress a file with a random-access seek index
 stratos compress input.bin archive.str5 --profile fast --seek
 
+# Train a FASTCOVER dictionary from samples & compress with it (NEW in v1.18.0!)
+stratos train-dict logs.dict sample.jsonl --max-bytes 32768
+stratos compress sample.jsonl logs.str5 --profile fast --dict logs.dict --seek --block-size 16384
+
+# Stream-verify an archive's integrity in constant bounded RAM (zero disk output! — NEW in v1.18.0!)
+stratos verify logs.str5 --dict logs.dict
+
 # Bounded-RAM Unix stdin/stdout streaming pipeline (constant <4 MiB RAM!)
 cat huge.log | stratos compress - - --profile fast | stratos decompress - - > restored.log
 
@@ -182,18 +189,30 @@ stratos bench roofline
 | `arch-fast` | Cold storage & WAN transfers you read often | `<128 MiB` | High archival compression (**76.10%** Silesia) with **2.45–6.66 GB/s** decompression (**5.8×–8.7×** `libbsc`!) |
 | `arch-max` | Smallest possible long-term archives | `<128 MiB` | **100% (18/18) sweep over `libbsc`** (`77.82% @ 587 MB/s` Silesia!) in both size and decode speed! |
 
-### 4. Drop-In C11 Library (13 Zero-`unsafe` Exports, ABI v1.1)
+### 4. Drop-In C11 Library (20 Zero-`unsafe` Exports, ABI v1.2 — Stack-Owned Incremental & Bounded-RAM File Streaming!)
 
-STRATOS ships with a clean, dependency-free C11 header (`stratos.h`, generated via `--emit-header`) and shared library exposing compression, decompression, frame inspection, `O(1)` `STSK` seek, FASTCOVER dictionary training, adaptive link selection, and **wide-stripe `RS(K, M)` (`K + M <= 256`) erasure coding** (verified end-to-end by [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c)):
+STRATOS ships with a clean, dependency-free C11 header (`stratos.h`, generated via `--emit-header`) and shared library exposing one-shot buffers, **64-byte stack-owned zero-heap-leak incremental streaming (`stratos_StreamStateC` for sockets, pipes, HTTP/2 & async event loops!)**, **bounded-RAM multi-GB file-to-file streaming (`stratos_compress_file` / `stratos_decompress_file` under `<4 MiB` DC / `<256 KiB` RPC+FEC!)**, frame inspection, `O(1)` `STSK` seek, FASTCOVER dictionary training, adaptive link selection, and **wide-stripe `RS(K, M)` (`K + M <= 256`) erasure coding** (all 20 exports verified end-to-end by [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c)):
 
 ```c
 #include "stratos.h"
 
+/* One-shot buffer API + O(1) STSK seek + wide-stripe RS(224,32) */
 uint64_t bound = stratos_compress_bound(src_len, /*FAST*/ 3, /*STORAGE*/ 0, /*SEEK|CHK*/ 7);
 int64_t  csz   = stratos_compress_buf(src, src_len, dst, bound, 3, 0, 7, 0);
 int64_t  dsz   = stratos_decompress_buf(dst, (size_t)csz, out, src_len, 0);
 int64_t  got   = stratos_seek_read_buf(dst, (size_t)csz, 4096, slice, 1024, NULL, 0);
 int32_t  rs_ok = stratos_rs_wide_encode(data, k * sl, parity, m * sl, 224, 32, sl, 0);
+
+/* ABI v1.2: 64-byte stack-owned incremental streaming (zero free(), async/socket-safe!) */
+stratos_StreamStateC st = {0};
+int64_t hn = stratos_stream_enc_init(&st, hdr, 32, NULL, 0, /*FAST*/ 3, /*CHK|DIG*/ 6, 65536, UINT64_MAX);
+int64_t bn = stratos_stream_enc_block(&st, chunk, chunk_len, wire, wire_cap, NULL, 0, 0);
+int64_t tn = stratos_stream_enc_finish(&st, tail, 24);
+
+/* ABI v1.2: Bounded-RAM multi-GB file streaming (<4 MiB DC / <256 KiB RPC+FEC!) */
+uint64_t peak_ram = 0;
+int64_t fcsz = stratos_compress_file("huge.log", "huge.str5", NULL, 0, 3, 0, 7, 0, 0, 0, &peak_ram);
+int64_t fdsz = stratos_decompress_file("huge.str5", "restored.log", NULL, 0, &peak_ram);
 ```
 
 ### 5. Build From Source

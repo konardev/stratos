@@ -1,4 +1,5 @@
-/* Strict C11 end-to-end integration test for the Pure-Blood STRATOS cdylib ABI (v1.1). */
+/* Strict C11 end-to-end integration test for the Pure-Blood STRATOS cdylib ABI (v1.2). */
+#define _CRT_SECURE_NO_WARNINGS
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ static void fill_text(uint8_t *buf, size_t n) {
 int main(void) {
     /* 1. ABI version */
     uint32_t ver = stratos_abi_version();
-    CHECK(ver == ((1u << 16) | 1u), "ABI version must be 1.1");
+    CHECK(ver == ((1u << 16) | 2u), "ABI version must be 1.2");
 
     /* 2. Compress + inspect + O(1) STSK seek + decompress */
     const size_t n = 200000;
@@ -169,10 +170,110 @@ int main(void) {
         free(all);
     }
 
+    /* 7. Stack-owned 64-byte StreamStateC incremental streaming (sockets / pipes / async, 0 heap handles!) */
+    {
+        stratos_StreamStateC enc_st;
+        memset(&enc_st, 0, sizeof(enc_st));
+        uint8_t *stream_wire = (uint8_t *)malloc((size_t)bnd + 4096u);
+        CHECK(stream_wire != NULL, "malloc stream_wire");
+        size_t wpos = 0;
+
+        int64_t hn = stratos_stream_enc_init(
+            &enc_st, stream_wire, 64u, dict_buf, (size_t)dlen, 3 /*FAST*/, 6u /*CHK32|DIGEST*/, 32768u, (uint64_t)n);
+        CHECK(hn == 32 && enc_st.phase == 1 && enc_st.dict_id != 0u, "stream_enc_init ok");
+        wpos += (size_t)hn;
+
+        /* Feed input in 3 irregular chunks */
+        const size_t chunks[3] = {70000u, 65000u, n - 135000u};
+        size_t soff = 0;
+        for (int ci = 0; ci < 3; ci++) {
+            int64_t bn = stratos_stream_enc_block(
+                &enc_st, src + soff, chunks[ci], stream_wire + wpos, (size_t)bnd + 4096u - wpos,
+                dict_buf, (size_t)dlen, 0u);
+            CHECK(bn > 0, "stream_enc_block ok");
+            wpos += (size_t)bn;
+            soff += chunks[ci];
+        }
+        int64_t tn = stratos_stream_enc_finish(&enc_st, stream_wire + wpos, 64u);
+        CHECK(tn == 24 && enc_st.phase == 2 && enc_st.total_in == (uint64_t)n, "stream_enc_finish ok");
+        wpos += (size_t)tn;
+
+        /* Wire-compatible with one-shot decompress */
+        int64_t ods = stratos_decompress_ex(stream_wire, wpos, out, n, dict_buf, (size_t)dlen, 0u);
+        CHECK(ods == (int64_t)n && memcmp(out, src, n) == 0, "stream wire decodes one-shot bit-exact");
+
+        /* Incremental frame-by-frame decode + NeedMoreInput check */
+        stratos_StreamStateC dec_st;
+        memset(&dec_st, 0, sizeof(dec_st));
+        CHECK(stratos_stream_dec_init(&dec_st, stream_wire, 32u, NULL, 0) < 0,
+              "stream_dec_init missing dict must fail closed");
+        CHECK(stratos_stream_dec_init(&dec_st, stream_wire, 32u, dict_buf, (size_t)dlen) == 0,
+              "stream_dec_init ok");
+
+        size_t rpos = 32u, opos = 0u;
+        uint64_t consumed = 0u;
+        CHECK(stratos_stream_dec_frame(&dec_st, stream_wire + rpos, 10u, out, n, dict_buf, (size_t)dlen, &consumed, 0u) < 0
+              && consumed == 0u, "partial frame returns NeedMoreInput");
+        for (;;) {
+            int64_t got = stratos_stream_dec_frame(
+                &dec_st, stream_wire + rpos, wpos - rpos, out + opos, n - opos,
+                dict_buf, (size_t)dlen, &consumed, 0u);
+            CHECK(got >= 0 && consumed > 0u, "stream_dec_frame ok");
+            rpos += (size_t)consumed;
+            if (got == 0) break;
+            opos += (size_t)got;
+        }
+        CHECK(dec_st.phase == 4 && rpos == wpos && opos == n && memcmp(out, src, n) == 0,
+              "stream_dec_frame bit-exact");
+        free(stream_wire);
+    }
+
+    /* 8. Zero-unsafe bounded-RAM file-to-file streaming (STR5+STSK+Dict <4 MiB & S5PK RS(4,2) <256 KiB!) */
+    {
+        const char *f_in = "_c11_v12_in.bin";
+        const char *f_s5 = "_c11_v12_out.s5";
+        const char *f_re = "_c11_v12_rest.bin";
+        const char *f_fc = "_c11_v12_fec.s5pk";
+        const char *f_rf = "_c11_v12_rest_fec.bin";
+        FILE *fp = fopen(f_in, "wb");
+        CHECK(fp != NULL && fwrite(src, 1, n, fp) == n && fclose(fp) == 0, "write temp input file");
+
+        uint64_t pk_enc = 0u, pk_dec = 0u;
+        int64_t fc = stratos_compress_file(
+            f_in, f_s5, dict_buf, (size_t)dlen, 3 /*FAST*/, 0 /*STORAGE*/, flags, 32768u, 0u, 0u, &pk_enc);
+        CHECK(fc > 0 && (size_t)fc < n && pk_enc > 0u && pk_enc < 4194304u,
+              "stratos_compress_file STR5+STSK+Dict bounded <4 MiB");
+        CHECK(stratos_decompress_file(f_s5, f_re, NULL, 0, &pk_dec) < 0,
+              "stratos_decompress_file missing dict fails closed");
+        int64_t fd = stratos_decompress_file(f_s5, f_re, dict_buf, (size_t)dlen, &pk_dec);
+        CHECK(fd == (int64_t)n && pk_dec > 0u && pk_dec < 2097152u,
+              "stratos_decompress_file STR5+STSK+Dict bounded");
+        fp = fopen(f_re, "rb");
+        CHECK(fp != NULL && fread(out, 1, n, fp) == n && fclose(fp) == 0 && memcmp(out, src, n) == 0,
+              "stratos_decompress_file bit-exact");
+
+        int64_t ffec = stratos_compress_file(
+            f_in, f_fc, NULL, 0, 1 /*RPC*/, 4 /*FEC_GROUP*/, 2u, 8192u, 4u, 2u, &pk_enc);
+        CHECK(ffec > 0 && pk_enc > 0u && pk_enc < 262144u,
+              "stratos_compress_file S5PK RS(4,2) bounded <256 KiB");
+        int64_t dfec = stratos_decompress_file(f_fc, f_rf, NULL, 0, &pk_dec);
+        CHECK(dfec == (int64_t)n && pk_dec > 0u && pk_dec < 262144u,
+              "stratos_decompress_file S5PK RS(4,2) bounded <256 KiB");
+        fp = fopen(f_rf, "rb");
+        CHECK(fp != NULL && fread(out, 1, n, fp) == n && fclose(fp) == 0 && memcmp(out, src, n) == 0,
+              "stratos_decompress_file S5PK RS(4,2) bit-exact");
+
+        remove(f_in);
+        remove(f_s5);
+        remove(f_re);
+        remove(f_fc);
+        remove(f_rf);
+    }
+
     CHECK(blood_last_trap_code() == 0, "zero traps recorded");
     free(cbuf);
     free(out);
     free(src);
-    printf("C11 Blood ABI v1.1 smoke test PASSED (all 13 exports + RS(224,32) + RS(192,64) verified)!\n");
+    printf("C11 Blood ABI v1.2 smoke test PASSED (all 20 exports + StreamStateC + File Streaming + RS(224,32) + RS(192,64) verified)!\n");
     return 0;
 }

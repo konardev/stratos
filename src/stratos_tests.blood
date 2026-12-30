@@ -1667,8 +1667,8 @@ test "v111_rs_wide_lch_fwht_and_c11_abi_regression" {
         assert rs_wide_encode(tiny, mut tiny_p.items.slice_mut(0, 64), 200, 57, 1, 1) == .InvalidArg
         assert rs_wide_encode(tiny, mut tiny_p.items.slice_mut(0, 64), 0, 4, 1, 1) == .InvalidArg
 
-        // 2. Verify all expanded v1.1 C11 `@export` ABI entrypoints!
-        assert c_abi_version() == ((1u32 << 16) | 1u32)
+        // 2. Verify all expanded C11 `@export` ABI entrypoints!
+        assert c_abi_version() == ABI_VERSION
         let src = gen_text(200_000)
         let bnd = c_compress_bound_ex(src.len(), profile_to_u8(.Fast), tx_mode_to_u8(.Storage), FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST, 65_536, 0, 0)
         let cbuf = Vec.filled(bnd, 0u8)
@@ -2710,5 +2710,153 @@ test "v117_img8_and_dna_ast_regression" {
         assert detect_img8_header(gen_random(32_768, 19)).w == 0
         assert detect_img8_raw(gen_random(65_536, 23)).w == 0
         assert detect_img8_raw(gen_img16(128, 128)).w == 0
+    }
+}
+
+test "v118_c11_streaming_and_file_io_regression" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Stack-owned 64-byte StreamStateC incremental streaming (multi-frame + dict + NeedMoreInput + tamper!)
+        let src = gen_text(140_000)
+        let samples: Vec<Vec<u8>> = [src.slice(0, 4_096), src.slice(4_096, 8_192), src.slice(8_192, 12_288)]
+        let .Some(dict) = Dict.train(samples, 4_096) else { assert false; return }
+
+        let est = StreamStateC {
+            stream_hash: 0, total_in: 0, total_out: 0, pledged_size: 0,
+            flags: 0, block_size: 0, dict_id: 0, frame_seq: 0,
+            img_w: 0, img_row_bytes: 0, img_hdr_len: 0, profile: 0, tx_mode: 0, img_ch: 0, phase: 0,
+        }
+        let wire = std.bytes.Bytes.new()
+        let hdr = [0u8; 32]
+        let h_n = c_stream_enc_init(mut est, mut hdr, dict.data, 3u8, FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST, 32_768u32, src.len())
+        assert h_n == 32 && est.phase == 1 && est.dict_id == dict.id
+        wire.push_bytes(hdr)
+
+        // Feed in 3 irregular chunks (50K, 45K, 45K -> splits cleanly into 32 KiB frames!)
+        let ctmp = Vec.filled(131_072, 0u8)
+        let splits: [u64; 4] = [0, 50_000, 95_000, 140_000]
+        for si in 0..3u64 {
+            let cm = ctmp.items.slice_mut(0, 131_072)
+            let wrote = c_stream_enc_block(mut est, src[splits[si]..splits[si + 1]], mut cm, dict.data, 0u32)
+            assert wrote > 0
+            wire.push_bytes(ctmp[0..wrote.to_u64()])
+        }
+        let tail = [0u8; 24]
+        let t_n = c_stream_enc_finish(mut est, mut tail)
+        assert t_n == 24 && est.phase == 2 && est.total_in == src.len()
+        wire.push_bytes(tail)
+        let wv = wire.view_of()
+
+        // Must be 100% wire-compatible with one-shot `decompress`!
+        let one_out = Vec.filled(src.len(), 0u8)
+        let om1 = one_out.items.slice_mut(0, src.len())
+        let .Ok(dsz1) = decompress(wv, mut om1, dict, 0) else { assert false; return }
+        assert dsz1 == src.len() && eq_bytes(src, one_out)
+
+        // Incremental decode via `c_stream_dec_init` + `c_stream_dec_frame` (including partial NeedMoreInput!)
+        let dst_st = est
+        assert c_stream_dec_init(mut dst_st, wv[0..32], []) < 0 // missing dict rejected!
+        assert c_stream_dec_init(mut dst_st, wv[0..32], dict.data) == 0 && dst_st.phase == 3
+        let pos: u64 = 32
+        let dec_acc = std.bytes.Bytes.new()
+        let fbuf = Vec.filled(65_536, 0u8)
+        let cons: u64 = 0
+        // Partial buffer probe must return Truncated (-3) with consumed == 0
+        assert c_stream_dec_frame(mut dst_st, wv[pos..pos + 10], mut fbuf.items.slice_mut(0, 65_536), dict.data, mut cons, 0u32) == status_code(.Truncated).to_i64()
+        assert cons == 0
+        loop {
+            let fm = fbuf.items.slice_mut(0, 65_536)
+            let got = c_stream_dec_frame(mut dst_st, wv[pos..wv.len()], mut fm, dict.data, mut cons, 0u32)
+            assert got >= 0 && cons > 0
+            pos += cons
+            if got == 0 { break }
+            dec_acc.push_bytes(fbuf[0..got.to_u64()])
+        }
+        assert dst_st.phase == 4 && pos == wv.len()
+        assert eq_bytes(src, dec_acc.view_of())
+
+        // Corrupt 1 bit of final stream digest -> MUST fail closed with ChecksumMismatch!
+        let bad_w = wv.to_vec()
+        bad_w[bad_w.len() - 1] ^= 0x01
+        let bad_st = dst_st
+        assert c_stream_dec_init(mut bad_st, bad_w[0..32], dict.data) == 0
+        let bp: u64 = 32
+        let saw_err = false
+        loop {
+            let fm = fbuf.items.slice_mut(0, 65_536)
+            let got = c_stream_dec_frame(mut bad_st, bad_w[bp..bad_w.len()], mut fm, dict.data, mut cons, 0u32)
+            if got < 0 { saw_err = true; break }
+            bp += cons
+            if got == 0 { break }
+        }
+        assert saw_err
+
+        // 2. StreamStateC Img8Hint propagation across multi-frame streamed 24-bit PPM!
+        let pw: u64 = 128; let ph: u64 = 128
+        let ppm = std.bytes.Bytes.new()
+        ppm.push_str("P6\n128 128\n255\n")
+        for r in 0..ph {
+            for c in 0..pw {
+                let g = ((r * 2 + c) & 255).to_u8()
+                ppm.push_byte((g.to_u32() + 12).to_u8()); ppm.push_byte(g); ppm.push_byte((g.to_u32() + 244).to_u8())
+            }
+        }
+        let pd = ppm.view_of()
+        let ist_im = est
+        assert c_stream_enc_init(mut ist_im, mut hdr, [], 8u8, FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST, 24_576u32, pd.len()) == 32
+        let iw = std.bytes.Bytes.new()
+        iw.push_bytes(hdr)
+        let p_buf = Vec.filled(pd.len() + 4_096, 0u8)
+        let pw1 = c_stream_enc_block(mut ist_im, pd[0..24_576], mut p_buf.items.slice_mut(0, p_buf.len()), [], 0u32)
+        assert pw1 > 0 && ist_im.img_w == 128 && ist_im.img_ch == 3
+        iw.push_bytes(p_buf[0..pw1.to_u64()])
+        let pw2 = c_stream_enc_block(mut ist_im, pd[24_576..pd.len()], mut p_buf.items.slice_mut(0, p_buf.len()), [], 0u32)
+        assert pw2 > 0
+        iw.push_bytes(p_buf[0..pw2.to_u64()])
+        assert c_stream_enc_finish(mut ist_im, mut tail) == 24
+        iw.push_bytes(tail)
+        let iwv = iw.view_of()
+        assert iwv.len() * 100 < pd.len() * 25 // both streamed frames got IMG8_V3!
+        let p_out = Vec.filled(pd.len(), 0u8)
+        let .Ok(p_got) = decompress(iwv, mut p_out.items.slice_mut(0, pd.len()), Dict.empty(), 0) else { assert false; return }
+        assert p_got == pd.len() && eq_bytes(pd, p_out)
+
+        // 3. Bounded-RAM file-to-file streaming compress, decompress, verify & tamper detection via TempDir!
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("stratos_v118_") else { assert false; return }
+        let p_in = std.path.join(td.path(), "in.bin")
+        let p_s5 = std.path.join(td.path(), "out.s5")
+        let p_rest = std.path.join(td.path(), "restored.bin")
+        let p_fec = std.path.join(td.path(), "out.fec")
+        let p_rfec = std.path.join(td.path(), "restored_fec.bin")
+        assert (try std.sys.Fs.write(p_in, src)).is_ok()
+
+        let pf = Params.default_for(.Fast)
+        pf.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+        pf.block_size = 32_768
+        let .Ok((fi_in, fi_out, fi_pk)) = stream_compress_file(p_in, p_s5, pf, dict) else { assert false; return }
+        assert fi_in == src.len() && fi_out > 0 && fi_out < src.len() && fi_pk < 4_194_304
+        // Verify-only (write_out = false) must pass with dict and fail without dict!
+        assert match stream_decompress_or_verify_file(p_s5, "", false, Dict.empty()) { .Err(.MissingDict) => true, _ => false }
+        let .Ok((vi_in, vi_out, vi_pk)) = stream_decompress_or_verify_file(p_s5, "", false, dict) else { assert false; return }
+        assert vi_in == fi_out && vi_out == src.len() && vi_pk < 2_097_152
+        // Full streaming decompress to disk
+        let .Ok((_, di_out, _)) = stream_decompress_or_verify_file(p_s5, p_rest, true, dict) else { assert false; return }
+        assert di_out == src.len()
+        let .Ok(rest_v) = try std.sys.Fs.read(p_rest) else { assert false; return }
+        assert eq_bytes(src, rest_v)
+
+        // Bounded-RAM S5PK RS(4,2) FEC file streaming (<256 KiB peak RAM!)
+        let pr = Params.default_for(.Rpc)
+        pr.tx_mode = .FecGroup
+        pr.fec_group_k = 4
+        pr.fec_group_m = 2
+        pr.block_size = 8_192
+        let .Ok((_, fec_out, fec_pk)) = stream_compress_file(p_in, p_fec, pr, Dict.empty()) else { assert false; return }
+        assert fec_out > 0 && fec_pk < 262_144
+        let .Ok((_, dfec_out, dfec_pk)) = stream_decompress_or_verify_file(p_fec, p_rfec, true, Dict.empty()) else { assert false; return }
+        assert dfec_out == src.len() && dfec_pk < 262_144
+        let .Ok(rfec_v) = try std.sys.Fs.read(p_rfec) else { assert false; return }
+        assert eq_bytes(src, rfec_v)
+
+        let _ = try td.close()
     }
 }

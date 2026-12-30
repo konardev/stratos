@@ -28,11 +28,13 @@ priv fn print_usage() needs { std.sys.Stdio } {
     emit_line("STRATOS (Pure-Blood Unified Lossless Codec)")
     emit_line("Usage:")
     emit_line("  stratos compress <in|-> <out|-> [--profile turbo|fast|balanced|high|structured|rpc|rpc-ratio|arch-fast|arch-max]")
-    emit_line("                                  [--tx storage|stream|rpc|packet|fec] [--fec-k K] [--fec-m M] [--seek] [--threads N] [--dict <file>]")
+    emit_line("                                  [--tx storage|stream|rpc|packet|fec] [--block-size N] [--fec-k K] [--fec-m M] [--seek] [--threads N] [--dict <file>]")
     emit_line("  stratos decompress <in|-> <out|-> [--threads N] [--dict <file>]")
+    emit_line("  stratos verify <in|-> [--dict <file>]")
+    emit_line("  stratos train-dict <out.dict> <sample1> [sample2 ...] [--max-bytes N]")
     emit_line("  stratos inspect <in>")
     emit_line("  stratos seek <in> <offset> <len> <out> [--dict <file>]")
-    emit_line("  stratos bench [all|quick|rpc|dc|arch|domains|media|roofline]")
+    emit_line("  stratos bench [all|quick|rpc|dc|arch|domains|media|coltext|mediabio|roofline]")
 }
 
 priv fn cli_emit_stream_out(buf: [u8], n: u64, to_stdout: bool, mut fbuf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
@@ -279,12 +281,95 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         }
     }
 
+    if cmd == "verify" {
+        if args.len() < 2 { print_usage(); return 2 }
+        let dict_path = ""
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--dict" && i + 1 < args.len() { dict_path = args[i + 1]; i += 2 }
+            else { i += 1 }
+        }
+        let dict = load_opt_dict(dict_path)
+        let t0 = std.perf.now_ns()
+        if args[1] == "-" {
+            let empty_s: [u8] = []
+            let dummy_out = std.bytes.Bytes.new()
+            let (tin, tout) = match cli_stream_decompress_stdio(true, empty_s, false, mut dummy_out, dict) {
+                .Ok(r) => r
+                .Err(st) => { std.sys.Stdio.eprintln("verify FAILED: status=${status_code(st)}"); return 1 }
+            }
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+            emit_line("verify OK: ${tin} -> ${tout} bytes verified (${fmt_fixed2(ms)} ms)")
+            return 0
+        }
+        let (tin, tout, peak) = match stream_decompress_or_verify_file(args[1], "", false, dict) {
+            .Ok(r) => r
+            .Err(st) => { std.sys.Stdio.eprintln("verify FAILED (${args[1]}): status=${status_code(st)}"); return 1 }
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        let peak_kib = peak.to_f64() / 1024.0
+        emit_line("verify OK: ${args[1]} (${tin} -> ${tout} bytes, peak=${fmt_fixed2(peak_kib)} KiB, ${fmt_fixed2(ms)} ms)")
+        return 0
+    }
+
+    if cmd == "train-dict" {
+        if args.len() < 3 { print_usage(); return 2 }
+        let out_dict_path = args[1]
+        let max_bytes: u64 = 32_768
+        let sample_paths: Vec<str> = []
+        let i: u64 = 2
+        while i < args.len() {
+            if args[i] == "--max-bytes" && i + 1 < args.len() {
+                let v = (try std.num.parse_u64(args[i + 1])).ok() ?? 32_768
+                if v >= 256 && v <= 65_536 { max_bytes = v }
+                i += 2
+            } else {
+                sample_paths.push(args[i].clone())
+                i += 1
+            }
+        }
+        if sample_paths.len() == 0 { print_usage(); return 2 }
+        let samples: Vec<Vec<u8>> = []
+        for si in 0..sample_paths.len() {
+            let raw = match try std.sys.Fs.read(sample_paths[si]) {
+                .Ok(v) => v
+                .Err(_) => { std.sys.Stdio.eprintln("error: cannot read sample ${sample_paths[si]}"); return 1 }
+            }
+            // Auto-chunk large sample files into 4 KiB slices so single-file training works great out of the box!
+            if sample_paths.len() == 1 && raw.len() >= 16_384 {
+                let n_chunks = std.num.min(256, raw.len() / 4_096)
+                let step = raw.len() / n_chunks
+                for ci in 0..n_chunks {
+                    let off = ci * step
+                    let cl = std.num.min(4_096, raw.len() - off)
+                    if cl >= 64 { samples.push(raw.slice(off, off + cl)) }
+                }
+            } else if raw.len() > 0 {
+                samples.push(move raw)
+            }
+        }
+        if samples.len() == 0 { std.sys.Stdio.eprintln("error: no non-empty samples"); return 1 }
+        let t0 = std.perf.now_ns()
+        let .Some(d) = Dict.train(samples, max_bytes) else {
+            std.sys.Stdio.eprintln("error: dict training produced empty dictionary"); return 1
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        if d.data.len() == 0 { std.sys.Stdio.eprintln("error: dict training produced empty dictionary"); return 1 }
+        match try std.sys.Fs.write(out_dict_path, d.data) {
+            .Ok(_) => ()
+            .Err(_) => { std.sys.Stdio.eprintln("error: cannot write ${out_dict_path}"); return 1 }
+        }
+        emit_line("trained dictionary -> ${out_dict_path} (${d.data.len()} bytes, dict_id=${d.id}, ${samples.len()} samples, ${fmt_fixed2(ms)} ms)")
+        return 0
+    }
+
     if cmd == "compress" {
         if args.len() < 3 { print_usage(); return 2 }
         let prof = Profile.Fast
         let tx_set = false
         let tx = TxMode.Storage
         let want_seek = false
+        let blk_sz: u32 = 0
         let nt: u32 = 0
         let fec_k: u16 = 0
         let fec_m: u16 = 0
@@ -297,6 +382,9 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
                 i += 2
             } else if a == "--tx" && i + 1 < args.len() {
                 if parse_tx(args[i + 1]) is .Some(t) { tx = t; tx_set = true }
+                i += 2
+            } else if a == "--block-size" && i + 1 < args.len() {
+                blk_sz = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u32()
                 i += 2
             } else if a == "--fec-k" && i + 1 < args.len() {
                 fec_k = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u16()
@@ -315,6 +403,7 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         }
         let p = Params.default_for(prof)
         if tx_set { p.tx_mode = tx }
+        if blk_sz > 0 { p.block_size = blk_sz }
         if fec_k > 0 { p.fec_group_k = fec_k }
         if fec_m > 0 { p.fec_group_m = fec_m }
         if want_seek { p.flags |= FLAG_WRITE_SEEK_TBL }

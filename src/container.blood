@@ -4179,3 +4179,556 @@ pub fn c_rs_wide_reconstruct(
         status_code(rs_wide_reconstruct(mut all_shards, present_mask, k.to_u64(), m.to_u64(), shard_len, num_threads))
     }
 }
+
+// ============================================================================
+// 12. ZERO-UNSAFE C11 ABI v1.2 STREAMING (Stack-Owned Incremental + Bounded-RAM File I/O!)
+// ============================================================================
+
+/// Initializes a caller-owned 64-byte `StreamStateC` for incremental `STR5` compression and writes
+/// the 32-byte `STR5` stream header into `dst_hdr` (must be >= 32 bytes).
+/// Returns `32` on success or negative `status_code` (rejects `FLAG_WRITE_SEEK_TBL`; use `stratos_compress_file` for seekable streaming).
+@export("stratos_stream_enc_init")
+pub fn c_stream_enc_init(
+    mut st: StreamStateC, mut dst_hdr: [u8], dict_bytes: [u8],
+    profile_id: u8, flags: u32, block_size: u32, pledged_size: u64,
+) -> i64 {
+    if dst_hdr.len() < STR5_HDR_BYTES { return status_code(.DstTooSmall).to_i64() }
+    if (flags & FLAG_WRITE_SEEK_TBL) != 0 { return status_code(.InvalidArg).to_i64() }
+    let .Some(prof0) = profile_from_u8(profile_id) else { return status_code(.InvalidArg).to_i64() }
+    let prof = if prof0 == .Auto { Profile.Fast } else { prof0 }
+    let dict_id: u32 = if dict_bytes.len() == 0 {
+        0u32
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d.id
+    }
+    let bsz = effective_block_size(prof, .Stream, block_size, 0, true)
+    let frame_chk = (flags & FLAG_FRAME_CHECK_32) != 0
+    let stream_dig = (flags & FLAG_STREAM_DIGEST) != 0
+    let has_dict = dict_id != 0
+
+    dst_hdr[0] = 0x53; dst_hdr[1] = 0x54; dst_hdr[2] = 0x52; dst_hdr[3] = 0x35
+    dst_hdr[4] = STR5_VERSION
+    dst_hdr[5] = profile_to_u8(prof)
+    dst_hdr[6] = tx_mode_to_u8(.Stream)
+    dst_hdr[7] = blk_log2(bsz).to_u8()
+    let hfl: u16 = (if frame_chk { 2 } else { 0 }) | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 })
+    std.bytes.store_u16_le_slice(mut dst_hdr, 8, hfl)
+    std.bytes.store_u32_le_slice(mut dst_hdr, 12, dict_id)
+    std.bytes.store_u64_le_slice(mut dst_hdr, 16, pledged_size)
+    std.bytes.store_u64_le_slice(mut dst_hdr, 24, 0u64)
+    let hh = str5_hdr_hash16(dst_hdr, 0)
+    std.bytes.store_u16_le_slice(mut dst_hdr, 10, hh)
+
+    st = StreamStateC {
+        stream_hash: 0,
+        total_in: 0,
+        total_out: STR5_HDR_BYTES,
+        pledged_size,
+        flags: hfl.to_u32() | (flags & FLAG_FORCE_STRIDE),
+        block_size: bsz,
+        dict_id,
+        frame_seq: 0,
+        img_w: 0,
+        img_row_bytes: 0,
+        img_hdr_len: 0,
+        profile: profile_to_u8(prof),
+        tx_mode: tx_mode_to_u8(.Stream),
+        img_ch: 0,
+        phase: 1,
+    }
+    STR5_HDR_BYTES.to_i64()
+}
+
+/// Incrementally compresses `src` (automatically chunking by `st.block_size`) into `STR5` frame(s) in `dst`.
+/// Propagates `Img8Hint` across blocks automatically and updates `st.stream_hash` and `st.frame_seq`.
+/// Returns >= 0 compressed bytes written to `dst`, or negative `status_code`.
+@export("stratos_stream_enc_block")
+@overflow(wrap)
+pub fn c_stream_enc_block(
+    mut st: StreamStateC, src: [u8], mut dst: [u8], dict_bytes: [u8], num_threads: u32,
+) -> i64 {
+    if st.phase != 1 || st.block_size < STR5_MIN_BLK || st.block_size > STR5_MAX_BLK {
+        return status_code(.InvalidArg).to_i64()
+    }
+    let .Some(prof) = profile_from_u8(st.profile) else { return status_code(.InvalidArg).to_i64() }
+    let dict = if st.dict_id == 0 {
+        Dict.empty()
+    } else {
+        if dict_bytes.len() == 0 { return status_code(.MissingDict).to_i64() }
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        if d.id != st.dict_id { return status_code(.DictMismatch).to_i64() }
+        d
+    }
+    let n = src.len()
+    if n == 0 { return 0 }
+
+    let p = Params.default_for(prof)
+    p.tx_mode = .Stream
+    p.flags = st.flags
+    p.block_size = st.block_size
+    p.num_threads = num_threads
+
+    let bsz = st.block_size.to_u64()
+    let frame_chk = (st.flags & FLAG_FRAME_CHECK_32) != 0
+    let stream_dig = (st.flags & FLAG_STREAM_DIGEST) != 0
+    let inner_p = num_threads != 1 && is_arch_profile(prof)
+
+    provide { std.tasks.PoolTasks } {
+        let w = WorkerEnc.new()
+        let off: u64 = 0
+        let pos: u64 = 0
+        while off < n {
+            let take = std.num.min(bsz, n - off)
+            let chunk = src[off..off + take]
+            if st.frame_seq == 0 && !is_rpc_profile(prof) && (st.flags & FLAG_FORCE_STRIDE) == 0 && take >= 16_384 {
+                let ih = detect_img8_header(chunk)
+                st.img_w = ih.w
+                st.img_ch = ih.ch
+                st.img_row_bytes = ih.row_bytes
+                st.img_hdr_len = ih.hdr_len
+            }
+            if pos + STR5_FRAME_HDR + take > dst.len() {
+                return status_code(.DstTooSmall).to_i64()
+            }
+            let ih_cur = Img8Hint { w: st.img_w, ch: st.img_ch, row_bytes: st.img_row_bytes, hdr_len: st.img_hdr_len }
+            let d_end = std.num.min(dst.len(), pos + STR5_FRAME_HDR + take + 256)
+            let (csz, ctf) = compress_one_frame_payload_img(
+                chunk, mut dst, pos + STR5_FRAME_HDR, d_end,
+                prof, p, dict, mut w, inner_p, false, ih_cur, st.total_in,
+            )
+            if csz == 0 { return status_code(.Internal).to_i64() }
+            let h64: u64 = if frame_chk || stream_dig { frame_hash64(chunk, st.frame_seq) } else { 0 }
+            if stream_dig { st.stream_hash ^= h64 }
+            std.bytes.store_u32_le_slice(mut dst, pos, csz.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, pos + 4, take.to_u32())
+            dst[pos + 8] = ctf
+            dst[pos + 9] = 1u8 | (if frame_chk { 2u8 } else { 0u8 })
+            std.bytes.store_u16_le_slice(mut dst, pos + 10, (st.frame_seq & 0xFFFF).to_u16())
+            std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { h64.to_u32() } else { 0u32 })
+            let flen = STR5_FRAME_HDR + csz
+            pos += flen
+            off += take
+            st.total_in += take
+            st.total_out += flen
+            st.frame_seq += 1
+        }
+        pos.to_i64()
+    }
+}
+
+/// Finishes an incremental `STR5` stream, writing the 16-byte EOS frame (+ 8-byte stream digest if enabled).
+/// Returns bytes written (`16` or `24`) or negative `status_code`.
+@export("stratos_stream_enc_finish")
+@overflow(wrap)
+pub fn c_stream_enc_finish(mut st: StreamStateC, mut dst_tail: [u8]) -> i64 {
+    if st.phase != 1 { return status_code(.InvalidArg).to_i64() }
+    let stream_dig = (st.flags & FLAG_STREAM_DIGEST) != 0
+    let need: u64 = if stream_dig { STR5_FRAME_HDR + 8 } else { STR5_FRAME_HDR }
+    if dst_tail.len() < need { return status_code(.DstTooSmall).to_i64() }
+    for i in 0..STR5_FRAME_HDR { dst_tail[i] = 0 }
+    dst_tail[8] = CODEC_EOS
+    std.bytes.store_u16_le_slice(mut dst_tail, 10, (st.frame_seq & 0xFFFF).to_u16())
+    if stream_dig {
+        std.bytes.store_u64_le_slice(mut dst_tail, STR5_FRAME_HDR, st.stream_hash)
+    }
+    st.total_out += need
+    st.phase = 2
+    need.to_i64()
+}
+
+/// Initializes a caller-owned 64-byte `StreamStateC` for incremental `STR5` decompression from the 32-byte header.
+/// Validates header integrity and fail-closed `dict_id`. Returns `0` on success or negative `status_code`.
+@export("stratos_stream_dec_init")
+pub fn c_stream_dec_init(mut st: StreamStateC, hdr32: [u8], dict_bytes: [u8]) -> i32 {
+    if hdr32.len() < STR5_HDR_BYTES { return status_code(.Truncated) }
+    let info = match inspect_frame(hdr32[0..STR5_HDR_BYTES]) {
+        .Ok(i) => i
+        .Err(e) => return status_code(e)
+    }
+    if info.format != .Str5 { return status_code(.CorruptHeader) }
+    if info.dict_id != 0 {
+        if dict_bytes.len() == 0 { return status_code(.MissingDict) }
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg) }
+        if d.id != info.dict_id { return status_code(.DictMismatch) }
+    }
+    st = StreamStateC {
+        stream_hash: 0,
+        total_in: 0,
+        total_out: STR5_HDR_BYTES,
+        pledged_size: info.content_size,
+        flags: info.flags,
+        block_size: info.block_size,
+        dict_id: info.dict_id,
+        frame_seq: 0,
+        img_w: 0,
+        img_row_bytes: 0,
+        img_hdr_len: 0,
+        profile: profile_to_u8(info.profile),
+        tx_mode: tx_mode_to_u8(info.tx_mode),
+        img_ch: 0,
+        phase: 3,
+    }
+    0
+}
+
+/// Decodes the next `STR5` frame (or verifies final `EOS` + 8-byte stream digest) from `src` into `dst`.
+/// Sets `consumed_out` to exact compressed bytes consumed from `src`.
+/// Returns: `> 0` decoded bytes, `0` on verified `EOS` (`st.phase = 4`), `-3` (`Truncated`) if `src` is partial (`consumed_out = 0`), or negative error.
+@export("stratos_stream_dec_frame")
+@overflow(wrap)
+pub fn c_stream_dec_frame(
+    mut st: StreamStateC, src: [u8], mut dst: [u8], dict_bytes: [u8],
+    mut consumed_out: u64, num_threads: u32,
+) -> i64 {
+    consumed_out = 0
+    if st.phase != 3 { return status_code(.InvalidArg).to_i64() }
+    if src.len() < STR5_FRAME_HDR { return status_code(.Truncated).to_i64() }
+
+    let clen = std.bytes.load_u32_le(src, 0).to_u64()
+    let ulen = std.bytes.load_u32_le(src, 4).to_u64()
+    let ctf = src[8]
+    let ffl = src[9]
+    let seq16 = std.bytes.load_u16_le(src, 10)
+    let fh32 = std.bytes.load_u32_le(src, 12)
+    if seq16 != (st.frame_seq & 0xFFFF).to_u16() { return status_code(.CorruptHeader).to_i64() }
+
+    let stream_dig = (st.flags & FLAG_STREAM_DIGEST) != 0
+    if ctf == CODEC_EOS {
+        if clen != 0 || ulen != 0 || ffl != 0 { return status_code(.CorruptHeader).to_i64() }
+        let need: u64 = if stream_dig { STR5_FRAME_HDR + 8 } else { STR5_FRAME_HDR }
+        if src.len() < need { return status_code(.Truncated).to_i64() }
+        if stream_dig {
+            let exp_h = std.bytes.load_u64_le(src, STR5_FRAME_HDR)
+            if exp_h != st.stream_hash { return status_code(.ChecksumMismatch).to_i64() }
+        }
+        if st.pledged_size != std.u64.MAX && st.total_in != st.pledged_size {
+            return status_code(.Truncated).to_i64()
+        }
+        consumed_out = need
+        st.total_out += need
+        st.phase = 4
+        return 0
+    }
+
+    if (ffl >> 2) != 0 || ulen > st.block_size.to_u64() || clen > ulen + 65_536 {
+        return status_code(.CorruptHeader).to_i64()
+    }
+    let need = STR5_FRAME_HDR + clen
+    if src.len() < need { return status_code(.Truncated).to_i64() }
+    if ulen > dst.len() { return status_code(.DstTooSmall).to_i64() }
+
+    let dict = if st.dict_id == 0 {
+        Dict.empty()
+    } else {
+        if dict_bytes.len() == 0 { return status_code(.MissingDict).to_i64() }
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        if d.id != st.dict_id { return status_code(.DictMismatch).to_i64() }
+        d
+    }
+
+    let inner_p = num_threads != 1 && (ctf == CODEC_ARCH_FAST || ctf == CODEC_ARCH_MAX)
+    provide { std.tasks.PoolTasks } {
+        let w = WorkerDec.new()
+        if !decompress_one_frame_payload(ctf, src, STR5_FRAME_HDR, need, mut dst, 0, ulen, dict, mut w, inner_p) {
+            return status_code(.CorruptPayload).to_i64()
+        }
+    }
+    if (ffl & 2) != 0 || stream_dig {
+        let h64 = frame_hash64(dst[0..ulen], st.frame_seq)
+        if (ffl & 2) != 0 && h64.to_u32() != fh32 { return status_code(.ChecksumMismatch).to_i64() }
+        if stream_dig { st.stream_hash ^= h64 }
+    }
+    consumed_out = need
+    st.total_in += ulen
+    st.total_out += need
+    st.frame_seq += 1
+    ulen.to_i64()
+}
+
+/// Bounded-RAM file-to-file streaming compress (`<256 KiB` RPC/FEC, `<4 MiB` DC, `<16 MiB` Archival).
+/// Returns `(total_in, total_out, peak_arena_bytes)`.
+pub fn stream_compress_file(
+    in_path: str, out_path: str, params_in: Params, dict: Dict,
+) -> Result<(u64, u64, u64), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let in_fd = match try std.sys.Fs.open(in_path, .Read) {
+        .Ok(fd) => fd
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let pledged = (try std.sys.Fs.size(in_fd)).ok() ?? std.u64.MAX
+
+    let out_fd = match try std.sys.Fs.open(out_path, .Truncate) {
+        .Ok(fd) => fd
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+
+    let p = params_in
+    if p.tx_mode == .RpcCompact { p.tx_mode = .Stream }
+    let cs = CStream.new()
+    let ist = cs.init(p, pledged, dict)
+    if ist != .Ok { return .Err(ist) }
+
+    let out_chunk = Vec.filled(262_144, 0u8)
+    let in_buf = std.bytes.Bytes.with_capacity(65_536)
+    let tot_in: u64 = 0
+    let tot_out: u64 = 0
+
+    loop {
+        in_buf.clear()
+        let got = match try std.sys.Fs.read_some(in_fd, mut in_buf) {
+            .Ok(k) => k
+            .Err(_) => return .Err(.IoError)
+        }
+        if got == 0 { break }
+        tot_in += got
+        let chunk = in_buf.view_of()
+        let in_pos: u64 = 0
+        loop {
+            let out_pos: u64 = 0
+            let st = cs.step(mut out_chunk.items.slice_mut(0, 262_144), mut out_pos, chunk, mut in_pos, .Continue)
+            if out_pos > 0 {
+                match try std.sys.Fs.write_all(out_fd, out_chunk[0..out_pos]) {
+                    .Ok(_) => ()
+                    .Err(_) => return .Err(.IoError)
+                }
+                tot_out += out_pos
+            }
+            if st == .NeedMoreOutput { continue }
+            if st != .Ok && st != .NeedMoreInput { return .Err(st) }
+            if in_pos >= chunk.len() { break }
+        }
+    }
+
+    let empty_in: [u8] = []
+    loop {
+        let in_pos: u64 = 0
+        let out_pos: u64 = 0
+        let st = cs.step(mut out_chunk.items.slice_mut(0, 262_144), mut out_pos, empty_in, mut in_pos, .End)
+        if out_pos > 0 {
+            match try std.sys.Fs.write_all(out_fd, out_chunk[0..out_pos]) {
+                .Ok(_) => ()
+                .Err(_) => return .Err(.IoError)
+            }
+            tot_out += out_pos
+        }
+        if st == .StreamEnd { break }
+        if st == .NeedMoreOutput { continue }
+        return .Err(st)
+    }
+    .Ok((tot_in, tot_out, cs.mem_stats().peak_arena_bytes))
+}
+
+priv fn feed_dstream_file_chunk(
+    chunk: [u8], mut ds: DStream, mut out_chunk: Vec<u8>,
+    write_out: bool, out_fd_opt: Option<std.os.Fd>,
+    mut tot_out: u64, mut done: bool,
+) -> Status needs { std.sys.Fs, std.tasks.Tasks } {
+    let in_pos: u64 = 0
+    while in_pos < chunk.len() || !done {
+        let out_pos: u64 = 0
+        let prev_in = in_pos
+        let st = ds.update(mut out_chunk.items.slice_mut(0, 262_144), mut out_pos, chunk, mut in_pos)
+        if out_pos > 0 {
+            if write_out {
+                if out_fd_opt is .Some(fd) {
+                    match try std.sys.Fs.write_all(fd, out_chunk[0..out_pos]) {
+                        .Ok(_) => ()
+                        .Err(_) => return .IoError
+                    }
+                }
+            }
+            tot_out += out_pos
+        }
+        if st == .StreamEnd { done = true; return .StreamEnd }
+        if st == .NeedMoreOutput { continue }
+        if st == .NeedMoreInput || st == .Ok {
+            if in_pos >= chunk.len() { return st }
+            if in_pos == prev_in && out_pos == 0 { return .NeedMoreInput }
+            continue
+        }
+        return st
+    }
+    .Ok
+}
+
+/// Bounded-RAM file-to-file streaming decompress OR pure integrity verify (`write_out = false`).
+/// Auto-detects `S5RP` vs `STR5` / `S5PK` (including FEC recovery & full `STSK` validation!).
+/// Returns `(total_in, total_out, peak_arena_bytes)`.
+pub fn stream_decompress_or_verify_file(
+    in_path: str, out_path: str, write_out: bool, dict: Dict,
+) -> Result<(u64, u64, u64), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let in_fd = match try std.sys.Fs.open(in_path, .Read) {
+        .Ok(fd) => fd
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move in_fd)
+
+    let out_fd_opt: Option<std.os.Fd> = if write_out {
+        match try std.sys.Fs.open(out_path, .Truncate) {
+            .Ok(fd) => .Some(move fd)
+            .Err(_) => return .Err(.IoError)
+        }
+    } else {
+        .None
+    }
+    defer {
+        match out_fd_opt {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => ()
+        }
+    }
+
+    let in_buf = std.bytes.Bytes.with_capacity(65_536)
+    let peek = std.bytes.Bytes.with_capacity(64)
+    while peek.len() < 4 {
+        in_buf.clear()
+        let got = match try std.sys.Fs.read_some(in_fd, mut in_buf) {
+            .Ok(k) => k
+            .Err(_) => return .Err(.IoError)
+        }
+        if got == 0 { break }
+        peek.push_bytes(in_buf.view_of())
+    }
+    if peek.len() < 4 { return .Err(.Truncated) }
+
+    // Handle S5RP compact RPC frames seamlessly
+    if is_magic4(peek.view_of(), 0, 0x53, 0x35, 0x52, 0x50) {
+        let s5_buf = std.bytes.Bytes.new()
+        s5_buf.push_bytes(peek.view_of())
+        loop {
+            in_buf.clear()
+            let got = match try std.sys.Fs.read_some(in_fd, mut in_buf) {
+                .Ok(k) => k
+                .Err(_) => return .Err(.IoError)
+            }
+            if got == 0 { break }
+            if s5_buf.len() + got > 524_288 { return .Err(.FrameTooLarge) }
+            s5_buf.push_bytes(in_buf.view_of())
+        }
+        let s5_v = s5_buf.view_of()
+        let info = match inspect_frame(s5_v) { .Ok(i) => i, .Err(st) => return .Err(st) }
+        let cap = if info.content_size <= S5RP_MAX_LEN.to_u64() { info.content_size } else { S5RP_MAX_LEN.to_u64() }
+        let dst = Vec.filled(cap, 0u8)
+        let rctx = RpcCtx.new()
+        let dsz = match s5rp_decompress(s5_v, mut dst.items.slice_mut(0, cap), dict, mut rctx) {
+            .Ok(z) => z
+            .Err(st) => return .Err(st)
+        }
+        if write_out {
+            if out_fd_opt is .Some(fd) {
+                match try std.sys.Fs.write_all(fd, dst[0..dsz]) {
+                    .Ok(_) => ()
+                    .Err(_) => return .Err(.IoError)
+                }
+            }
+        }
+        return .Ok((s5_v.len(), dsz, cap + s5_v.len()))
+    }
+
+    let ds = DStream.new(0)
+    ds.init(dict)
+    let out_chunk = Vec.filled(262_144, 0u8)
+    let tot_in: u64 = peek.len()
+    let tot_out: u64 = 0
+    let done = false
+
+    let st0 = feed_dstream_file_chunk(peek.view_of(), mut ds, mut out_chunk, write_out, out_fd_opt, mut tot_out, mut done)
+    if st0 != .Ok && st0 != .NeedMoreInput && st0 != .StreamEnd { return .Err(st0) }
+
+    while !done {
+        in_buf.clear()
+        let got = match try std.sys.Fs.read_some(in_fd, mut in_buf) {
+            .Ok(k) => k
+            .Err(_) => return .Err(.IoError)
+        }
+        if got == 0 { break }
+        tot_in += got
+        let st = feed_dstream_file_chunk(in_buf.view_of(), mut ds, mut out_chunk, write_out, out_fd_opt, mut tot_out, mut done)
+        if st != .Ok && st != .NeedMoreInput && st != .StreamEnd { return .Err(st) }
+    }
+    if !done {
+        let empty_in: [u8] = []
+        loop {
+            let in_pos: u64 = 0
+            let out_pos: u64 = 0
+            let st = ds.update(mut out_chunk.items.slice_mut(0, 262_144), mut out_pos, empty_in, mut in_pos)
+            if out_pos > 0 {
+                if write_out {
+                    if out_fd_opt is .Some(fd) {
+                        match try std.sys.Fs.write_all(fd, out_chunk[0..out_pos]) {
+                            .Ok(_) => ()
+                            .Err(_) => return .Err(.IoError)
+                        }
+                    }
+                }
+                tot_out += out_pos
+            }
+            if st == .StreamEnd { done = true; break }
+            if st == .NeedMoreOutput { continue }
+            break
+        }
+    }
+    if !done { return .Err(.Truncated) }
+    .Ok((tot_in, tot_out, ds.mem_stats().peak_arena_bytes))
+}
+
+/// Zero-`unsafe` bounded-RAM file-to-file streaming compression for C11 callers.
+/// Supports `STR5` (w/ `STSK` seek & dict) and `S5PK` `RS(K, M)` FEC in constant RAM.
+/// Returns compressed file bytes `>= 0` or negative `status_code`; sets `out_peak_mem` to peak arena RAM.
+@export("stratos_compress_file")
+pub fn c_compress_file(
+    in_path: std.ffi.CStr, out_path: std.ffi.CStr, dict_bytes: [u8],
+    profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8,
+    mut out_peak_mem: u64,
+) -> i64 {
+    out_peak_mem = 0
+    let .Ok(in_s) = try in_path.to_str() else { return status_code(.InvalidArg).to_i64() }
+    let .Ok(out_s) = try out_path.to_str() else { return status_code(.InvalidArg).to_i64() }
+    let .Some(prof) = profile_from_u8(profile_id) else { return status_code(.InvalidArg).to_i64() }
+    let .Some(tx) = tx_mode_from_u8(tx_mode_id) else { return status_code(.InvalidArg).to_i64() }
+    let dict = if dict_bytes.len() == 0 {
+        Dict.empty()
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d
+    }
+    let p = Params.default_for(prof)
+    p.tx_mode = tx
+    p.flags = flags
+    p.block_size = block_size
+    if fec_k > 0 { p.fec_group_k = fec_k.to_u16() }
+    if fec_m > 0 { p.fec_group_m = fec_m.to_u16() }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        match stream_compress_file(in_s, out_s, p, dict) {
+            .Ok((_, tout, peak)) => { out_peak_mem = peak; tout.to_i64() }
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
+
+/// Zero-`unsafe` bounded-RAM file-to-file streaming decompression for C11 callers.
+/// Auto-detects `STR5` / `S5PK` (w/ FEC recovery) / `S5RP` and validates all checksums + `STSK`.
+/// Returns decompressed bytes `>= 0` or negative `status_code`; sets `out_peak_mem` to peak arena RAM.
+@export("stratos_decompress_file")
+pub fn c_decompress_file(
+    in_path: std.ffi.CStr, out_path: std.ffi.CStr, dict_bytes: [u8],
+    mut out_peak_mem: u64,
+) -> i64 {
+    out_peak_mem = 0
+    let .Ok(in_s) = try in_path.to_str() else { return status_code(.InvalidArg).to_i64() }
+    let .Ok(out_s) = try out_path.to_str() else { return status_code(.InvalidArg).to_i64() }
+    let dict = if dict_bytes.len() == 0 {
+        Dict.empty()
+    } else {
+        let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg).to_i64() }
+        d
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        match stream_decompress_or_verify_file(in_s, out_s, true, dict) {
+            .Ok((_, tout, peak)) => { out_peak_mem = peak; tout.to_i64() }
+            .Err(st) => status_code(st).to_i64()
+        }
+    }
+}
