@@ -953,6 +953,7 @@ pub struct FileHints {
     pub parquet_mode: u8
     pub stl_mode: u8
     pub bio_mode: u8        // 1 = VCF_AST, 2 = SAM_AST
+    pub geo_mode: u8        // 1 = GEOJSON_AST, 2 = SHP_AST
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -973,6 +974,7 @@ pub fn FileHints.none() -> FileHints {
         parquet_mode: 0u8,
         stl_mode: 0u8,
         bio_mode: 0u8,
+        geo_mode: 0u8,
     }
 }
 
@@ -980,7 +982,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
     h.img.w > 0 || h.sp.rec_len > 0 || h.sql.page_size > 0 || h.flt.elem_bytes > 0
         || h.arrow.n_cols > 0 || h.med16.w > 0 || h.proto_mode > 0 || h.mp_mode > 0
         || h.bson_mode > 0 || h.stride > 0 || h.avro_hdr_end > 0 || h.pcap_mode > 0
-        || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0
+        || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0 || h.geo_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1016,6 +1018,8 @@ priv fn detect_file_hints(
         if detect_stl_stream(src, total_size) { h.stl_mode = 1u8; return h }
         if detect_vcf_stream(src, total_size) { h.bio_mode = 1u8; return h }
         if detect_sam_stream(src, total_size) { h.bio_mode = 2u8; return h }
+        if detect_geojson_stream(src, total_size) { h.geo_mode = 1u8; return h }
+        if detect_shp_stream(src, total_size) { h.geo_mode = 2u8; return h }
         let mpm = detect_msgpack_cbor_stream(src)
         if mpm > 0 { h.mp_mode = mpm; return h }
         if detect_bson_stream(src) { h.bson_mode = 1u8; return h }
@@ -1195,6 +1199,18 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + bsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.geo_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let gsz = if hints.geo_mode == 1u8 {
+                geojson_compress_arch(src, mut dst, d_at + 1, max_out, prof == .ArchivalMax)
+            } else {
+                shp_compress_frame(src, blk_off, mut dst, d_at + 1, max_out, true)
+            }
+            if gsz > 0 && 1 + gsz < n {
+                dst[d_at] = if hints.geo_mode == 1u8 { ARCH_TF_GEOJSON } else { ARCH_TF_SHP }
+                return (1 + gsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1344,6 +1360,20 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = if hints.bio_mode == 1u8 { DC_TF_VCF } else { DC_TF_SAM }
             w.dc = .Some(move dws)
             return (1 + bsz, CODEC_DC_AST)
+        }
+    }
+    if hints.geo_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let gsz = if hints.geo_mode == 1u8 {
+            let gfl: u8 = (if prof != .Turbo { 1u8 } else { 0u8 }) | (if prof == .High { 2u8 } else { 0u8 })
+            geojson_compress_dc(src, mut dst, d_at + 1, max_out, gfl)
+        } else {
+            shp_compress_frame(src, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
+        }
+        if gsz > 0 && 1 + gsz < n {
+            dst[d_at] = if hints.geo_mode == 1u8 { DC_TF_GEOJSON } else { DC_TF_SHP }
+            w.dc = .Some(move dws)
+            return (1 + gsz, CODEC_DC_AST)
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2252,6 +2282,8 @@ priv fn plan_var_frames(
     if hints.parquet_mode > 0 { return parquet_plan_frames(src, span_max_blk) }
     if hints.stl_mode > 0 { return stl_plan_frames(src, span_max_blk) }
     if hints.bio_mode > 0 { return bio_plan_line_frames(src, span_max_blk, if hints.bio_mode == 1u8 { 35u8 } else { 64u8 }) }
+    if hints.geo_mode == 1u8 { return geo_plan_geojson_frames(src, span_max_blk, is_arch) }
+    if hints.geo_mode == 2u8 { return geo_plan_shp_frames(src, span_max_blk, is_arch) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2412,7 +2444,7 @@ priv fn tar_plan_frames(
 
         let var_done = false
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
-            || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0
+            || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0 || fh.geo_mode > 0
             || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
@@ -2490,7 +2522,7 @@ pub fn Engine.compress(
     let span_max_blk = if is_arch_profile(prof) { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() }
     let (arr_offs, arr_lens) = if params.block_size == 0
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
-            || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0
+            || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0 || fhints.geo_mode > 0
             || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
@@ -2503,6 +2535,7 @@ pub fn Engine.compress(
     if fhints.parquet_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.parquet_mode = 0 }
     if fhints.stl_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.stl_mode = 0 }
     if fhints.bio_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bio_mode = 0 }
+    if fhints.geo_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.geo_mode = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
     if fhints.bson_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bson_mode = 0 }
     if fhints.proto_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.proto_mode = 0 }
@@ -3134,6 +3167,7 @@ priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
             || tf0 == ARCH_TF_ARROW || tf0 == ARCH_TF_PROTO || tf0 == ARCH_TF_MSGPACK || tf0 == ARCH_TF_BSON
             || tf0 == ARCH_TF_AVRO || tf0 == ARCH_TF_PCAP || tf0 == ARCH_TF_PARQUET || tf0 == ARCH_TF_STL
             || tf0 == ARCH_TF_VCF || tf0 == ARCH_TF_SAM
+            || tf0 == ARCH_TF_GEOJSON || tf0 == ARCH_TF_SHP
         {
             return true
         }
@@ -3177,6 +3211,8 @@ priv fn decode_arch_bwt_free_into(
     if tf0 == ARCH_TF_STL { return stl_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_VCF { return vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_SAM { return sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_GEOJSON { return geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_SHP { return shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p)
 }
 
@@ -3679,6 +3715,10 @@ pub fn Engine.decompress(
                                 vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else if tf0 == ARCH_TF_SAM {
                                 sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_GEOJSON {
+                                geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_SHP {
+                                shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -3758,6 +3798,10 @@ pub fn Engine.decompress(
                             vcf_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else if tf0 == ARCH_TF_SAM {
                             sam_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_GEOJSON {
+                            geojson_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_SHP {
+                            shp_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -4269,6 +4313,12 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.bio_mode > 0 {
         let c = bio_find_last_line_end(bv, blk_off == 0, if cs.hints.bio_mode == 1u8 { 35u8 } else { 64u8 })
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.geo_mode == 1u8 {
+        let c = geo_find_last_geojson_cut(bv)
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.geo_mode == 2u8 {
+        let c = geo_find_last_shp_cut(bv, blk_off == 0)
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2
@@ -5572,7 +5622,7 @@ pub fn c_stream_enc_block(
             if pos + STR5_FRAME_HDR + take > dst.len() {
                 return status_code(.DstTooSmall).to_i64()
             }
-            let ih_cur = Img8Hint { w: st.img_w, ch: st.img_ch, row_bytes: st.img_row_bytes, hdr_len: st.img_hdr_len }
+            let ih_cur = Img8Hint { w: st.img_w, ch: st.img_ch, row_bytes: st.img_row_bytes, hdr_len: st.img_hdr_len, data_end: 0 }
             let fh_cur = FileHints.none()
             fh_cur.img = ih_cur
             let d_end = std.num.min(dst.len(), pos + STR5_FRAME_HDR + take + 256)

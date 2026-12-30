@@ -239,8 +239,8 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (6, fsize >= 4_096)
     }
-    // Group 1: Columnar text (CSV/TSV/NDJSON >= 8 KiB, JSON >= 32 KiB -> isolated for COL_TEXT_AST v2!)
-    if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" {
+    // Group 1: Columnar text (CSV/TSV/NDJSON/GeoJSON >= 8 KiB, JSON >= 32 KiB -> isolated for COL_TEXT_AST / GEOJSON_AST!)
+    if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl" {
         return (1, fsize >= 8_192)
     }
     if ext == "json" && fsize >= 32_768 {
@@ -248,7 +248,7 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     }
     // Group 2: Lossless 8/16-bit images (>= 8 KiB -> isolated for IMG8_V3 / MED16_V3 + Img8Hint / Med16Hint!)
     if ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "bmp" || ext == "tga" || ext == "raw" || ext == "dcm"
-        || ext == "fits" || ext == "fit" || ext == "fts"
+        || ext == "fits" || ext == "fit" || ext == "fts" || ext == "tif" || ext == "tiff"
     {
         return (2, fsize >= 8_192)
     }
@@ -256,8 +256,8 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" || ext == "vcf" || ext == "sam" {
         return (3, fsize >= 8_192)
     }
-    // Group 4: 3D LiDAR / PLY point clouds & Binary STL meshes (>= 8 KiB -> isolated for SPATIAL_AST / STL_AST!)
-    if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" {
+    // Group 4: 3D LiDAR / PLY point clouds, Binary STL meshes & ESRI Shapefiles (>= 8 KiB -> isolated for SPATIAL/STL/SHP!)
+    if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" || ext == "stl" || ext == "shp" {
         return (4, fsize >= 8_192)
     }
     // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry, SQLite DBs, Arrow/Parquet, Protobuf, MsgPack/CBOR/BSON/Avro/PCAP & WASM
@@ -1425,6 +1425,149 @@ priv fn stpk_plan_med16_fd(
     (mh, lens)
 }
 
+/// Streams exact frame boundaries for GeoJSON (`\n`-aligned) or ESRI Shapefile (record-aligned) in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_geo_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 131_072)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let target = std.num.min(max_blk, if is_arch { 2_097_152u64 } else { 1_310_720u64 })
+    if detect_geojson_stream(head, file_size) {
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        while cur < file_size {
+            if file_size - cur <= target + 16_384 && file_size - cur <= max_blk {
+                lens.push(file_size - cur); cur = file_size; break
+            }
+            let want = cur + target
+            let win_lo = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+            let win_len = want - win_lo
+            let wbuf = match try std.sys.Fs.read_exact_at(fd, win_lo, win_len) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, empty_l)
+            }
+            let cut: u64 = 0
+            let i = win_len
+            while i > 0 {
+                i -= 1
+                if wbuf[i] == 10u8 { cut = win_lo + i + 1; break }
+            }
+            if cut <= cur || cut >= file_size {
+                lens.push(file_size - cur); cur = file_size; break
+            }
+            lens.push(cut - cur)
+            cur = cut
+        }
+        if cur != file_size || lens.len() == 0 { return (0u8, empty_l) }
+        return (1u8, move lens)
+    }
+    if detect_shp_stream(head, file_size) {
+        let lens: Vec<u64> = []
+        let f_start: u64 = 0
+        let pos: u64 = 100
+        let win_base: u64 = 0
+        let win: Vec<u8> = move head
+        while pos < file_size {
+            if pos + 8 > file_size { return (0u8, empty_l) }
+            if pos < win_base || pos + 8 > win_base + win.len() {
+                let rlen = std.num.min(file_size - pos, 262_144)
+                win = match try std.sys.Fs.read_exact_at(fd, pos, rlen) {
+                    .Ok(v) => v
+                    .Err(_) => return (0u8, empty_l)
+                }
+                win_base = pos
+            }
+            let rw = std.bytes.load_u32_be(win, pos - win_base + 4).to_u64()
+            let rtot = 8 + rw * 2
+            if rw < 2 || rtot > file_size - pos { return (0u8, empty_l) }
+            if pos > f_start && pos - f_start >= target && (pos - f_start) <= max_blk {
+                lens.push(pos - f_start); f_start = pos
+            } else if pos - f_start + rtot > max_blk {
+                if pos == f_start || (f_start == 0 && pos == 100) || rtot > max_blk { return (0u8, empty_l) }
+                lens.push(pos - f_start); f_start = pos
+            }
+            pos += rtot
+        }
+        if pos != file_size { return (0u8, empty_l) }
+        if file_size > f_start {
+            if file_size - f_start > max_blk { return (0u8, empty_l) }
+            lens.push(file_size - f_start)
+        }
+        if lens.len() == 0 { return (0u8, empty_l) }
+        return (2u8, move lens)
+    }
+    (0u8, empty_l)
+}
+
+/// Bounded-RAM TIFF/GeoTIFF prober for `STPK` (supports BOTH front-IFD and trailing-IFD TIFFs!).
+@overflow(wrap)
+priv fn stpk_plan_tiff_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (Img8Hint, Med16Hint, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 4_096 || max_blk < 65_536 { return (Img8Hint.none(), Med16Hint.none(), empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (Img8Hint.none(), Med16Hint.none(), empty_l)
+    }
+    let tail_off: u64 = if file_size > 65_536 { file_size - 65_536 } else { 0 }
+    let tail: Vec<u8> = if tail_off > 0 {
+        match try std.sys.Fs.read_exact_at(fd, tail_off, file_size - tail_off) {
+            .Ok(v) => v
+            .Err(_) => return (Img8Hint.none(), Med16Hint.none(), empty_l)
+        }
+    } else { [] }
+    let tg = parse_uncomp_tiff_split(head, tail, tail_off, file_size)
+    if !tg.ok { return (Img8Hint.none(), Med16Hint.none(), empty_l) }
+    if tg.bps == 8u8 {
+        let ih = Img8Hint {
+            w: tg.w, ch: tg.ch, row_bytes: tg.w * tg.ch.to_u32(),
+            hdr_len: tg.pix_start.to_u32(), data_end: tg.pix_end,
+        }
+        return (ih, Med16Hint.none(), empty_l)
+    }
+    if tg.bps == 16u8 && tg.ch == 1u8 && tg.w <= 4_096u32 {
+        let mh = Med16Hint {
+            w: tg.w, hdr_len: tg.pix_start.to_u32(),
+            data_end: tg.pix_end, be: tg.be, xor80: false,
+        }
+        let row_b = mh.w.to_u64() * 2
+        let hdr = mh.hdr_len.to_u64()
+        let dend = mh.data_end
+        if row_b == 0 || hdr + row_b * 4 > dend { return (Img8Hint.none(), Med16Hint.none(), empty_l) }
+        let target = if is_arch { std.num.min(max_blk, 4_194_304) } else { std.num.min(max_blk, 1_048_576) }
+        let rows_per = std.num.max(4, target / row_b)
+        let f0_rows = std.num.max(4, (std.num.min(target, max_blk) - hdr) / row_b)
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        let first = true
+        while cur < dend {
+            let rem_pix = dend - cur
+            let f_end: u64 = if first {
+                let take_r = std.num.min(f0_rows, (dend - hdr) / row_b)
+                first = false
+                hdr + take_r * row_b
+            } else {
+                let take_r = std.num.min(rows_per, rem_pix / row_b)
+                if take_r == 0 { dend } else { cur + take_r * row_b }
+            }
+            let next_end = if f_end >= dend { file_size } else if dend - f_end < row_b * 8 && (file_size - cur) <= max_blk { file_size } else { f_end }
+            if next_end <= cur || next_end - cur > max_blk { return (Img8Hint.none(), Med16Hint.none(), Vec.new<u64>()) }
+            lens.push(next_end - cur)
+            cur = next_end
+        }
+        if lens.len() > 0 { return (Img8Hint.none(), mh, lens) }
+    }
+    (Img8Hint.none(), Med16Hint.none(), empty_l)
+}
+
 /// Packs one or more files/directories into a seekable modality-aware `STPK` archive in bounded RAM.
 @overflow(wrap)
 pub fn stpk_pack(
@@ -1587,6 +1730,13 @@ pub fn stpk_pack(
                 } else if it.ext == "vcf" || it.ext == "sam" {
                     let (bm, bl) = stpk_plan_bio_fd(in_fd, it.file_size, lim_blk)
                     if bm > 0 && bl.len() > 0 { plan_h.bio_mode = bm; plan_lens = move bl }
+                } else if it.ext == "geojson" || it.ext == "geojsonl" || it.ext == "shp" {
+                    let (gm, gl) = stpk_plan_geo_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if gm > 0 && gl.len() > 0 { plan_h.geo_mode = gm; plan_lens = move gl }
+                } else if it.ext == "tif" || it.ext == "tiff" {
+                    let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
+                    else if tih.w > 0 { plan_h.img = tih }
                 } else if it.ext == "fits" || it.ext == "fit" || it.ext == "fts" || it.ext == "pgm" {
                     let (mh, ml) = stpk_plan_med16_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mh.w > 0 && ml.len() > 0 { plan_h.med16 = mh; plan_lens = move ml }
@@ -1631,7 +1781,7 @@ pub fn stpk_pack(
                 }
             } else {
                 // Isolated large/structured/media file: dedicated clean STR5 frame sequence w/ FileHints!
-                let iso_h = FileHints.none()
+                let iso_h = plan_h
                 let rem = it.file_size
                 let f_off: u64 = 0
                 while rem > 0 {
@@ -1642,7 +1792,7 @@ pub fn stpk_pack(
                     }
                     if blk.len() != want { return .Err(.IoError) } // file truncated while reading!
                     fhash.update(blk)
-                    if f_off == 0 {
+                    if f_off == 0 && !iso_h.any() {
                         iso_h = stpk_probe_isolated_hints(blk, it.file_size, prof, force_st)
                     }
                     pending.push(PackBlock {

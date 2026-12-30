@@ -46,7 +46,7 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Ibindings/cpp \
     bindings/cpp/tests/test_cpp20.cpp ./libstratos.dylib -Wl,-rpath,@loader_path -o test_cpp20
 ./test_cpp20
 
-# Windows
+# Windows (add -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH if pairing Clang < 22 with VS 18 STL headers)
 clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -Ibindings/cpp \
     bindings/cpp/tests/test_cpp20.cpp build/stratos_blood.lib -o test_cpp20.exe
 ./test_cpp20.exe

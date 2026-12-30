@@ -510,16 +510,25 @@ priv fn ct_enc_stream_ext(
     let best_mode: u8 = CT_ENC_RAW
     let best_sz: u64 = pn
 
-    // 1. 4-stream Huffman (fast, works for any size)
+    // 1. 4-stream Huffman (fast, works for any size; uses scratch buffer if `d_end` is tight!)
     if hq < 1_996 && d_at + 5 < d_end {
         let dummy_h = HufEncTable.new()
         let h_cap = std.num.min(d_end, d_at + 6 + pn)
-        let hsz = if d_at + 5 + pn + 1 <= h_cap {
-            huf_encode_with_counts(pl, hist, mut dst, d_at + 5, h_cap, mut dummy_h, false)
-        } else { 0 }
-        if hsz > 0 && hsz + 5 < pn {
-            best_mode = CT_ENC_HUF
-            best_sz = hsz
+        if d_at + 5 + pn + 1 <= h_cap {
+            let hsz = huf_encode_with_counts(pl, hist, mut dst, d_at + 5, h_cap, mut dummy_h, false)
+            if hsz > 0 && hsz + 5 < pn {
+                best_mode = CT_ENC_HUF
+                best_sz = hsz
+            }
+        } else {
+            let h_tmp = Vec.filled(pn + 64, 0u8)
+            let hm = h_tmp.items.slice_mut(0, pn + 64)
+            let hsz = huf_encode_with_counts(pl, hist, mut hm, 0, pn + 64, mut dummy_h, false)
+            if hsz > 0 && hsz + 5 < pn && d_at + 5 + hsz <= d_end {
+                best_mode = CT_ENC_HUF
+                best_sz = hsz
+                copy_bytes(mut dst, d_at + 5, h_tmp, 0, hsz)
+            }
         }
     }
 

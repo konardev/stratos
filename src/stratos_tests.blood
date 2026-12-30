@@ -5633,3 +5633,414 @@ test "v132_bio_vcf_and_sam_ast_regression" {
         }
     }
 }
+
+// ============================================================================
+// TEST #42: P35 (`v1.34.0`) GEOJSON_AST, SHP_AST, GRAY8 IMG8 & 8/16-BIT GEOTIFF
+// ============================================================================
+priv fn t134_build_geojson(n_feats: u64, crlf: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n_feats * 320)
+    let nl = if crlf { "\r\n" } else { "\n" }
+    b.push_str("{\"type\":\"FeatureCollection\",\"name\":\"t134\",\"features\":["); b.push_str(nl)
+    for i in 0..n_feats {
+        if i > 0 { b.push_byte(44u8) } // ','
+        b.push_str("{\"type\":\"Feature\",\"id\":"); b.push_u64(10_000 + i)
+        if i % 5 == 0 {
+            let x0 = -122_500_000i64 + (i * 17).to_i64()
+            let y0 = 37_700_000i64 + (i * 11).to_i64()
+            let dx = 120i64; let dy = 25i64
+            let ex = -25i64; let ey = 90i64
+            let x1 = x0 + dx; let y1 = y0 + dy
+            let x2 = x1 + ex; let y2 = y1 + ey
+            let x3 = x0 + ex; let y3 = y0 + ey
+            b.push_str(",\"properties\":{\"building\":\"yes\",\"tag\":\"a")
+            if i == 5 { b.push_byte(1u8); b.push_byte(2u8) }
+            b.push_str("\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[")
+            let xs: [i64; 5] = [x0, x1, x2, x3, x0]
+            let ys: [i64; 5] = [y0, y1, y2, y3, y0]
+            for k in 0..5u64 {
+                if k > 0 { b.push_byte(44u8) }
+                b.push_byte(91u8)
+                let tmp = [0u8; 32]
+                let n1 = geo_put_coord_val(mut tmp, 0, 32, xs[k], 6, false)
+                b.push_bytes(tmp[0..n1]); b.push_byte(44u8)
+                let n2 = geo_put_coord_val(mut tmp, 0, 32, ys[k], 6, false)
+                b.push_bytes(tmp[0..n2]); b.push_byte(93u8)
+            }
+            b.push_str("]]}}"); b.push_str(nl)
+        } else if i % 5 == 1 {
+            b.push_str(",\"properties\":{\"highway\":\"residential\"},\"geometry\":{\"type\":\"LineString\",\"coordinates\":[")
+            let cx = -122_490_000i64 + (i * 23).to_i64()
+            let cy = 37_710_000i64 + (i * 19).to_i64()
+            let vx = 80i64; let vy = -60i64
+            for k in 0..10u64 {
+                if k > 0 { b.push_byte(44u8) }
+                b.push_byte(91u8)
+                let tmp = [0u8; 32]
+                let n1 = geo_put_coord_val(mut tmp, 0, 32, cx, 6, true)
+                b.push_bytes(tmp[0..n1]); b.push_byte(44u8)
+                let n2 = geo_put_coord_val(mut tmp, 0, 32, cy, 6, true)
+                b.push_bytes(tmp[0..n2]); b.push_byte(93u8)
+                cx += vx; cy += vy
+                vx += if k % 2 == 0 { 3 } else { -2 }
+                vy += 2
+            }
+            b.push_str("]}}"); b.push_str(nl)
+        } else if i % 5 == 2 {
+            b.push_str(",\"properties\":{\"poi\":\"tower\"},\"geometry\":{\"type\":\"Point\",\"coordinates\":[")
+            let tmp = [0u8; 32]
+            let n1 = geo_put_coord_val(mut tmp, 0, 32, -122_480_000i64 + (i * 7).to_i64(), 6, false)
+            b.push_bytes(tmp[0..n1]); b.push_byte(44u8)
+            let n2 = geo_put_coord_val(mut tmp, 0, 32, 37_720_000i64 + (i * 5).to_i64(), 6, false)
+            b.push_bytes(tmp[0..n2]); b.push_byte(44u8)
+            let n3 = geo_put_coord_val(mut tmp, 0, 32, 1250i64 + (i * 3).to_i64(), 1, false)
+            b.push_bytes(tmp[0..n3])
+            b.push_str("]}}"); b.push_str(nl)
+        } else if i % 5 == 3 {
+            b.push_str(",\"properties\":{\"quirk\":true},\"geometry\":{\"type\":\"Point\",\"coordinates\":[-0.0,1.25e-4]}}")
+            b.push_str(nl)
+        } else {
+            b.push_str(",\"properties\":{\"building\":\"commercial\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[")
+            let bx = -122_510_000i64 + (i * 31).to_i64()
+            let by = 37_690_000i64 + (i * 13).to_i64()
+            let dxs: [i64; 7] = [0, 140, 140, 60, 60, 0, 0]
+            let dys: [i64; 7] = [0, 0, 80, 80, 150, 150, 0]
+            for k in 0..7u64 {
+                if k > 0 { b.push_byte(44u8) }
+                b.push_byte(91u8)
+                let tmp = [0u8; 32]
+                let n1 = geo_put_coord_val(mut tmp, 0, 32, bx + dxs[k], 6, false)
+                b.push_bytes(tmp[0..n1]); b.push_byte(44u8)
+                let n2 = geo_put_coord_val(mut tmp, 0, 32, by + dys[k], 6, false)
+                b.push_bytes(tmp[0..n2]); b.push_byte(93u8)
+            }
+            b.push_str("]]}}"); b.push_str(nl)
+        }
+    }
+    b.push_str("]}"); b.push_str(nl)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@overflow(wrap)
+priv fn t134_build_shp(n_recs: u64, ord_fallback: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(n_recs * 400)
+    for ri in 0..n_recs {
+        let rnum = (ri + 1).to_u32()
+        if !ord_fallback && ri == 2 {
+            body.push_u32_be(rnum); body.push_u32_be(2u32)
+            body.push_u32_le(0u32)
+        } else if !ord_fallback && ri == 3 {
+            body.push_u32_be(rnum); body.push_u32_be(10u32)
+            body.push_u32_le(1u32)
+            body.push_u64_le((-122.456789f64).to_bits())
+            body.push_u64_le((37.765432f64).to_bits())
+        } else if !ord_fallback && ri == 4 {
+            let np: u64 = 5
+            let rb = 40 + np * 16
+            body.push_u32_be(rnum); body.push_u32_be((rb >> 1).to_u32())
+            body.push_u32_le(8u32)
+            let xs: [f64; 5] = [-122.5001, -122.5002, -122.5003, -122.5004, -122.5005]
+            let ys: [f64; 5] = [37.7001, 37.7002, 37.7003, 37.7004, 37.7005]
+            body.push_u64_le((-122.5005f64).to_bits()); body.push_u64_le((37.7001f64).to_bits())
+            body.push_u64_le((-122.5001f64).to_bits()); body.push_u64_le((37.7005f64).to_bits())
+            body.push_u32_le(np.to_u32())
+            for k in 0..np { body.push_u64_le(xs[k].to_bits()); body.push_u64_le(ys[k].to_bits()) }
+        } else if !ord_fallback && ri % 4 == 1 {
+            let np: u64 = 2
+            let npts: u64 = 10
+            let rb = 44 + np * 4 + npts * 16
+            body.push_u32_be(rnum); body.push_u32_be((rb >> 1).to_u32())
+            body.push_u32_le(5u32)
+            let x0 = -122_500_000i64 + (ri * 50).to_i64()
+            let y0 = 37_700_000i64 + (ri * 40).to_i64()
+            let xb: Vec<u64> = []; let yb: Vec<u64> = []
+            let ox: [i64; 5] = [0, 100, 100, 0, 0]
+            let oy: [i64; 5] = [0, 0, 80, 80, 0]
+            for p_i in 0..2u64 {
+                let sh = (p_i * 200).to_i64()
+                for k in 0..5u64 {
+                    xb.push(((x0 + sh + ox[k]).to_f64() / 1_000_000.0).to_bits())
+                    yb.push(((y0 + sh + oy[k]).to_f64() / 1_000_000.0).to_bits())
+                }
+            }
+            let (_, mnx, mny, mxx, mxy) = shp_calc_bbox(xb, yb, 0, npts)
+            let b_mnx = if ri == 5 { (-122.999999f64).to_bits() } else { mnx }
+            body.push_u64_le(b_mnx); body.push_u64_le(mny); body.push_u64_le(mxx); body.push_u64_le(mxy)
+            body.push_u32_le(2u32); body.push_u32_le(npts.to_u32())
+            body.push_u32_le(0u32); body.push_u32_le(5u32)
+            for k in 0..npts { body.push_u64_le(xb[k]); body.push_u64_le(yb[k]) }
+        } else {
+            let npts: u64 = 16
+            let rb = 44 + 4 + npts * 16
+            body.push_u32_be(rnum); body.push_u32_be((rb >> 1).to_u32())
+            body.push_u32_le(3u32)
+            let xb: Vec<u64> = []; let yb: Vec<u64> = []
+            let cx = -122_500_000i64 + (ri * 90).to_i64()
+            let cy = 37_700_000i64 + (ri * 70).to_i64()
+            let vx = -75i64; let vy = 95i64
+            for k in 0..npts {
+                if ord_fallback {
+                    let fx = -122.5 + (ri.to_f64() * 0.0001371928374651) + (k.to_f64() * 0.0000173928172635)
+                    let fy = 37.7 + (ri.to_f64() * 0.0001928374651234) - (k.to_f64() * 0.0000139182736455)
+                    xb.push(fx.to_bits()); yb.push(fy.to_bits())
+                } else if ri == 7 && k == 5 {
+                    xb.push((-122.50123456789123f64).to_bits())
+                    yb.push((37.70987654321987f64).to_bits())
+                } else {
+                    xb.push((cx.to_f64() / 1_000_000.0).to_bits())
+                    yb.push((cy.to_f64() / 1_000_000.0).to_bits())
+                }
+                cx += vx; cy += vy; vx += 2; vy -= 1
+            }
+            let (_, mnx, mny, mxx, mxy) = shp_calc_bbox(xb, yb, 0, npts)
+            body.push_u64_le(mnx); body.push_u64_le(mny); body.push_u64_le(mxx); body.push_u64_le(mxy)
+            body.push_u32_le(1u32); body.push_u32_le(npts.to_u32()); body.push_u32_le(0u32)
+            for k in 0..npts { body.push_u64_le(xb[k]); body.push_u64_le(yb[k]) }
+        }
+    }
+    let body_v = std.bytes.Bytes.into_vec(move body)
+    let tot_b = 100 + body_v.len()
+    let out = std.bytes.Bytes.with_capacity(tot_b)
+    out.push_u32_be(9_994u32)
+    for _ in 0..5u64 { out.push_u32_be(0u32) }
+    out.push_u32_be((tot_b >> 1).to_u32())
+    out.push_u32_le(1_000u32)
+    out.push_u32_le(3u32)
+    out.push_u64_le((-122.6f64).to_bits()); out.push_u64_le((37.6f64).to_bits())
+    out.push_u64_le((-122.4f64).to_bits()); out.push_u64_le((37.8f64).to_bits())
+    for _ in 0..4u64 { out.push_u64_le(0u64) }
+    out.push_bytes(body_v)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t134_build_tiff(w: u64, h: u64, bps: u64, ch: u64, be: bool, trailing_ifd: bool) -> Vec<u8> {
+    let pix_len = w * h * ch * (bps >> 3)
+    let n_ent: u64 = 9
+    let extra_b: u64 = if ch == 3 { 6 } else { 0 }
+    let ifd_sz = 2 + n_ent * 12 + 4 + extra_b
+    let pix_off: u64 = if trailing_ifd { 8 } else { 8 + ifd_sz }
+    let ifd_off: u64 = if trailing_ifd { 8 + pix_len } else { 8 }
+    let bps_arr_off = ifd_off + 2 + n_ent * 12 + 4
+    let out = Vec.filled(8 + pix_len + ifd_sz, 0u8)
+    let om = out.items.slice_mut(0, out.len())
+
+    if be {
+        om[0] = 77u8; om[1] = 77u8; om[2] = 0u8; om[3] = 42u8
+        std.bytes.store_u32_be_slice(mut om, 4, ifd_off.to_u32())
+    } else {
+        om[0] = 73u8; om[1] = 73u8; om[2] = 42u8; om[3] = 0u8
+        std.bytes.store_u32_le_slice(mut om, 4, ifd_off.to_u32())
+    }
+    for r in 0..h {
+        for x in 0..w {
+            let p = pix_off + (r * w + x) * ch * (bps >> 3)
+            if bps == 8 {
+                let g = ((r * 3 + x * 2 + ((r ^ x) & 7)) & 255).to_u8()
+                if ch == 1 { om[p] = g }
+                else { om[p] = g + 12u8; om[p + 1] = g; om[p + 2] = g - 7u8 }
+            } else {
+                let v = (((r * 19 + x * 13 + ((r * x) & 15)) & 65_535)).to_u16()
+                if be { std.bytes.store_u16_be_slice(mut om, p, v) }
+                else { std.bytes.store_u16_le_slice(mut om, p, v) }
+            }
+        }
+    }
+    if be { std.bytes.store_u16_be_slice(mut om, ifd_off, n_ent.to_u16()) }
+    else { std.bytes.store_u16_le_slice(mut om, ifd_off, n_ent.to_u16()) }
+    let tags: [u16; 9] = [256, 257, 258, 259, 262, 273, 277, 279, 284]
+    let typs: [u16; 9] = [4, 4, 3, 3, 3, 4, 3, 4, 3]
+    let cnts: [u32; 9] = [1, 1, ch.to_u32(), 1, 1, 1, 1, 1, 1]
+    let vals: [u64; 9] = [
+        w, h, if ch == 3 { bps_arr_off } else { bps }, 1,
+        if ch == 1 { 1 } else { 2 }, pix_off, ch, pix_len, 1,
+    ]
+    for ei in 0..9u64 {
+        let ea = ifd_off + 2 + ei * 12
+        if be {
+            std.bytes.store_u16_be_slice(mut om, ea, tags[ei])
+            std.bytes.store_u16_be_slice(mut om, ea + 2, typs[ei])
+            std.bytes.store_u32_be_slice(mut om, ea + 4, cnts[ei])
+            if typs[ei] == 3u16 && cnts[ei] == 1 { std.bytes.store_u16_be_slice(mut om, ea + 8, vals[ei].to_u16()) }
+            else { std.bytes.store_u32_be_slice(mut om, ea + 8, vals[ei].to_u32()) }
+        } else {
+            std.bytes.store_u16_le_slice(mut om, ea, tags[ei])
+            std.bytes.store_u16_le_slice(mut om, ea + 2, typs[ei])
+            std.bytes.store_u32_le_slice(mut om, ea + 4, cnts[ei])
+            if typs[ei] == 3u16 && cnts[ei] == 1 { std.bytes.store_u16_le_slice(mut om, ea + 8, vals[ei].to_u16()) }
+            else { std.bytes.store_u32_le_slice(mut om, ea + 8, vals[ei].to_u32()) }
+        }
+    }
+    if ch == 3 {
+        for ci in 0..3u64 {
+            if be { std.bytes.store_u16_be_slice(mut om, bps_arr_off + ci * 2, 8u16) }
+            else { std.bytes.store_u16_le_slice(mut om, bps_arr_off + ci * 2, 8u16) }
+        }
+    }
+    out
+}
+
+test "v134_geo_geojson_shp_and_tiff_gray8_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
+
+        // 1. GeoJSON (`GEOJSON_AST`)
+        let gj = t134_build_geojson(220, false)
+        assert detect_geojson_stream(gj, gj.len())
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(gj.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(gj, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < gj.len() * 14
+            let dec = Vec.filled(gj.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == gj.len() && eq_bytes(gj, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(512, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, gj.len() / 2, 512, mut sk.items.slice_mut(0, 512), Dict.empty()) else { assert false; return }
+            assert skn == 512 && eq_bytes(sk, gj[gj.len() / 2..gj.len() / 2 + 512])
+        }
+        let gj_crlf = t134_build_geojson(80, true)
+        assert detect_geojson_stream(gj_crlf, gj_crlf.len())
+        let cgc = Vec.filled(compress_bound(gj_crlf.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szc) = eng.compress(gj_crlf, mut cgc.items.slice_mut(0, cgc.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let dgc = Vec.filled(gj_crlf.len(), 0u8)
+        let .Ok(dszc) = eng.decompress(cgc[0..szc], mut dgc.items.slice_mut(0, dgc.len()), Dict.empty(), 0) else { assert false; return }
+        assert dszc == gj_crlf.len() && eq_bytes(gj_crlf, dgc)
+
+        // 2. ESRI Shapefile (`SHP_AST`)
+        let shp = t134_build_shp(180, false)
+        assert detect_shp_stream(shp, shp.len())
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(shp.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(shp, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < shp.len() * 15
+            let dec = Vec.filled(shp.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == shp.len() && eq_bytes(shp, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(512, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, 100, 512, mut sk.items.slice_mut(0, 512), Dict.empty()) else { assert false; return }
+            assert skn == 512 && eq_bytes(sk, shp[100..612])
+        }
+        let shp_ord = t134_build_shp(64, true)
+        assert detect_shp_stream(shp_ord, shp_ord.len())
+        let cso = Vec.filled(compress_bound(shp_ord.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szo) = eng.compress(shp_ord, mut cso.items.slice_mut(0, cso.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let dso = Vec.filled(shp_ord.len(), 0u8)
+        let .Ok(dszo) = eng.decompress(cso[0..szo], mut dso.items.slice_mut(0, dso.len()), Dict.empty(), 0) else { assert false; return }
+        assert dszo == shp_ord.len() && eq_bytes(shp_ord, dso)
+
+        // 3. 8-bit Grayscale (`PGM P5`, `TGA8`, LE trailing-IFD Gray8 TIFF, BE front-IFD RGB TIFF)
+        //    & 16-bit LE trailing-IFD + BE front-IFD Gray16 TIFF!
+        let t_g8_le = t134_build_tiff(192, 160, 8, 1, false, true)
+        let ih8 = detect_img8_header(t_g8_le)
+        assert ih8.w == 192 && ih8.ch == 1 && ih8.data_end == 8 + 192 * 160
+        let tg_split = parse_uncomp_tiff_split(t_g8_le[0..64], t_g8_le[t_g8_le.len() - 256..t_g8_le.len()], t_g8_le.len() - 256, t_g8_le.len())
+        assert tg_split.ok && tg_split.bps == 8 && tg_split.ch == 1 && tg_split.w == 192
+        let t_rgb_be = t134_build_tiff(128, 96, 8, 3, true, false)
+        assert detect_img8_header(t_rgb_be).ch == 3
+        let t_g16_le = t134_build_tiff(128, 96, 16, 1, false, true)
+        let mh16 = detect_med16_header(t_g16_le, t_g16_le.len())
+        assert mh16.w == 128 && !mh16.be && mh16.hdr_len == 8
+        let t_g16_be = t134_build_tiff(128, 96, 16, 1, true, false)
+        assert detect_med16_header(t_g16_be, t_g16_be.len()).be
+        let pgm8 = std.bytes.Bytes.with_capacity(20_000)
+        pgm8.push_str("P5\n128 128\n255\n")
+        for r in 0..128u64 { for x in 0..128u64 { pgm8.push_byte(((r * 2 + x * 3) & 255).to_u8()) } }
+        let pgm8_v = std.bytes.Bytes.into_vec(move pgm8)
+        assert detect_img8_header(pgm8_v).ch == 1
+        let tga8 = Vec.filled(18 + 128 * 128, 0u8)
+        let t8m = tga8.items.slice_mut(0, tga8.len())
+        t8m[2] = 3u8; std.bytes.store_u16_le_slice(mut t8m, 12, 128u16); std.bytes.store_u16_le_slice(mut t8m, 14, 128u16); t8m[16] = 8u8
+        for i in 0..(128u64 * 128) { t8m[18 + i] = ((i / 128) * 2 + (i % 128)).to_u8() }
+        assert detect_img8_header(tga8).ch == 1
+
+        for img_src in [t_g8_le.clone(), t_rgb_be, t_g16_le, t_g16_be, pgm8_v, tga8] {
+            for pi in [0u64, 1, 4] {
+                let p = Params.default_for(profs[pi])
+                p.flags |= FLAG_FRAME_CHECK_32
+                let cb = Vec.filled(compress_bound(img_src.len(), p), 0u8)
+                let .Ok(csz) = eng.compress(img_src, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+                assert csz * 100 < img_src.len() * 35
+                let dec = Vec.filled(img_src.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == img_src.len() && eq_bytes(img_src, dec)
+            }
+        }
+
+        // 4. Bounded-RAM live CStream pipes on BOTH GeoJSON and ESRI Shapefile!
+        for pi in 0..2u64 {
+            let src_p = if pi == 0 { gj.view_of() } else { shp.view_of() }
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 65_536
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_779)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            assert sop * 100 < src_p.len() * 18
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 5. Fail-closed corruption, reserved-bit & trailing-garbage rejection!
+        let g_cap = gj.len() + 2_048
+        let g_buf = Vec.filled(g_cap, 0u8)
+        let g_sz = geojson_compress_dc(gj, mut g_buf.items.slice_mut(0, g_cap), 0, g_cap, 1u8)
+        assert g_sz > 16
+        let g_bad = g_buf.slice(0, g_sz); g_bad[1] |= 0x80u8
+        let g_out = Vec.filled(gj.len(), 0u8)
+        assert !geojson_decompress_dc(g_bad, 0, g_sz, mut g_out.items.slice_mut(0, gj.len()), 0, gj.len())
+        assert !geojson_decompress_dc(g_buf, 0, g_sz - 2, mut g_out.items.slice_mut(0, gj.len()), 0, gj.len())
+        let g_tr = g_buf.slice(0, g_sz); g_tr.push(0xCCu8)
+        assert !geojson_decompress_dc(g_tr, 0, g_sz + 1, mut g_out.items.slice_mut(0, gj.len()), 0, gj.len())
+
+        let s_cap = shp.len() + 2_048
+        let s_buf = Vec.filled(s_cap, 0u8)
+        let s_sz = shp_compress_frame(shp, 0, mut s_buf.items.slice_mut(0, s_cap), 0, s_cap, true)
+        assert s_sz > 16
+        let s_bad = s_buf.slice(0, s_sz); s_bad[1] |= 0x80u8
+        let s_out = Vec.filled(shp.len(), 0u8)
+        assert !shp_decompress_frame(s_bad, 0, s_sz, mut s_out.items.slice_mut(0, shp.len()), 0, shp.len())
+        assert !shp_decompress_frame(s_buf, 0, s_sz - 2, mut s_out.items.slice_mut(0, shp.len()), 0, shp.len())
+        let s_tr = s_buf.slice(0, s_sz); s_tr.push(0xCCu8)
+        assert !shp_decompress_frame(s_tr, 0, s_sz + 1, mut s_out.items.slice_mut(0, shp.len()), 0, shp.len())
+
+        let i_cap = t_g8_le.len() + 2_048
+        let i_buf = Vec.filled(i_cap, 0u8)
+        let i_sz = img8_compress_arch(t_g8_le, ih8, 0, mut i_buf.items.slice_mut(0, i_cap), 0, i_cap, true)
+        assert i_sz > 16
+        let i_bad = i_buf.slice(0, i_sz); i_bad[1] |= 0x10u8
+        let i_out = Vec.filled(t_g8_le.len(), 0u8)
+        assert !img8_decompress_arch(i_bad, 0, i_sz, mut i_out.items.slice_mut(0, t_g8_le.len()), 0, t_g8_le.len(), true)
+        assert !img8_decompress_arch(i_buf, 0, i_sz - 3, mut i_out.items.slice_mut(0, t_g8_le.len()), 0, t_g8_le.len(), true)
+
+        // 6. Zero false positives on random, telemetry, text, NDJSON!
+        let rnd = gen_random(16_384, 136)
+        let tel = gen_telemetry(16_384, 32)
+        let txt = gen_text(16_384)
+        let ndj = std.bytes.of_str("{\"ts\":1000,\"host\":\"web-1\",\"code\":200,\"ms\":12.4}\n{\"ts\":1001,\"host\":\"web-2\",\"code\":200,\"ms\":11.8}\n{\"ts\":1002,\"host\":\"web-3\",\"code\":404,\"ms\":4.2}\n{\"ts\":1003,\"host\":\"web-1\",\"code\":200,\"ms\":9.1}\n{\"ts\":1004,\"host\":\"web-2\",\"code\":200,\"ms\":10.2}\n{\"ts\":1005,\"host\":\"web-3\",\"code\":200,\"ms\":8.7}\n")
+        for fp in [rnd, tel, txt, ndj] {
+            assert !detect_geojson_stream(fp, fp.len())
+            assert !detect_shp_stream(fp, fp.len())
+            assert !parse_uncomp_tiff(fp, fp.len()).ok
+        }
+    }
+}
