@@ -270,6 +270,8 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
         || ext == "msgpack" || ext == "mp" || ext == "cbor" || ext == "bson"
         || ext == "avro" || ext == "pcap" || ext == "pcapng" || ext == "cap"
         || ext == "safetensors" || ext == "nc" || ext == "nc3" || ext == "cdf"
+        || ext == "h5" || ext == "hdf5" || ext == "h5ad" || ext == "keras"
+        || ext == "sst" || ext == "ldb"
     {
         return (5, fsize >= 4_096)
     }
@@ -1771,6 +1773,130 @@ priv fn stpk_plan_yamltoml_fd(
     (ytm, move lens)
 }
 
+/// Streams dataset-aligned HDF5 (`mode=1`) or block-aligned SSTable (`mode=2`) frames from an open file in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_hdf5sst_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, u32, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, 0u32, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 262_144)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+    }
+
+    // 1. HDF5 (Superblock v0–v3 + metadata headers in leading <= 256 KiB!)
+    let h5h = detect_hdf5_stream(head, file_size)
+    if h5h > 0u32 {
+        let lay = hdf5_parse_layout(head, file_size)
+        if !lay.ok { return (0u8, 0u32, empty_h, empty_l) }
+        let tgt = std.num.min(max_blk, 2_097_152)
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        for di in 0..lay.datasets.len() {
+            let ds = lay.datasets[di]
+            while cur < ds.data_off {
+                let take = std.num.min(tgt, ds.data_off - cur)
+                lens.push(take); cur += take
+            }
+            let eb = ds.eb.to_u64()
+            let unit: u64 = if ds.rank >= 3u8 && ds.dim_y * ds.dim_x * eb <= tgt { ds.dim_y * ds.dim_x * eb }
+                else if ds.rank == 2u8 && ds.dim_x * eb <= tgt { ds.dim_x * eb }
+                else { eb }
+            let rem = ds.data_len
+            while rem > 0 {
+                let want = std.num.min(rem, tgt)
+                let take = if want < rem && unit > 0 && want >= unit { (want / unit) * unit } else { want }
+                let ft = if take == 0 { want } else { take }
+                lens.push(ft); rem -= ft
+            }
+            cur = ds.data_off + ds.data_len
+        }
+        while cur < file_size {
+            let take = std.num.min(tgt, file_size - cur)
+            lens.push(take); cur += take
+        }
+        let hl = std.num.min(head_len, h5h.to_u64())
+        return (1u8, hl.to_u32(), head.slice(0, hl), move lens)
+    }
+
+    // 2. RocksDB / LevelDB SSTable (verify Footer + Index Block in bounded RAM!)
+    if file_size >= 64 {
+        let ft_buf = match try std.sys.Fs.read_exact_at(fd, file_size - 53, 53) {
+            .Ok(v) => v
+            .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+        }
+        let magic = std.bytes.load_u64_le(ft_buf, 45)
+        let h_pos: u64 = 0
+        let f_start: u64 = 0
+        let ok_m = false
+        if magic == 0xDB47_7524_8B80_FB57u64 {
+            f_start = file_size - 48; h_pos = 5; ok_m = true
+        } else if magic == 0x88E2_41B7_85F4_CFF7u64 {
+            let ver = std.bytes.load_u32_le(ft_buf, 41)
+            if ver >= 1u32 && ver <= 5u32 { f_start = file_size - 53; h_pos = 1; ok_m = true }
+        }
+        if ok_m {
+            let h_end = h_pos + 40
+            let (o1, _mo) = ml_get_vu64(ft_buf, mut h_pos, h_end)
+            let (o2, _ms) = if o1 { ml_get_vu64(ft_buf, mut h_pos, h_end) } else { (false, 0u64) }
+            let (o3, idx_off) = if o2 { ml_get_vu64(ft_buf, mut h_pos, h_end) } else { (false, 0u64) }
+            let (o4, idx_sz) = if o3 { ml_get_vu64(ft_buf, mut h_pos, h_end) } else { (false, 0u64) }
+            if o1 && o2 && o3 && o4 && idx_sz >= 8 && idx_sz <= 16_777_216 && idx_off + idx_sz + 5 <= f_start {
+                let ibuf = match try std.sys.Fs.read_exact_at(fd, idx_off, idx_sz + 5) {
+                    .Ok(v) => v
+                    .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+                }
+                if ibuf[idx_sz] == 0u8 {
+                    let nr = std.bytes.load_u32_le(ibuf, idx_sz - 4).to_u64()
+                    if nr >= 1 && 4 + nr * 4 <= idx_sz {
+                        let e_end = idx_sz - 4 - nr * 4
+                        let p: u64 = 0
+                        let prev_end: u64 = 0
+                        let tgt = std.num.min(max_blk, if is_arch { 3_145_728 } else { 2_097_152 })
+                        let lens: Vec<u64> = []
+                        let cur_s: u64 = 0
+                        let cur_e: u64 = 0
+                        let ok_idx = true
+                        while p < e_end {
+                            let (k1, _sh) = sst_get_vu32(ibuf, mut p, e_end)
+                            let (k2, ns) = if k1 { sst_get_vu32(ibuf, mut p, e_end) } else { (false, 0u32) }
+                            let (k3, vl) = if k2 { sst_get_vu32(ibuf, mut p, e_end) } else { (false, 0u32) }
+                            if !k1 || !k2 || !k3 || ns.to_u64() + vl.to_u64() > e_end - p { ok_idx = false; break }
+                            p += ns.to_u64()
+                            let vp = p; let ve = p + vl.to_u64(); p = ve
+                            let (b1, boff) = ml_get_vu64(ibuf, mut vp, ve)
+                            let (b2, bsz) = if b1 { ml_get_vu64(ibuf, mut vp, ve) } else { (false, 0u64) }
+                            if !b1 || !b2 || boff != prev_end || boff + bsz + 5 > idx_off { ok_idx = false; break }
+                            let be = boff + bsz + 5
+                            if cur_e > cur_s && be - cur_s > tgt {
+                                lens.push(cur_e - cur_s); cur_s = cur_e
+                            }
+                            cur_e = be
+                            prev_end = be
+                        }
+                        if ok_idx && cur_e > 0 {
+                            if file_size - cur_s <= max_blk {
+                                lens.push(file_size - cur_s)
+                            } else {
+                                if cur_e > cur_s { lens.push(cur_e - cur_s); cur_s = cur_e }
+                                while cur_s < file_size {
+                                    let take = std.num.min(max_blk, file_size - cur_s)
+                                    lens.push(take); cur_s += take
+                                }
+                            }
+                            return (2u8, 0u32, empty_h, move lens)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (0u8, 0u32, empty_h, empty_l)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -2092,6 +2218,9 @@ pub fn stpk_pack(
                 } else if it.ext == "yaml" || it.ext == "yml" || it.ext == "toml" || it.ext == "lock" {
                     let (ytm, ytl) = stpk_plan_yamltoml_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if ytm > 0 && ytl.len() > 0 { plan_h.yamltoml_mode = ytm; plan_lens = move ytl }
+                } else if it.ext == "h5" || it.ext == "hdf5" || it.ext == "h5ad" || it.ext == "keras" || it.ext == "sst" || it.ext == "ldb" {
+                    let (hsm, hshe, hshdr, hsl) = stpk_plan_hdf5sst_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if hsm > 0 && hsl.len() > 0 { plan_h.hdf5sst_mode = hsm; plan_h.hdf5_hdr_end = hshe; plan_avro_hdr = move hshdr; plan_lens = move hsl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }

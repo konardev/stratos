@@ -7419,3 +7419,324 @@ test "v140_yaml_and_toml_ast_regression" {
         assert detect_yamltoml_stream(txt) == 0u8
     }
 }
+
+@overflow(wrap)
+priv fn t49_h5_v2_msg(mut b: std.bytes.Bytes, mtype: u8, pay: [u8]) {
+    b.push_byte(mtype)
+    b.push_u16_le(pay.len().to_u16())
+    b.push_byte(0u8)
+    b.push_bytes(pay)
+}
+
+@overflow(wrap)
+priv fn t49_h5_ohdr_v2(msgs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(msgs.len() + 16)
+    b.push_str("OHDR")
+    b.push_byte(2u8); b.push_byte(1u8)
+    b.push_u16_le(msgs.len().to_u16())
+    b.push_bytes(msgs)
+    b.push_u32_le(0x1234_5678u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@overflow(wrap)
+priv fn t49_sst_put_vu32(mut b: std.bytes.Bytes, v_in: u32) {
+    let v = v_in
+    loop {
+        let c = (v & 0x7Fu32).to_u8()
+        v >>= 7
+        if v == 0 { b.push_byte(c); break }
+        b.push_byte(c | 0x80u8)
+    }
+}
+
+@overflow(wrap)
+priv fn t49_sst_put_vu64(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    loop {
+        let c = (v & 0x7Fu64).to_u8()
+        v >>= 7
+        if v == 0 { b.push_byte(c); break }
+        b.push_byte(c | 0x80u8)
+    }
+}
+
+@overflow(wrap)
+priv fn t49_build_sst_block(keys: Vec<Vec<u8>>, vals: Vec<Vec<u8>>, crc_tbl: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4_096)
+    let restarts: Vec<u32> = []
+    let prev: Vec<u8> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = vals[i]
+        let sh: u64 = 0
+        if (i % 16) == 0 {
+            restarts.push(b.len().to_u32())
+        } else {
+            let lim = std.num.min(prev.len(), k.len())
+            while sh < lim && prev[sh] == k[sh] { sh += 1 }
+        }
+        let ns = k.len() - sh
+        t49_sst_put_vu32(mut b, sh.to_u32())
+        t49_sst_put_vu32(mut b, ns.to_u32())
+        t49_sst_put_vu32(mut b, v.len().to_u32())
+        if ns > 0 { b.push_bytes(k[sh..k.len()]) }
+        if v.len() > 0 { b.push_bytes(v) }
+        prev = k.clone()
+    }
+    for r in 0..restarts.len() { b.push_u32_le(restarts[r]) }
+    b.push_u32_le(restarts.len().to_u32())
+    b.push_byte(0u8)
+    let crc = sst_crc32c_masked(b.view_of(), 0, b.len(), crc_tbl)
+    b.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v141_hdf5_and_sst_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Synthetic Spec-Compliant HDF5 v2 w/ 3 datasets: 3D f32 ALP, 2D f64 matrix, 3D i16 depth!
+        let d_f32 = std.bytes.Bytes.with_capacity(4 * 32 * 32 * 4)
+        for t in 0..4u64 {
+            for y in 0..32u64 {
+                for x in 0..32u64 {
+                    let fv: f32 = (280.0 + t.to_f64() * 0.25 + y.to_f64() * 0.5 + x.to_f64() * 0.1).to_f32()
+                    d_f32.push_u32_le(std.f32.to_bits(fv))
+                }
+            }
+        }
+        let d_i16 = std.bytes.Bytes.with_capacity(4 * 32 * 32 * 2)
+        for t in 0..4u64 {
+            for y in 0..32u64 {
+                for x in 0..32u64 {
+                    let iv: i16 = (1000 + t.to_i64() * 7 + y.to_i64() * 12 + x.to_i64() * 5).to_i16()
+                    d_i16.push_u16_le(iv.to_u16())
+                }
+            }
+        }
+        let d_i64 = std.bytes.Bytes.with_capacity(1_024 * 8)
+        for i in 0..1_024u64 {
+            d_i64.push_u64_le((1_735_584_000_000u64 + i * 1_000 + (i & 7)))
+        }
+        let b_f32 = std.bytes.Bytes.into_vec(move d_f32)
+        let b_i16 = std.bytes.Bytes.into_vec(move d_i16)
+        let b_i64 = std.bytes.Bytes.into_vec(move d_i64)
+
+        // Build OHDRs with fixed placeholder sizes -> finalize exact offsets!
+        let dt_f32: [u8; 8] = [0x11u8, 0x20u8, 0x1Fu8, 0u8, 4u8, 0u8, 0u8, 0u8]
+        let dt_i16: [u8; 12] = [0x10u8, 0x08u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8]
+        let dt_i64: [u8; 12] = [0x10u8, 0x08u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8]
+
+        let ds0_off: u64 = 4_096
+        let ds1_off = ds0_off + b_f32.len()
+        let ds2_off = ds1_off + b_i16.len()
+        let h5_eof = ds2_off + b_i64.len()
+
+        let m0 = std.bytes.Bytes.new()
+        let sp0 = std.bytes.Bytes.new(); sp0.push_bytes([2u8, 3u8, 0u8, 1u8]); sp0.push_u64_le(4); sp0.push_u64_le(32); sp0.push_u64_le(32)
+        let ly0 = std.bytes.Bytes.new(); ly0.push_bytes([3u8, 1u8]); ly0.push_u64_le(ds0_off); ly0.push_u64_le(b_f32.len())
+        t49_h5_v2_msg(mut m0, 1u8, sp0.view_of()); t49_h5_v2_msg(mut m0, 3u8, dt_f32); t49_h5_v2_msg(mut m0, 8u8, ly0.view_of())
+        let oh0 = t49_h5_ohdr_v2(m0.view_of())
+
+        let m1 = std.bytes.Bytes.new()
+        let ly1 = std.bytes.Bytes.new(); ly1.push_bytes([3u8, 1u8]); ly1.push_u64_le(ds1_off); ly1.push_u64_le(b_i16.len())
+        t49_h5_v2_msg(mut m1, 1u8, sp0.view_of()); t49_h5_v2_msg(mut m1, 3u8, dt_i16); t49_h5_v2_msg(mut m1, 8u8, ly1.view_of())
+        let oh1 = t49_h5_ohdr_v2(m1.view_of())
+
+        let m2 = std.bytes.Bytes.new()
+        let sp2 = std.bytes.Bytes.new(); sp2.push_bytes([2u8, 1u8, 0u8, 1u8]); sp2.push_u64_le(1_024)
+        let ly2 = std.bytes.Bytes.new(); ly2.push_bytes([3u8, 1u8]); ly2.push_u64_le(ds2_off); ly2.push_u64_le(b_i64.len())
+        t49_h5_v2_msg(mut m2, 1u8, sp2.view_of()); t49_h5_v2_msg(mut m2, 3u8, dt_i64); t49_h5_v2_msg(mut m2, 8u8, ly2.view_of())
+        let oh2 = t49_h5_ohdr_v2(m2.view_of())
+
+        let r_msgs = std.bytes.Bytes.new()
+        let lk_ph = std.bytes.Bytes.new(); lk_ph.push_bytes([1u8, 0u8, 2u8, 100u8, 48u8]); lk_ph.push_u64_le(0)
+        t49_h5_v2_msg(mut r_msgs, 6u8, lk_ph.view_of()); t49_h5_v2_msg(mut r_msgs, 6u8, lk_ph.view_of()); t49_h5_v2_msg(mut r_msgs, 6u8, lk_ph.view_of())
+        let root_len = t49_h5_ohdr_v2(r_msgs.view_of()).len()
+        let o0_at = 48 + root_len
+        let o1_at = o0_at + oh0.len()
+        let o2_at = o1_at + oh1.len()
+
+        let r_real = std.bytes.Bytes.new()
+        let l0 = std.bytes.Bytes.new(); l0.push_bytes([1u8, 0u8, 2u8, 100u8, 48u8]); l0.push_u64_le(o0_at)
+        let l1 = std.bytes.Bytes.new(); l1.push_bytes([1u8, 0u8, 2u8, 100u8, 49u8]); l1.push_u64_le(o1_at)
+        let l2 = std.bytes.Bytes.new(); l2.push_bytes([1u8, 0u8, 2u8, 100u8, 50u8]); l2.push_u64_le(o2_at)
+        t49_h5_v2_msg(mut r_real, 6u8, l0.view_of()); t49_h5_v2_msg(mut r_real, 6u8, l1.view_of()); t49_h5_v2_msg(mut r_real, 6u8, l2.view_of())
+        let root_oh = t49_h5_ohdr_v2(r_real.view_of())
+
+        let h5b = std.bytes.Bytes.with_capacity(h5_eof)
+        h5b.push_bytes([0x89u8, 72u8, 68u8, 70u8, 13u8, 10u8, 26u8, 10u8, 2u8, 8u8, 8u8, 0u8])
+        h5b.push_u64_le(0); h5b.push_u64_le(std.u64.MAX); h5b.push_u64_le(h5_eof); h5b.push_u64_le(48); h5b.push_u32_le(0u32)
+        h5b.push_bytes(root_oh); h5b.push_bytes(oh0); h5b.push_bytes(oh1); h5b.push_bytes(oh2)
+        while h5b.len() < ds0_off { h5b.push_byte(0u8) }
+        h5b.push_bytes(b_f32); h5b.push_bytes(b_i16); h5b.push_bytes(b_i64)
+        let h5_file = std.bytes.Bytes.into_vec(move h5b)
+        assert detect_hdf5_stream(h5_file, h5_file.len()) > 0u32
+
+        // 2. Synthetic Spec-Compliant RocksDB v2 SSTable (InternalKeys + JSON) & LevelDB SSTable (Fixed 16B values)!
+        let crc_tbl = [0u32; 256]
+        sst_crc32c_init(mut crc_tbl)
+        let rdb = std.bytes.Bytes.with_capacity(65_536)
+        let idx_k: Vec<Vec<u8>> = []
+        let idx_v: Vec<Vec<u8>> = []
+        let seq: u64 = 10_000
+        for blk in 0..8u64 {
+            let ks: Vec<Vec<u8>> = []
+            let vs: Vec<Vec<u8>> = []
+            for r in 0..40u64 {
+                let id = blk * 40 + r
+                let kb = std.bytes.Bytes.new()
+                kb.push_str("t:org-01:svc:auth:ev:${1735584000 + id}:${id}")
+                seq += 2
+                kb.push_u64_le((seq << 8) | 1u64)
+                ks.push(std.bytes.Bytes.into_vec(move kb))
+                let vb = std.bytes.Bytes.new()
+                vb.push_str("{\"id\":${id},\"org\":\"org-01\",\"svc\":\"auth\",\"ok\":true,\"ms\":${10 + (id & 63)}}")
+                vs.push(std.bytes.Bytes.into_vec(move vb))
+            }
+            let boff = rdb.len()
+            let last_k = ks[ks.len() - 1].clone()
+            let raw_b = t49_build_sst_block(ks, vs, crc_tbl)
+            rdb.push_bytes(raw_b)
+            let hb = std.bytes.Bytes.new()
+            t49_sst_put_vu64(mut hb, boff); t49_sst_put_vu64(mut hb, raw_b.len() - 5)
+            idx_k.push(move last_k); idx_v.push(std.bytes.Bytes.into_vec(move hb))
+        }
+        let meta_off = rdb.len()
+        let meta_b = t49_build_sst_block(Vec.new<Vec<u8>>(), Vec.new<Vec<u8>>(), crc_tbl)
+        rdb.push_bytes(meta_b)
+        let idx_off = rdb.len()
+        let idx_b = t49_build_sst_block(idx_k, idx_v, crc_tbl)
+        rdb.push_bytes(idx_b)
+        let hnd = std.bytes.Bytes.new()
+        t49_sst_put_vu64(mut hnd, meta_off); t49_sst_put_vu64(mut hnd, meta_b.len() - 5)
+        t49_sst_put_vu64(mut hnd, idx_off); t49_sst_put_vu64(mut hnd, idx_b.len() - 5)
+        rdb.push_byte(1u8); rdb.push_bytes(hnd.view_of())
+        for _ in hnd.len()..40u64 { rdb.push_byte(0u8) }
+        rdb.push_u32_le(2u32); rdb.push_u64_le(0x88E2_41B7_85F4_CFF7u64)
+        let sst_file = std.bytes.Bytes.into_vec(move rdb)
+        assert detect_sst_stream(sst_file, sst_file.len())
+
+        // LevelDB SSTable with fixed-width 16-byte (i64 ts + f64 val) binary records
+        let ldb = std.bytes.Bytes.with_capacity(65_536)
+        let lik: Vec<Vec<u8>> = []
+        let liv: Vec<Vec<u8>> = []
+        for blk in 0..8u64 {
+            let ks: Vec<Vec<u8>> = []
+            let vs: Vec<Vec<u8>> = []
+            for r in 0..64u64 {
+                let id = blk * 64 + r
+                let kb = std.bytes.Bytes.new()
+                kb.push_str("m/us-west/node-01/cpu/${1735584000 + id * 10}/${id}")
+                ks.push(std.bytes.Bytes.into_vec(move kb))
+                let vb = std.bytes.Bytes.new()
+                vb.push_u64_le(1_735_584_000_000_000u64 + id * 10_000)
+                vb.push_u64_le((50.0 + (id & 31).to_f64() * 0.25).to_bits())
+                vs.push(std.bytes.Bytes.into_vec(move vb))
+            }
+            let boff = ldb.len()
+            let last_k = ks[ks.len() - 1].clone()
+            let raw_b = t49_build_sst_block(ks, vs, crc_tbl)
+            ldb.push_bytes(raw_b)
+            let hb = std.bytes.Bytes.new()
+            t49_sst_put_vu64(mut hb, boff); t49_sst_put_vu64(mut hb, raw_b.len() - 5)
+            lik.push(move last_k); liv.push(std.bytes.Bytes.into_vec(move hb))
+        }
+        let lmo = ldb.len()
+        let lmb = t49_build_sst_block(Vec.new<Vec<u8>>(), Vec.new<Vec<u8>>(), crc_tbl)
+        ldb.push_bytes(lmb)
+        let lio = ldb.len()
+        let lib = t49_build_sst_block(lik, liv, crc_tbl)
+        ldb.push_bytes(lib)
+        let lh = std.bytes.Bytes.new()
+        t49_sst_put_vu64(mut lh, lmo); t49_sst_put_vu64(mut lh, lmb.len() - 5)
+        t49_sst_put_vu64(mut lh, lio); t49_sst_put_vu64(mut lh, lib.len() - 5)
+        ldb.push_bytes(lh.view_of())
+        for _ in lh.len()..40u64 { ldb.push_byte(0u8) }
+        ldb.push_u64_le(0xDB47_7524_8B80_FB57u64)
+        let ldb_file = std.bytes.Bytes.into_vec(move ldb)
+        assert detect_sst_stream(ldb_file, ldb_file.len())
+
+        // Roundtrip all 3 synthetic files across ALL 5 profiles + STSK seek!
+        let cases = [h5_file, sst_file, ldb_file]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for ci in 0..3u64 {
+            let sc = cases[ci]
+            for pi in 0..5u64 {
+                let p = Params.default_for(profs[pi])
+                p.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+                let bnd = compress_bound(sc.len(), p)
+                let dst = Vec.filled(bnd, 0u8)
+                let .Ok(csz) = eng.compress(sc, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+                assert csz * 100 < sc.len() * 45
+                let dec = Vec.filled(sc.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == sc.len() && eq_bytes(sc, dec)
+                if profs[pi] == .Fast && sc.len() >= 4_096 {
+                    let .Ok(idx) = seek_index_load(dst[0..csz]) else { assert false; return }
+                    let slice = Vec.filled(512, 0u8)
+                    let .Ok(got) = seek_read_range(dst[0..csz], idx, 256, 512, mut slice.items.slice_mut(0, 512), Dict.empty()) else { assert false; return }
+                    assert got == 512 && eq_bytes(sc[256..768], slice)
+                }
+            }
+        }
+
+        // Bounded-RAM live CStream pipes on HDF5 & SSTables!
+        for ci in 0..3u64 {
+            let sp = cases[ci]
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 16_384
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(sp.len() + 32_768, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < sp.len() {
+                let se = std.num.min(sp.len(), sip + 3_119)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, sp[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec = Vec.filled(sp.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == sp.len() && eq_bytes(sp, dec)
+        }
+
+        // Fail-closed corruption rejection & 0-false-positive check!
+        let dws = DcEncWs.new()
+        let ddec = DcDecWs.new()
+        let h5v = cases[0].view_of()
+        let hcap = h5v.len() + 4_096
+        let hcb = Vec.filled(hcap, 0u8)
+        let hcsz = hdf5_compress_dc(h5v, 0, h5v, mut hcb.items.slice_mut(0, hcap), 0, hcap, false, mut dws)
+        assert hcsz > 16
+        let hdout = Vec.filled(h5v.len(), 0u8)
+        assert !hdf5_decompress_dc(hcb, 0, hcsz - 2, mut hdout.items.slice_mut(0, h5v.len()), 0, h5v.len(), mut ddec)
+        let hbad = hcb.slice(0, hcsz); hbad[0] = 0x99u8
+        assert !hdf5_decompress_dc(hbad, 0, hcsz, mut hdout.items.slice_mut(0, h5v.len()), 0, h5v.len(), mut ddec)
+
+        let ssv = cases[1].view_of()
+        let scap = ssv.len() + 4_096
+        let scb = Vec.filled(scap, 0u8)
+        let scsz = sst_compress_frame(ssv, 0, ssv, mut scb.items.slice_mut(0, scap), 0, scap, .Fast, mut dws)
+        assert scsz > 16
+        let sdout = Vec.filled(ssv.len(), 0u8)
+        assert !sst_decompress_frame(scb, 0, scsz - 2, mut sdout.items.slice_mut(0, ssv.len()), 0, ssv.len())
+        let sbad = scb.slice(0, scsz); sbad[0] = 0x99u8
+        assert !sst_decompress_frame(sbad, 0, scsz, mut sdout.items.slice_mut(0, ssv.len()), 0, ssv.len())
+
+        let rnd = gen_random(16_384, 141)
+        let txt = gen_text(16_384)
+        assert detect_hdf5_stream(rnd, 16_384) == 0u32
+        assert detect_hdf5_stream(txt, 16_384) == 0u32
+        assert !detect_sst_stream(rnd, 16_384)
+        assert !detect_sst_stream(txt, 16_384)
+    }
+}
