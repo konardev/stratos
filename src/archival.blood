@@ -289,7 +289,7 @@ priv const FP_R_IS1_SYM: u64 = 49_152     // 1024  (su << 2 | crc)
 priv const FP_RUN_IS1_SYM: u64 = 50_176   // 1024  (su << 2 | lrl)
 priv const FP_R_EXP_SYM: u64 = 51_200     // 1792  (su * 7 + e)
 priv const FP_R23_SYM: u64 = 52_992       // 1024  (su << 2 | crc)
-priv const FP_R_EXP0_PAIR: u64 = 54_016   // 4096  (sym, next_s)
+priv const FP_R_EXP0_PAIR: u64 = 54_016   // 4096  (sym, mtf[3])
 priv const FP_R23_PAIR2: u64 = 58_112     // 4096  (sym, mtf[2])
 priv const FP_RUN_E0_PAIR: u64 = 62_208   // 2048  (unused legacy slot; RUN_E0 uses 8192 slot below)
 priv const FP_RUN_EXP_SYM: u64 = 64_256   // 2048  (su << 3 | min(e, 7))
@@ -309,7 +309,7 @@ priv const FP_RUN_E1_PAIR: u64 = 110_592  // 4096  (sym, next_s) for RUN_EXP e==
 priv const FP_R_MANT2_LO: u64 = 114_688   // 4096  (sym, mtf[4+2*b0]) for exp==2 b1!
 priv const FP_R_MANT2_HI: u64 = 118_784   // 4096  (sym, mtf[5+2*b0]) for exp==2 b1!
 priv const FP_R_MANT3_CAND: u64 = 122_880 // 4096  (sym, mtf[8+4*b0+2*b1]) for exp==3 b2!
-// Total FP used: 126,976 == FP_USED <= 131,072 (0 extra heap!)
+// Total FP used: 126,976 <= FP_LEN (0 extra heap!)
 
 priv const MIX_SSE_CTXS: u64 = 80         // 80 contexts x 32 bins = 2560 u16 = 5 KiB (1 cache line/ctx!)
 priv const SSE_LEN: u64 = 2_560
@@ -684,6 +684,32 @@ priv fn rc_enc_mix4_sse(
     fp[l] = fp_update(vd, bit)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn rc_enc_mix4_sse_sym(
+    mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
+    mut sse: [u16], sctx: u64, bit: u32, mut dst: [u8],
+) {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 6 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 2 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
+        + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 3) >> 4) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    rc.enc_prob(p_fin, bit, mut dst)
+    sse_commit_fast(mut sse, sidx, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update_sh5(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+}
+
 @derive(Copy)
 pub struct RangeDec {
     pub range: u32
@@ -877,6 +903,33 @@ priv fn rc_dec_mix4_sse(
         + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let bit = rc.dec_prob(p_fin, src)
+    sse_commit_fast(mut sse, sidx, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update_sh5(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rc_dec_mix4_sse_sym(
+    mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
+    mut sse: [u16], sctx: u64, src: [u8],
+) -> u32 {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 6 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 2 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
+        + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 3) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
     let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
     let bit = rc.dec_prob(p_fin, src)
@@ -1295,7 +1348,7 @@ priv fn qlfc_encode_leaf(
                 }
             }
             if rexp == 1 {
-                rc_enc_mix2_sh5(mut rc, mut bi_a, BI_RUN_MANT_T + 1, mut fp_a, FP_RUN_MANT1_SYM + su, v & 1, mut dst)
+                rc_enc_mix2_sh5(mut rc, mut bi_a, BI_RUN_MANT_T + ((lrl << 4) | (prev_run_cls << 2) | el), mut fp_a, FP_RUN_MANT1_SYM + su, v & 1, mut dst)
             } else if rexp >= 2 && rexp <= 5 {
                 let m_ctx: u64 = 1
                 let tbase = BI_RUN_MANT_T + ((rexp.to_u64() - 1) << 6)
@@ -1303,8 +1356,10 @@ priv fn qlfc_encode_leaf(
                 while b > 0 {
                     b -= 1
                     let bit = (v >> b) & 1
-                    if rexp <= 3 && m_ctx < 8 {
-                        rc_enc_mix2(mut rc, mut bi_a, tbase + m_ctx, mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, bit, mut dst)
+                    if rexp == 2 {
+                        rc_enc_mix2(mut rc, mut bi_a, tbase + ((el << 2) | (m_ctx & 3)), mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, bit, mut dst)
+                    } else if rexp == 3 {
+                        rc_enc_mix2(mut rc, mut bi_a, tbase + ((el << 3) | (m_ctx & 7)), mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, bit, mut dst)
                     } else {
                         rc_enc_bit(mut rc, mut bi_a, tbase + (m_ctx & 63), bit, mut dst)
                     }
@@ -1338,14 +1393,15 @@ priv fn qlfc_encode_leaf(
             if r > 1 {
                 let exp = 31 - r.leading_zeros()
                 let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
+                let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
                 let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
 
                 if max_exp > 1 {
                     let exp_gt1: u32 = if exp > 1 { 1 } else { 0 }
                     let sse_e0 = 32 + ((crc << 2) | el)
-                    rc_enc_mix4_sse(
+                    rc_enc_mix4_sse_sym(
                         mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a,
-                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + pctx12, FP_R_EXP0_PAIR2 + p2,
+                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2,
                         mut sse_a, sse_e0, exp_gt1, mut dst,
                     )
                     if exp > 1 {
@@ -1371,9 +1427,8 @@ priv fn qlfc_encode_leaf(
                 if exp == 1 {
                     if m > 3 {
                         let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
-                        let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
                         let sse_23 = 48 + ((crc << 2) | el)
-                        rc_enc_mix4_sse(
+                        rc_enc_mix4_sse_sym(
                             mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a,
                             FP_R23_SYM + rsctx, FP_R23_PAIR2 + p2, FP_R23_PAIR3 + p3,
                             mut sse_a, sse_23, r & 1, mut dst,
@@ -1553,15 +1608,17 @@ priv fn qlfc_decode_leaf(
             if rc.err { return false }
             let v = 1u32 << rexp
             if rexp == 1 {
-                v |= rc_dec_mix2_sh5(mut rc, mut bi_a, BI_RUN_MANT_T + 1, mut fp_a, FP_RUN_MANT1_SYM + su, sv)
+                v |= rc_dec_mix2_sh5(mut rc, mut bi_a, BI_RUN_MANT_T + ((lrl << 4) | (prev_run_cls << 2) | el), mut fp_a, FP_RUN_MANT1_SYM + su, sv)
             } else if rexp >= 2 && rexp <= 5 {
                 let m_ctx: u64 = 1
                 let tbase = BI_RUN_MANT_T + ((rexp.to_u64() - 1) << 6)
                 let b = rexp
                 while b > 0 {
                     b -= 1
-                    let bit = if rexp <= 3 && m_ctx < 8 {
-                        rc_dec_mix2(mut rc, mut bi_a, tbase + m_ctx, mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, sv)
+                    let bit = if rexp == 2 {
+                        rc_dec_mix2(mut rc, mut bi_a, tbase + ((el << 2) | (m_ctx & 3)), mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, sv)
+                    } else if rexp == 3 {
+                        rc_dec_mix2(mut rc, mut bi_a, tbase + ((el << 3) | (m_ctx & 7)), mut fp_a, FP_RUN_MANT_SYM + (su << 3) + m_ctx, sv)
                     } else {
                         rc_dec_bit(mut rc, mut bi_a, tbase + (m_ctx & 63), sv)
                     }
@@ -1610,13 +1667,14 @@ priv fn qlfc_decode_leaf(
                 1
             } else {
                 let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
+                let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
                 let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
                 let exp: u32 = 1
                 if max_exp > 1 {
                     let sse_e0 = 32 + ((crc << 2) | el)
-                    if rc_dec_mix4_sse(
+                    if rc_dec_mix4_sse_sym(
                         mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a,
-                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + pctx12, FP_R_EXP0_PAIR2 + p2,
+                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2,
                         mut sse_a, sse_e0, sv,
                     ) == 1 {
                         let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
@@ -1640,9 +1698,8 @@ priv fn qlfc_decode_leaf(
                         2
                     } else {
                         let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
-                        let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
                         let sse_23 = 48 + ((crc << 2) | el)
-                        2 | rc_dec_mix4_sse(
+                        2 | rc_dec_mix4_sse_sym(
                             mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a,
                             FP_R23_SYM + rsctx, FP_R23_PAIR2 + p2, FP_R23_PAIR3 + p3,
                             mut sse_a, sse_23, sv,
@@ -3080,6 +3137,7 @@ priv fn fastdec_decode_v2_tile_leaf(
     let mtf_lo = std.simd.u8x16.load(seed, 0)
     let mtf_hi = std.simd.u8x16.load(seed, 16)
     let zero_shuf = std.simd.u8x16.from_array(ZERO16_SHUF)
+    let v0_reg = std.simd.u8x16.swizzle(mtf_lo, zero_shuf)
     let shuf_lo_r1 = std.simd.u8x16.from_array(MTF_SHUF_LO_R1)
     let shuf_hi_r1 = std.simd.u8x16.from_array(MTF_SHUF_HI_R1)
     let m_lane0 = std.simd.u8x16.from_array(MTF_MASK_LANE0)
@@ -3232,12 +3290,11 @@ priv fn fastdec_decode_v2_tile_leaf(
         }
         prev_chunk_last_r = rbuf[(rem - 1) & 4_095].to_u64()
 
-        // PASS 2: Zero-Trap Branchless 16B `vpshufb` Run-Store + In-Reg Sticky-M1FF + Scalar-s0 Fused Histogram!
+        // PASS 2: Zero-Trap Branchless Cached-v0 16B Run-Store (ALL zs < 10 incl. zs==0!) + In-Reg Sticky-M1FF!
         for k in 0..rem {
             let zs = zbuf[k & 4_095].to_u64()
             if zs < 10 && op + 16 <= tlen && op + 16 <= outp.len() {
-                let v0 = std.simd.u8x16.swizzle(mtf_lo, zero_shuf)
-                std.simd.u8x16.store(v0, mut outp, op)
+                std.simd.u8x16.store(v0_reg, mut outp, op)
                 loc_h[s0_u & 255] += zs.to_u32()
                 op += zs
             } else if zs != 0 {
@@ -3269,10 +3326,9 @@ priv fn fastdec_decode_v2_tile_leaf(
                     let wr = op
                     while wr < pe && wr < outp.len() { outp[wr] = s0_b; wr += 1 }
                 } else {
-                    let v0 = std.simd.u8x16.swizzle(mtf_lo, zero_shuf)
                     let wr = op
-                    while wr + 16 <= pe && wr + 16 <= outp.len() { std.simd.u8x16.store(v0, mut outp, wr); wr += 16 }
-                    if wr < pe && pe >= 16 && pe <= outp.len() { std.simd.u8x16.store(v0, mut outp, pe - 16) }
+                    while wr + 16 <= pe && wr + 16 <= outp.len() { std.simd.u8x16.store(v0_reg, mut outp, wr); wr += 16 }
+                    if wr < pe && pe >= 16 && pe <= outp.len() { std.simd.u8x16.store(v0_reg, mut outp, pe - 16) }
                 }
                 op = pe
             }
@@ -3282,9 +3338,13 @@ priv fn fastdec_decode_v2_tile_leaf(
             let b: u8 = if rs < 15 {
                 let sh = std.simd.u8x16.load(MTF_SHUF16_RS, (rs & 15) << 4)
                 mtf_lo = std.simd.u8x16.swizzle(mtf_lo, sh)
-                let l0 = std.simd.u8x16.lane(mtf_lo, 0)
-                let l1 = std.simd.u8x16.lane(mtf_lo, 1)
-                if rs == 0 { s0_u = l0.to_u64(); l0 } else { l1 }
+                if rs == 0 {
+                    v0_reg = std.simd.u8x16.swizzle(mtf_lo, zero_shuf)
+                    let l0 = std.simd.u8x16.lane(mtf_lo, 0)
+                    s0_u = l0.to_u64(); l0
+                } else {
+                    std.simd.u8x16.lane(mtf_lo, 1)
+                }
             } else {
                 let ru: u64 = if rs == 15 {
                     16

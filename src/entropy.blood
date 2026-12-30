@@ -1190,20 +1190,18 @@ pub fn fse_normalize(counts: [u32], max_sym: u64, total: u32, table_log: u32, mu
             sum += v
         }
     }
-    // Exact KL-optimal greedy unit redistribution:
-    //   Add +1 where c[s] * ln((n+1)/n) ~= c[s]/(n+0.5) is MAX;
-    //   Sub -1 where c[s] * ln(n/(n-1)) ~= c[s]/(n-0.5) is MIN (norm[s] > 1).
+    // Exact KL-divergence & Benford-tANS optimal unit redistribution (arXiv:2612.05965):
+    //   Add +1 where counts[s] * log2((n+1)/n) is MAX;
+    //   Sub -1 where counts[s] * log2(n/(n-1)) is MIN (norm[s] > 1).
     while sum < tsz {
         let bi: u64 = max_sym
-        let bc: u64 = 0
-        let bn2: u64 = 1
+        let best_g: u64 = 0
         for s in 0..max_sym {
             let n = norm[s].to_u64()
-            if n > 0 {
-                let c = counts[s].to_u64()
-                let n2 = n * 2 + 1
-                if bi == max_sym || c * bn2 > bc * n2 {
-                    bi = s; bc = c; bn2 = n2
+            if n > 0 && n < 1024 {
+                let g = counts[s].to_u64() * KL_LOG2_STEP[n].to_u64()
+                if bi == max_sym || g > best_g {
+                    bi = s; best_g = g
                 }
             }
         }
@@ -1213,15 +1211,13 @@ pub fn fse_normalize(counts: [u32], max_sym: u64, total: u32, table_log: u32, mu
     }
     while sum > tsz {
         let bi: u64 = max_sym
-        let bc: u64 = 0
-        let bn2: u64 = 1
+        let best_l: u64 = std.u64.MAX
         for s in 0..max_sym {
             let n = norm[s].to_u64()
-            if n > 1 {
-                let c = counts[s].to_u64()
-                let n2 = n * 2 - 1
-                if bi == max_sym || c * bn2 < bc * n2 {
-                    bi = s; bc = c; bn2 = n2
+            if n > 1 && n <= 1024 {
+                let l = counts[s].to_u64() * KL_LOG2_STEP[n - 1].to_u64()
+                if bi == max_sym || l < best_l {
+                    bi = s; best_l = l
                 }
             }
         }

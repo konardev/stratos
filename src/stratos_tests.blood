@@ -6631,3 +6631,73 @@ test "v136_log_and_xml_ast_regression" {
         }
     }
 }
+
+/// Test #45 (v1.37.0 P38): Boxed WorkerEnc/WorkerDec zero-copy pools across all profiles,
+/// 2-way 128K hash5 long-range (>1 MiB) STR5-HIGH BT4 recovery, deepest-trough stride detector,
+/// exact KL_LOG2_STEP FSE normalization, and QLFC p3/p5 + BI_RUN_MANT_T round-trip & corrupt rejection!
+test "v137_p38_roofline_bt4_qlfc_stride_boxed" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Deepest-trough stride shortcut across common struct widths (16, 24, 32, 44, 64B)!
+        for sw in [16u64, 24u64, 32u64, 44u64, 64u64] {
+            let tel = gen_telemetry(65_536, sw)
+            let p = Params.default_for(.Fast)
+            p.num_threads = 4
+            let bnd = compress_bound(tel.len(), p)
+            let dst = Vec.filled(bnd, 0u8)
+            let .Ok(csz) = eng.compress(tel, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+            assert csz * 3 < tel.len()
+            let dec = Vec.filled(tel.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 4) else { assert false; return }
+            assert dsz == tel.len() && eq_bytes(tel, dec)
+        }
+
+        // 2. STR5-HIGH 2-way hash5 long-range (>1 MiB gap) match recovery inside a single 2.0 MiB frame!
+        let lr_n: u64 = 1_966_080 // 1.875 MiB
+        // Compressible 32-symbol ASCII filler (~5.0 bpb -> passes incompressible gate, no spurious matches across 1.4 MiB gap!)
+        let lr = gen_random(lr_n, 45137)
+        for i in 0..lr_n { lr[i] = 32u8 + (lr[i] & 31u8) }
+        // Place a distinctive 128 KiB pseudo-random 32-char block at 8 KiB and exact copy 1.4 MiB later (>1 MiB BT4 ring!)
+        let seed_blk = gen_random(131_072, 999331)
+        for i in 0..seed_blk.len() { seed_blk[i] = 65u8 + (seed_blk[i] & 31u8) }
+        for i in 0..seed_blk.len() {
+            lr[8_192 + i] = seed_blk[i]
+            lr[1_441_792 + i] = seed_blk[i]
+        }
+        let ph = Params.default_for(.High)
+        ph.block_size = 2_097_152
+        ph.num_threads = 2
+        let hbnd = compress_bound(lr_n, ph)
+        let hdst = Vec.filled(hbnd, 0u8)
+        let .Ok(hcsz) = eng.compress(lr, mut hdst.items.slice_mut(0, hbnd), ph, Dict.empty()) else { assert false; return }
+        // Without >1 MiB long-range matching, 1.875 MiB of 5-bit uniform ASCII has Shannon floor >= 1,228,800 B;
+        // exploiting the 128 KiB copy at 1.4 MiB gap pushes compressed size strictly below 1,215,000 B!
+        assert hcsz < 1_215_000
+        let hdec = Vec.filled(lr_n, 0u8)
+        let .Ok(hdsz) = eng.decompress(hdst[0..hcsz], mut hdec.items.slice_mut(0, lr_n), Dict.empty(), 2) else { assert false; return }
+        assert hdsz == lr_n && eq_bytes(lr, hdec)
+
+        // 3. Boxed WorkerEnc/WorkerDec reuse across ALL 8 profiles + QLFC p3/p5/BI_RUN_MANT_T round-trip & corrupt rejection!
+        let mixed = gen_text(131_072)
+        for i in 0..32_768u64 { mixed[98_304 + i] = ((i * 7 + (i >> 5)) & 255).to_u8() }
+        let all_profs = [Profile.Rpc, Profile.RpcRatio, Profile.Turbo, Profile.Fast, Profile.Balanced, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for prof in all_profs {
+            let p = Params.default_for(prof)
+            p.num_threads = 4
+            let bnd = compress_bound(mixed.len(), p)
+            let dst = Vec.filled(bnd, 0u8)
+            let .Ok(csz) = eng.compress(mixed, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+            let dec = Vec.filled(mixed.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 4) else { assert false; return }
+            assert dsz == mixed.len() && eq_bytes(mixed, dec)
+            if prof == .ArchivalMax && csz > 96 {
+                let bad = dst.slice(0, csz)
+                bad[csz / 2] ^= 0x5Au8
+                let bdec = Vec.filled(mixed.len(), 0u8)
+                let br = eng.decompress(bad, mut bdec.items.slice_mut(0, bdec.len()), Dict.empty(), 2)
+                assert br.is_err()
+            }
+        }
+    }
+}

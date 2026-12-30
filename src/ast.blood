@@ -309,6 +309,44 @@ pub fn detect_best_stride(src: [u8], hint_s: u32) -> (u32, u32) {
     }
     if nt > 1 { sort_u32_pairs(mut tr_sc, mut tr_s, nt) }
 
+    // Ultra-fast deepest-trough shortcut for unmistakable fixed-stride telemetry (e.g. score[S] <= 55% med_sc & >= 3 bpb drop!):
+    // Skipped if `score[2] <= 75% med_sc` (16-bit medical/scientific images, 16-bit PCM, FP16/BF16 -> let full scan / MED16 win!).
+    if nt > 0 && med_sc > 0 && tr_sc[0] * 100 <= med_sc * 55 && score[2] * 100 > med_sc * 75 {
+        let ts = tr_s[0].to_u64()
+        let rows_t = std.num.min(128, n / (2 * ts))
+        if ts >= 4 && rows_t >= 64 {
+            let span_t = rows_t * ts
+            let s0_t = eval_stride_slice_q8(src, 0, ts, rows_t)
+            if s0_t + 768 <= ref0 {
+                let off1_t = ((n / 2) / ts) * ts
+                let off1_t = if off1_t + span_t > n { 0 } else { off1_t }
+                let s1_t = eval_stride_slice_q8(src, off1_t, ts, rows_t)
+                let av_t = (s0_t + s1_t) >> 1
+                if av_t + 768 <= cur_ref {
+                    let best_ts = ts
+                    let best_th = av_t
+                    let sub_list: [u64; 4] = [if (ts & 1) == 0 { ts >> 1 } else { 0 }, if (ts & 3) == 0 { ts >> 2 } else { 0 }, 4, 2]
+                    for si in 0..4u64 {
+                        let hs = sub_list[si]
+                        if hs < 2 || hs >= best_ts || score[hs] * 100 > med_sc * 88 { continue }
+                        let rh = std.num.min(128, n / (2 * hs))
+                        if rh < 64 { continue }
+                        let sh0 = eval_stride_slice_q8(src, 0, hs, rh)
+                        if sh0 + 192 >= ref0 { continue }
+                        let oh1 = ((n / 2) / hs) * hs
+                        let oh1 = if oh1 + rh * hs > n { 0 } else { oh1 }
+                        let sh1 = eval_stride_slice_q8(src, oh1, hs, rh)
+                        let avh = (sh0 + sh1) >> 1
+                        if avh + (hs * 3).to_u32() < best_th + (best_ts * 3).to_u32() {
+                            best_ts = hs; best_th = avh
+                        }
+                    }
+                    return (best_ts.to_u32(), cur_ref - best_th)
+                }
+            }
+        }
+    }
+
     let cands = [0u64; 16]
     let nc: u64 = 0
     let lim_tr = std.num.min(nt, 3)
@@ -332,6 +370,9 @@ pub fn detect_best_stride(src: [u8], hint_s: u32) -> (u32, u32) {
     let best_h = cur_ref
     for ci in 0..nc {
         let s = cands[ci]
+        if best_s > 0 && s == (best_s << 1) && best_h + 768 <= cur_ref && score[s] * 100 >= score[best_s] * 92 {
+            continue
+        }
         let rows = std.num.min(128, n / (2 * s))
         if rows < 64 { continue }
         let span = rows * s
