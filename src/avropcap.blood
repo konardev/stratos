@@ -929,7 +929,7 @@ pub fn avro_decompress_frame(
     let .Some(tr32) = get_varint(src, mut pos, s_end) else { return false }
     let n_blks = nb32.to_u64()
     let total_recs = tr32.to_u64()
-    if n_blks == 0 || n_blks > 262_144 || total_recs == 0 || total_recs > 2_097_152 { return false }
+    if n_blks == 0 || n_blks > 262_144 || n_blks > orig_n / 16 + 1 || total_recs == 0 || total_recs > 2_097_152 || total_recs > orig_n { return false }
 
     let hdec = HufDecTable.new()
     let f10 = Fse10DecTable.new()
@@ -1391,13 +1391,13 @@ priv fn pcap_enc_blob(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, use_dc: b
 }
 
 @overflow(wrap)
-priv fn pcap_dec_blob(src: [u8], mut pos: u64, s_end: u64) -> Option<Vec<u8>> {
+priv fn pcap_dec_blob(src: [u8], mut pos: u64, s_end: u64, max_out: u64) -> Option<Vec<u8>> {
     if pos >= s_end { return .None }
     let m = src[pos]; pos += 1
     if m == 0u8 { return .Some(Vec.new<u8>()) }
     let .Some(ul32) = get_varint(src, mut pos, s_end) else { return .None }
     let ulen = ul32.to_u64()
-    if ulen > 33_554_432 || pos + 4 > s_end { return .None }
+    if ulen > 33_554_432 || ulen > max_out || pos + 4 > s_end { return .None }
     let clen = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
     if clen > s_end - pos { return .None }
     let out = Vec.filled(ulen, 0u8)
@@ -1941,7 +1941,7 @@ pub fn pcap_decompress_frame(
     }
     let .Some(ni32) = get_varint(src, mut pos, s_end) else { return false }
     let n_items = ni32.to_u64()
-    if n_items == 0 || n_items > 2_097_152 || pos >= s_end { return false }
+    if n_items == 0 || n_items > 2_097_152 || n_items > orig_n / 12 + 1 || pos >= s_end { return false }
     let n_flows = src[pos].to_u64(); pos += 1
 
     let hdec = HufDecTable.new()
@@ -1951,7 +1951,7 @@ pub fn pcap_decompress_frame(
     let f_pcur = [0u64; 256]
     let f_pend = [0u64; 256]
     if n_flows > 0 {
-        let .Some(ff) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        let .Some(ff) = pcap_dec_blob(src, mut pos, s_end, n_flows * PCAP_FLOW_TUPLE_BYTES) else { return false }
         if ff.len() != n_flows * PCAP_FLOW_TUPLE_BYTES { return false }
         flows_flat = move ff
         let fpl = Vec.filled(n_flows, 0i64)
@@ -2046,14 +2046,14 @@ pub fn pcap_decompress_frame(
         col_ip_exc_f = Vec.filled(n_v4, 0u8)
         let efm = col_ip_exc_f.items.slice_mut(0, n_v4)
         if !ct_dec_stream(src, mut pos, s_end, mut efm, 0, n_v4, mut hdec, mut f10) { return false }
-        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end, orig_n) else { return false }
         col_ip_exc_v = move ev
     }
     if n_struct > 0 {
         col_l4_exc_f = Vec.filled(n_struct, 0u8)
         let efm = col_l4_exc_f.items.slice_mut(0, n_struct)
         if !ct_dec_stream(src, mut pos, s_end, mut efm, 0, n_struct, mut hdec, mut f10) { return false }
-        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end, orig_n) else { return false }
         col_l4_exc_v = move ev
     }
     if n_tcp > 0 {
@@ -2094,13 +2094,13 @@ pub fn pcap_decompress_frame(
             col_opt_rlen = Vec.filled(n_ropt, 0i64)
             let rl = col_opt_rlen.items.slice_mut(0, n_ropt)
             if !sql_decode_i64_col(src, mut pos, s_end, n_ropt, mut rl, mut hdec, mut f10) { return false }
-            let .Some(oraw) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+            let .Some(oraw) = pcap_dec_blob(src, mut pos, s_end, orig_n) else { return false }
             col_opt_raw = move oraw
         }
     }
 
-    let .Some(all_pays) = pcap_dec_blob(src, mut pos, s_end) else { return false }
-    let .Some(raw_blob) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+    let .Some(all_pays) = pcap_dec_blob(src, mut pos, s_end, orig_n) else { return false }
+    let .Some(raw_blob) = pcap_dec_blob(src, mut pos, s_end, orig_n) else { return false }
     if pos != s_end { return false }
 
     // Reconstruct exact packets with predictive flow state & deterministic checksums!

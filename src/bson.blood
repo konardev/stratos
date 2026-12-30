@@ -774,7 +774,7 @@ priv fn bson_decompress_chunk(
     let .Some(tl32) = get_varint(src, mut pos, s_end) else { return false }
     let n_recs = nr32.to_u64()
     let tail_len = tl32.to_u64()
-    if n_recs == 0 || n_recs > 2_097_152 || tail_len > orig_n || pos + 2 > s_end { return false }
+    if n_recs == 0 || n_recs > 2_097_152 || n_recs > orig_n || tail_len > orig_n || pos + 2 > s_end { return false }
     let n_slots = src[pos].to_u64(); pos += 1
     let n_tmpls = src[pos].to_u64(); pos += 1
     if n_slots == 0 || n_slots > BSON_MAX_SLOTS || n_tmpls == 0 || n_tmpls > BSON_MAX_TMPLS { return false }
@@ -785,6 +785,7 @@ priv fn bson_decompress_chunk(
     let slot_cnt = [0u64; 64]
     let slot_ksrc = [0u64; 64]
     let tot_kbytes: u64 = 0
+    let tot_scnt: u64 = 0
     for c in 0..n_slots {
         if pos + 2 > s_end { return false }
         let vt = src[pos]; pos += 1
@@ -802,8 +803,11 @@ priv fn bson_decompress_chunk(
             slot_aux[c] = sc
         }
         let .Some(cnt32) = get_varint(src, mut pos, s_end) else { return false }
-        if cnt32.to_u64() > n_recs * BSON_MAX_TMPL_LEN { return false }
-        slot_cnt[c] = cnt32.to_u64()
+        let scnt = cnt32.to_u64()
+        if scnt > n_recs * BSON_MAX_TMPL_LEN || scnt > orig_n { return false }
+        tot_scnt += scnt
+        if tot_scnt > orig_n { return false }
+        slot_cnt[c] = scnt
     }
     let key_buf = Vec.filled(tot_kbytes + 16, 0u8)
     let kbm = key_buf.items.slice_mut(0, tot_kbytes + 16)

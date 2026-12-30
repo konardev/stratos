@@ -409,11 +409,16 @@ priv fn glb_skip_val(b: [u8], p_in: u64, lim: u64, depth: u64) -> u64 {
     p
 }
 
+@overflow(wrap)
 priv fn glb_parse_u64(b: [u8], p_in: u64, lim: u64) -> (bool, u64, u64) {
     let p = glb_skip_ws(b, p_in, lim)
     if p >= lim || b[p] < 48u8 || b[p] > 57u8 { return (false, 0, p) }
     let v: u64 = 0
     while p < lim && b[p] >= 48u8 && b[p] <= 57u8 {
+        if v > 1_000_000_000_000_000_000u64 {
+            while p < lim && b[p] >= 48u8 && b[p] <= 57u8 { p += 1 }
+            return (false, 0, p)
+        }
         v = v * 10 + (b[p] - 48u8).to_u64()
         p += 1
     }
@@ -485,14 +490,15 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
                     p = glb_skip_ws(jb, pf, jl)
                     if p >= jl || jb[p] != 58u8 { return glb_bad() }
                     p += 1
-                    if glb_key_eq(jb, f0, f1, "buffer") { let (_, v, np) = glb_parse_u64(jb, p, jl); buf_idx = v; p = np }
-                    else if glb_key_eq(jb, f0, f1, "byteOffset") { let (_, v, np) = glb_parse_u64(jb, p, jl); bv.off = v; p = np }
-                    else if glb_key_eq(jb, f0, f1, "byteLength") { let (_, v, np) = glb_parse_u64(jb, p, jl); bv.len = v; p = np }
-                    else if glb_key_eq(jb, f0, f1, "byteStride") { let (_, v, np) = glb_parse_u64(jb, p, jl); bv.stride = v; p = np }
-                    else if glb_key_eq(jb, f0, f1, "target") { let (_, v, np) = glb_parse_u64(jb, p, jl); bv.target = v.to_u32(); p = np }
+                    if glb_key_eq(jb, f0, f1, "buffer") { let (okv, v, np) = glb_parse_u64(jb, p, jl); if !okv { return glb_bad() }; buf_idx = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "byteOffset") { let (okv, v, np) = glb_parse_u64(jb, p, jl); if !okv { return glb_bad() }; bv.off = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "byteLength") { let (okv, v, np) = glb_parse_u64(jb, p, jl); if !okv { return glb_bad() }; bv.len = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "byteStride") { let (okv, v, np) = glb_parse_u64(jb, p, jl); if !okv { return glb_bad() }; bv.stride = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "target") { let (okv, v, np) = glb_parse_u64(jb, p, jl); if !okv { return glb_bad() }; bv.target = v.to_u32(); p = np }
                     else { p = glb_skip_val(jb, p, jl, 0) }
                 }
                 if buf_idx != 0 { bv.len = 0 }
+                if bvs.len() >= 2_048 { return glb_bad() }
                 bvs.push(bv)
             }
         } else if glb_key_eq(jb, k0, k1, "accessors") && p < jl && jb[p] == 91u8 {
@@ -514,10 +520,10 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
                     p = glb_skip_ws(jb, pf, jl)
                     if p >= jl || jb[p] != 58u8 { return glb_bad() }
                     p += 1
-                    if glb_key_eq(jb, f0, f1, "bufferView") { let (o, v, np) = glb_parse_u64(jb, p, jl); if o { ac.bv = v }; p = np }
-                    else if glb_key_eq(jb, f0, f1, "byteOffset") { let (_, v, np) = glb_parse_u64(jb, p, jl); ac.off = v; p = np }
-                    else if glb_key_eq(jb, f0, f1, "componentType") { let (_, v, np) = glb_parse_u64(jb, p, jl); ac.ctype = v.to_u32(); p = np }
-                    else if glb_key_eq(jb, f0, f1, "count") { let (_, v, np) = glb_parse_u64(jb, p, jl); ac.count = v; p = np }
+                    if glb_key_eq(jb, f0, f1, "bufferView") { let (o, v, np) = glb_parse_u64(jb, p, jl); if !o { return glb_bad() }; ac.bv = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "byteOffset") { let (o, v, np) = glb_parse_u64(jb, p, jl); if !o { return glb_bad() }; ac.off = v; p = np }
+                    else if glb_key_eq(jb, f0, f1, "componentType") { let (o, v, np) = glb_parse_u64(jb, p, jl); if !o { return glb_bad() }; ac.ctype = v.to_u32(); p = np }
+                    else if glb_key_eq(jb, f0, f1, "count") { let (o, v, np) = glb_parse_u64(jb, p, jl); if !o { return glb_bad() }; ac.count = v; p = np }
                     else if glb_key_eq(jb, f0, f1, "sparse") { has_sparse = true; p = glb_skip_val(jb, p, jl, 0) }
                     else if glb_key_eq(jb, f0, f1, "type") {
                         p = glb_skip_ws(jb, p, jl)
@@ -534,6 +540,7 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
                     } else { p = glb_skip_val(jb, p, jl, 0) }
                 }
                 if !has_sparse && ac.bv != std.u64.MAX && ac.count > 0 && ac.ncomp > 0u8 && glb_ctype_bytes(ac.ctype) > 0 {
+                    if accs.len() >= 4_096 { return glb_bad() }
                     accs.push(ac)
                 }
             }
@@ -591,13 +598,13 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
         if bv.stride > 0 && bv.stride <= 256 && sub.len() >= 1 {
             // Interleaved vertex buffer! Verify uniform count & non-overlapping sub-fields inside `0..stride`!
             let cnt0 = sub[0].count
-            let ok_int = cnt0 >= 32 && cnt0 * bv.stride <= bv.len
+            let ok_int = cnt0 >= 32 && cnt0 <= bv.len / bv.stride
             let flds: Vec<GlbSubField> = []
             if ok_int {
                 for si in 0..sub.len() {
                     let a = sub[si]
                     let fsz = glb_ctype_bytes(a.ctype) * a.ncomp.to_u64()
-                    if a.count != cnt0 || a.off + fsz > bv.stride { ok_int = false; break }
+                    if a.count != cnt0 || a.off > bv.stride || fsz > bv.stride - a.off { ok_int = false; break }
                     flds.push(GlbSubField { off: a.off, ctype: a.ctype, ncomp: a.ncomp })
                 }
             }
@@ -629,8 +636,9 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
         for si in 0..sub.len() {
             let a = sub[si]
             let esz = glb_ctype_bytes(a.ctype) * a.ncomp.to_u64()
+            if esz == 0 || a.count < 32 || a.off > bv.len || a.count > (bv.len - a.off) / esz { continue }
             let rlen = a.count * esz
-            if a.count < 32 || a.off + rlen > bv.len { continue }
+            if regs.len() >= 2_048 { return glb_bad() }
             let is_idx = bv.target == 34_963u32 && a.ncomp == 1u8 && (a.ctype == 5_123u32 || a.ctype == 5_125u32)
             let flds: Vec<GlbSubField> = [GlbSubField { off: 0, ctype: a.ctype, ncomp: a.ncomp }]
             regs.push(GlbRegion {
@@ -641,16 +649,13 @@ priv fn glb_parse_layout(src: [u8], total_size: u64) -> GlbLayout {
     }
 
     if regs.len() == 0 { return glb_bad() }
-    // Sort regions by `file_off` and drop any overlapping ones (guaranteed disjoint!)
-    let nr = regs.len()
-    for i in 0..nr {
-        for j in (i + 1)..nr {
-            if regs[j].file_off < regs[i].file_off {
-                let tmp = std.mem.replace(mut regs[i], GlbRegion { kind: 0u8, file_off: 0, byte_len: 0, stride: 0, fields: [] })
-                regs[i] = std.mem.replace(mut regs[j], move tmp)
-            }
-        }
+    // Sort regions by `file_off` in O(R log R) and drop any overlapping ones (guaranteed disjoint!)
+    regs.sort_by { a, b =>
+        if a.file_off < b.file_off { Ordering.Less }
+        else if a.file_off > b.file_off { Ordering.Greater }
+        else { Ordering.Equal }
     }
+    let nr = regs.len()
     let clean: Vec<GlbRegion> = []
     let last_end: u64 = bin_off
     for i in 0..nr {
@@ -1494,12 +1499,16 @@ pub fn gcode_decompress_frame(
     let .Some(ns32) = get_varint(src, mut pos, s_end) else { return false }
     let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
     let n_lines = nl32.to_u64(); let n_sk = ns32.to_u64(); let n_raw = nr32.to_u64()
-    if n_lines == 0 || n_lines > 1_048_576 || n_sk > 1_024 || n_raw > n_lines { return false }
+    if n_lines == 0 || n_lines > 1_048_576 || n_lines > orig_n + 1 || n_sk > 1_024 || n_sk > orig_n + 1 || n_raw > n_lines { return false }
     let ax_cnts = [0u64; 12]
+    let tot_ax: u64 = 0
     for a in 0..12u64 {
         let .Some(ac32) = get_varint(src, mut pos, s_end) else { return false }
-        if ac32.to_u64() > n_lines * 4 { return false }
-        ax_cnts[a] = ac32.to_u64()
+        let ac = ac32.to_u64()
+        if ac > n_lines * 4 || ac > orig_n { return false }
+        ax_cnts[a] = ac
+        tot_ax += ac
+        if tot_ax > orig_n { return false }
     }
 
     let hdec = HufDecTable.new(); let f10 = Fse10DecTable.new(); let dws = DcDecWs.new()

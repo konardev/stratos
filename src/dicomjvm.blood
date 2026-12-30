@@ -309,6 +309,7 @@ priv fn dcm_uid_eq(src: [u8], s: u64, len: u64, lit: str) -> bool {
 }
 
 priv fn dcm_parse_is_u64(src: [u8], s: u64, len: u64) -> u64 {
+    if s > src.len() || len > src.len() - s { return 0 }
     let i = s
     let e = s + len
     while i < e && src[i] == 32u8 { i += 1 }
@@ -488,15 +489,18 @@ pub fn detect_dicom_stream(src: [u8], total_size: u64) -> u32 {
 }
 
 /// Plans wave-balanced slice- or row-aligned frames for a DICOM file.
+@overflow(wrap)
 pub fn dicom_plan_stream_lens(hdr: [u8], total_size: u64, max_blk: u64) -> Vec<u64> {
     let info = dicom_parse_header(hdr, total_size)
     let lens: Vec<u64> = []
-    if !info.ok { return lens }
+    if !info.ok || max_blk == 0 { return lens }
     let bps = (info.bits_alloc >> 3).to_u64()
     let row_b = info.cols * info.samples.to_u64() * bps
+    if row_b == 0 || info.rows == 0 || info.nframes == 0 { return lens }
     let slice_b = row_b * info.rows
     let px_end = info.pixel_off + info.nframes * slice_b
     let eff_end = if total_size == std.u64.MAX { px_end } else { total_size }
+    if eff_end < px_end { return lens }
     let target = std.num.min(max_blk, 1_048_576u64)
 
     let cur: u64 = 0

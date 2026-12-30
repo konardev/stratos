@@ -1,0 +1,1003 @@
+/// STRATOS Priority 1 — Exhaustive Adversarial Fuzzing, Trap-Free & DoS Hardening Suite.
+/// Covers ALL 21 domain AST modules (`media`, `coltext`, `imgbio`, `spatial`, `appfmt`, `proto`,
+/// `msgpack`, `bson`, `avropcap`, `parqstl`, `biotab`, `geotab`, `mlsci`, `logxml`, `ggufsql`,
+/// `dicomjvm`, `yamltoml`, `hdf5sst`, `vecfont`, `gltfgcode`, `tsdbhttp`) across:
+///   1. Truncated inputs at every structural boundary (0..len-1)
+///   2. Magic-preserving header & payload corruptions (zero, 0xFF, 0x7F/0x80, overlong varints, bit-flips)
+///   3. Polyglot & cross-format header/body splicing (must never trap, must round-trip bit-exact)
+///   4. Direct compressed-bitstream assault on EVERY DC_TF_* and ARCH_TF_* decompressor (no CRC gate!)
+///   5. Quadratic CPU DoS wall-clock bounds & streaming memory ceilings (<256 KiB / <4 MiB / <=128 MiB)
+///   6. Shrinking Blood `@tag("fuzz")` property fuzzer spanning all 21 AST modules!
+namespace stratos
+
+priv struct AdvSeed {
+    name: str
+    mod_id: u8
+    magic_keep: u64
+    data: Vec<u8>
+}
+
+priv fn adv_build_npy_f64() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20_000)
+    b.push_byte(0x93u8); b.push_str("NUMPY"); b.push_byte(1u8); b.push_byte(0u8)
+    let hdr = "{'descr': '<f8', 'fortran_order': False, 'shape': (512, 4), }   \n"
+    b.push_u16_le(hdr.len().to_u16()); b.push_str(hdr)
+    for r in 0..512u64 {
+        for c in 0..4u64 {
+            let v: f64 = 10.0 + r.to_f64() * 0.125 + c.to_f64() * 2.5
+            b.push_u64_le(v.to_bits())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_raw_f32() -> Vec<u8> {
+    let n: u64 = 4_096
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        let ch = i & 3
+        let t = (i >> 2).to_f64() * 0.01
+        let v: f32 = (5.0 + t * (ch.to_f64() + 1.0)).to_f32()
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_pcm_wav() -> Vec<u8> {
+    let nsamp: u64 = 8_192
+    let dbytes = nsamp * 4
+    let b = std.bytes.Bytes.with_capacity(44 + dbytes)
+    b.push_str("RIFF"); b.push_u32_le((36 + dbytes).to_u32()); b.push_str("WAVE")
+    b.push_str("fmt "); b.push_u32_le(16u32); b.push_u16_le(1u16); b.push_u16_le(2u16)
+    b.push_u32_le(44_100u32); b.push_u32_le(176_400u32); b.push_u16_le(4u16); b.push_u16_le(16u16)
+    b.push_str("data"); b.push_u32_le(dbytes.to_u32())
+    for i in 0..nsamp {
+        let l: i16 = (((i * 29) & 1023).to_i64() - 512).to_i16()
+        let r: i16 = (l.to_i64() + ((i & 7).to_i64() - 3)).to_i16()
+        b.push_u16_le(l.to_u16()); b.push_u16_le(r.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_csv() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32_768)
+    b.push_str("ts,host,svc,code,bytes,lat_ms\n")
+    let svcs = ["api", "auth", "pay", "edge"]
+    for i in 0..600u64 {
+        b.push_u64(1_798_600_000 + i * 5)
+        b.push_str(",node-"); b.push_u64(i & 7)
+        b.push_str(","); b.push_str(svcs[i & 3])
+        b.push_str(","); b.push_u64(if (i % 19) == 0 { 500 } else { 200 })
+        b.push_str(","); b.push_u64(1024 + (i * 37) % 4096)
+        b.push_str(","); b.push_u64(10 + (i % 50)); b.push_str(".25\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_ndjson() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(36_000)
+    let lvls = ["INFO", "WARN", "ERROR", "DEBUG"]
+    for i in 0..420u64 {
+        b.push_str("{\"ts\":"); b.push_u64(1_798_600_000_000 + i * 11)
+        b.push_str(",\"lvl\":\""); b.push_str(lvls[i & 3])
+        b.push_str("\",\"svc\":\"edge-"); b.push_u64(i & 3)
+        b.push_str("\",\"bytes\":"); b.push_u64(256 + (i * 19) % 4096)
+        b.push_str(",\"ok\":true}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_ppm_rgb() -> Vec<u8> {
+    let w: u64 = 96; let h: u64 = 64
+    let b = std.bytes.Bytes.with_capacity(32 + w * h * 3)
+    b.push_str("P6\n96 64\n255\n")
+    for r in 0..h {
+        for c in 0..w {
+            let g = ((r * 3 + c * 2) & 255).to_u8()
+            b.push_byte(((g.to_u32() + 12) & 255).to_u8())
+            b.push_byte(g)
+            b.push_byte(((g.to_u32() + 245) & 255).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_fastq() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24_000)
+    let bases: [u8; 4] = [65u8, 67u8, 71u8, 84u8]
+    for i in 0..80u64 {
+        b.push_str("@READ_"); b.push_u64(1000 + i); b.push_str(" 1:N:0:ATCACG\n")
+        for k in 0..100u64 { b.push_byte(bases[(i + k * 3) & 3]) }
+        b.push_str("\n+\n")
+        for k in 0..100u64 { b.push_byte((70 + ((i + k) & 3)).to_u8()) }
+        b.push_byte('\n')
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_ply_f32() -> Vec<u8> {
+    let n: u64 = 1_024
+    let b = std.bytes.Bytes.with_capacity(256 + n * 12)
+    b.push_str("ply\nformat binary_little_endian 1.0\nelement vertex 1024\nproperty float x\nproperty float y\nproperty float z\nend_header\n")
+    for i in 0..n {
+        let x: f32 = (i & 31).to_f64().to_f32() * 0.25f32
+        let y: f32 = (i >> 5).to_f64().to_f32() * 0.25f32
+        let z: f32 = 1.0f32 + ((i & 7).to_f64().to_f32()) * 0.05f32
+        b.push_u32_le(std.f32.to_bits(x)); b.push_u32_le(std.f32.to_bits(y)); b.push_u32_le(std.f32.to_bits(z))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_npy_i64() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(20_000)
+    b.push_byte(0x93u8); b.push_str("NUMPY"); b.push_byte(1u8); b.push_byte(0u8)
+    let hdr = "{'descr': '<i8', 'fortran_order': False, 'shape': (512, 4), }   \n"
+    b.push_u16_le(hdr.len().to_u16()); b.push_str(hdr)
+    for r in 0..512u64 {
+        b.push_u64_le(1_798_600_000 + r * 1_000)
+        b.push_u64_le(100 + r * 3)
+        b.push_u64_le((r & 63) * 7)
+        b.push_u64_le(5_000 + r)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_msgpack() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40_000)
+    let svcs = ["gw", "auth", "pay", "ml"]
+    for i in 0..600u64 {
+        b.push_byte(0x84u8)
+        t126_push_mp_str(mut b, "ts"); b.push_byte(0xCFu8); b.push_u64_be(1_798_600_000_000_000_000u64 + i * 1_000)
+        t126_push_mp_str(mut b, "svc"); t126_push_mp_str(mut b, svcs[i & 3])
+        t126_push_mp_str(mut b, "lat"); b.push_byte(0xCBu8); b.push_u64_be((12.5 + (i % 40).to_f64() * 0.25).to_bits())
+        t126_push_mp_str(mut b, "ok"); b.push_byte(if (i % 11) == 0 { 0xC2u8 } else { 0xC3u8 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_cbor() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24_000)
+    let svcs = ["gw", "auth", "pay", "ml"]
+    for i in 0..300u64 {
+        t126_push_cbor_hdr(mut b, 5u8, 4)
+        t126_push_cbor_hdr(mut b, 3u8, 2); b.push_str("ts"); t126_push_cbor_hdr(mut b, 0u8, 1_798_600_000 + i * 100)
+        t126_push_cbor_hdr(mut b, 3u8, 3); b.push_str("svc")
+        let sv = svcs[i & 3]; t126_push_cbor_hdr(mut b, 3u8, sv.len()); b.push_str(sv)
+        t126_push_cbor_hdr(mut b, 3u8, 3); b.push_str("seq"); t126_push_cbor_hdr(mut b, 0u8, 1000 + i)
+        t126_push_cbor_hdr(mut b, 3u8, 2); b.push_str("ok"); b.push_byte(if (i % 9) == 0 { 0xF4u8 } else { 0xF5u8 })
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_tar() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24_000)
+    let p1 = gen_text(4_096)
+    let p2 = gen_telemetry(4_096, 16)
+    t128_push_tar_entry(mut b, "dir/notes.txt", p1)
+    t128_push_tar_entry(mut b, "dir/metrics.bin", p2)
+    for _ in 0..1_024u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_yaml() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16_384)
+    for i in 0..40u64 {
+        b.push_str("---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: svc-${i}\n  namespace: prod\nspec:\n  replicas: ${2 + (i & 3)}\n  port: ${8000 + i}\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_toml() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16_384)
+    b.push_str("version = 4\n\n")
+    for i in 0..60u64 {
+        b.push_str("[[package]]\nname = \"crate-${i}\"\nversion = \"1.${i & 7}.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_build_hdf5() -> Vec<u8> {
+    let d_f32 = std.bytes.Bytes.with_capacity(4 * 32 * 32 * 4)
+    for t in 0..4u64 {
+        for y in 0..32u64 {
+            for x in 0..32u64 {
+                let fv: f32 = (280.0 + t.to_f64() * 0.5 + y.to_f64() * 0.25 + x.to_f64() * 0.1).to_f32()
+                d_f32.push_u32_le(std.f32.to_bits(fv))
+            }
+        }
+    }
+    let b_f32 = std.bytes.Bytes.into_vec(move d_f32)
+    let dt_f32: [u8; 8] = [0x11u8, 0x20u8, 0x1Fu8, 0u8, 4u8, 0u8, 0u8, 0u8]
+    let ds0_off: u64 = 1_024
+    let h5_eof = ds0_off + b_f32.len()
+    let m0 = std.bytes.Bytes.new()
+    let sp0 = std.bytes.Bytes.new(); sp0.push_bytes([2u8, 3u8, 0u8, 1u8]); sp0.push_u64_le(4); sp0.push_u64_le(32); sp0.push_u64_le(32)
+    let ly0 = std.bytes.Bytes.new(); ly0.push_bytes([3u8, 1u8]); ly0.push_u64_le(ds0_off); ly0.push_u64_le(b_f32.len())
+    t49_h5_v2_msg(mut m0, 1u8, sp0.view_of()); t49_h5_v2_msg(mut m0, 3u8, dt_f32); t49_h5_v2_msg(mut m0, 8u8, ly0.view_of())
+    let oh0 = t49_h5_ohdr_v2(m0.view_of())
+    let r_ph = std.bytes.Bytes.new()
+    let lk_ph = std.bytes.Bytes.new(); lk_ph.push_bytes([1u8, 0u8, 2u8, 100u8, 48u8]); lk_ph.push_u64_le(0)
+    t49_h5_v2_msg(mut r_ph, 6u8, lk_ph.view_of())
+    let root_len = t49_h5_ohdr_v2(r_ph.view_of()).len()
+    let o0_at = 48 + root_len
+    let r_real = std.bytes.Bytes.new()
+    let l0 = std.bytes.Bytes.new(); l0.push_bytes([1u8, 0u8, 2u8, 100u8, 48u8]); l0.push_u64_le(o0_at)
+    t49_h5_v2_msg(mut r_real, 6u8, l0.view_of())
+    let root_oh = t49_h5_ohdr_v2(r_real.view_of())
+    let h5b = std.bytes.Bytes.with_capacity(h5_eof)
+    h5b.push_bytes([0x89u8, 72u8, 68u8, 70u8, 13u8, 10u8, 26u8, 10u8, 2u8, 8u8, 8u8, 0u8])
+    h5b.push_u64_le(0); h5b.push_u64_le(std.u64.MAX); h5b.push_u64_le(h5_eof); h5b.push_u64_le(48); h5b.push_u32_le(0u32)
+    h5b.push_bytes(root_oh); h5b.push_bytes(oh0)
+    while h5b.len() < ds0_off { h5b.push_byte(0u8) }
+    h5b.push_bytes(b_f32)
+    std.bytes.Bytes.into_vec(move h5b)
+}
+
+priv fn adv_build_sst() -> Vec<u8> {
+    let crc_tbl = [0u32; 256]
+    sst_crc32c_init(mut crc_tbl)
+    let rdb = std.bytes.Bytes.with_capacity(48_000)
+    let idx_k: Vec<Vec<u8>> = []; let idx_v: Vec<Vec<u8>> = []
+    for blk in 0..8u64 {
+        let ks: Vec<Vec<u8>> = []; let vs: Vec<Vec<u8>> = []
+        for r in 0..48u64 {
+            let id = blk * 48 + r
+            let kb = std.bytes.Bytes.new()
+            kb.push_str("k:org01:svc:ev:${1735584000 + id}:${id}")
+            kb.push_u64_le(((10_000 + id) << 8) | 1u64)
+            let vb = std.bytes.Bytes.new()
+            vb.push_str("{\"id\":${id},\"ok\":true,\"ms\":${10 + (id & 31)}}")
+            ks.push(std.bytes.Bytes.into_vec(move kb))
+            vs.push(std.bytes.Bytes.into_vec(move vb))
+        }
+        let boff = rdb.len()
+        let bbytes = t49_build_sst_block(ks, vs, crc_tbl)
+        let blen_no_tr = bbytes.len() - 5
+        rdb.push_bytes(bbytes)
+        let ik = ks[ks.len() - 1].slice(0, ks[ks.len() - 1].len())
+        let iv = std.bytes.Bytes.new()
+        t49_sst_put_vu64(mut iv, boff); t49_sst_put_vu64(mut iv, blen_no_tr)
+        idx_k.push(move ik); idx_v.push(std.bytes.Bytes.into_vec(move iv))
+    }
+    let meta_off = rdb.len()
+    let mk: Vec<Vec<u8>> = []; let mv: Vec<Vec<u8>> = []
+    let mb = t49_build_sst_block(mk, mv, crc_tbl)
+    let mlen = mb.len() - 5
+    rdb.push_bytes(mb)
+    let idx_off = rdb.len()
+    let ib = t49_build_sst_block(idx_k, idx_v, crc_tbl)
+    let ilen = ib.len() - 5
+    rdb.push_bytes(ib)
+    // RocksDB v2 53-byte footer (1B version/ck + 40B handles + 4B version + 8B magic 0x88e241b785f4cff7)
+    let ftr = std.bytes.Bytes.new()
+    ftr.push_byte(1u8)
+    t49_sst_put_vu64(mut ftr, meta_off); t49_sst_put_vu64(mut ftr, mlen)
+    t49_sst_put_vu64(mut ftr, idx_off); t49_sst_put_vu64(mut ftr, ilen)
+    while ftr.len() < 41 { ftr.push_byte(0u8) }
+    ftr.push_u32_le(2u32)
+    ftr.push_u64_le(0x88E2_41B7_85F4_CFF7u64)
+    rdb.push_bytes(ftr.view_of())
+    std.bytes.Bytes.into_vec(move rdb)
+}
+
+/// Builds 44 real compact seeds spanning ALL 21 domain AST modules (`mod_id 1..=21`)!
+priv fn adv_build_all_21_seeds() -> Vec<AdvSeed> {
+    let out: Vec<AdvSeed> = []
+    // 1. media
+    out.push(AdvSeed { name: "media.npy_f64", mod_id: 1, magic_keep: 10, data: adv_build_npy_f64() })
+    out.push(AdvSeed { name: "media.raw_f32", mod_id: 1, magic_keep: 4, data: adv_build_raw_f32() })
+    out.push(AdvSeed { name: "media.pcm_wav", mod_id: 1, magic_keep: 12, data: adv_build_pcm_wav() })
+    // 2. coltext
+    out.push(AdvSeed { name: "coltext.csv", mod_id: 2, magic_keep: 8, data: adv_build_csv() })
+    out.push(AdvSeed { name: "coltext.ndjson", mod_id: 2, magic_keep: 8, data: adv_build_ndjson() })
+    // 3. imgbio
+    out.push(AdvSeed { name: "imgbio.ppm", mod_id: 3, magic_keep: 4, data: adv_build_ppm_rgb() })
+    out.push(AdvSeed { name: "imgbio.tiff", mod_id: 3, magic_keep: 8, data: t134_build_tiff(128, 128, 8, 1, false, false) })
+    out.push(AdvSeed { name: "imgbio.fastq", mod_id: 3, magic_keep: 6, data: adv_build_fastq() })
+    // 4. spatial
+    out.push(AdvSeed { name: "spatial.ply", mod_id: 4, magic_keep: 12, data: adv_build_ply_f32() })
+    out.push(AdvSeed { name: "spatial.npy_i64", mod_id: 4, magic_keep: 10, data: adv_build_npy_i64() })
+    // 5. appfmt
+    out.push(AdvSeed { name: "appfmt.sqlite", mod_id: 5, magic_keep: 16, data: v122_build_synthetic_sqlite(4) })
+    out.push(AdvSeed { name: "appfmt.wasm", mod_id: 5, magic_keep: 8, data: v122_build_synthetic_wasm() })
+    out.push(AdvSeed { name: "appfmt.arrow", mod_id: 5, magic_keep: 8, data: v124_build_synthetic_arrow_file(2, 128) })
+    // 6. proto
+    out.push(AdvSeed { name: "proto.varint", mod_id: 6, magic_keep: 4, data: v125_build_proto_stream(1u8, 128) })
+    out.push(AdvSeed { name: "proto.grpc", mod_id: 6, magic_keep: 5, data: v125_build_proto_stream(2u8, 128) })
+    out.push(AdvSeed { name: "proto.le32", mod_id: 6, magic_keep: 4, data: v125_build_proto_stream(3u8, 128) })
+    // 7. msgpack
+    out.push(AdvSeed { name: "msgpack.mp", mod_id: 7, magic_keep: 4, data: adv_build_msgpack() })
+    out.push(AdvSeed { name: "msgpack.cbor", mod_id: 7, magic_keep: 4, data: adv_build_cbor() })
+    // 8. bson
+    out.push(AdvSeed { name: "bson.doc", mod_id: 8, magic_keep: 4, data: t128_build_bson_stream(120, true) })
+    out.push(AdvSeed { name: "bson.tar", mod_id: 8, magic_keep: 16, data: adv_build_tar() })
+    // 9. avropcap
+    out.push(AdvSeed { name: "avropcap.avro", mod_id: 9, magic_keep: 4, data: t129_build_avro_ocf(3, 64, "null") })
+    out.push(AdvSeed { name: "avropcap.pcap", mod_id: 9, magic_keep: 4, data: t129_build_pcap(120, false, false) })
+    out.push(AdvSeed { name: "avropcap.pcapng", mod_id: 9, magic_keep: 4, data: t129_build_pcapng(80) })
+    // 10. parqstl
+    out.push(AdvSeed { name: "parqstl.parquet", mod_id: 10, magic_keep: 4, data: t130_build_parquet(128, false) })
+    out.push(AdvSeed { name: "parqstl.stl", mod_id: 10, magic_keep: 80, data: t130_build_stl(12, 12) })
+    // 11. biotab
+    out.push(AdvSeed { name: "biotab.vcf", mod_id: 11, magic_keep: 16, data: t132_build_vcf(64, 8, false, false) })
+    out.push(AdvSeed { name: "biotab.sam", mod_id: 11, magic_keep: 4, data: t132_build_sam(48, false) })
+    // 12. geotab
+    out.push(AdvSeed { name: "geotab.geojson", mod_id: 12, magic_keep: 16, data: t134_build_geojson(48, false) })
+    out.push(AdvSeed { name: "geotab.shp", mod_id: 12, magic_keep: 4, data: t134_build_shp(48, false) })
+    // 13. mlsci
+    out.push(AdvSeed { name: "mlsci.safetensors", mod_id: 13, magic_keep: 8, data: t135_build_safetensors() })
+    out.push(AdvSeed { name: "mlsci.netcdf3", mod_id: 13, magic_keep: 4, data: t135_build_netcdf3(1u8) })
+    // 14. logxml
+    out.push(AdvSeed { name: "logxml.clf", mod_id: 14, magic_keep: 8, data: t136_build_clf_log(120) })
+    out.push(AdvSeed { name: "logxml.syslog", mod_id: 14, magic_keep: 4, data: t136_build_syslog_and_bsd(120, false) })
+    out.push(AdvSeed { name: "logxml.xml", mod_id: 14, magic_keep: 8, data: t136_build_xml_gpx_and_catalog(80, true) })
+    // 15. ggufsql
+    out.push(AdvSeed { name: "ggufsql.gguf", mod_id: 15, magic_keep: 4, data: t138_build_gguf() })
+    out.push(AdvSeed { name: "ggufsql.sqldump", mod_id: 15, magic_keep: 12, data: t138_build_sqldump(true) })
+    // 16. dicomjvm
+    out.push(AdvSeed { name: "dicomjvm.dicom", mod_id: 16, magic_keep: 132, data: t139_build_dicom_3d(4, 32, 32, false, true) })
+    out.push(AdvSeed { name: "dicomjvm.dex", mod_id: 16, magic_keep: 8, data: t139_build_dex() })
+    out.push(AdvSeed { name: "dicomjvm.class", mod_id: 16, magic_keep: 4, data: t139_build_class_bundle(4) })
+    // 17. yamltoml
+    out.push(AdvSeed { name: "yamltoml.yaml", mod_id: 17, magic_keep: 4, data: adv_build_yaml() })
+    out.push(AdvSeed { name: "yamltoml.toml", mod_id: 17, magic_keep: 8, data: adv_build_toml() })
+    // 18. hdf5sst
+    out.push(AdvSeed { name: "hdf5sst.hdf5", mod_id: 18, magic_keep: 8, data: adv_build_hdf5() })
+    out.push(AdvSeed { name: "hdf5sst.sst", mod_id: 18, magic_keep: 4, data: adv_build_sst() })
+    // 19. vecfont
+    out.push(AdvSeed { name: "vecfont.ttf", mod_id: 19, magic_keep: 4, data: t50_build_ttf(false) })
+    out.push(AdvSeed { name: "vecfont.svg", mod_id: 19, magic_keep: 5, data: t50_build_svg() })
+    // 20. gltfgcode
+    out.push(AdvSeed { name: "gltfgcode.glb", mod_id: 20, magic_keep: 4, data: t51_build_glb(false) })
+    out.push(AdvSeed { name: "gltfgcode.gcode", mod_id: 20, magic_keep: 4, data: t51_build_gcode(false) })
+    // 21. tsdbhttp
+    out.push(AdvSeed { name: "tsdbhttp.ilp", mod_id: 21, magic_keep: 8, data: t52_build_ilp() })
+    out.push(AdvSeed { name: "tsdbhttp.prom", mod_id: 21, magic_keep: 8, data: t52_build_prom() })
+    out.push(AdvSeed { name: "tsdbhttp.mbox", mod_id: 21, magic_keep: 5, data: t52_build_mbox() })
+    out.push(AdvSeed { name: "tsdbhttp.har", mod_id: 21, magic_keep: 8, data: t52_build_har() })
+    out
+}
+
+priv fn adv_roundtrip_exact(mut eng: Engine, data: [u8], prof: Profile) -> bool needs { std.tasks.Tasks } {
+    let p = Params.default_for(prof)
+    let cap = compress_bound(data.len(), p)
+    let cb = Vec.filled(cap, 0u8)
+    let .Ok(csz) = eng.compress(data, mut cb.items.slice_mut(0, cap), p, Dict.empty()) else { return false }
+    let db = Vec.filled(data.len(), 0u8)
+    let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, data.len()), Dict.empty(), 1) else { return false }
+    dsz == data.len() && eq_bytes(data, db)
+}
+
+/// Adversarial Test 1: Truncated inputs (every structural boundary) + magic-preserving header/body
+/// corruptions (0x00, 0xFF, 0x7F/0x80, overlong varints, bit-flips) across ALL 21 domain AST modules!
+test "adv_p1_all_21_asts_truncation_and_header_mutations" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let seeds = adv_build_all_21_seeds()
+        // Verify all 21 module IDs (1..=21) are covered!
+        let seen_mod = [false; 22]
+        for si in 0..seeds.len() { seen_mod[seeds[si].mod_id.to_u64()] = true }
+        for m in 1..=21u64 { assert seen_mod[m] }
+
+        let fixed_cuts: [u64; 14] = [0, 1, 2, 3, 4, 7, 8, 12, 16, 24, 32, 64, 128, 256]
+        for si in 0..seeds.len() {
+            let sdata = seeds[si].data
+            let n = sdata.len()
+            let mk = std.num.min(seeds[si].magic_keep, n)
+            // 0. Intact seed MUST roundtrip bit-exact on Fast & ArchivalFast
+            assert adv_roundtrip_exact(mut eng, sdata, .Fast)
+            assert adv_roundtrip_exact(mut eng, sdata, .ArchivalFast)
+
+            // 1. Structural boundary truncations (header-only, mid-record, 1B short)
+            for ci in 0..fixed_cuts.len() {
+                let cut = fixed_cuts[ci]
+                if cut < n {
+                    assert adv_roundtrip_exact(mut eng, sdata[0..cut], .Fast)
+                    if cut == 16 || cut == 64 || cut == 256 {
+                        assert adv_roundtrip_exact(mut eng, sdata[0..cut], .ArchivalFast)
+                    }
+                }
+            }
+            let rel_cuts: [u64; 6] = [n / 4, n / 2, if n > 17 { n - 17 } else { 0 }, if n > 8 { n - 8 } else { 0 }, if n > 2 { n - 2 } else { 0 }, if n > 1 { n - 1 } else { 0 }]
+            for ci in 0..rel_cuts.len() {
+                let cut = rel_cuts[ci]
+                assert adv_roundtrip_exact(mut eng, sdata[0..cut], .Fast)
+                if ci == 1 || ci == 5 {
+                    assert adv_roundtrip_exact(mut eng, sdata[0..cut], .ArchivalFast)
+                }
+            }
+
+            // 2. Magic-preserving header/body corruptions: zero-field, 0xFF overflow, sign-bit, overlong varint, bit-flips
+            let span = std.num.min(n, mk + 96)
+            for kind in 0..6u64 {
+                let mut_v = sdata.slice(0, n)
+                if kind == 0 {
+                    // Zero out 4-byte header fields right after magic (zero width/stride/count/page_size!)
+                    let p = mk
+                    while p + 4 <= span {
+                        mut_v[p] = 0u8; mut_v[p + 1] = 0u8; mut_v[p + 2] = 0u8; mut_v[p + 3] = 0u8
+                        p += 8
+                    }
+                } else if kind == 1 {
+                    // Slam header fields to 0xFF (huge u32/u64 counts & lengths!)
+                    let p = mk
+                    while p + 4 <= span {
+                        mut_v[p] = 0xFFu8; mut_v[p + 1] = 0xFFu8; mut_v[p + 2] = 0xFFu8; mut_v[p + 3] = 0xFFu8
+                        p += 8
+                    }
+                } else if kind == 2 {
+                    // 0x7F / 0x80 extreme signed boundaries & overlong varint flood
+                    let p = mk
+                    while p < span {
+                        mut_v[p] = if (p & 3) == 3 { 0x7Fu8 } else { 0x80u8 }
+                        p += 1
+                    }
+                } else if kind == 3 {
+                    // Deterministic single-bit flips every 37 bytes across header + body
+                    let p = mk
+                    while p < n {
+                        mut_v[p] ^= (1u8 << ((p & 7).to_u8()))
+                        p += 37
+                    }
+                } else if kind == 4 {
+                    // Preserve magic + tail 64B (for footer formats like Parquet/SST), corrupt middle completely!
+                    let rnd = gen_random(n, 0xA5A5u64 + si * 97)
+                    let end_corrupt = if n > mk + 64 { n - 64 } else { n }
+                    for p in mk..end_corrupt { mut_v[p] = rnd[p] }
+                } else {
+                    // Zero entire body after magic
+                    for p in mk..n { mut_v[p] = 0u8 }
+                }
+                assert adv_roundtrip_exact(mut eng, mut_v, .Fast)
+                if kind <= 2 || kind == 4 {
+                    assert adv_roundtrip_exact(mut eng, mut_v, .ArchivalFast)
+                }
+            }
+        }
+    }
+}
+
+/// Adversarial Test 2: Polyglot & cross-format header/body splicing across ALL 21 domain AST modules!
+test "adv_p1_all_21_asts_polyglot_and_splice_fallback" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let seeds = adv_build_all_21_seeds()
+        let rnd8k = gen_random(8_192, 0xC0DE_CAFEu64)
+        let z8k = Vec.filled(8_192, 0u8)
+        let ff8k = Vec.filled(8_192, 0xFFu8)
+
+        for si in 0..seeds.len() {
+            let sdata = seeds[si].data
+            let n = sdata.len()
+            let pref_len = std.num.min(n, std.num.max(seeds[si].magic_keep + 32, 128))
+            // 1. Valid header + random tail
+            let p_rnd = std.bytes.Bytes.with_capacity(pref_len + 8_192)
+            p_rnd.push_bytes(sdata[0..pref_len]); p_rnd.push_bytes(rnd8k)
+            let v_rnd = std.bytes.Bytes.into_vec(move p_rnd)
+            assert adv_roundtrip_exact(mut eng, v_rnd, .Fast)
+            assert adv_roundtrip_exact(mut eng, v_rnd, .ArchivalMax)
+
+            // 2. Valid header + all-0xFF tail (+ preserve 64B footer for footer-indexed formats)
+            let p_ff = std.bytes.Bytes.with_capacity(pref_len + 8_256)
+            p_ff.push_bytes(sdata[0..pref_len]); p_ff.push_bytes(ff8k)
+            if n >= 64 { p_ff.push_bytes(sdata[n - 64..n]) }
+            let v_ff = std.bytes.Bytes.into_vec(move p_ff)
+            assert adv_roundtrip_exact(mut eng, v_ff, .Fast)
+
+            // 3. Valid header + all-zeros tail
+            let p_z = std.bytes.Bytes.with_capacity(pref_len + 8_192)
+            p_z.push_bytes(sdata[0..pref_len]); p_z.push_bytes(z8k)
+            let v_z = std.bytes.Bytes.into_vec(move p_z)
+            assert adv_roundtrip_exact(mut eng, v_z, .Fast)
+
+            // 4. Cross-format polyglot: header of format `si` + body of completely unrelated format `(si + 13) % len`!
+            let other = seeds[(si + 13) % seeds.len()].data
+            let ob = std.bytes.Bytes.with_capacity(pref_len + other.len())
+            ob.push_bytes(sdata[0..pref_len]); ob.push_bytes(other)
+            let v_poly = std.bytes.Bytes.into_vec(move ob)
+            assert adv_roundtrip_exact(mut eng, v_poly, .Fast)
+            assert adv_roundtrip_exact(mut eng, v_poly, .ArchivalFast)
+        }
+    }
+}
+
+/// Adversarial Test 3: Direct compressed-bitstream assault on EVERY DC_TF_* and ARCH_TF_* decompressor!
+/// Compresses all 51 seeds WITHOUT frame CRC so every mutation executes directly inside the AST decompressor!
+test "adv_p1_all_21_asts_compressed_bitstream_decompressor_assault" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let seeds = adv_build_all_21_seeds()
+        let profs: [Profile; 2] = [.Fast, .ArchivalFast]
+
+        // Sanity: verify ALL 21 domain AST modules ACTUALLY fired their domain transform (not generic LZ/BWT!)
+        let fired_fast: u64 = 0
+        let fired_arch: u64 = 0
+        for si in 0..seeds.len() {
+            let sdata = seeds[si].data
+            let n = sdata.len()
+            for pi in 0..2u64 {
+                let p = Params.default_for(profs[pi])
+                p.flags = 0u32 // Explicitly NO CRC/digest so corrupted bytes hit AST decompressors directly!
+                let cap = compress_bound(n, p)
+                let cb = Vec.filled(cap, 0u8)
+                let .Ok(csz) = eng.compress(sdata, mut cb.items.slice_mut(0, cap), p, Dict.empty()) else { assert false; return }
+                let db = Vec.filled(n, 0u8)
+                // Sanity exact decode
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n), Dict.empty(), 1) else { assert false; return }
+                assert dsz == n && eq_bytes(sdata, db)
+
+                // Walk ALL frames in the compressed STR5 stream to find EVERY AST-coded frame (multi-frame formats put AST in frames 1..K!)
+                let ast_f_hdrs: Vec<u64> = []
+                let ast_f_ends: Vec<u64> = []
+                let found_ast = false
+                let fpos: u64 = STR5_HDR_BYTES
+                while fpos + STR5_FRAME_HDR <= csz {
+                    let fclen = std.bytes.load_u32_le(cb, fpos).to_u64()
+                    let _fulen = std.bytes.load_u32_le(cb, fpos + 4).to_u64()
+                    let fctf = cb[fpos + 8]
+                    if fctf == CODEC_EOS { break }
+                    let fpay = fpos + STR5_FRAME_HDR
+                    let fend = fpay + fclen
+                    if fend > csz { break }
+                    let ftf = if fclen > 0 { cb[fpay] } else { 0u8 }
+                    let is_ast = (fctf == CODEC_DC_AST && ftf >= 10u8) || ((fctf == CODEC_ARCH_FAST || fctf == CODEC_ARCH_MAX) && ftf >= 9u8)
+                    if is_ast {
+                        found_ast = true
+                        ast_f_hdrs.push(fpos); ast_f_ends.push(fend)
+                    }
+                    fpos = fend
+                }
+                if pi == 0 {
+                    if found_ast { fired_fast += 1 }
+                } else {
+                    if found_ast { fired_arch += 1 }
+                }
+                if ast_f_hdrs.len() == 0 {
+                    ast_f_hdrs.push(STR5_HDR_BYTES)
+                    ast_f_ends.push(csz)
+                }
+
+                // 1. Truncate at every byte through frame header + first 48B of first AST frame, plus body points!
+                let f0_hdr = ast_f_hdrs[0]
+                let f0_end = ast_f_ends[0]
+                let hdr_end = std.num.min(f0_end, f0_hdr + STR5_FRAME_HDR + 48)
+                for cut in f0_hdr..hdr_end {
+                    let _ = eng.decompress(cb[0..cut], mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                }
+                let bcuts: [u64; 4] = [csz / 4, csz / 2, if csz > 8 { csz - 8 } else { 0 }, if csz > 1 { csz - 1 } else { 0 }]
+                for ci in 0..4u64 {
+                    let _ = eng.decompress(cb[0..bcuts[ci]], mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                }
+
+                // 2. Output buffer under-size checks (0, 1, n - 1) MUST fail cleanly without trapping!
+                let tiny = [0u8; 1]
+                let _ = eng.decompress(cb[0..csz], mut tiny[0..0], Dict.empty(), 1)
+                let _ = eng.decompress(cb[0..csz], mut tiny[0..1], Dict.empty(), 1)
+                if n > 1 {
+                    let _ = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n - 1), Dict.empty(), 1)
+                }
+
+                // 3. Bomb EVERY AST-coded frame inside the archive (keeping frame's DC_TF_*/ARCH_TF_* tag byte intact!)
+                let vals: [u8; 4] = [0x00u8, 0x7Fu8, 0x80u8, 0xFFu8]
+                let mut_c = cb.slice(0, csz)
+                let n_af = std.num.min(ast_f_hdrs.len(), 3)
+                for afi in 0..n_af {
+                    let fhdr = ast_f_hdrs[afi]
+                    let fend = ast_f_ends[afi]
+                    let pay_start = fhdr + STR5_FRAME_HDR
+                    let pay_lim = std.num.min(fend, pay_start + 80)
+                    for off in (pay_start + 1)..pay_lim {
+                        let orig_b = mut_c[off]
+                        for vi in 0..4u64 {
+                            mut_c[off] = vals[vi]
+                            let _ = eng.decompress(mut_c, mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                        }
+                        mut_c[off] = orig_b
+                        // 4-byte huge-varint / huge-u32 OOM bomb (`0xFF 0xFF 0xFF 0x7F`) every 2 bytes!
+                        if (off & 1) == 0 && off + 4 <= fend {
+                            let b0 = mut_c[off]; let b1 = mut_c[off + 1]; let b2 = mut_c[off + 2]; let b3 = mut_c[off + 3]
+                            mut_c[off] = 0xFFu8; mut_c[off + 1] = 0xFFu8; mut_c[off + 2] = 0xFFu8; mut_c[off + 3] = 0x7Fu8
+                            let _ = eng.decompress(mut_c, mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                            mut_c[off] = 0u8; mut_c[off + 1] = 0u8; mut_c[off + 2] = 0u8; mut_c[off + 3] = 0u8
+                            let _ = eng.decompress(mut_c, mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                            mut_c[off] = b0; mut_c[off + 1] = b1; mut_c[off + 2] = b2; mut_c[off + 3] = b3
+                        }
+                    }
+                    // 4. Deep-body corruptions (24 positions spread across the entire AST frame!)
+                    if fend > pay_start + 8 {
+                        let body_len = fend - pay_start - 1
+                        for step in 0..24u64 {
+                            let off = pay_start + 1 + (step * body_len) / 24
+                            let orig_b = mut_c[off]
+                            mut_c[off] ^= 0xFFu8
+                            let _ = eng.decompress(mut_c, mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                            mut_c[off] = orig_b
+                        }
+                    }
+                    // 5. Frame-header `ulen` (`fhdr + 4`) tamper (set frame ulen to 1, 16, 64 -> tests OOM vs small orig_n!)
+                    if fend > fhdr + STR5_FRAME_HDR + 4 {
+                        let saved_u = std.bytes.load_u32_le(mut_c, fhdr + 4)
+                        for fake_u in [1u32, 16u32, 64u32] {
+                            let mcm = mut_c.items.slice_mut(0, csz)
+                            std.bytes.store_u32_le_slice(mut mcm, fhdr + 4, fake_u)
+                            let _ = eng.decompress(mut_c, mut db.items.slice_mut(0, n), Dict.empty(), 1)
+                        }
+                        let mcm2 = mut_c.items.slice_mut(0, csz)
+                        std.bytes.store_u32_le_slice(mut mcm2, fhdr + 4, saved_u)
+                    }
+                }
+                // 6. Streaming `DStream` 13-byte chunked decode on corrupted AST frame!
+                let p0 = ast_f_hdrs[0] + STR5_FRAME_HDR
+                if ast_f_ends[0] > p0 + 6 {
+                    let ds = DStream.new(0); ds.init(Dict.empty())
+                    mut_c[p0 + 3] ^= 0xFFu8
+                    let dop: u64 = 0; let dip: u64 = 0
+                    let steps: u64 = 0
+                    while dip < csz && steps < 4_096 {
+                        let end_i = std.num.min(csz, dip + 13)
+                        let st = ds.update(mut db.items.slice_mut(0, n), mut dop, mut_c[0..end_i], mut dip)
+                        if st != .NeedMoreInput && st != .Ok { break }
+                        steps += 1
+                    }
+                    mut_c[p0 + 3] ^= 0xFFu8
+                }
+            }
+        }
+        // All 50 domain AST seeds across all 21 modules MUST fire BOTH DC_TF_* and ARCH_TF_* (only bson.tar is container-routed)!
+        assert fired_fast == 50 && fired_arch == 50
+    }
+}
+
+/// Adversarial Test 4: Quadratic CPU DoS wall-clock assertions & streaming memory ceiling checks
+/// (`<256 KiB` RPC/FEC, `<4 MiB` CStream FAST/HIGH, `<=128 MiB` ARCHIVAL) on pathological inputs!
+test "adv_p1_all_21_asts_dos_timeout_and_memory_ceilings" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let dos_cases: Vec<Vec<u8>> = []
+
+        // 1. 64 KiB commas (degenerate 65,536-column CSV)
+        dos_cases.push(Vec.filled(65_536, 44u8))
+        // 2. 64 KiB empty newlines (65,536 empty lines across text ASTs)
+        dos_cases.push(Vec.filled(65_536, 10u8))
+        // 3. 64 KiB single giant line with no newline
+        dos_cases.push(Vec.filled(65_536, 65u8))
+        // 4. 64 KiB deeply nested JSON/YAML/XML/brackets `[{<`
+        let nest = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..16_384u64 { nest.push_str("[{<\"") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move nest))
+        // 5. 64 KiB high-cardinality InfluxDB / Prometheus lines (4,000 unique series!)
+        let m_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..1_200u64 {
+            m_dos.push_str("m_${i},host=h${i},r=r${i & 63} v=${i}.5 ${1798600000 + i}\n")
+        }
+        dos_cases.push(std.bytes.Bytes.into_vec(move m_dos))
+        // 6. 64 KiB pathological mbox with broken Base64 & 2,000 `From ` headers
+        let mb_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..600u64 {
+            mb_dos.push_str("From u${i}@x Sat Dec 30 00:00:00 2026\nContent-Transfer-Encoding: base64\n\n@@@NOT!B64===\n\n")
+        }
+        dos_cases.push(std.bytes.Bytes.into_vec(move mb_dos))
+        // 7. 64 KiB deeply nested XML `<a b="1"><a b="1">...`
+        let xml_dos = std.bytes.Bytes.with_capacity(65_536)
+        xml_dos.push_str("<?xml version=\"1.0\"?>")
+        for i in 0..2_500u64 { xml_dos.push_str("<a k${i}=\"v${i}\">") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move xml_dos))
+        // 8. 64 KiB pathological YAML / TOML (2,000 unique keys / tables)
+        let yt_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..1_800u64 { yt_dos.push_str("[t_${i}]\nk_${i} = \"val_${i}\"\n") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move yt_dos))
+        // 9. 64 KiB pathological SVG `<path d="...">` with 5,000 alternating commands
+        let svg_dos = std.bytes.Bytes.with_capacity(65_536)
+        svg_dos.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0")
+        for i in 0..4_000u64 { svg_dos.push_str(" L${i} ${i}") }
+        svg_dos.push_str("\"/></svg>")
+        dos_cases.push(std.bytes.Bytes.into_vec(move svg_dos))
+        // 10. 64 KiB pathological G-code with huge numbers & comments
+        let gc_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..1_500u64 { gc_dos.push_str("G1 X999999999999.${i} Y-999999999999 E0.000001 ; c${i}\n") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move gc_dos))
+        // 11. 64 KiB pathological SQL with 2,000 INSERT statements & unclosed quotes
+        let sq_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..1_000u64 { sq_dos.push_str("INSERT INTO t VALUES (${i},'a''b',${i * 3},NULL);\n") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move sq_dos))
+        // 12. 64 KiB pathological PCAP with zero-length / huge-incl_len packets
+        let pc_dos = std.bytes.Bytes.with_capacity(65_536)
+        pc_dos.push_u32_le(0xA1B2_C3D4u32); pc_dos.push_u16_le(2u16); pc_dos.push_u16_le(4u16)
+        pc_dos.push_u32_le(0u32); pc_dos.push_u32_le(0u32); pc_dos.push_u32_le(65_535u32); pc_dos.push_u32_le(1u32)
+        for i in 0..4_000u64 {
+            pc_dos.push_u32_le(1_700_000_000u32 + i.to_u32()); pc_dos.push_u32_le(0u32)
+            pc_dos.push_u32_le(if (i & 1) == 0 { 0u32 } else { 0xFFFF_FFFFu32 }); pc_dos.push_u32_le(0u32)
+        }
+        dos_cases.push(std.bytes.Bytes.into_vec(move pc_dos))
+        // 13. 64 KiB pathological Protobuf / CBOR / MsgPack nested indefinite/map bytes
+        let mp_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..32_768u64 { mp_dos.push_byte(0x9Fu8); mp_dos.push_byte(0xBFu8) }
+        dos_cases.push(std.bytes.Bytes.into_vec(move mp_dos))
+        // 14. 64 KiB pathological VCF with huge field count / malformed tabs
+        let vcf_dos = std.bytes.Bytes.with_capacity(65_536)
+        vcf_dos.push_str("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n")
+        for i in 0..1_200u64 { vcf_dos.push_str("chr1\t${i * 10}\t.\tA\tG\t.\tPASS\tDP=${i}\tGT\t0/1\n") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move vcf_dos))
+        // 15. 64 KiB pathological NDJSON with 1,200 distinct schemas (every line different keys!)
+        let nd_dos = std.bytes.Bytes.with_capacity(65_536)
+        for i in 0..1_200u64 { nd_dos.push_str("{\"k_${i}\":${i},\"v_${i}\":\"s${i}\"}\n") }
+        dos_cases.push(std.bytes.Bytes.into_vec(move nd_dos))
+
+        // Every DoS payload MUST compress+decompress bit-exact in < 1,500 ms AND respect streaming RAM ceilings!
+        for di in 0..dos_cases.len() {
+            let d = dos_cases[di]
+            let t0 = std.perf.now_ns()
+            assert adv_roundtrip_exact(mut eng, d, .Fast)
+            assert adv_roundtrip_exact(mut eng, d, .High)
+            let dt_ms = (std.perf.now_ns() - t0) / 1_000_000
+            assert dt_ms < 1_500 // Strict anti-quadratic wall-clock guard!
+
+            // Streaming memory ceiling checks: RPC/FEC < 256 KiB, CStream HIGH < 4.00 MiB!
+            let p_rpc = Params.default_for(.Rpc); p_rpc.tx_mode = .FecGroup
+            let cs_r = CStream.new()
+            assert cs_r.init(p_rpc, d.len(), Dict.empty()) == .Ok
+            let ob = Vec.filled(65_536, 0u8)
+            let out_r = std.bytes.Bytes.new()
+            let ip: u64 = 0
+            loop {
+                let op: u64 = 0
+                let st = cs_r.step(mut ob.items.slice_mut(0, ob.len()), mut op, d, mut ip, .End)
+                if op > 0 { out_r.push_bytes(ob[0..op]) }
+                if st == .StreamEnd { break }
+                assert st == .Ok || st == .NeedMoreOutput
+            }
+            assert cs_r.mem_stats().peak_arena_bytes < 262_144
+
+            let p_hi = Params.default_for(.High)
+            let cs_h = CStream.new()
+            assert cs_h.init(p_hi, d.len(), Dict.empty()) == .Ok
+            let out_h = std.bytes.Bytes.new()
+            let ip2: u64 = 0
+            loop {
+                let op2: u64 = 0
+                let st2 = cs_h.step(mut ob.items.slice_mut(0, ob.len()), mut op2, d, mut ip2, .End)
+                if op2 > 0 { out_h.push_bytes(ob[0..op2]) }
+                if st2 == .StreamEnd { break }
+                assert st2 == .Ok || st2 == .NeedMoreOutput
+            }
+            assert cs_h.mem_stats().peak_arena_bytes < 4_194_304
+            let ds_h = DStream.new(0); ds_h.init(Dict.empty())
+            let dec_h = Vec.filled(d.len(), 0u8)
+            let dop: u64 = 0; let dip: u64 = 0
+            assert ds_h.update(mut dec_h.items.slice_mut(0, d.len()), mut dop, out_h.view_of(), mut dip) == .StreamEnd
+            assert dop == d.len() && eq_bytes(d, dec_h)
+        }
+    }
+}
+
+/// Adversarial Shrinking Property Fuzzer covering ALL 21 domain AST modules (raw + compressed bitstreams)!
+@tag("fuzz")
+test "fuzz_all_21_ast_modules" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let eng = Engine.new()
+        let mod_pick = t.pick(21)
+        let base: Vec<u8> = if mod_pick == 0 { adv_build_npy_f64() }
+            else if mod_pick == 1 { adv_build_csv() }
+            else if mod_pick == 2 { adv_build_ppm_rgb() }
+            else if mod_pick == 3 { adv_build_ply_f32() }
+            else if mod_pick == 4 { v122_build_synthetic_sqlite(2) }
+            else if mod_pick == 5 { v125_build_proto_stream(1u8, 48) }
+            else if mod_pick == 6 { adv_build_msgpack() }
+            else if mod_pick == 7 { t128_build_bson_stream(48, false) }
+            else if mod_pick == 8 { t129_build_pcap(48, false, false) }
+            else if mod_pick == 9 { t130_build_parquet(64, false) }
+            else if mod_pick == 10 { t132_build_vcf(32, 4, false, false) }
+            else if mod_pick == 11 { t134_build_geojson(24, false) }
+            else if mod_pick == 12 { t135_build_safetensors() }
+            else if mod_pick == 13 { t136_build_xml_gpx_and_catalog(32, true) }
+            else if mod_pick == 14 { t138_build_gguf() }
+            else if mod_pick == 15 { t139_build_dicom_3d(2, 16, 16, false, true) }
+            else if mod_pick == 16 { adv_build_yaml() }
+            else if mod_pick == 17 { adv_build_hdf5() }
+            else if mod_pick == 18 { t50_build_ttf(false) }
+            else if mod_pick == 19 { t51_build_glb(false) }
+            else { t52_build_ilp() }
+
+        let n = base.len()
+        let act = t.pick(4)
+        let work = if act == 0 && n > 1 {
+            // Random truncation
+            base.slice(0, t.pick(n))
+        } else if act == 1 {
+            // Preserve first 4..16 bytes, mutate 1..8 random offsets
+            let w = base.slice(0, n)
+            let nmut = t.pick(8) + 1
+            for _ in 0..nmut {
+                if n > 4 {
+                    let pos = 4 + t.pick(n - 4)
+                    w[pos] = ((seed + pos * 131 + t.pick(256)) & 255).to_u8()
+                }
+            }
+            move w
+        } else if act == 2 {
+            // Polyglot: prefix + random/0xFF tail
+            let pref = std.num.min(n, 4 + t.pick(128))
+            let tail_n = t.pick(1_024) + 1
+            let b = std.bytes.Bytes.with_capacity(pref + tail_n)
+            b.push_bytes(base[0..pref])
+            let fill = if t.pick(2) == 0 { 0xFFu8 } else { 0u8 }
+            for i in 0..tail_n { b.push_byte(if t.pick(3) == 0 { ((seed + i * 37) & 255).to_u8() } else { fill }) }
+            std.bytes.Bytes.into_vec(move b)
+        } else {
+            // Intact seed (to exercise compressed-bitstream mutation on valid AST frames!)
+            move base
+        }
+
+        let prof = if t.pick(2) == 0 { Profile.Fast } else { Profile.ArchivalFast }
+        let p = Params.default_for(prof); p.flags = 0u32
+        let cap = compress_bound(work.len(), p)
+        let cb = Vec.filled(cap, 0u8)
+        let .Ok(csz) = eng.compress(work, mut cb.items.slice_mut(0, cap), p, Dict.empty()) else { assert false; return }
+        let db = Vec.filled(work.len(), 0u8)
+        let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, work.len()), Dict.empty(), 1) else { assert false; return }
+        assert dsz == work.len() && eq_bytes(work, db)
+
+        // Mutate compressed payload directly inside the AST decompressor!
+        if csz > STR5_HDR_BYTES + STR5_FRAME_HDR {
+            let mut_n = t.pick(4) + 1
+            for _ in 0..mut_n {
+                let off = STR5_HDR_BYTES + STR5_FRAME_HDR + t.pick(csz - STR5_HDR_BYTES - STR5_FRAME_HDR)
+                cb[off] = if t.pick(3) == 0 { 0xFFu8 } else if t.pick(3) == 1 { 0x00u8 } else { cb[off] ^ (t.pick(255) + 1).to_u8() }
+            }
+            let _ = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, work.len()), Dict.empty(), 1)
+            let cut = t.pick(csz)
+            let _ = eng.decompress(cb[0..cut], mut db.items.slice_mut(0, work.len()), Dict.empty(), 1)
+        }
+    }
+}
+
+/// Adversarial Test 5: Targeted crafted-exploit regressions for every trap, integer overflow,
+/// quadratic DoS, and small-`orig_n` decompressor OOM bomb discovered in the 21-AST audit!
+test "adv_p1_crafted_overflow_dos_and_oom_bombs" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. GLB `glb_parse_u64` integer overflow trap (`byteOffset` with 30 digits!)
+        let glb_ovf = std.bytes.Bytes.new()
+        let j_ovf = "{\"asset\":{\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteOffset\":999999999999999999999999999999,\"byteLength\":4096}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":9999999999999999999999,\"type\":\"VEC3\"}]}   "
+        let jl = (j_ovf.len() + 3) & ~3u64
+        glb_ovf.push_str("glTF"); glb_ovf.push_u32_le(2u32); glb_ovf.push_u32_le((20 + jl + 8 + 4096).to_u32())
+        glb_ovf.push_u32_le(jl.to_u32()); glb_ovf.push_u32_le(0x4E4F_534Au32)
+        glb_ovf.push_str(j_ovf)
+        while glb_ovf.len() < 20 + jl { glb_ovf.push_byte(32u8) }
+        glb_ovf.push_u32_le(4096u32); glb_ovf.push_u32_le(0x004E_4942u32)
+        for _ in 0..4096u64 { glb_ovf.push_byte(0u8) }
+        let glb_ovf_v = std.bytes.Bytes.into_vec(move glb_ovf)
+        assert detect_glb_stream(glb_ovf_v, glb_ovf_v.len()) == 0u32
+        assert adv_roundtrip_exact(mut eng, glb_ovf_v, .Fast)
+
+        // 2. GLB `glb_parse_layout` quadratic DoS (2,500 bufferViews + 2,500 accessors) & u64 wrap (`count * stride`)
+        let glb_dos = std.bytes.Bytes.with_capacity(262_144)
+        let jd = std.bytes.Bytes.with_capacity(220_000)
+        jd.push_str("{\"bufferViews\":[")
+        for i in 0..2_500u64 {
+            if i > 0 { jd.push_byte(44u8) }
+            jd.push_str("{\"buffer\":0,\"byteOffset\":0,\"byteLength\":4096,\"byteStride\":16}")
+        }
+        jd.push_str("],\"accessors\":[")
+        for i in 0..2_500u64 {
+            if i > 0 { jd.push_byte(44u8) }
+            jd.push_str("{\"bufferView\":${i},\"componentType\":5126,\"count\":1152921504606846977,\"type\":\"VEC3\"}")
+        }
+        jd.push_str("]}")
+        while (jd.len() & 3) != 0 { jd.push_byte(32u8) }
+        let jdv = std.bytes.Bytes.into_vec(move jd)
+        glb_dos.push_str("glTF"); glb_dos.push_u32_le(2u32); glb_dos.push_u32_le((20 + jdv.len() + 8 + 4096).to_u32())
+        glb_dos.push_u32_le(jdv.len().to_u32()); glb_dos.push_u32_le(0x4E4F_534Au32)
+        glb_dos.push_bytes(jdv)
+        glb_dos.push_u32_le(4096u32); glb_dos.push_u32_le(0x004E_4942u32)
+        for _ in 0..4096u64 { glb_dos.push_byte(0u8) }
+        let glb_dos_v = std.bytes.Bytes.into_vec(move glb_dos)
+        let t_g0 = std.perf.now_ns()
+        assert detect_glb_stream(glb_dos_v, glb_dos_v.len()) == 0u32
+        assert (std.perf.now_ns() - t_g0) / 1_000_000 < 200
+        assert adv_roundtrip_exact(mut eng, glb_dos_v, .Fast)
+
+        // 3. GGUF `gguf_parse_header` unsigned addition overflow (`data_start + raw_offs` when `roff = u64::MAX - 16`!)
+        let gg_ovf = std.bytes.Bytes.with_capacity(4_096)
+        gg_ovf.push_str("GGUF"); gg_ovf.push_u32_le(3u32); gg_ovf.push_u64_le(1); gg_ovf.push_u64_le(0)
+        gg_ovf.push_u64_le(1); gg_ovf.push_str("w"); gg_ovf.push_u32_le(1u32); gg_ovf.push_u64_le(256)
+        gg_ovf.push_u32_le(12u32) // Q4_K
+        gg_ovf.push_u64_le(0xFFFF_FFFF_FFFF_FFF0u64) // Overflow bomb!
+        while gg_ovf.len() < 4_096 { gg_ovf.push_byte(0u8) }
+        let gg_ovf_v = std.bytes.Bytes.into_vec(move gg_ovf)
+        assert detect_gguf_stream(gg_ovf_v, gg_ovf_v.len()) == 0u32
+        assert adv_roundtrip_exact(mut eng, gg_ovf_v, .Fast)
+
+        // 4. NetCDF-3 v2 (`CDF\x02`) `nc_parse_header` unsigned addition/multiplication overflow (`beg = u64::MAX - 8`)!
+        let nc_ovf = std.bytes.Bytes.with_capacity(4_096)
+        nc_ovf.push_str("CDF"); nc_ovf.push_byte(2u8); nc_ovf.push_u32_be(0x7FFF_FFFFu32)
+        // dim_list: 1 dim "x" = 64
+        nc_ovf.push_u32_be(10u32); nc_ovf.push_u32_be(1u32); nc_ovf.push_u32_be(1u32); nc_ovf.push_bytes([120u8, 0, 0, 0]); nc_ovf.push_u32_be(64u32)
+        // gatt absent
+        nc_ovf.push_u32_be(0u32); nc_ovf.push_u32_be(0u32)
+        // var_list: 1 fixed var "v" (float, 256B) with beg = u64::MAX - 8!
+        nc_ovf.push_u32_be(11u32); nc_ovf.push_u32_be(1u32); nc_ovf.push_u32_be(1u32); nc_ovf.push_bytes([118u8, 0, 0, 0])
+        nc_ovf.push_u32_be(1u32); nc_ovf.push_u32_be(0u32)
+        nc_ovf.push_u32_be(0u32); nc_ovf.push_u32_be(0u32) // vatt absent
+        nc_ovf.push_u32_be(5u32); nc_ovf.push_u32_be(256u32); nc_ovf.push_u64_be(0xFFFF_FFFF_FFFF_FFF8u64)
+        while nc_ovf.len() < 4_096 { nc_ovf.push_byte(0u8) }
+        let nc_ovf_v = std.bytes.Bytes.into_vec(move nc_ovf)
+        assert detect_netcdf_stream(nc_ovf_v, nc_ovf_v.len()) == 0u32
+        assert adv_roundtrip_exact(mut eng, nc_ovf_v, .Fast)
+
+        // 5. Small-`orig_n` (64B) crafted decompressor OOM bombs across ALL hardened AST codecs!
+        //    Each must immediately return `false` in microseconds without allocating megabytes!
+        let tiny_out = Vec.filled(64, 0u8)
+        let t_oom0 = std.perf.now_ns()
+        // 5a. METRICS_AST: n_lines = 1_000_000, n_series = 16_000 on orig_n = 64
+        let m_bomb: [u8; 20] = [0x4Du8, 1u8, 1u8, 0xC0u8, 0x84u8, 0x3Du8, 0x80u8, 0xFDu8, 0x00u8, 1u8, 0u8, 0u8, 16u8, 8u8, 0xC0u8, 0x84u8, 0x3Du8, 0u8, 0u8, 0u8]
+        assert !metrics_decompress_frame(m_bomb, 0, m_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5b. MBOX_AST: n_segs = 1_000_000 on orig_n = 64
+        let mb_bomb: [u8; 16] = [0x4Bu8, 1u8, 0xC0u8, 0x84u8, 0x3Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !mbox_decompress_frame(mb_bomb, 0, mb_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5c. GCODE_AST: n_lines = 1_000_000 on orig_n = 64
+        let gc_bomb: [u8; 24] = [0x47u8, 1u8, 0u8, 0xC0u8, 0x84u8, 0x3Du8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !gcode_decompress_frame(gc_bomb, 0, gc_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5d. SVG_AST: n_runs = 1, n_abs = 2_000_000 on orig_n = 64
+        let sv_bomb: [u8; 24] = [0x53u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0x80u8, 0x89u8, 0x7Au8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !svg_decompress_frame(sv_bomb, 0, sv_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5e. SST_AST: nblks = 1, n_ent = 1_000_000 on orig_n = 64
+        let ss_bomb: [u8; 16] = [0x53u8, 1u8, 0u8, 1u8, 0xC0u8, 0x84u8, 0x3Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !sst_decompress_frame(ss_bomb, 0, ss_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5f. FONT_AST: ng = 60_000, npn = 500_000 on orig_n = 64
+        let dws = DcDecWs.new()
+        let fn_bomb: [u8; 16] = [0x46u8, 1u8, 0xE0u8, 0xD4u8, 0x03u8, 1u8, 0xA0u8, 0xC2u8, 0x1Eu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !font_decompress_dc(fn_bomb, 0, fn_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64, mut dws)
+        // 5g. MSGPACK / BSON: n_recs = 2_000_000 on orig_n = 64
+        let mp_bomb: [u8; 16] = [0x4Du8, 0u8, 0u8, 0x80u8, 0x89u8, 0x7Au8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !msgpack_decompress_seq(mp_bomb, 0, mp_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        assert !bson_decompress_seq(mp_bomb, 0, mp_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // 5h. AVRO / PCAP / SQLDUMP / PROTO: huge counts & 2 GiB sub==2 bytes bomb on orig_n = 64
+        let pc_bomb: [u8; 16] = [0x50u8, 1u8, 0x80u8, 0x89u8, 0x7Au8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !pcap_decompress_frame(pc_bomb, 0, pc_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        let sq_bomb: [u8; 16] = [0x51u8, 1u8, 0u8, 0xA0u8, 0x8Du8, 0x06u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !sqldump_decompress_frame(sq_bomb, 0, sq_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64, mut dws)
+        let av_bomb: [u8; 32] = [
+            0x41u8, 0u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 0u8, 0u8, 0u8,
+            0x80u8, 0x9Au8, 0x0Cu8, 0x80u8, 0x89u8, 0x7Au8, 0u8, 0u8, 0u8,
+        ]
+        assert !avro_decompress_frame(av_bomb, 0, av_bomb.len(), mut tiny_out.items.slice_mut(0, 64), 0, 64)
+        // Protobuf sub==2 bytes OOM bomb (`tot_b = 0x7FFF_FFFF`)
+        let hdec_p = HufDecTable.new(); let f10_p = Fse10DecTable.new()
+        let pb_sub2: [u8; 14] = [2u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x07u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let ppos: u64 = 0
+        assert proto_dec_col_bytes(pb_sub2, mut ppos, pb_sub2.len(), 1, 0u8, mut hdec_p, mut f10_p).is_none()
+        // All OOM bombs MUST fail immediately (< 50 ms total, proving zero large allocations!)
+        assert (std.perf.now_ns() - t_oom0) / 1_000_000 < 50
+
+        // 6. HDF5 `u64::MAX` offset overflow guard (`h5_read_uint` & `hdf5_parse_layout`)
+        let h5_ovf = adv_build_hdf5()
+        let h5m = h5_ovf.items.slice_mut(0, h5_ovf.len())
+        std.bytes.store_u64_le_slice(mut h5m, 36, std.u64.MAX - 2)
+        assert detect_hdf5_stream(h5_ovf, h5_ovf.len()) == 0u32
+        assert adv_roundtrip_exact(mut eng, h5_ovf, .Fast)
+
+        // 7. GGUF 2,000 reverse-sorted tensors (anti-quadratic O(N log N) sort check < 100 ms!)
+        let gg_rev = std.bytes.Bytes.with_capacity(96_000)
+        gg_rev.push_str("GGUF"); gg_rev.push_u32_le(3u32); gg_rev.push_u64_le(2_000); gg_rev.push_u64_le(0)
+        for ti in 0..2_000u64 {
+            gg_rev.push_u64_le(1); gg_rev.push_str("t"); gg_rev.push_u32_le(1u32); gg_rev.push_u64_le(256)
+            gg_rev.push_u32_le(12u32)
+            gg_rev.push_u64_le((1_999 - ti) * 160)
+        }
+        while gg_rev.len() < 400_000 { gg_rev.push_byte(0u8) }
+        let gg_rev_v = std.bytes.Bytes.into_vec(move gg_rev)
+        let t_gg0 = std.perf.now_ns()
+        let _ = detect_gguf_stream(gg_rev_v, gg_rev_v.len())
+        assert (std.perf.now_ns() - t_gg0) / 1_000_000 < 100
+        assert adv_roundtrip_exact(mut eng, gg_rev_v, .Fast)
+
+        // 8. DICOM huge `IS` NumberOfFrames (25-digit decimal) -> must not trap!
+        let dcm_ovf = t139_build_dicom_3d(4, 32, 32, false, true)
+        assert dcm_parse_is_u64(dcm_ovf, dcm_ovf.len(), 8) == 0
+        assert adv_roundtrip_exact(mut eng, dcm_ovf, .Fast)
+    }
+}

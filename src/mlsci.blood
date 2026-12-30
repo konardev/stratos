@@ -730,7 +730,7 @@ pub fn st_parse_header(src: [u8], total_size: u64) -> StHeader {
                     return st_header_bad()
                 }
             }
-            if tensors.len() >= 65_536 { return st_header_bad() }
+            if off_e > 1_000_000_000_000_000u64 || tensors.len() >= 65_536 { return st_header_bad() }
             tensors.push(StTensor { start: lim + off_s, end: lim + off_e, dtype: dt, _pad: 0u8, _pad2: 0u16, _pad3: 0u32 })
         }
         p = st_skip_ws(src, p, lim)
@@ -1785,6 +1785,7 @@ priv fn nc_skip_attrs(src: [u8], p0: u64, lim: u64) -> (bool, u64) {
 }
 
 /// Strict zero-schema Unidata NetCDF-3 (`CDF\x01` / `CDF\x02`) header parser.
+@overflow(wrap)
 pub fn nc_parse_header(src: [u8], total_size: u64) -> NcHeader {
     let n = src.len()
     if n < 32 { return nc_header_bad() }
@@ -1894,7 +1895,8 @@ pub fn nc_parse_header(src: [u8], total_size: u64) -> NcHeader {
         }
         if is_rec {
             if rec_vars.len() == 0 { rec_begin = beg }
-            if beg != rec_begin + rec_stride { return nc_header_bad() }
+            if rec_stride > std.u64.MAX - rec_begin || beg != rec_begin + rec_stride { return nc_header_bad() }
+            if vsize > std.u64.MAX - rec_stride { return nc_header_bad() }
             rec_stride += vsize
             rec_vars.push(nv)
         } else {
@@ -1910,7 +1912,7 @@ pub fn nc_parse_header(src: [u8], total_size: u64) -> NcHeader {
     let prev_end = hdr_end
     for i in 0..fixed_vars.len() {
         let fv = fixed_vars[i]
-        if fv.begin < prev_end { return nc_header_bad() }
+        if fv.begin < prev_end || fv.vsize > std.u64.MAX - fv.begin { return nc_header_bad() }
         if has_ts && fv.begin + fv.vsize > total_size { return nc_header_bad() }
         prev_end = fv.begin + fv.vsize
     }
@@ -1925,7 +1927,7 @@ pub fn nc_parse_header(src: [u8], total_size: u64) -> NcHeader {
     if rec_vars.len() > 0 {
         if rec_begin < prev_end || rec_stride == 0 { return nc_header_bad() }
         if has_ts && numrecs > 0 {
-            if rec_begin + numrecs * rec_stride > total_size { return nc_header_bad() }
+            if rec_begin > total_size || numrecs > (total_size - rec_begin) / rec_stride { return nc_header_bad() }
         }
     }
 

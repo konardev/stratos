@@ -233,6 +233,7 @@ priv fn gg_eq_key(src: [u8], pos: u64, len: u64, lit: str) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn gguf_parse_header(src: [u8], total_size: u64) -> GgufParsed {
     let bad = GgufParsed { ok: false, data_start: 0, spans: [] }
     let n = src.len()
@@ -298,26 +299,24 @@ priv fn gguf_parse_header(src: [u8], total_size: u64) -> GgufParsed {
     if data_start > GG_MAX_HDR { return bad }
     if total_size != std.u64.MAX && data_start >= total_size { return bad }
 
-    // Build sorted span index (insertion sort — usually already sorted!)
+    // Build sorted span index in O(N log N) (anti-quadratic against reverse-sorted attacker headers!)
     let ord = Vec.with_capacity(nt)
     for i in 0..nt { ord.push(i) }
-    for i in 1..nt {
-        let key = ord[i]
-        let ko = raw_offs[key]
-        let j = i
-        while j > 0 && raw_offs[ord[j - 1]] > ko {
-            ord[j] = ord[j - 1]
-            j -= 1
-        }
-        ord[j] = key
+    ord.sort_by { a, b =>
+        let oa = raw_offs[a]; let ob = raw_offs[b]
+        if oa < ob { Ordering.Less } else if oa > ob { Ordering.Greater } else { Ordering.Equal }
     }
 
     let spans: Vec<GgufSpan> = Vec.with_capacity(nt)
     let prev_end = data_start
     for i in 0..nt {
         let idx = ord[i]
-        let s = data_start + raw_offs[idx]
-        let e = s + raw_lens[idx]
+        let ro = raw_offs[idx]
+        let rl = raw_lens[idx]
+        if ro > std.u64.MAX - data_start { return bad }
+        let s = data_start + ro
+        if rl > std.u64.MAX - s { return bad }
+        let e = s + rl
         if s < prev_end { return bad } // overlapping tensors -> reject!
         if total_size != std.u64.MAX && e > total_size { return bad }
         spans.push(GgufSpan { abs_start: s, abs_end: e, blk_bytes: raw_blks[idx], mode: raw_modes[idx] })
@@ -2025,12 +2024,12 @@ priv fn sql_enc_blob(
 
 @overflow(wrap)
 priv fn sql_dec_blob(
-    src: [u8], mut pos: u64, s_end: u64, mut dws: DcDecWs,
+    src: [u8], mut pos: u64, s_end: u64, max_out: u64, mut dws: DcDecWs,
 ) -> (bool, Vec<u8>) {
     let .Some(n32) = get_varint(src, mut pos, s_end) else { return (false, []) }
     let n = n32.to_u64()
     if n == 0 { return (true, []) }
-    if n > 8_388_608 || pos >= s_end { return (false, []) }
+    if n > 8_388_608 || n > max_out || pos >= s_end { return (false, []) }
     let cm = src[pos]; pos += 1
     let out = Vec.filled(n, 0u8); let om = out.items.slice_mut(0, n)
     if cm == 0u8 {
@@ -2410,9 +2409,9 @@ pub fn sqldump_decompress_frame(
     let pos = s_at + 3
     let .Some(ns32) = get_varint(src, mut pos, s_end) else { return false }
     let n_segs = ns32.to_u64()
-    if n_segs == 0 || n_segs > 65_536 { return false }
+    if n_segs == 0 || n_segs > 65_536 || n_segs > orig_n { return false }
 
-    let (ok_r, raw_pool) = sql_dec_blob(src, mut pos, s_end, mut dws)
+    let (ok_r, raw_pool) = sql_dec_blob(src, mut pos, s_end, orig_n, mut dws)
     if !ok_r { return false }
     let rp_pos: u64 = 0
     let rp_len = raw_pool.len()
@@ -2447,7 +2446,7 @@ pub fn sqldump_decompress_frame(
             }
             let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
             let nr = nr32.to_u64()
-            if nr == 0 || nr > 2_000_000 || pos >= s_end { return false }
+            if nr == 0 || nr > 2_000_000 || nr > out_end - out_p || pos >= s_end { return false }
             let nc = src[pos].to_u64(); pos += 1
             if nc < 2 || nc > SQLD_MAX_COLS { return false }
 
@@ -2510,7 +2509,7 @@ pub fn sqldump_decompress_frame(
             let sm = std.bytes.load_u64_le(src, pos); pos += 8
             let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
             let nr = nr32.to_u64()
-            if nr == 0 || nr > 2_000_000 || pos >= s_end { return false }
+            if nr == 0 || nr > 2_000_000 || nr > out_end - out_p || pos >= s_end { return false }
             let nc = src[pos].to_u64(); pos += 1
             if nc < 2 || nc > SQLD_MAX_COLS { return false }
 
