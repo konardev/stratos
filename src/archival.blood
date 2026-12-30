@@ -4548,6 +4548,17 @@ priv fn arch_compress_block_inner(
     // Zero-schema IEEE-754 f32/f64 tensor (`ARCH_TF_FLOAT = 9`) & 16/24-bit PCM audio (`ARCH_TF_PCM = 10`) fast-paths!
     // Checked BEFORE generic stride/split so floats & PCM audio aren't hijacked by 1D byte-stride or slow BWT!
     if force_stride == 0 {
+        let sp_h = detect_spatial_header(src, n)
+        let sp_h = if sp_h.rec_len > 0 { sp_h } else { detect_spatial_raw_f32(src) }
+        if sp_h.rec_len > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let sp_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+            let ssz = spatial_compress_par(src, sp_h, 0, mut dst, d_at + 1, max_out, sp_pf)
+            if ssz > 0 && 1 + ssz < n + 1 {
+                dst[d_at] = ARCH_TF_SPATIAL
+                return 1 + ssz
+            }
+        }
         let (fb, fch, fpm) = detect_float_tensor(src)
         if fb > 0 {
             let max_out = std.num.min(d_end, d_at + n + 1)
@@ -4603,6 +4614,16 @@ priv fn arch_compress_block_inner(
                 if isz > 0 && (1 + isz) * 100 < n * 92 {
                     dst[d_at] = ARCH_TF_IMG8
                     return 1 + isz
+                }
+            }
+            let sp_i = detect_spatial_raw_int(src)
+            if sp_i.rec_len > 0 {
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let sp_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+                let ssz = spatial_compress_par(src, sp_i, 0, mut dst, d_at + 1, max_out, sp_pf)
+                if ssz > 0 && 1 + ssz < n + 1 {
+                    dst[d_at] = ARCH_TF_SPATIAL
+                    return 1 + ssz
                 }
             }
         }
@@ -5049,6 +5070,13 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_DNA {
         if !dna_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_SPATIAL {
+        if !spatial_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
             return .None
         }
         h.done = true

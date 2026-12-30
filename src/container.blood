@@ -942,11 +942,22 @@ priv fn compress_one_frame_payload(
     compress_one_frame_payload_img(src, mut dst, d_at, d_end, prof, params, dict, mut w, inner_par, skip_incomp, Img8Hint.none(), 0)
 }
 
-@overflow(wrap)
 priv fn compress_one_frame_payload_img(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
     img_hint: Img8Hint, blk_off: u64,
+) -> (u64, u8) needs { std.tasks.Tasks } {
+    compress_one_frame_payload_hints(
+        src, mut dst, d_at, d_end, prof, params, dict, mut w, inner_par, skip_incomp,
+        img_hint, SpatialHint.none(), blk_off,
+    )
+}
+
+@overflow(wrap)
+priv fn compress_one_frame_payload_hints(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
+    img_hint: Img8Hint, sp_hint: SpatialHint, blk_off: u64,
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     let n = src.len()
     if n == 0 { return (0, CODEC_RAW) }
@@ -974,6 +985,15 @@ priv fn compress_one_frame_payload_img(
                 return (1 + isz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if sp_hint.rec_len > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let sp_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+            let ssz = spatial_compress_par(src, sp_hint, blk_off, mut dst, d_at + 1, max_out, sp_pf)
+            if ssz > 0 && 1 + ssz < n {
+                dst[d_at] = ARCH_TF_SPATIAL
+                return (1 + ssz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchEncWs.new() }
         let am = if prof == .ArchivalMax { ArchMode.Max } else { ArchMode.Fast }
         let cs = arch_compress_block(src, mut dst, d_at, d_end, mut aws, am, inner_par, f_stride)
@@ -994,6 +1014,15 @@ priv fn compress_one_frame_payload_img(
             dst[d_at] = DC_TF_IMG8
             w.dc = .Some(move dws)
             return (1 + isz, CODEC_DC_AST)
+        }
+    }
+    if sp_hint.rec_len > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let ssz = spatial_compress_seq(src, sp_hint, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
+        if ssz > 0 && 1 + ssz < n {
+            dst[d_at] = DC_TF_SPATIAL
+            w.dc = .Some(move dws)
+            return (1 + ssz, CODEC_DC_AST)
         }
     }
     if prof == .Turbo {
@@ -1033,8 +1062,17 @@ priv fn compress_one_frame_payload_img(
             w.dc = .Some(move dws)
             return (cs_s, CODEC_DC_AST)
         }
-        // Also allow zero-schema `FLT_AST` (4-stream Huff + RAW mantissa!) & `PCM_AST` (Fixed 0..4!) in TURBO when pre-probed!
+        // Also allow zero-schema `SPATIAL_AST`, `FLT_AST` (4-stream Huff + RAW mantissa!) & `PCM_AST` (Fixed 0..4!) in TURBO!
         if f_stride == 0 && dws.hint_stride == 0 {
+            let sp_f = detect_spatial_raw_f32(src)
+            if sp_f.rec_len > 0 {
+                dst[d_at] = DC_TF_SPATIAL
+                let s = spatial_compress_seq(src, sp_f, 0, mut dst, d_at + 1, d_end, false)
+                if s > 0 && 1 + s < n {
+                    w.dc = .Some(move dws)
+                    return (1 + s, CODEC_DC_AST)
+                }
+            }
             let (fb, fch, fpm) = detect_float_tensor(src)
             if fb > 0 {
                 dst[d_at] = 11
@@ -1048,6 +1086,15 @@ priv fn compress_one_frame_payload_img(
             if pbps > 0 {
                 dst[d_at] = 12
                 let s = pcm_compress_seq(src, pbps, pch, phdr, 0, mut dst, d_at + 1, d_end)
+                if s > 0 && 1 + s < n {
+                    w.dc = .Some(move dws)
+                    return (1 + s, CODEC_DC_AST)
+                }
+            }
+            let sp_i = detect_spatial_raw_int(src)
+            if sp_i.rec_len > 0 {
+                dst[d_at] = DC_TF_SPATIAL
+                let s = spatial_compress_seq(src, sp_i, 0, mut dst, d_at + 1, d_end, false)
                 if s > 0 && 1 + s < n {
                     w.dc = .Some(move dws)
                     return (1 + s, CODEC_DC_AST)
@@ -1779,17 +1826,32 @@ pub fn Engine.compress(
     } else {
         Img8Hint.none()
     }
-    if img_hint.w > 0 {
+    let sp_hint = if img_hint.w == 0 && !force_st && !is_rpc_profile(prof) && n >= 16_384 {
+        detect_spatial_header(src, n)
+    } else {
+        SpatialHint.none()
+    }
+    if img_hint.w > 0 || sp_hint.rec_len > 0 {
         pre_media = true
-    } else if !force_st && !is_arch_profile(prof) && !is_rpc_profile(prof) && n >= 262_144 {
+    } else if !force_st && !is_rpc_profile(prof) && n >= 65_536 {
         let probe_len = std.num.min(n, 262_144)
         let b0 = src[0..probe_len]
         if !is_block_incompressible(b0) {
-            let (fb0, _, _) = detect_float_tensor(b0)
-            let (pb0, _, _) = if fb0 == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
-            if fb0 > 0 || pb0 > 0 {
+            let spf0 = detect_spatial_raw_f32(b0)
+            let (fb0, _, _) = if spf0.rec_len == 0 { detect_float_tensor(b0) } else { (0u64, 0u64, 0u8) }
+            let (pb0, _, _) = if spf0.rec_len == 0 && fb0 == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
+            let spi0 = if spf0.rec_len == 0 && fb0 == 0 && pb0 == 0 { detect_spatial_raw_int(b0) } else { SpatialHint.none() }
+            if spf0.rec_len > 0 {
+                sp_hint = spf0
+                sp_hint.data_end = n
                 pre_media = true
-            } else {
+            } else if spi0.rec_len > 0 {
+                sp_hint = spi0
+                sp_hint.data_end = n
+                pre_media = true
+            } else if fb0 > 0 || pb0 > 0 {
+                pre_media = true
+            } else if !is_arch_profile(prof) && n >= 262_144 {
                 let (bs0, sg0) = detect_best_stride(b0, 0)
                 let min_sg0: u32 = if prof == .Structured { 384 } else { 512 }
                 if bs0 >= 4 && sg0 >= min_sg0 { pre_hint = bs0 }
@@ -1975,7 +2037,7 @@ pub fn Engine.compress(
                         if d0.hint_stride == 0 { d0.hint_stride = sh }
                         wm[0].dc = .Some(move d0)
                     }
-                    let (c1, t1) = compress_one_frame_payload_img(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, off)
+                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
                     if wm[0].dc is .Some(_) {
                         let d1 = std.mem.take(mut wm[0].dc)
                         if d1 is .Some(d_val) {
@@ -2100,7 +2162,7 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_img(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let v = Vec.filled(csz, 0u8)
                         let vm = v.items.slice_mut(0, csz)
@@ -2134,7 +2196,7 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_img(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let d2 = Vec.filled(csz, 0u8)
                         let vm = d2.items.slice_mut(0, csz)
@@ -2309,6 +2371,8 @@ priv fn decompress_par_sharded(
             img8_decompress_dc(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_DNA {
             dna_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_SPATIAL {
+            spatial_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2617,7 +2681,7 @@ pub fn Engine.decompress(
                 if fr.ctf == CODEC_RAW { continue }
                 if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
                     let tf0 = src[fr.pay_at]
-                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA { continue }
+                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL { continue }
                 }
                 break false
             } else { true }
@@ -2642,8 +2706,10 @@ pub fn Engine.decompress(
                             coltext_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
                         } else if tf0 == ARCH_TF_IMG8 {
                             img8_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
-                        } else {
+                        } else if tf0 == ARCH_TF_DNA {
                             dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
+                        } else {
+                            spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
                         }
                     }
                     if !ok { err_a.store(1, .Relaxed) }
@@ -2696,6 +2762,8 @@ pub fn Engine.decompress(
                                 img8_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else if tf0 == ARCH_TF_DNA {
                                 dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
+                            } else if tf0 == ARCH_TF_SPATIAL {
+                                spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -2749,6 +2817,8 @@ pub fn Engine.decompress(
                             img8_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_DNA {
                             dna_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
+                        } else if tf0 == ARCH_TF_SPATIAL {
+                            spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -2873,6 +2943,7 @@ pub struct CStream {
     pub ended: bool
     pub peak_bytes: u64
     pub img_hint: Img8Hint
+    pub sp_hint: SpatialHint
 }
 
 pub fn CStream.new() -> CStream {
@@ -2905,6 +2976,7 @@ pub fn CStream.new() -> CStream {
         ended: false,
         peak_bytes: 0,
         img_hint: Img8Hint.none(),
+        sp_hint: SpatialHint.none(),
     }
 }
 
@@ -2951,6 +3023,7 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
     cs.frame_seq = 0; cs.fec_gid = 0
     cs.initialized = true; cs.ended = false
     cs.img_hint = Img8Hint.none()
+    cs.sp_hint = SpatialHint.none()
 
     if !cs.pkt_mode {
         let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
@@ -3169,15 +3242,38 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     }
 
     if cs.frame_seq == 0 && !is_rpc_profile(cs.prof) && (cs.params.flags & FLAG_FORCE_STRIDE) == 0 && len >= 16_384 {
-        cs.img_hint = detect_img8_header(cs.in_stage.view_of())
+        let bv = cs.in_stage.view_of()
+        cs.img_hint = detect_img8_header(bv)
+        if cs.img_hint.w == 0 {
+            let sh = detect_spatial_header(bv, cs.pledged_size)
+            if sh.rec_len > 0 {
+                cs.sp_hint = sh
+            } else if !is_block_incompressible(bv) {
+                let spf = detect_spatial_raw_f32(bv)
+                if spf.rec_len > 0 {
+                    cs.sp_hint = spf
+                    cs.sp_hint.data_end = cs.pledged_size
+                } else {
+                    let (fb, _, _) = detect_float_tensor(bv)
+                    let (pb, _, _) = if fb == 0 { detect_pcm_audio(bv) } else { (0u64, 0u64, 0u64) }
+                    if fb == 0 && pb == 0 {
+                        let spi = detect_spatial_raw_int(bv)
+                        if spi.rec_len > 0 {
+                            cs.sp_hint = spi
+                            cs.sp_hint.data_end = cs.pledged_size
+                        }
+                    }
+                }
+            }
+        }
     }
     let need = old_sz + STR5_FRAME_HDR + len + 256
     cs.out_stage.resize(need, 0)
     let om = cs.out_stage.slice_mut(old_sz, need)
-    let (csz, ctf) = compress_one_frame_payload_img(
+    let (csz, ctf) = compress_one_frame_payload_hints(
         cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
         cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
-        cs.img_hint, cs.total_in,
+        cs.img_hint, cs.sp_hint, cs.total_in,
     )
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)

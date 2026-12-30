@@ -3067,3 +3067,203 @@ test "v119_coltext_v2_and_riscv_bcj_regression" {
         assert detect_risc_bcj_phase(gen_telemetry(32_768, 32)).0 == 0
     }
 }
+
+@overflow(wrap)
+priv fn v120_fill_f32_le(mut dst: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v.to_bits())
+}
+
+@overflow(wrap)
+priv fn v120_fill_f64_le(mut dst: [u8], at: u64, v: f64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v.to_bits())
+}
+
+test "v120_spatial_lidar_ply_sensor_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+
+        // 1. ASPRS LAS 1.2 Format 3 (227B hdr + 1,500 * 34B pts + 37B trailing EVLR!) + multi-block CStream propagation!
+        let n_las: u64 = 1_500
+        let las_n = 227 + n_las * 34 + 37
+        let las = Vec.filled(las_n, 0u8)
+        let lm = las.items.slice_mut(0, las_n)
+        lm[0] = 76; lm[1] = 65; lm[2] = 83; lm[3] = 70
+        lm[24] = 1; lm[25] = 2
+        std.bytes.store_u16_le_slice(mut lm, 94, 227u16)
+        std.bytes.store_u32_le_slice(mut lm, 96, 227u32)
+        lm[104] = 3
+        std.bytes.store_u16_le_slice(mut lm, 105, 34u16)
+        std.bytes.store_u32_le_slice(mut lm, 107, n_las.to_u32())
+        let lx: i32 = 100_000_000; let ly: i32 = 200_000_000; let lz: i32 = 125_000
+        for i in 0..n_las {
+            let o = 227 + i * 34
+            lx += 40 + (i & 7).to_i32()
+            ly += 2
+            lz += ((i & 3).to_i32() - 1)
+            std.bytes.store_u32_le_slice(mut lm, o, lx.to_u32())
+            std.bytes.store_u32_le_slice(mut lm, o + 4, ly.to_u32())
+            std.bytes.store_u32_le_slice(mut lm, o + 8, lz.to_u32())
+            std.bytes.store_u16_le_slice(mut lm, o + 12, (12_000 + (i & 63)).to_u16())
+            lm[o + 14] = 0x11u8; lm[o + 15] = 2u8; lm[o + 16] = 10u8; lm[o + 17] = 0u8
+            std.bytes.store_u16_le_slice(mut lm, o + 18, 12u16)
+            v120_fill_f64_le(mut lm, o + 20, 345678.0 + i.to_f64() * 0.00001)
+            std.bytes.store_u16_le_slice(mut lm, o + 28, (20_000 + (i & 31)).to_u16())
+            std.bytes.store_u16_le_slice(mut lm, o + 30, (22_000 + (i & 31)).to_u16())
+            std.bytes.store_u16_le_slice(mut lm, o + 32, (14_000 + (i & 31)).to_u16())
+        }
+        for t in 0..37u64 { lm[227 + n_las * 34 + t] = (0xA0 + t).to_u8() }
+        let sh_las = detect_spatial_header(las, las_n)
+        assert sh_las.kind == 1 && sh_las.rec_len == 34 && sh_las.n_fields == 13 && sh_las.data_end == 227 + n_las * 34
+        for pi in 0..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(las_n, pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(las, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < las_n * 30
+            let db = Vec.filled(las_n, 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, las_n), Dict.empty(), 0) else { assert false; return }
+            assert dsz == las_n && eq_bytes(las, db)
+        }
+        // Multi-block CStream with misaligned 20 KiB blocks (propagates SpatialHint across block 0 -> block 1 -> block 2!)
+        let pcs = Params.default_for(.Fast); pcs.tx_mode = .Stream; pcs.block_size = 20_480
+        let cs = CStream.new()
+        assert cs.init(pcs, las_n, Dict.empty()) == .Ok
+        let scb = Vec.filled(las_n + 8_192, 0u8); let cpos: u64 = 0; let ipos: u64 = 0
+        assert cs.step(mut scb.items.slice_mut(0, scb.len()), mut cpos, las, mut ipos, .End) == .StreamEnd
+        assert cs.sp_hint.kind == 1 && cpos * 100 < las_n * 30
+        let sdb = Vec.filled(las_n, 0u8)
+        let .Ok(sdsz) = eng.decompress(scb[0..cpos], mut sdb.items.slice_mut(0, las_n), Dict.empty(), 0) else { assert false; return }
+        assert sdsz == las_n && eq_bytes(las, sdb)
+
+        // 2. Binary Little-Endian PLY (xyz f32 + rgb u8 + trailing face bytes!)
+        let ply = std.bytes.Bytes.new()
+        let n_ply: u64 = 1_600
+        ply.push_str("ply\nformat binary_little_endian 1.0\nelement vertex 1600\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 8\nproperty list uchar int vertex_indices\nend_header\n")
+        let p_hdr = ply.len()
+        ply.resize(p_hdr + n_ply * 15 + 64, 0u8)
+        let pm = ply.slice_mut(0, ply.len())
+        for i in 0..n_ply {
+            let o = p_hdr + i * 15
+            let fi = i.to_f64() * 0.01
+            v120_fill_f32_le(mut pm, o, (10.0 + fi).to_f32())
+            v120_fill_f32_le(mut pm, o + 4, (20.0 - fi * 0.5).to_f32())
+            v120_fill_f32_le(mut pm, o + 8, (1.5 + fi * 0.1).to_f32())
+            pm[o + 12] = (100 + (i & 31)).to_u8(); pm[o + 13] = (150 + (i & 15)).to_u8(); pm[o + 14] = 200u8
+        }
+        for f in 0..64u64 { pm[p_hdr + n_ply * 15 + f] = (f * 3 + 1).to_u8() }
+        let pd = ply.view_of()
+        let sh_ply = detect_spatial_header(pd, pd.len())
+        assert sh_ply.kind == 2 && sh_ply.rec_len == 15 && sh_ply.n_fields == 6
+        for pi in 0..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(pd.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(pd, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < pd.len() * 45
+            let db = Vec.filled(pd.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, pd.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == pd.len() && eq_bytes(pd, db)
+        }
+
+        // 3. Headerless KITTI-style 4-ch f32 XYZI point cloud
+        let n_k: u64 = 2_048
+        let kitti = Vec.filled(n_k * 16, 0u8)
+        let km = kitti.items.slice_mut(0, n_k * 16)
+        for i in 0..n_k {
+            let a = i.to_f64() * 0.003
+            v120_fill_f32_le(mut km, i * 16, (18.0 + a * 2.0).to_f32())
+            v120_fill_f32_le(mut km, i * 16 + 4, (-12.0 + a * 1.5).to_f32())
+            v120_fill_f32_le(mut km, i * 16 + 8, (1.2 + a * 0.05).to_f32())
+            v120_fill_f32_le(mut km, i * 16 + 12, (0.45 + (i & 7).to_f64() * 0.001).to_f32())
+        }
+        let sh_k = detect_spatial_raw_f32(kitti)
+        assert sh_k.kind == 3 && sh_k.rec_len == 16 && sh_k.n_fields == 4
+        for pi in 0..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(kitti.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(kitti, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < kitti.len() * 55
+            let db = Vec.filled(kitti.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, kitti.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == kitti.len() && eq_bytes(kitti, db)
+        }
+
+        // 4. Headerless 12-Lead Signed 16-bit ECG + 3-Comp Signed 32-bit Seismic (exercises LPC-4!)
+        let n_e: u64 = 1_536
+        let ecg = Vec.filled(n_e * 24, 0u8)
+        let em = ecg.items.slice_mut(0, n_e * 24)
+        let gains: [i32; 12] = [10, 13, 4, -11, 5, 8, -7, -3, 6, 12, 15, 11]
+        for i in 0..n_e {
+            let ph = (i % 128).to_i32() - 64
+            let wave = if ph > -8 && ph < 8 { (8 - (if ph < 0 { -ph } else { ph })) * 280 } else { ph * 5 }
+            for c in 0..12u64 {
+                let v = (wave * gains[c]) / 10 + ((i + c) & 3).to_i32() - 1
+                std.bytes.store_u16_le_slice(mut em, i * 24 + c * 2, v.to_u16())
+            }
+        }
+        let sh_e = detect_spatial_raw_int(ecg)
+        assert sh_e.kind == 4 && sh_e.n_fields == 12 && sh_e.rec_len == 24
+        for pi in 1..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(ecg.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(ecg, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < ecg.len() * 40
+            let db = Vec.filled(ecg.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, ecg.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == ecg.len() && eq_bytes(ecg, db)
+        }
+
+        let n_s: u64 = 2_048
+        let seis = Vec.filled(n_s * 12, 0u8)
+        let sm = seis.items.slice_mut(0, n_s * 12)
+        for i in 0..n_s {
+            let t = (i % 256).to_i32() - 128
+            let a = (t * t - 5_400) * 16 + (i & 7).to_i32()
+            let b = (t * 800) - (t * t * 4) + (i & 3).to_i32()
+            let c = -a / 2 + b / 3
+            std.bytes.store_u32_le_slice(mut sm, i * 12, a.to_u32())
+            std.bytes.store_u32_le_slice(mut sm, i * 12 + 4, b.to_u32())
+            std.bytes.store_u32_le_slice(mut sm, i * 12 + 8, c.to_u32())
+        }
+        let sh_s = detect_spatial_raw_int(seis)
+        assert sh_s.kind == 5 && sh_s.n_fields == 3 && sh_s.rec_len == 12
+        for pi in 1..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(seis.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(seis, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < seis.len() * 35
+            let db = Vec.filled(seis.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, seis.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == seis.len() && eq_bytes(seis, db)
+        }
+
+        // 5. Fail-closed corruption rejection & ZERO false positives on random/telemetry/text/img16!
+        let rcap = kitti.len() + 4_096
+        let rbuf = Vec.filled(rcap, 0u8)
+        let rsz = spatial_compress_seq(kitti, sh_k, 0, mut rbuf.items.slice_mut(0, rcap), 0, rcap, true)
+        assert rsz > 16
+        let rout = Vec.filled(kitti.len(), 0u8)
+        assert spatial_decompress_seq(rbuf, 0, rsz, mut rout.items.slice_mut(0, kitti.len()), 0, kitti.len())
+        assert eq_bytes(kitti, rout)
+        let bad = rbuf.slice(0, rsz); bad[0] = 0x22
+        assert !spatial_decompress_seq(bad, 0, rsz, mut rout.items.slice_mut(0, kitti.len()), 0, kitti.len())
+        assert !spatial_decompress_seq(rbuf, 0, rsz - 4, mut rout.items.slice_mut(0, kitti.len()), 0, kitti.len())
+
+        let rnd = gen_random(32_768, 77)
+        let tel = gen_telemetry(32_768, 32)
+        let txt = gen_text(32_768)
+        let f1d = Vec.filled(32_768, 0u8)
+        let fm = f1d.items.slice_mut(0, 32_768)
+        for i in 0..8_192u64 {
+            v120_fill_f32_le(mut fm, i * 4, (1.0 + i.to_f64() * 0.0005).to_f32())
+        }
+        assert detect_spatial_raw_f32(rnd).rec_len == 0 && detect_spatial_raw_int(rnd).rec_len == 0
+        assert detect_spatial_raw_f32(tel).rec_len == 0 && detect_spatial_raw_int(tel).rec_len == 0
+        assert detect_spatial_raw_f32(txt).rec_len == 0 && detect_spatial_raw_int(txt).rec_len == 0
+        assert detect_spatial_raw_f32(f1d).rec_len == 0 && detect_spatial_raw_int(f1d).rec_len == 0
+    }
+}
