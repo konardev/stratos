@@ -1371,8 +1371,15 @@ priv fn compress_one_frame_payload_ex(
             let dws_b = match std.mem.take(mut w.dc) { .Some(d) => d, .None => Box.new(move DcEncWs.new()) }
             let dws_m = dws_b.view_of_mut()
             let gsz = if hints.ggufsql_mode == 1u8 {
-                let hdr_src: [u8] = if file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
-                if hdr_src.len() >= 32 { gguf_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, false, mut dws_m[0]) } else { 0 }
+                let is_ggcm = file_hdr.len() >= 16 && file_hdr[0] == 0x47u8 && file_hdr[1] == 0x47u8 && file_hdr[2] == 0x43u8 && file_hdr[3] == 0x4Du8
+                let hdr_src: [u8] = if is_ggcm || file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+                if hdr_src.len() >= 16 {
+                    if prof == .ArchivalMax {
+                        gguf_compress_frame_arch_max(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, mut dws_m[0])
+                    } else {
+                        gguf_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, false, mut dws_m[0])
+                    }
+                } else { 0 }
             } else {
                 sqldump_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, prof == .ArchivalMax, mut dws_m[0])
             }
@@ -1415,6 +1422,20 @@ priv fn compress_one_frame_payload_ex(
             let ysz = yamltoml_compress_frame(src, hints.yamltoml_mode, mut dst, d_at + 1, max_out, ylvl, mut dws_m[0])
             w.dc = .Some(move dws_b)
             if ysz > 0 && 1 + ysz < n {
+                // On ARCH-MAX YAML when YAML_AST achieves < 94% reduction (e.g. schema YAML with cross-key
+                // C++ identifiers like PyTorch native_functions.yaml), race against BWT+QLFC and keep smaller!
+                if prof == .ArchivalMax && hints.yamltoml_mode == 1u8 && ysz * 100 > n * 6 {
+                    let bcap = n + 64
+                    let btmp = Vec.filled(bcap, 0u8)
+                    let aws_b = match std.mem.take(mut w.arch) { .Some(a) => a, .None => Box.new(move ArchEncWs.new()) }
+                    let aws = aws_b.view_of_mut()
+                    let bsz = arch_compress_block(src, mut btmp.items.slice_mut(0, bcap), 0, bcap, mut aws[0], .Max, inner_par, 1)
+                    w.arch = .Some(move aws_b)
+                    if bsz > 0 && bsz < 1 + ysz {
+                        copy_bytes(mut dst, d_at, btmp, 0, bsz)
+                        return (bsz, CODEC_ARCH_MAX)
+                    }
+                }
                 dst[d_at] = if hints.yamltoml_mode == 1u8 { ARCH_TF_YAML } else { ARCH_TF_TOML }
                 return (1 + ysz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
@@ -1687,8 +1708,10 @@ priv fn compress_one_frame_payload_ex(
     if hints.ggufsql_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
         let max_out = std.num.min(d_end, d_at + n + 1)
         let gsz = if hints.ggufsql_mode == 1u8 {
-            let hdr_src: [u8] = if file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
-            if hdr_src.len() >= 32 { gguf_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, prof == .Turbo, mut dws[0]) } else { 0 }
+            let is_ggcm = file_hdr.len() >= 16 && file_hdr[0] == 0x47u8 && file_hdr[1] == 0x47u8 && file_hdr[2] == 0x43u8 && file_hdr[3] == 0x4Du8
+            let hdr_src: [u8] = if is_ggcm || file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+            let glvl = if prof == .High { LzLevel.High } else if prof == .Balanced { LzLevel.Balanced } else if prof == .Turbo { LzLevel.Turbo } else { LzLevel.Fast }
+            if hdr_src.len() >= 16 { gguf_compress_frame_ex(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, glvl, false, mut dws[0]) } else { 0 }
         } else {
             let qfl: u8 = if prof != .Turbo { 1u8 } else { 0u8 }
             sqldump_compress_frame(src, mut dst, d_at + 1, max_out, qfl, prof == .High, mut dws[0])
@@ -4477,7 +4500,7 @@ pub fn CStream.current_mem(cs: CStream) -> u64 {
     let rs_m: u64 = 0
     for i in 0..cs.fec_rs_acc.len() { rs_m += cs.fec_rs_acc[i].len() }
     cs.worker.allocated_bytes() + cs.in_stage.cap() + cs.out_stage.cap()
-        + cs.seek_entries.len() * 24 + cs.fec_xor_acc.len() + rs_m
+        + cs.avro_hdr.len() + cs.seek_entries.len() * 24 + cs.fec_xor_acc.len() + rs_m
 }
 
 pub fn CStream.mem_stats(cs: CStream) -> MemStats {
@@ -4504,7 +4527,7 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
     } else { 1 }
     cs.blk_sz = effective_block_size(cs.prof, params.tx_mode, params.block_size, 0, true).to_u64()
     cs.in_stage = std.bytes.Bytes.with_capacity(cs.blk_sz)
-    cs.out_stage = std.bytes.Bytes.new()
+    cs.out_stage = if !cs.pkt_mode { std.bytes.Bytes.with_capacity(cs.blk_sz + STR5_FRAME_HDR + 256) } else { std.bytes.Bytes.new() }
     cs.out_rd = 0
     cs.seek_entries.clear()
     cs.fec_xor_acc = []
@@ -4879,9 +4902,13 @@ priv fn CStream.probe_file_hints_pipe(mut cs: CStream, probe_len: u64, tot_sz: u
     } else if cs.hints.ggufsql_mode == 1u8 && cs.hints.gguf_hdr_end > 0 {
         let hl = cs.hints.gguf_hdr_end.to_u64()
         if hl <= probe_len {
-            cs.avro_hdr = Vec.filled(hl, 0u8)
-            let ahm = cs.avro_hdr.items.slice_mut(0, hl)
-            copy_bytes(mut ahm, 0, bv, 0, hl)
+            let cm = gguf_pack_compact_hdr(bv[0..hl], if tot_sz > 0 { tot_sz } else { std.u64.MAX })
+            if cm.len() >= 16 {
+                cs.avro_hdr = move cm
+            } else {
+                cs.hints.ggufsql_mode = 0
+                cs.hints.gguf_hdr_end = 0
+            }
         } else {
             cs.hints.ggufsql_mode = 0
             cs.hints.gguf_hdr_end = 0
@@ -5105,8 +5132,9 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     if cs.frame_seq == 0 && !is_rpc_profile(cs.prof) && (cs.params.flags & FLAG_FORCE_STRIDE) == 0 && len >= 256 {
         cs.probe_file_hints_pipe(len, cs.pledged_size)
     }
-    // Bounded-RAM record/row-boundary snapping for live pipes (`stdin | stdout` on Protobuf, MsgPack, CBOR, BSON, FITS!):
-    let cut = if allow_split { cs.snap_record_cut(len, cs.total_in) } else { len }
+    // Bounded-RAM record/row-boundary snapping for live pipes (`stdin | stdout` on Protobuf, MsgPack, CBOR, BSON, FITS, GGUF!):
+    let lim = std.num.min(len, cs.blk_sz)
+    let cut = if allow_split || lim < len { cs.snap_record_cut(lim, cs.total_in) } else { lim }
     cs.emit_str5_prefix(cut, is_keyframe, cs.hints, cs.total_in)
 }
 
@@ -5118,7 +5146,13 @@ pub fn CStream.step(
     if cs.ended { return .StreamEnd }
 
     while in_pos < src.len() {
-        let need = cs.blk_sz - cs.in_stage.len()
+        // Real-world GGUF checkpoints (e.g. SmolLM2/Llama 1.7 MiB tokenizer KV) can have >1 MiB headers:
+        // on Frame 0 only, allow FAST/BALANCED CStream to peek up to 2 MiB (still <4 MiB RAM!) before emitting <= blk_sz!
+        let gguf_peek = cs.frame_seq == 0 && !cs.pkt_mode && cs.blk_sz < 2_097_152 && cs.in_stage.len() >= 4
+            && cs.in_stage.view_of()[0] == 0x47u8 && cs.in_stage.view_of()[1] == 0x47u8
+            && cs.in_stage.view_of()[2] == 0x55u8 && cs.in_stage.view_of()[3] == 0x46u8
+        let stage_lim: u64 = if gguf_peek { 2_097_152 } else { cs.blk_sz }
+        let need = if stage_lim > cs.in_stage.len() { stage_lim - cs.in_stage.len() } else { 0 }
         let take = std.num.min(need, src.len() - in_pos)
         cs.in_stage.push_bytes(src[in_pos..in_pos + take])
         in_pos += take
@@ -5127,12 +5161,17 @@ pub fn CStream.step(
             if tst != .Ok { return tst }
             if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
         }
-        if cs.in_stage.len() == cs.blk_sz {
-            let last_now = cs.pkt_mode && op == .End && in_pos == src.len()
-            let can_split = !cs.pkt_mode && !(op == .End && in_pos == src.len())
+        let gguf_now = cs.frame_seq == 0 && !cs.pkt_mode && cs.blk_sz < 2_097_152 && cs.in_stage.len() >= 4
+            && cs.in_stage.view_of()[0] == 0x47u8 && cs.in_stage.view_of()[1] == 0x47u8
+            && cs.in_stage.view_of()[2] == 0x55u8 && cs.in_stage.view_of()[3] == 0x46u8
+        let trig_lim: u64 = if gguf_now { 2_097_152 } else { cs.blk_sz }
+        while cs.in_stage.len() >= trig_lim {
+            let last_now = cs.pkt_mode && op == .End && in_pos == src.len() && cs.in_stage.len() <= cs.blk_sz
+            let can_split = !cs.pkt_mode && !(op == .End && in_pos == src.len() && cs.in_stage.len() <= cs.blk_sz)
             let st = cs.emit_staged_block(true, last_now, can_split)
             if st != .Ok { return st }
             if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
+            trig_lim = cs.blk_sz
         }
     }
     if op == .Flush || op == .SyncPoint || op == .End {
@@ -5141,8 +5180,9 @@ pub fn CStream.step(
             if tst != .Ok { return tst }
             if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
         }
-        if cs.in_stage.len() > 0 {
-            let st = cs.emit_staged_block(true, cs.pkt_mode && op == .End, false)
+        while cs.in_stage.len() > 0 {
+            let last_blk = cs.in_stage.len() <= cs.blk_sz
+            let st = cs.emit_staged_block(true, cs.pkt_mode && op == .End && last_blk, !last_blk)
             if st != .Ok { return st }
             if !cs.drain_out(mut out, mut out_pos) { return .NeedMoreOutput }
         }

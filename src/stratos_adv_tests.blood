@@ -1001,3 +1001,129 @@ test "adv_p1_crafted_overflow_dos_and_oom_bombs" {
         assert adv_roundtrip_exact(mut eng, dcm_ovf, .Fast)
     }
 }
+
+@overflow(wrap)
+priv fn adv_make_skewed_bytes(n: u64) -> Vec<u8> {
+    let sk_v = Vec.filled(n, 0u8)
+    let st: u64 = 0xCAFE_BABE_1234_5678u64
+    for i in 0..n {
+        st = st * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+        let b = ((st >> 56) & 255).to_u8()
+        // 1.5% spike on 0x00 -> ~65 count per 4 KiB (~7.89 bpb, 12-sigma non-flat!)
+        sk_v[i] = if (i % 67) == 0 { 0u8 } else { b }
+    }
+    sk_v
+}
+
+/// Priority 2 Real-World Wild-File Hardening Regression Suite:
+/// Locks in every real-world AST gate discovered during the 33-file (432 MB) unmodified wild-file audit!
+test "adv_p2_wild_file_hardening_regressions" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Repetitive/tied-embedding GGUF (Q4_0 with repeated 18B blocks like TinyLlama):
+        //    FAST & ARCH-MAX must both exceed 60% reduction (not get stuck at ~14% order-0 FSE10!)
+        let gg = std.bytes.Bytes.with_capacity(90_000)
+        gg.push_str("GGUF"); gg.push_u32_le(3u32); gg.push_u64_le(1); gg.push_u64_le(0)
+        gg.push_u64_le(7); gg.push_str("w.q4_0 "); gg.push_u32_le(1u32); gg.push_u64_le(131_072)
+        gg.push_u32_le(2u32); gg.push_u64_le(0) // Q4_0 = type 2 (18B per 32 elems -> 73,728 B)
+        while (gg.len() & 31) != 0 { gg.push_byte(0u8) }
+        // Build 4,096 Q4_0 blocks with strong row repeats (16 distinct 18B prototypes repeated 256x)
+        for bi in 0..4_096u64 {
+            let p = bi & 15
+            gg.push_u16_le((0x3C00 + p * 7).to_u16())
+            for j in 0..16u64 { gg.push_byte(((p * 17 + j * 13) & 255).to_u8()) }
+        }
+        let gg_v = std.bytes.Bytes.into_vec(move gg)
+        let pf = Params.default_for(.Fast)
+        let pa = Params.default_for(.ArchivalMax)
+        let cf = Vec.filled(compress_bound(gg_v.len(), pf), 0u8)
+        let ca = Vec.filled(compress_bound(gg_v.len(), pa), 0u8)
+        let .Ok(csf) = eng.compress(gg_v, mut cf.items.slice_mut(0, cf.len()), pf, Dict.empty()) else { assert false }
+        let .Ok(csa) = eng.compress(gg_v, mut ca.items.slice_mut(0, ca.len()), pa, Dict.empty()) else { assert false }
+        assert csf * 100 < gg_v.len() * 35
+        assert csa * 100 < gg_v.len() * 20
+        assert adv_roundtrip_exact(mut eng, gg_v, .Fast)
+        assert adv_roundtrip_exact(mut eng, gg_v, .ArchivalMax)
+
+        // 2. Upcast f32-to-f64 discrete palette `.npy` (like skimage_lfw_subset.npy):
+        //    MUST be rejected by `detect_npy_float_header`, `detect_float_tensor`, AND `detect_best_stride`!
+        let npy_b = std.bytes.Bytes.with_capacity(140_000)
+        npy_b.push_byte(0x93u8); npy_b.push_str("NUMPY"); npy_b.push_byte(1u8); npy_b.push_byte(0u8)
+        let nh = "{'descr': '<f8', 'fortran_order': False, 'shape': (16384,), }      \n"
+        npy_b.push_u16_le(nh.len().to_u16()); npy_b.push_str(nh)
+        for i in 0..16_384u64 {
+            let pix: u64 = ((i * 37 + (i >> 4) * 11) & 127)
+            let fv: f64 = (pix.to_f64() / 255.0).to_f32().to_f64()
+            let bits = (fv.to_bits() & 0xFFFF_FFFF_FFFF_FF00u64) | ((i & 15) ^ 7)
+            npy_b.push_u64_le(bits)
+        }
+        let npy_v = std.bytes.Bytes.into_vec(move npy_b)
+        assert detect_npy_float_header(npy_v).elem_bytes == 0
+        let (fb, _, _) = detect_float_tensor(npy_v)
+        assert fb == 0
+        let (bs, _) = detect_best_stride(npy_v, 0)
+        assert bs == 0
+        assert adv_roundtrip_exact(mut eng, npy_v, .Fast)
+        assert adv_roundtrip_exact(mut eng, npy_v, .ArchivalMax)
+
+        // 3. Ethernet 60-byte zero-padded PCAP capture (like real_ftp_crack.pcap, >50% padded frames):
+        //    `detect_pcap_stream` must reject so ARCH-MAX keeps single 4 MiB block instead of splitting!
+        let pc_b = std.bytes.Bytes.with_capacity(4_096)
+        pc_b.push_u32_le(0xA1B2_C3D4u32); pc_b.push_u16_le(2u16); pc_b.push_u16_le(4u16)
+        pc_b.push_u32_le(0u32); pc_b.push_u32_le(0u32); pc_b.push_u32_le(65_535u32); pc_b.push_u32_le(1u32)
+        for i in 0..20u64 {
+            pc_b.push_u32_le(1_700_000_000u32 + i.to_u32()); pc_b.push_u32_le((i * 1000).to_u32())
+            pc_b.push_u32_le(60u32); pc_b.push_u32_le(60u32)
+            let p60 = Vec.filled(60, 0u8); let pm = p60.items.slice_mut(0, 60)
+            pm[12] = 0x08u8; pm[13] = 0x00u8; pm[14] = 0x45u8
+            // IP total_len = 40 -> 14 + 40 = 54 < 60 (6 bytes trailing Ethernet padding!)
+            pm[16] = 0u8; pm[17] = 40u8; pm[23] = 6u8
+            pc_b.push_bytes(p60)
+        }
+        let pc_v = std.bytes.Bytes.into_vec(move pc_b)
+        let (pmode, _) = detect_pcap_stream(pc_v)
+        assert pmode == 0u8
+        assert adv_roundtrip_exact(mut eng, pc_v, .Fast)
+
+        // 4. Semi-compressible skewed-byte archive (`is_block_incompressible_arch` must NOT bypass!):
+        //    8 slices with ~7.88 bpb entropy & 13-sigma skew (like parallax_shard0.tar deflate frames)
+        let sk_v = adv_make_skewed_bytes(327_680)
+        assert !is_block_incompressible_arch(sk_v)
+
+        // 5. Bounded-RAM `CStream` FAST on GGUF with >1 MiB tokenizer KV array (`data_start ~ 1.4 MiB`):
+        //    Verifies Frame-0 GGUF header peek succeeds cleanly, packs compact GGCM, roundtrips bit-exact, AND stays < 4.00 MiB!
+        let big_gg = std.bytes.Bytes.with_capacity(1_500_000)
+        big_gg.push_str("GGUF"); big_gg.push_u32_le(3u32); big_gg.push_u64_le(1); big_gg.push_u64_le(1)
+        big_gg.push_u64_le(3); big_gg.push_str("tok"); big_gg.push_u32_le(9u32) // GGUF_TYPE_ARRAY = 9
+        big_gg.push_u32_le(8u32); big_gg.push_u64_le(50_000) // 50,000 strings * (8+20) = 1.40 MB!
+        for i in 0..50_000u64 {
+            big_gg.push_u64_le(20)
+            for j in 0..20u64 { big_gg.push_byte((65 + ((i + j) % 26)).to_u8()) }
+        }
+        big_gg.push_u64_le(4); big_gg.push_str("w.q8"); big_gg.push_u32_le(1u32); big_gg.push_u64_le(65_536)
+        big_gg.push_u32_le(8u32); big_gg.push_u64_le(0) // Q8_0 = type 8
+        while (big_gg.len() & 31) != 0 { big_gg.push_byte(0u8) }
+        for i in 0..69_632u64 { big_gg.push_byte(((i * 31) & 15).to_u8()) }
+        let bgg_v = std.bytes.Bytes.into_vec(move big_gg)
+        assert detect_gguf_stream(bgg_v, bgg_v.len()) > 1_048_576u32
+        let cs = CStream.new()
+        assert cs.init(Params.default_for(.Fast), std.u64.MAX, Dict.empty()) == .Ok
+        let ob = Vec.filled(131_072, 0u8)
+        let out_b = std.bytes.Bytes.with_capacity(bgg_v.len() + 65_536)
+        let ip: u64 = 0
+        loop {
+            let op: u64 = 0
+            let chunk_e = std.num.min(bgg_v.len(), ip + 65_536)
+            let st = cs.step(mut ob.items.slice_mut(0, ob.len()), mut op, bgg_v[0..chunk_e], mut ip, if chunk_e == bgg_v.len() { .End } else { .Continue })
+            if op > 0 { out_b.push_bytes(ob[0..op]) }
+            if st == .StreamEnd { break }
+            assert st == .Ok || st == .NeedMoreOutput
+        }
+        assert cs.mem_stats().peak_arena_bytes < 4_194_304
+        let out_c = std.bytes.Bytes.into_vec(move out_b)
+        let out_d = Vec.filled(bgg_v.len(), 0u8)
+        let .Ok(dsz) = eng.decompress(out_c, mut out_d.items.slice_mut(0, out_d.len()), Dict.empty(), 1) else { assert false }
+        assert dsz == bgg_v.len() && eq_bytes(bgg_v, out_d)
+    }
+}

@@ -1093,6 +1093,14 @@ priv fn sqlite_compress_chunk(
         if k_counts[k] > best_rows { best_rows = k_counts[k]; dom_k = k }
     }
     if dom_k < 2 || best_rows < 32 { return 0 }
+    // Require >= 55% of non-header pages to actually columnarize into `dom_k` so real multi-table /
+    // index-heavy SQLite databases (where B-tree index pages dominate) don't dump >50% into weak TURBO-LZ!
+    let dom_pages: u64 = 0
+    for pg in 0..npages {
+        if !(has_page0 && pg == 0) && pg_k[pg].to_u64() == dom_k { dom_pages += 1 }
+    }
+    let eff_pages = if has_page0 && npages > 1 { npages - 1 } else { npages }
+    if dom_pages * 100 < eff_pages * 55 { return 0 }
 
     // 2. Partition pages into columnar (`pg_kind == 1` or `2` if non-zero gap/rsv) vs raw (`pg_kind == 0`)
     let pg_kind = Vec.filled(npages, 0u8)

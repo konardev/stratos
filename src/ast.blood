@@ -127,11 +127,15 @@ pub fn is_block_incompressible(p: [u8]) -> bool {
 }
 
 /// 8-slice majority high-entropy bypass for large archival blocks (skips ZIP archives at >25 GB/s!).
+/// Requires >= 6 of 8 slices to genuinely pass `is_slice_flat_s2` (tight chi-squared uniformity, ~7.94+ bpb)
+/// so tarballs of semi-compressible deflate streams (e.g. `.npz` frames with 13-sigma byte skew & H0~7.88)
+/// are NEVER falsely bypassed as RAW!
 @overflow(wrap)
 pub fn is_block_incompressible_arch(p: [u8]) -> bool {
     let len = p.len()
     if len < 262_144 { return is_block_incompressible(p) }
     let s: u64 = 4_096
+    let s2_cnt: u32 = 0
     let flat_cnt: u32 = 0
     let rep_cnt: u32 = 0
     let sum_h: u32 = 0
@@ -144,23 +148,24 @@ pub fn is_block_incompressible_arch(p: [u8]) -> bool {
             if has_fast_repeats_or_period(sl) {
                 rep_cnt += 1
             } else {
+                s2_cnt += 1
                 flat_cnt += 1
-                sum_h += 2_030
+                sum_h += 2_034
             }
         } else {
-            if k == 2 && flat_cnt == 0 { return false }
+            if k == 2 && s2_cnt == 0 { return false }
             if has_fast_repeats_or_period(sl) {
                 rep_cnt += 1
             } else {
                 let hq = fast_h0_q8(sl)
                 sum_h += hq
-                if hq >= 2_004 { flat_cnt += 1 }
+                if hq >= 2_028 { flat_cnt += 1 }
             }
         }
-        if rep_cnt >= 2 && flat_cnt + (7 - k.to_u32()) < 7 { return false }
+        if rep_cnt >= 2 || (s2_cnt + (7 - k.to_u32()) < 6) { return false }
     }
-    if flat_cnt >= 7 { return true }
-    flat_cnt >= 6 && rep_cnt <= 1 && sum_h >= 8 * 1_996
+    if s2_cnt >= 7 && rep_cnt == 0 { return true }
+    s2_cnt >= 6 && flat_cnt >= 7 && rep_cnt <= 1 && sum_h >= 8 * 2_026
 }
 
 // ============================================================================
@@ -214,6 +219,11 @@ priv fn push_stride_cand(mut cands: [u64; 16], mut nc: u64, s: u64) {
 pub fn detect_best_stride(src: [u8], hint_s: u32) -> (u32, u32) {
     let n = src.len()
     if n < 32_768 { return (0, 0) }
+    // `.npy` arrays are handled accurately by `detect_npy_float_header` & `detect_spatial_npy`;
+    // never let generic byte-stride splitting override an explicitly rejected `.npy` array!
+    if src[0] == 0x93u8 && src[1] == 78u8 && src[2] == 85u8 && src[3] == 77u8 && src[4] == 80u8 && src[5] == 89u8 {
+        return (0, 0)
+    }
     let ascii: u32 = 0
     for i in 0..2048u64 {
         let c = src[i]

@@ -425,6 +425,15 @@ pub fn detect_npy_float_header(src: [u8]) -> FltHint {
         if alp_ch > 0 && alp_q8 < best_sc {
             return FltHint { data_off, elem_bytes: 8, ch: alp_ch.to_u8(), pmode: 4, _pad: 0, _pad2: 0 }
         }
+        // Reject upcast f32 / uint8-fraction float64 tables (byte-plane 1 >= 85% in {0x00, 0xFF}) when
+        // byte-plane order-0 entropy isn't already ultra-low (>75% reduction): otherwise splitting into
+        // independent byte planes destroys joint 64-bit word correlation that BWT/LZ crushes!
+        let b1_zf: u64 = 0
+        for k in 0..m {
+            let b1 = ((samp[k] >> 8) & 255u64).to_u8()
+            if b1 == 0u8 || b1 == 255u8 { b1_zf += 1 }
+        }
+        if b1_zf * 100 >= m * 85 && best_sc * 100 > m * 8 * 2_048 * 25 { return FltHint.none() }
         if best_sc * 100 < m * 8 * 2_048 * 92 {
             return FltHint { data_off, elem_bytes: 8, ch: best_ch.to_u8(), pmode: best_pm, _pad: 0, _pad2: 0 }
         }
@@ -761,6 +770,11 @@ priv fn score_f64_sample(vals: [u64], m: u64, ch: u64, pmode: u8) -> u64 {
 pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
     let n = src.len()
     if n < 4_096 || is_ascii_head64(src) { return (0, 0, 0) }
+    // `.npy` files are already handled accurately by `detect_npy_float_header` & `detect_spatial_npy`;
+    // never let raw headerless probing override an explicitly rejected `.npy` array!
+    if src[0] == 0x93u8 && src[1] == 78u8 && src[2] == 85u8 && src[3] == 77u8 && src[4] == 80u8 && src[5] == 89u8 {
+        return (0, 0, 0)
+    }
 
     // 1. Check homogeneous IEEE-754 `f32` (4-byte floats) across ALL 4 quarters FIRST!
     // Require BOTH even and odd 32-bit lanes to pass -> strictly rejects `f64` (whose low 32b are raw mantissa!).
@@ -891,6 +905,14 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
                 let (alp_ch64, alp_q8_64) = alp_probe_f64(src, 0, n, 0, m)
                 if alp_ch64 > 0 && alp_q8_64 < best_sc {
                     best_sc = alp_q8_64; best_ch = alp_ch64; best_pm = 4
+                }
+                let b1_zf: u64 = 0
+                for k in 0..m {
+                    let b1 = ((samp[k] >> 8) & 255u64).to_u8()
+                    if b1 == 0u8 || b1 == 255u8 { b1_zf += 1 }
+                }
+                if best_pm != 4 && b1_zf * 100 >= m * 85 && best_sc * 100 > m * 8 * 2_048 * 25 {
+                    return (0, 0, 0)
                 }
                 if best_sc * 100 < m * 8 * 2_048 * 88 {
                     return (8, best_ch, best_pm)

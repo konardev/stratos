@@ -237,6 +237,23 @@ priv fn gg_eq_key(src: [u8], pos: u64, len: u64, lit: str) -> bool {
 priv fn gguf_parse_header(src: [u8], total_size: u64) -> GgufParsed {
     let bad = GgufParsed { ok: false, data_start: 0, spans: [] }
     let n = src.len()
+    // Fast-path compact in-memory tensor span table ("GGCM", ~5 KiB instead of 1.7 MiB raw KV header!)
+    if n >= 16 && src[0] == 0x47u8 && src[1] == 0x47u8 && src[2] == 0x43u8 && src[3] == 0x4Du8 {
+        let ds = std.bytes.load_u64_le(src, 4)
+        let ns = std.bytes.load_u32_le(src, 12).to_u64()
+        if ns > GG_MAX_TENSORS || 16 + ns * 21 != n { return bad }
+        let spans = Vec.with_capacity(ns)
+        let p: u64 = 16
+        for _ in 0..ns {
+            let a0 = std.bytes.load_u64_le(src, p)
+            let a1 = std.bytes.load_u64_le(src, p + 8)
+            let bb = std.bytes.load_u32_le(src, p + 16).to_u64()
+            let md = src[p + 20]
+            spans.push(GgufSpan { abs_start: a0, abs_end: a1, blk_bytes: bb, mode: md })
+            p += 21
+        }
+        return GgufParsed { ok: true, data_start: ds, spans: move spans }
+    }
     if n < 32 { return bad }
     if src[0] != 0x47u8 || src[1] != 0x47u8 || src[2] != 0x55u8 || src[3] != 0x46u8 { return bad } // "GGUF"
     let ver = std.bytes.load_u32_le(src, 4)
@@ -1399,11 +1416,40 @@ priv fn gg_all_zero(buf: [u8]) -> bool {
     true
 }
 
+/// Fast O(1) 8-byte repeat probe (< 1 us, zero heap alloc) to distinguish genuinely repetitive/tied/pruned
+/// GGUF tensors (e.g. TinyLlama tied embeddings, sparse layers) from dense stochastic quantized weights.
+@overflow(wrap)
+priv fn gg_has_lz_repeats(seg: [u8]) -> bool {
+    let n = seg.len()
+    if n < 1024 { return false }
+    let lim = n - 8
+    let probes: u64 = 512
+    let step: u64 = if lim > probes { lim / probes } else { 1 }
+    let tab = [0u64; 1024]
+    let used = [0u8; 1024]
+    let hits: u64 = 0
+    let off: u64 = 0
+    for _ in 0..probes {
+        if off > lim { break }
+        let v = std.bytes.load_u64_le(seg, off)
+        let h = (((v ^ (v >> 32)) * 0x9E37_79B9_7F4A_7C15u64) >> 54) & 1023
+        if used[h] != 0u8 && tab[h] == v {
+            hits += 1
+            if hits >= 8 { return true }
+        } else {
+            used[h] = 1u8
+            tab[h] = v
+        }
+        off += step
+    }
+    false
+}
+
 /// Emit one GGUF frame item monotonically (never larger than `GG_M_RAW`!).
 @overflow(wrap)
 priv fn gg_emit_item(
     seg: [u8], mode_hint: u8, mut dst: [u8], d_at: u64, d_end: u64,
-    sflags: u8, mut dws: DcEncWs,
+    sflags: u8, lvl: LzLevel, mut dws: DcEncWs,
 ) -> u64 {
     let n = seg.len()
     if n == 0 { return 0 }
@@ -1420,7 +1466,7 @@ priv fn gg_emit_item(
     if mode_hint == GG_M_DC && n >= 64 {
         let tmp_cap = n + 64
         let tmp = Vec.filled(tmp_cap, 0u8); let tm = tmp.items.slice_mut(0, tmp_cap)
-        let csz = dc_compress(seg, mut tm, 0, tmp_cap, mut dws, .Fast)
+        let csz = dc_compress(seg, mut tm, 0, tmp_cap, mut dws, lvl)
         if csz > 0 && csz + 6 < n && p_body + 5 + csz <= d_end {
             dst[d_at] = GG_M_DC
             let p2 = put_varint(mut dst, p_body, csz.to_u32())
@@ -1429,22 +1475,51 @@ priv fn gg_emit_item(
                 return (p2 + csz) - d_at
             }
         }
-    } else if mode_hint != GG_M_RAW {
-        let csz: u64 = if mode_hint == GG_M_Q4_K { gg_enc_q4_k(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q6_K { gg_enc_q6_k(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q8_0 { gg_enc_q8_0(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q4_0 { gg_enc_q4_0(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q5_K { gg_enc_q5_k(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q5_0 { gg_enc_q5_0(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_Q4_1 { gg_enc_q4_1(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_BF16 { gg_enc_bf16(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_F16  { gg_enc_f16(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_F32  { gg_enc_f32(seg, mut dst, p_body, raw_cap, sflags) }
-            else if mode_hint == GG_M_BYTES { ct_enc_stream_flags(seg, mut dst, p_body, raw_cap, sflags) }
-            else { 0 }
-        if csz > 0 && csz < n && p_body + csz <= d_end {
-            dst[d_at] = mode_hint
-            return (p_body + csz) - d_at
+    } else {
+        // Real-world repetitive/tied/pruned tensors crush dramatically better with LZ than order-0 FSE10!
+        let try_lz = n >= 1024 && gg_has_lz_repeats(seg)
+        let dc_csz: u64 = 0
+        let dc_tmp: Vec<u8> = []
+        if try_lz {
+            let tmp_cap = n + 64
+            dc_tmp = Vec.filled(tmp_cap, 0u8)
+            let tm = dc_tmp.items.slice_mut(0, tmp_cap)
+            dc_csz = dc_compress(seg, mut tm, 0, tmp_cap, mut dws, lvl)
+            // Fast accept if LZ achieves >12% reduction or if tensor mode was RAW
+            if dc_csz > 0 && dc_csz + 6 < n && (mode_hint == GG_M_RAW || dc_csz * 100 < n * 88) {
+                let p2 = put_varint(mut dst, p_body, dc_csz.to_u32())
+                if p2 + dc_csz <= d_end {
+                    dst[d_at] = GG_M_DC
+                    copy_bytes(mut dst, p2, dc_tmp, 0, dc_csz)
+                    return (p2 + dc_csz) - d_at
+                }
+            }
+        }
+        if mode_hint != GG_M_RAW {
+            let csz: u64 = if mode_hint == GG_M_Q4_K { gg_enc_q4_k(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q6_K { gg_enc_q6_k(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q8_0 { gg_enc_q8_0(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q4_0 { gg_enc_q4_0(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q5_K { gg_enc_q5_k(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q5_0 { gg_enc_q5_0(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_Q4_1 { gg_enc_q4_1(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_BF16 { gg_enc_bf16(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_F16  { gg_enc_f16(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_F32  { gg_enc_f32(seg, mut dst, p_body, raw_cap, sflags) }
+                else if mode_hint == GG_M_BYTES { ct_enc_stream_flags(seg, mut dst, p_body, raw_cap, sflags) }
+                else { 0 }
+            if dc_csz > 0 && dc_csz + 6 < n && (csz == 0 || dc_csz + 5 < csz) {
+                let p2 = put_varint(mut dst, p_body, dc_csz.to_u32())
+                if p2 + dc_csz <= d_end {
+                    dst[d_at] = GG_M_DC
+                    copy_bytes(mut dst, p2, dc_tmp, 0, dc_csz)
+                    return (p2 + dc_csz) - d_at
+                }
+            }
+            if csz > 0 && csz < n && p_body + csz <= d_end {
+                dst[d_at] = mode_hint
+                return (p_body + csz) - d_at
+            }
         }
     }
 
@@ -1455,20 +1530,38 @@ priv fn gg_emit_item(
     (p_body + n) - d_at
 }
 
-/// Compress a GGUF frame `[blk_off .. blk_off + src.len())` using cached `file_hdr`.
+/// Pack parsed GGUF tensor layout into a compact ~5 KiB in-memory `GGCM` table (eliminating 1.7 MiB KV retention in CStream!).
+pub fn gguf_pack_compact_hdr(src: [u8], total_size: u64) -> Vec<u8> {
+    let gp = gguf_parse_header(src, total_size)
+    if !gp.ok { return [] }
+    let ns = gp.spans.len()
+    let b = std.bytes.Bytes.with_capacity(16 + ns * 21)
+    b.push_str("GGCM")
+    b.push_u64_le(gp.data_start)
+    b.push_u32_le(ns.to_u32())
+    for i in 0..ns {
+        let sp = gp.spans[i]
+        b.push_u64_le(sp.abs_start)
+        b.push_u64_le(sp.abs_end)
+        b.push_u32_le(sp.blk_bytes.to_u32())
+        b.push_byte(sp.mode)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Core GGUF frame compressor supporting arbitrary `LzLevel` and `ARCH-MAX` BWT bailout on repetitive tensors.
 @overflow(wrap)
-pub fn gguf_compress_frame(
+pub fn gguf_compress_frame_ex(
     src: [u8], blk_off: u64, file_hdr: [u8], mut dst: [u8], d_at: u64, d_end: u64,
-    turbo_mode: bool, mut dws: DcEncWs,
+    lvl: LzLevel, arch_max: bool, mut dws: DcEncWs,
 ) -> u64 {
     let n = src.len()
     if n == 0 || d_at + 16 >= d_end { return 0 }
-    let hdr_v = if file_hdr.len() >= 32 { file_hdr } else if blk_off == 0 { src } else { [] }
+    let hdr_v = if file_hdr.len() >= 16 { file_hdr } else if blk_off == 0 { src } else { [] }
     let gp = gguf_parse_header(hdr_v, std.u64.MAX)
     if !gp.ok { return 0 }
 
     // Always enable FSE10 for 16/32/64-symbol quantized weights (tiny 14..64B header, exact Shannon H0!)
-    let _ = turbo_mode
     let sflags: u8 = 1u8
 
     // Plan exact item sub-slices `[loc_start..loc_end)` inside this frame
@@ -1529,6 +1622,22 @@ pub fn gguf_compress_frame(
 
     let ni = i_starts.len()
     if ni == 0 || ni > 4_096 { return 0 }
+
+    // On ARCH-MAX, if >= 25% of this frame consists of repetitive/tied tensor weights, bail out cleanly so
+    // the outer ARCH-MAX BWT + QLFC-v9 engine captures long-range multi-byte context across the whole frame!
+    if arch_max {
+        let rep_bytes: u64 = 0
+        for k in 0..ni {
+            if i_modes[k] != GG_M_DC {
+                let seg = src[i_starts[k]..i_ends[k]]
+                if seg.len() >= 1024 && gg_has_lz_repeats(seg) {
+                    rep_bytes += seg.len()
+                }
+            }
+        }
+        if rep_bytes * 4 >= n { return 0 }
+    }
+
     let p = d_at
     dst[p] = GG_MAGIC; p += 1
     dst[p] = GG_VER; p += 1
@@ -1536,13 +1645,30 @@ pub fn gguf_compress_frame(
     p = put_varint(mut dst, p, ni.to_u32())
     for k in 0..ni {
         let seg = src[i_starts[k]..i_ends[k]]
-        let isz = gg_emit_item(seg, i_modes[k], mut dst, p, d_end, sflags, mut dws)
+        let isz = gg_emit_item(seg, i_modes[k], mut dst, p, d_end, sflags, lvl, mut dws)
         if isz == 0 { return 0 }
         p += isz
     }
     let tot = p - d_at
     if tot >= n { return 0 }
     tot
+}
+
+/// Compress a GGUF frame `[blk_off .. blk_off + src.len())` using cached `file_hdr`.
+pub fn gguf_compress_frame(
+    src: [u8], blk_off: u64, file_hdr: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    turbo_mode: bool, mut dws: DcEncWs,
+) -> u64 {
+    let lvl = if turbo_mode { LzLevel.Turbo } else { LzLevel.Fast }
+    gguf_compress_frame_ex(src, blk_off, file_hdr, mut dst, d_at, d_end, lvl, false, mut dws)
+}
+
+/// ARCH-MAX GGUF wrapper: uses `.High` LZ on metadata/sparse slices and yields repetitive frames to BWT+QLFC-v9.
+pub fn gguf_compress_frame_arch_max(
+    src: [u8], blk_off: u64, file_hdr: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut dws: DcEncWs,
+) -> u64 {
+    gguf_compress_frame_ex(src, blk_off, file_hdr, mut dst, d_at, d_end, LzLevel.High, true, mut dws)
 }
 
 /// Fail-closed GGUF frame decoder.
