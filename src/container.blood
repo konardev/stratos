@@ -1008,6 +1008,27 @@ priv fn compress_one_frame_payload(
             w.dc = .Some(move dws)
             return (cs_s, CODEC_DC_AST)
         }
+        // Also allow zero-schema `FLT_AST` (4-stream Huff + RAW mantissa!) & `PCM_AST` (Fixed 0..4!) in TURBO when pre-probed!
+        if f_stride == 0 && dws.hint_stride == 0 {
+            let (fb, fch, fpm) = detect_float_tensor(src)
+            if fb > 0 {
+                dst[d_at] = 11
+                let s = flt_compress(src, fb, fch, fpm, mut dst, d_at + 1, d_end, false)
+                if s > 0 && 1 + s < n {
+                    w.dc = .Some(move dws)
+                    return (1 + s, CODEC_DC_AST)
+                }
+            }
+            let (pbps, pch, phdr) = detect_pcm_audio(src)
+            if pbps > 0 {
+                dst[d_at] = 12
+                let s = pcm_compress_seq(src, pbps, pch, phdr, 0, mut dst, d_at + 1, d_end)
+                if s > 0 && 1 + s < n {
+                    w.dc = .Some(move dws)
+                    return (1 + s, CODEC_DC_AST)
+                }
+            }
+        }
         let cs_t = turbo_lz_compress(src, mut dst, d_at, d_end, mut dws)
         w.dc = .Some(move dws)
         if cs_t > 0 && cs_t < n { return (cs_t, CODEC_TURBO) }
@@ -1727,13 +1748,20 @@ pub fn Engine.compress(
     //   - Unstructured Turbo uses 256 KiB blocks (100% L2-hot, lock-free CODEC_TURBO -> >13.5 GB/s C, >29-47 GB/s D!)
     //   - Structured Turbo (force_stride or auto-detected stride) uses 1 MiB blocks (4x fewer Huff headers -> >35 GB/s C, lock-free D!)
     let pre_hint: u32 = 0
+    let pre_media = false
     if !force_st && !is_arch_profile(prof) && !is_rpc_profile(prof) && n >= 262_144 {
         let probe_len = std.num.min(n, 262_144)
         let b0 = src[0..probe_len]
         if !is_block_incompressible(b0) {
-            let (bs0, sg0) = detect_best_stride(b0, 0)
-            let min_sg0: u32 = if prof == .Structured { 384 } else { 512 }
-            if bs0 >= 4 && sg0 >= min_sg0 { pre_hint = bs0 }
+            let (fb0, _, _) = detect_float_tensor(b0)
+            let (pb0, _, _) = if fb0 == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
+            if fb0 > 0 || pb0 > 0 {
+                pre_media = true
+            } else {
+                let (bs0, sg0) = detect_best_stride(b0, 0)
+                let min_sg0: u32 = if prof == .Structured { 384 } else { 512 }
+                if bs0 >= 4 && sg0 >= min_sg0 { pre_hint = bs0 }
+            }
         }
     }
     let req_blk: u32 = if (prof == .Turbo || prof == .Fast) && params.block_size == 0 && (force_st || pre_hint >= 4) && n >= 2_097_152 {
@@ -1848,7 +1876,7 @@ pub fn Engine.compress(
     let esv = eshards.view_linear()
     let pool_mu = std.sync.Mutex.new(move pool_vec)
     let nt_sem = std.sync.Semaphore.new(nt)
-    let turbo_lockfree = prof == .Turbo && !force_st && pre_hint == 0
+    let turbo_lockfree = prof == .Turbo && !force_st && pre_hint == 0 && !pre_media
 
     // Pre-sized zero-alloc flat wave staging buffer
     let slot_hdr: u64 = 24 // [0..16]=exact wire STR5 frame hdr, [16..24]=fh64
@@ -2239,6 +2267,10 @@ priv fn decompress_par_sharded(
             else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, fr.ulen.to_u64()); true }
         } else if fr.ctf == CODEC_TURBO {
             turbo_lz_decompress(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == 11 {
+            flt_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == 12 {
+            pcm_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2569,6 +2601,10 @@ pub fn Engine.decompress(
                                 else { copy_bytes(mut lane_dst, loc_off, src, fr.pay_at + 1, ulen); true }
                             } else if tf0 == ARCH_TF_MED16_V3 {
                                 med16_v3_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
+                            } else if tf0 == ARCH_TF_FLOAT {
+                                flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
+                            } else if tf0 == ARCH_TF_PCM {
+                                pcm_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -2612,6 +2648,10 @@ pub fn Engine.decompress(
                             else { copy_bytes(mut out_chunk, 0, src, fr.pay_at + 1, ulen); true }
                         } else if tf0 == ARCH_TF_MED16_V3 {
                             med16_v3_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else if tf0 == ARCH_TF_FLOAT {
+                            flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else if tf0 == ARCH_TF_PCM {
+                            pcm_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })

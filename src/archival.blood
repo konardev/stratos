@@ -14,6 +14,8 @@ pub const ARCH_TF_LZP: u8 = 5
 pub const ARCH_TF_BCJ_LZP: u8 = 6
 pub const ARCH_TF_SPLIT: u8 = 7
 pub const ARCH_TF_MED16_V3: u8 = 8
+pub const ARCH_TF_FLOAT: u8 = 9
+pub const ARCH_TF_PCM: u8 = 10
 
 pub const ARCH_FAST_TILES: u64 = 32
 pub const ARCH_FAST_SREG: u64 = 16
@@ -4543,6 +4545,37 @@ priv fn arch_compress_block_inner(
         return n + 1
     }
 
+    // Zero-schema IEEE-754 f32/f64 tensor (`ARCH_TF_FLOAT = 9`) & 16/24-bit PCM audio (`ARCH_TF_PCM = 10`) fast-paths!
+    // Checked BEFORE generic stride/split so floats & PCM audio aren't hijacked by 1D byte-stride or slow BWT!
+    if force_stride == 0 {
+        let (fb, fch, fpm) = detect_float_tensor(src)
+        if fb > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let fsz = flt_compress_par(src, fb, fch, fpm, mut dst, d_at + 1, max_out, true, inner_par)
+            if fsz > 0 && 1 + fsz < n + 1 {
+                dst[d_at] = ARCH_TF_FLOAT
+                return 1 + fsz
+            }
+        }
+        let (pbps, pch, phdr) = detect_pcm_audio(src)
+        if pbps > 0 {
+            let is_img = false
+            if pbps == 2 && phdr < 12 {
+                let (mw_chk, _) = detect_med16(src, 0, true)
+                if mw_chk > 0 { is_img = true }
+            }
+            if !is_img {
+                let max_lpc: u64 = if mode == .Max { 16 } else { 12 }
+                let max_out = std.num.min(d_end, d_at + n + 1)
+                let psz = pcm_compress(src, pbps, pch, phdr, max_lpc, mut dst, d_at + 1, max_out, inner_par)
+                if psz > 0 && 1 + psz < n + 1 && (phdr >= 12 || (1 + psz) * 100 < n * 80) {
+                    dst[d_at] = ARCH_TF_PCM
+                    return 1 + psz
+                }
+            }
+        }
+    }
+
     if allow_split && force_stride == 0 && n >= 2_097_152 {
         let cut = detect_arch_split(src)
         if cut >= 524_288 && n - cut >= 524_288 {
@@ -4942,6 +4975,20 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_MED16_V3 {
         if !med16_v3_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_FLOAT {
+        if !flt_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_PCM {
+        if !pcm_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
             return .None
         }
         h.done = true
