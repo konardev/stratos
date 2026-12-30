@@ -949,7 +949,7 @@ priv fn compress_one_frame_payload_img(
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     compress_one_frame_payload_hints(
         src, mut dst, d_at, d_end, prof, params, dict, mut w, inner_par, skip_incomp,
-        img_hint, SpatialHint.none(), SqliteHint.none(), blk_off,
+        img_hint, SpatialHint.none(), SqliteHint.none(), FltHint.none(), ArrowHint.none(), blk_off,
     )
 }
 
@@ -957,7 +957,7 @@ priv fn compress_one_frame_payload_img(
 priv fn compress_one_frame_payload_hints(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
-    img_hint: Img8Hint, sp_hint: SpatialHint, sql_hint: SqliteHint, blk_off: u64,
+    img_hint: Img8Hint, sp_hint: SpatialHint, sql_hint: SqliteHint, flt_hint: FltHint, arrow_hint: ArrowHint, blk_off: u64,
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     let n = src.len()
     if n == 0 { return (0, CODEC_RAW) }
@@ -1003,6 +1003,22 @@ priv fn compress_one_frame_payload_hints(
                 return (1 + ssz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if flt_hint.elem_bytes > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let fsz = flt_compress_par_hint(src, flt_hint, blk_off, mut dst, d_at + 1, max_out, true, inner_par)
+            if fsz > 0 && 1 + fsz < n {
+                dst[d_at] = ARCH_TF_FLOAT
+                return (1 + fsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
+        if arrow_hint.n_cols > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let asz = arrow_compress_frame(src, arrow_hint, blk_off, mut dst, d_at + 1, max_out, true)
+            if asz > 0 && 1 + asz < n {
+                dst[d_at] = ARCH_TF_ARROW
+                return (1 + asz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchEncWs.new() }
         let am = if prof == .ArchivalMax { ArchMode.Max } else { ArchMode.Fast }
         let cs = arch_compress_block(src, mut dst, d_at, d_end, mut aws, am, inner_par, f_stride)
@@ -1041,6 +1057,24 @@ priv fn compress_one_frame_payload_hints(
             dst[d_at] = DC_TF_SQLITE
             w.dc = .Some(move dws)
             return (1 + ssz, CODEC_DC_AST)
+        }
+    }
+    if flt_hint.elem_bytes > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let fsz = flt_compress_hint(src, flt_hint, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
+        if fsz > 0 && 1 + fsz < n {
+            dst[d_at] = 11u8
+            w.dc = .Some(move dws)
+            return (1 + fsz, CODEC_DC_AST)
+        }
+    }
+    if arrow_hint.n_cols > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let asz = arrow_compress_frame(src, arrow_hint, blk_off, mut dst, d_at + 1, max_out, prof != .Turbo)
+        if asz > 0 && 1 + asz < n {
+            dst[d_at] = DC_TF_ARROW
+            w.dc = .Some(move dws)
+            return (1 + asz, CODEC_DC_AST)
         }
     }
     if prof == .Turbo {
@@ -1467,6 +1501,8 @@ priv struct FrameRef {
 
 priv struct EncBlkOut {
     data: Vec<u8>
+    uoff: u64
+    ulen: u64
     csz: u32
     ctf: u8
     fh32: u32
@@ -1865,10 +1901,26 @@ pub fn Engine.compress(
     } else {
         SqliteHint.none()
     }
-    let is_wasm_single = img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0
+    let flt_hint = if img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && !force_st && !is_rpc_profile(prof) && n >= 2_176 {
+        detect_npy_float_header(src)
+    } else {
+        FltHint.none()
+    }
+    let arrow_hint = if img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && flt_hint.elem_bytes == 0
+        && !force_st && !is_rpc_profile(prof) && dict.data.len() == 0 && n >= 256
+    {
+        detect_arrow_ipc(src)
+    } else {
+        ArrowHint.none()
+    }
+    let (arr_offs, arr_lens) = if arrow_hint.n_cols > 0 && params.block_size == 0 {
+        arrow_plan_frames(src, arrow_hint, if is_arch_profile(prof) { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() })
+    } else { (Vec.new<u64>(), Vec.new<u64>()) }
+    if arrow_hint.n_cols > 0 && arr_offs.len() == 0 { arrow_hint = ArrowHint.none() }
+    let is_wasm_single = img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && flt_hint.elem_bytes == 0 && arrow_hint.n_cols == 0
         && !force_st && !is_rpc_profile(prof) && prof != .Turbo && n >= 4_096 && n <= DC_MAX_BLK.to_u64()
         && detect_wasm_module(src).1 > 0
-    if img_hint.w > 0 || sp_hint.rec_len > 0 || sql_hint.page_size > 0 || is_wasm_single {
+    if img_hint.w > 0 || sp_hint.rec_len > 0 || sql_hint.page_size > 0 || flt_hint.elem_bytes > 0 || arrow_hint.n_cols > 0 || is_wasm_single {
         pre_media = true
     } else if !force_st && !is_rpc_profile(prof) && n >= 65_536 {
         let probe_len = std.num.min(n, 262_144)
@@ -1912,7 +1964,14 @@ pub fn Engine.compress(
     // an exact multiple of the active thread count while preserving a `>= 1.50 MiB` BT4 window (`[1.50..2.10 MiB]`).
     // 100% wire-compatible: STR5 header encodes `b_log = ceil(log2(frame_u))`, STSK stores exact `ublk = frame_u`!
     let frame_u = bsz32.to_u64()
-    if prof == .High && params.block_size == 0 && !is_arch {
+    let has_arrow_spans = arr_offs.len() > 0
+    if has_arrow_spans {
+        let max_sp: u64 = 4_096
+        for si in 0..arr_lens.len() {
+            if arr_lens[si] > max_sp { max_sp = arr_lens[si] }
+        }
+        frame_u = max_sp
+    } else if prof == .High && params.block_size == 0 && !is_arch {
         let est_t: u64 = if params.num_threads > 0 { params.num_threads.to_u64() } else { hw }
         let min_per_blk: u64 = 1_048_576 // 1.00 MiB L2-hot floor!
         let max_per_blk: u64 = 1_572_864 // 1.50 MiB (12 x 128 KiB) cap keeps deep BT4 ratio while saturating all cores!
@@ -1950,7 +2009,7 @@ pub fn Engine.compress(
     std.bytes.store_u64_le_slice(mut dst, 24, params.stream_id)
     std.bytes.store_u16_le_slice(mut dst, 10, str5_hdr_hash16(dst, 0))
 
-    let nb: u64 = if n == 0 { 0 } else { (n + bsz - 1) / bsz }
+    let nb: u64 = if has_arrow_spans { arr_offs.len() } else if n == 0 { 0 } else { (n + bsz - 1) / bsz }
     let nt: u64 = if is_rpc_profile(prof) || nb <= 1 {
         1
     } else if params.num_threads > 0 {
@@ -1962,7 +2021,7 @@ pub fn Engine.compress(
 
     let max_dc_w: u64 = if bsz >= 4_194_304 { 64 } else if bsz <= 524_288 { 256 } else { 128 }
     let wave_max = if is_arch {
-        std.num.min(nb, std.num.max(nt * 2, 32))
+        std.num.min(nb, std.num.min(256, std.num.max(nt * 2, 32)))
     } else if nb <= max_dc_w {
         nb
     } else {
@@ -2033,11 +2092,20 @@ pub fn Engine.compress(
             // ZERO-ALLOC PARALLEL WAVE COMPRESS + PARALLEL DST ASSEMBLY!
             let flat_m = eng.wave_flat.items.slice_mut(0, wcnt * slot_stride)
             let cap_conc = nt < hw
+            let w_uoff = [0u64; 256]
+            let w_ulen = [0u64; 256]
+            for wi in 0..wcnt {
+                let b = base_b + wi
+                let o_i = if has_arrow_spans { arr_offs[b] } else { b * bsz }
+                let l_i = if has_arrow_spans { arr_lens[b] } else { std.num.min(bsz, n - o_i) }
+                w_uoff[wi] = o_i
+                w_ulen[wi] = l_i
+            }
             std.tasks.par_for_chunks_mut(mut flat_m, slot_stride, |wi, mut slot_buf| {
                 if cap_conc { nt_sem.acquire(1) }
                 let b = base_b + wi
-                let off = b * bsz
-                let len = std.num.min(bsz, n - off)
+                let off = w_uoff[wi]
+                let len = w_ulen[wi]
                 let blk = src[off..off + len]
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
                 let csz: u64 = 0
@@ -2078,7 +2146,7 @@ pub fn Engine.compress(
                         if d0.hint_stride == 0 { d0.hint_stride = sh }
                         wm[0].dc = .Some(move d0)
                     }
-                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
+                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
                     if wm[0].dc is .Some(_) {
                         let d1 = std.mem.take(mut wm[0].dc)
                         if d1 is .Some(d_val) {
@@ -2107,6 +2175,7 @@ pub fn Engine.compress(
             let f_dst_off = [0u64; 256]
             let f_csz = [0u64; 256]
             let f_ctf = [0u8; 256]
+            let f_uoff = [0u64; 256]
             let wave_bytes: u64 = 0
             for wi in 0..wcnt {
                 let sbase = wi * slot_stride
@@ -2114,14 +2183,17 @@ pub fn Engine.compress(
                 let len = std.bytes.load_u32_le(eng.wave_flat, sbase + 4).to_u64()
                 let ctf = eng.wave_flat[sbase + 8]
                 let fh64 = std.bytes.load_u64_le(eng.wave_flat, sbase + 16)
+                let b = base_b + wi
+                let uo = if has_arrow_spans { arr_offs[b] } else { b * bsz }
                 if len > 0 && csz == 0 { failed = true; break }
                 let fbytes = STR5_FRAME_HDR + csz
                 f_dst_off[wi] = wave_bytes
                 f_csz[wi] = csz
                 f_ctf[wi] = ctf
+                f_uoff[wi] = uo
                 if write_seek {
                     seek_entries.push(SeekEntry {
-                        uncomp_offset: (base_b + wi) * bsz,
+                        uncomp_offset: uo,
                         comp_offset: pos + wave_bytes,
                         uncomp_size: len.to_u32(),
                         comp_size: fbytes.to_u32(),
@@ -2160,7 +2232,7 @@ pub fn Engine.compress(
                         if p_lo < p_hi {
                             let pl_off = p_lo - f_hdr_end
                             if f_ctf[wi] == CODEC_RAW {
-                                copy_bytes(mut dchunk, p_lo - c_lo, src, (base_b + wi) * bsz + pl_off, p_hi - p_lo)
+                                copy_bytes(mut dchunk, p_lo - c_lo, src, f_uoff[wi] + pl_off, p_hi - p_lo)
                             } else {
                                 copy_bytes(mut dchunk, p_lo - c_lo, eng.wave_flat, wi * slot_stride + slot_hdr + pl_off, p_hi - p_lo)
                             }
@@ -2174,7 +2246,7 @@ pub fn Engine.compress(
                     let csz = f_csz[wi]
                     if csz > 0 {
                         if f_ctf[wi] == CODEC_RAW {
-                            copy_bytes(mut dst, d_at + STR5_FRAME_HDR, src, (base_b + wi) * bsz, csz)
+                            copy_bytes(mut dst, d_at + STR5_FRAME_HDR, src, f_uoff[wi], csz)
                         } else {
                             copy_bytes(mut dst, d_at + STR5_FRAME_HDR, eng.wave_flat, wi * slot_stride + slot_hdr, csz)
                         }
@@ -2187,15 +2259,24 @@ pub fn Engine.compress(
         }
 
         // Archival or 1T path
+        let a_uoff = [0u64; 256]
+        let a_ulen = [0u64; 256]
+        for wi in 0..wcnt {
+            let b = base_b + wi
+            let o_i = if has_arrow_spans { arr_offs[b] } else { b * bsz }
+            let l_i = if has_arrow_spans { arr_lens[b] } else { std.num.min(bsz, n - o_i) }
+            a_uoff[wi] = o_i
+            a_ulen[wi] = l_i
+        }
         let outs: Vec<EncBlkOut> = if wcnt > 1 && nt > 1 {
             std.tasks.for_n_bounded(wcnt, nt, |wi| {
                 let b = base_b + wi
-                let off = b * bsz
-                let len = std.num.min(bsz, n - off)
+                let off = a_uoff[wi]
+                let len = a_ulen[wi]
                 let blk = src[off..off + len]
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
                 if !force_st && !is_rpc_profile(prof) && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
-                    EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 }
+                    EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 }
                 } else {
                     let wb = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
                     let wm = wb.view_of_mut()
@@ -2203,7 +2284,7 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let v = Vec.filled(csz, 0u8)
                         let vm = v.items.slice_mut(0, csz)
@@ -2212,7 +2293,7 @@ pub fn Engine.compress(
                     } else { [] }
                     wm[0].scratch = move scratch
                     pool_mu.with(|mut p| { p.push(move wb) })
-                    EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 }
+                    EncBlkOut { data, uoff: off, ulen: len, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 }
                 }
             })
         } else {
@@ -2229,22 +2310,22 @@ pub fn Engine.compress(
             let slen = scratch.len()
             for wi in 0..wcnt {
                 let b = base_b + wi
-                let off = b * bsz
-                let len = std.num.min(bsz, n - off)
+                let off = a_uoff[wi]
+                let len = a_ulen[wi]
                 let blk = src[off..off + len]
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
                 if !force_st && !is_rpc_profile(prof) && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
-                    v.push(EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
+                    v.push(EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let d2 = Vec.filled(csz, 0u8)
                         let vm = d2.items.slice_mut(0, csz)
                         copy_bytes(mut vm, 0, scratch, 0, csz)
                         d2
                     } else { [] }
-                    v.push(EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 })
+                    v.push(EncBlkOut { data, uoff: off, ulen: len, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 })
                 }
             }
             wm[0].scratch = move scratch
@@ -2257,10 +2338,9 @@ pub fn Engine.compress(
         let f_csz = [0u64; 64]
         let f_ctf = [0u8; 64]
         for wi in 0..wcnt {
-            let b = base_b + wi
-            let off = b * bsz
-            let len = std.num.min(bsz, n - off)
             let o = outs[wi]
+            let off = o.uoff
+            let len = o.ulen
             let csz = o.csz.to_u64()
             if len > 0 && csz == 0 { failed = true; break }
             let fbytes = STR5_FRAME_HDR + csz
@@ -2289,9 +2369,9 @@ pub fn Engine.compress(
                     if f_hi <= c_lo { continue }
                     if f_lo >= c_hi { break }
                     let b = base_b + wi
-                    let off = b * bsz
-                    let len = std.num.min(bsz, n - off)
                     let o = outs[wi]
+                    let off = o.uoff
+                    let len = o.ulen
                     let h_lo = std.num.max(c_lo, f_lo)
                     let h_hi = std.num.min(c_hi, f_he)
                     if h_lo < h_hi {
@@ -2320,9 +2400,9 @@ pub fn Engine.compress(
         } else {
             for wi in 0..wcnt {
                 let b = base_b + wi
-                let off = b * bsz
-                let len = std.num.min(bsz, n - off)
                 let o = outs[wi]
+                let off = o.uoff
+                let len = o.ulen
                 let csz = o.csz.to_u64()
                 let fbytes = STR5_FRAME_HDR + csz
                 std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
@@ -2416,6 +2496,8 @@ priv fn decompress_par_sharded(
             spatial_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_SQLITE {
             sqlite_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_ARROW {
+            arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2484,6 +2566,95 @@ priv fn decompress_par_sharded(
         dc_dec.push(move (ovf_back.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) }))
     }
     (err_a.load(.Acquire) != 0, chk_a.load(.Acquire) != 0, h_xor.load(.Acquire))
+}
+
+/// Zero-allocation bounded-RAM (`<= 64 MiB`) parallel decoder + DDR5 copy blast for variable-size Arrow IPC frames!
+@overflow(wrap)
+priv fn decompress_arrow_var_wave(
+    src: [u8], wave: [FrameRef], base_i: u64, req_t: u64, stream_dig: bool,
+    mut flat: Vec<u8>, mut dst: [u8],
+) -> (bool, bool, u64) needs { std.tasks.Tasks } {
+    let wcnt = wave.len()
+    if wcnt == 0 { return (false, false, 0) }
+    let max_u: u64 = 0
+    for wi in 0..wcnt {
+        let ul = wave[wi].ulen.to_u64()
+        if ul > max_u { max_u = ul }
+    }
+    if max_u == 0 { return (false, false, 0) }
+    let sub_cap = std.num.max(1, std.num.min(64, 67_108_864 / max_u))
+    let err_a = std.sync.Atomic.new<u64>(0)
+    let chk_a = std.sync.Atomic.new<u64>(0)
+    let h_xor = std.sync.Atomic.new<u64>(0)
+
+    let s0: u64 = 0
+    while s0 < wcnt {
+        let sc = std.num.min(sub_cap, wcnt - s0)
+        let need_f = sc * max_u
+        if flat.len() < need_f { flat = Vec.filled(need_f, 0u8) }
+        let sw = wave[s0..s0 + sc]
+        let start_u = sw[0].out_off
+        let sub_u: u64 = 0
+        let f_off = [0u64; 64]
+        let f_ulen = [0u64; 64]
+        for wi in 0..sc {
+            let ul = sw[wi].ulen.to_u64()
+            f_off[wi & 63] = sw[wi].out_off - start_u
+            f_ulen[wi & 63] = ul
+            sub_u += ul
+        }
+        let fm = flat.items.slice_mut(0, need_f)
+        std.tasks.par_for_chunks_mut(mut fm, max_u, |wi, mut slot| {
+            let fr = sw[wi]
+            let ulen = fr.ulen.to_u64()
+            let ok: bool = if fr.ctf == CODEC_RAW {
+                if fr.clen != fr.ulen { false }
+                else { copy_bytes(mut slot, 0, src, fr.pay_at, ulen); true }
+            } else {
+                arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen)
+            }
+            if !ok { err_a.store(1, .Relaxed) }
+            else if (fr.ffl & 2) != 0 || stream_dig {
+                let h64 = frame_hash64(slot[0..ulen], (base_i + s0 + wi).to_u32())
+                if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
+                if stream_dig && h64 != 0 {
+                    loop {
+                        let cur = h_xor.load(.Relaxed)
+                        let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
+                        if won { break }
+                    }
+                }
+            }
+        })
+        if err_a.load(.Acquire) != 0 || chk_a.load(.Acquire) != 0 {
+            return (err_a.load(.Acquire) != 0, chk_a.load(.Acquire) != 0, 0)
+        }
+        let nch = std.num.min(req_t, std.num.max(1, sub_u / 262_144))
+        if nch > 1 {
+            let csz = (sub_u + nch - 1) / nch
+            std.tasks.par_for_chunks_mut(mut dst[start_u..start_u + sub_u], csz, |ci, mut dchunk| {
+                let c_lo = ci * csz
+                let c_hi = c_lo + dchunk.len()
+                for wi in 0..sc {
+                    let lo = f_off[wi & 63]
+                    let hi = lo + f_ulen[wi & 63]
+                    if hi <= c_lo { continue }
+                    if lo >= c_hi { break }
+                    let o_lo = std.num.max(c_lo, lo)
+                    let o_hi = std.num.min(c_hi, hi)
+                    if o_lo < o_hi {
+                        copy_bytes(mut dchunk, o_lo - c_lo, flat, wi * max_u + (o_lo - lo), o_hi - o_lo)
+                    }
+                }
+            })
+        } else {
+            for wi in 0..sc {
+                copy_bytes(mut dst, sw[wi].out_off, flat, wi * max_u, sw[wi].ulen.to_u64())
+            }
+        }
+        s0 += sc
+    }
+    (false, false, h_xor.load(.Acquire))
 }
 
 /// One-shot decompress using reusable `Engine`:
@@ -2674,7 +2845,9 @@ pub fn Engine.decompress(
         let t_per_blk: u64 = if big_arch { 16 } else { 8 }
         std.num.min(req_t, std.num.min(32, total_frames * t_per_blk))
     } else { 0 }
-    let wave_cap: u64 = if any_arch_max && big_arch && max_ent_w > 1 {
+    let wave_cap: u64 = if !all_uniform && req_t > 1 && bsz >= 1_048_576 {
+        16
+    } else if any_arch_max && big_arch && max_ent_w > 1 {
         let max_w = std.num.min(64, max_ent_w + (req_t >> 1))
         let nwaves = (total_frames + max_w - 1) / max_w
         (total_frames + nwaves - 1) / nwaves
@@ -2724,7 +2897,7 @@ pub fn Engine.decompress(
                 if fr.ctf == CODEC_RAW { continue }
                 if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
                     let tf0 = src[fr.pay_at]
-                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM { continue }
+                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM || tf0 == ARCH_TF_ARROW { continue }
                 }
                 break false
             } else { true }
@@ -2755,6 +2928,8 @@ pub fn Engine.decompress(
                             spatial_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
                         } else if tf0 == ARCH_TF_SQLITE {
                             sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
+                        } else if tf0 == ARCH_TF_ARROW {
+                            arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else {
                             wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         }
@@ -2815,6 +2990,8 @@ pub fn Engine.decompress(
                                 sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
                             } else if tf0 == ARCH_TF_WASM {
                                 wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
+                            } else if tf0 == ARCH_TF_ARROW {
+                                arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -2874,6 +3051,8 @@ pub fn Engine.decompress(
                             sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
                         } else if tf0 == ARCH_TF_WASM {
                             wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
+                        } else if tf0 == ARCH_TF_ARROW {
+                            arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -2906,6 +3085,63 @@ pub fn Engine.decompress(
             if err_a.load(.Acquire) != 0 { return .Err(.CorruptPayload) }
             if chk_a.load(.Acquire) != 0 { return .Err(.ChecksumMismatch) }
             got_stream_hash ^= h_xor.load(.Acquire)
+        } else if !all_uniform && req_t > 1 && wcnt >= 2 {
+            // Bounded-RAM parallel variable-frame decoder (RecordBatch-aligned Arrow IPC frames!):
+            let all_arr_var = for wi in 0..wcnt {
+                let fr = wave[wi]
+                if fr.ctf == CODEC_RAW { continue }
+                if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_ARROW { continue }
+                if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen >= 2 && src[fr.pay_at] == ARCH_TF_ARROW { continue }
+                break false
+            } else { true }
+            if all_arr_var {
+                let (a_err, a_chk, a_hx) = decompress_arrow_var_wave(
+                    src, wave[0..wcnt], base_i, req_t, stream_dig, mut eng.wave_flat, mut dst,
+                )
+                if a_err { return .Err(.CorruptPayload) }
+                if a_chk { return .Err(.ChecksumMismatch) }
+                got_stream_hash ^= a_hx
+            } else {
+                let inner_p = (any_arch || total_frames == 1) && req_t > 1
+                let use_qp = inner_p && any_arch_max
+                let qpool = std.sync.Mutex.new(move std.mem.take(mut eng.arch_qpool))
+                let bpool_s = std.sync.Mutex.new(move std.mem.take(mut eng.arch_bwt))
+                let bsem_s = std.sync.Semaphore.new(1)
+                for wi in 0..wcnt {
+                    let fr = wave[wi]
+                    let ok: bool = if any_arch && (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) {
+                        let ews = eng.arch_ent.pop() catch { NotFound {} => ArchEntWs.new() }
+                        let r = arch_decode_block_pooled(
+                            src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
+                            mut dst, fr.out_off, fr.ulen.to_u64(), mut ews, bpool_s, bsem_s, false, qpool, use_qp, inner_p,
+                        )
+                        eng.arch_ent.push(move ews)
+                        r
+                    } else {
+                        let wb = eng.dc_dec.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) }
+                        let wm = wb.view_of_mut()
+                        let r = decompress_one_frame_payload(fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), dict, mut wm[0], inner_p)
+                        eng.dc_dec.push(move wb)
+                        r
+                    }
+                    if !ok {
+                        eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                        eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
+                        return .Err(.CorruptPayload)
+                    }
+                    if (fr.ffl & 2) != 0 || stream_dig {
+                        let h64 = frame_hash64(dst[fr.out_off..fr.out_off + fr.ulen.to_u64()], (base_i + wi).to_u32())
+                        if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 {
+                            eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                            eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
+                            return .Err(.ChecksumMismatch)
+                        }
+                        if stream_dig { got_stream_hash ^= h64 }
+                    }
+                }
+                eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
+                eng.arch_bwt = std.sync.Mutex.into_inner(move bpool_s)
+            }
         } else {
             let inner_p = (any_arch || total_frames == 1) && req_t > 1
             let use_qp = inner_p && any_arch_max
@@ -3000,6 +3236,7 @@ pub struct CStream {
     pub img_hint: Img8Hint
     pub sp_hint: SpatialHint
     pub sql_hint: SqliteHint
+    pub flt_hint: FltHint
 }
 
 pub fn CStream.new() -> CStream {
@@ -3034,6 +3271,7 @@ pub fn CStream.new() -> CStream {
         img_hint: Img8Hint.none(),
         sp_hint: SpatialHint.none(),
         sql_hint: SqliteHint.none(),
+        flt_hint: FltHint.none(),
     }
 }
 
@@ -3082,6 +3320,7 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
     cs.img_hint = Img8Hint.none()
     cs.sp_hint = SpatialHint.none()
     cs.sql_hint = SqliteHint.none()
+    cs.flt_hint = FltHint.none()
 
     if !cs.pkt_mode {
         let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
@@ -3310,19 +3549,24 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
                 let sqh = detect_sqlite_header(bv)
                 if sqh.page_size > 0 {
                     cs.sql_hint = sqh
-                } else if len >= 16_384 && !is_block_incompressible(bv) {
-                    let spf = detect_spatial_raw_f32(bv)
-                    if spf.rec_len > 0 {
-                        cs.sp_hint = spf
-                        cs.sp_hint.data_end = cs.pledged_size
-                    } else {
-                        let (fb, _, _) = detect_float_tensor(bv)
-                        let (pb, _, _) = if fb == 0 { detect_pcm_audio(bv) } else { (0u64, 0u64, 0u64) }
-                        if fb == 0 && pb == 0 {
-                            let spi = detect_spatial_raw_int(bv)
-                            if spi.rec_len > 0 {
-                                cs.sp_hint = spi
-                                cs.sp_hint.data_end = cs.pledged_size
+                } else {
+                    let fh = detect_npy_float_header(bv)
+                    if fh.elem_bytes > 0 {
+                        cs.flt_hint = fh
+                    } else if len >= 16_384 && !is_block_incompressible(bv) {
+                        let spf = detect_spatial_raw_f32(bv)
+                        if spf.rec_len > 0 {
+                            cs.sp_hint = spf
+                            cs.sp_hint.data_end = cs.pledged_size
+                        } else {
+                            let (fb, _, _) = detect_float_tensor(bv)
+                            let (pb, _, _) = if fb == 0 { detect_pcm_audio(bv) } else { (0u64, 0u64, 0u64) }
+                            if fb == 0 && pb == 0 {
+                                let spi = detect_spatial_raw_int(bv)
+                                if spi.rec_len > 0 {
+                                    cs.sp_hint = spi
+                                    cs.sp_hint.data_end = cs.pledged_size
+                                }
                             }
                         }
                     }
@@ -3336,7 +3580,7 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     let (csz, ctf) = compress_one_frame_payload_hints(
         cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
         cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
-        cs.img_hint, cs.sp_hint, cs.sql_hint, cs.total_in,
+        cs.img_hint, cs.sp_hint, cs.sql_hint, cs.flt_hint, ArrowHint.none(), cs.total_in,
     )
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)

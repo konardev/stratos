@@ -10,8 +10,10 @@ namespace stratos
 
 pub const DC_TF_SQLITE: u8 = 18
 pub const DC_TF_WASM: u8 = 19
+pub const DC_TF_ARROW: u8 = 20
 pub const ARCH_TF_SQLITE: u8 = 15
 pub const ARCH_TF_WASM: u8 = 16
+pub const ARCH_TF_ARROW: u8 = 17
 
 priv const SQL_MULTI_MAGIC: u8 = 0x82
 priv const SQL_CHUNK_MAGIC: u8 = 0x83
@@ -181,13 +183,6 @@ priv fn sql_unzz64(z: u64) -> i64 {
 
 @inline(always)
 @overflow(wrap)
-priv fn sql_bits_i64(v: i64) -> u64 {
-    let a = if v < 0 { (0i64 - v).to_u64() } else { v.to_u64() }
-    if a >= 0x7FFF_FFFF_FFFF_FFFFu64 { 64u64 } else { 64u64 - (a + 1).leading_zeros() }
-}
-
-@inline(always)
-@overflow(wrap)
 priv fn sql_bits_u64(u: u64) -> u64 {
     if u >= 0x7FFF_FFFF_FFFF_FFFFu64 { 64u64 } else { 64u64 - (u + 1).leading_zeros() }
 }
@@ -304,18 +299,32 @@ priv fn sql_encode_i64_col(
     for i in 1..n {
         if vals[i] < min_v { min_v = vals[i] }
     }
-    let samp = std.num.min(n, 512)
-    let step: i64 = if samp >= 2 {
-        (vals[samp - 1] - vals[0]) / (samp - 1).to_i64()
+    let step: i64 = if n >= 2 {
+        (vals[n - 1] - vals[0]) / (n - 1).to_i64()
     } else { 0 }
     let s0: u64 = 0; let s1: u64 = 0; let s2: u64 = 0; let s3: u64 = 0
-    for i in 2..samp {
-        let x0 = vals[i]; let x1 = vals[i - 1]; let x2 = vals[i - 2]
-        let for_u = x0.to_u64() - min_v.to_u64()
-        s0 += sql_bits_u64(for_u)
-        s1 += 1 + sql_bits_i64(x0 - x1)
-        s2 += 1 + sql_bits_i64(x0 - (x1 * 2 - x2))
-        s3 += 1 + sql_bits_i64(x0 - x1 - step)
+    let mu = min_v.to_u64()
+    if n <= 512 {
+        for i in 2..n {
+            let x0 = vals[i]; let x1 = vals[i - 1]; let x2 = vals[i - 2]
+            s0 += sql_bits_u64(x0.to_u64() - mu)
+            s1 += sql_bits_u64(sql_zz64(x0 - x1))
+            s2 += sql_bits_u64(sql_zz64(x0 - (x1 * 2 - x2)))
+            s3 += sql_bits_u64(sql_zz64(x0 - x1 - step))
+        }
+    } else {
+        let qoffs: [u64; 4] = [0, n / 4, n / 2, (n * 3) / 4]
+        for qi in 0..4u64 {
+            let q0 = qoffs[qi]
+            let q1 = std.num.min(n, q0 + 128)
+            for i in (q0 + 2)..q1 {
+                let x0 = vals[i]; let x1 = vals[i - 1]; let x2 = vals[i - 2]
+                s0 += sql_bits_u64(x0.to_u64() - mu)
+                s1 += sql_bits_u64(sql_zz64(x0 - x1))
+                s2 += sql_bits_u64(sql_zz64(x0 - (x1 * 2 - x2)))
+                s3 += sql_bits_u64(sql_zz64(x0 - x1 - step))
+            }
+        }
     }
     let pred: u8 = 0
     let best = s0
@@ -2431,4 +2440,952 @@ pub fn wasm_decompress_arch(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
 ) -> bool needs { std.tasks.Tasks } {
     wasm_decompress_par(src, s_at, s_end, mut dst, d_at, orig_n, inner_par)
+}
+
+// ============================================================================
+// 5. ZERO-SCHEMA APACHE ARROW IPC / FEATHER V2 AST (`ARROW_AST`)
+//    - Detects both Feather v2 (`"ARROW1\0\0"`) and Arrow IPC Streams (`0xFFFFFFFF` + Schema).
+//    - 100% bounds-checked FlatBuffer parser (zero `unsafe`, zero traps).
+//    - Encodes Int/Timestamp/Date/Time via `sql_encode_i64_col` (`FOR`/`D1`/`D2`/`D1-Step`),
+//      Float64/Float32 via SIGMOD-2024 exact bit-identical `ALP` (racing `ORD+D2`/`ROT1`),
+//      Utf8/Binary via fused `ARROW_STR_DICT` (`30x`!) or `D1`-lengths + LZ/FSE10, and preserves
+//      every FlatBuffer header, alignment padding gap, null slot, EOS & Footer 100% bit-identically!
+// ============================================================================
+
+priv const ARROW_AST_MAGIC: u8 = 0x86
+priv const ARR_MAX_COLS: u64 = 56
+
+priv const ARR_T_INT8: u8 = 1
+priv const ARR_T_INT16: u8 = 2
+priv const ARR_T_INT32: u8 = 3
+priv const ARR_T_INT64: u8 = 4
+priv const ARR_T_F32: u8 = 5
+priv const ARR_T_F64: u8 = 6
+priv const ARR_T_UTF8: u8 = 7
+priv const ARR_T_LARGE_UTF8: u8 = 8
+priv const ARR_T_BOOL: u8 = 9
+priv const ARR_T_RAW2: u8 = 10
+
+/// Compact 36-byte Copy hint for Arrow IPC schemas (<= 56 columns, 4 bits/col -> zero lint advice!).
+@derive(Copy)
+pub struct ArrowHint {
+    pub n_cols: u8
+    pub is_file: u8
+    pub _pad: u16
+    pub first_rb_off: u32
+    pub col_nib: [u8; 28]
+}
+
+pub fn ArrowHint.none() -> ArrowHint {
+    ArrowHint { n_cols: 0, is_file: 0, _pad: 0, first_rb_off: 0, col_nib: [0u8; 28] }
+}
+
+@inline(always)
+priv fn arr_get_col(col_nib: [u8; 28], ci: u64) -> u8 {
+    let b = col_nib[ci >> 1]
+    if (ci & 1) == 0 { b & 15u8 } else { b >> 4 }
+}
+
+@inline(always)
+priv fn arr_set_col(mut col_nib: [u8; 28], ci: u64, ty: u8) {
+    let idx = ci >> 1
+    if (ci & 1) == 0 {
+        col_nib[idx] = (col_nib[idx] & 0xF0u8) | (ty & 15u8)
+    } else {
+        col_nib[idx] = (col_nib[idx] & 0x0Fu8) | ((ty & 15u8) << 4)
+    }
+}
+
+@inline(always)
+priv fn arr_col_nbufs(ty: u8) -> u64 {
+    if ty == ARR_T_UTF8 || ty == ARR_T_LARGE_UTF8 { 3 } else { 2 }
+}
+
+/// Strictly bounds-checked FlatBuffer table field lookup. Returns field offset in `buf` or `0` if absent/invalid.
+@overflow(wrap)
+priv fn fb_field(buf: [u8], tbl: u64, voff: u64) -> u64 {
+    let n = buf.len()
+    if tbl == 0 || tbl + 4 > n { return 0 }
+    let so = std.bytes.load_u32_le(buf, tbl).to_i32().to_i64()
+    let vt_i = tbl.to_i64() - so
+    if vt_i < 0 { return 0 }
+    let vt = vt_i.to_u64()
+    if vt + 4 > n { return 0 }
+    let vlen = std.bytes.load_u16_le(buf, vt).to_u64()
+    if voff + 2 > vlen || vt + voff + 2 > n { return 0 }
+    let foff = std.bytes.load_u16_le(buf, vt + voff).to_u64()
+    if foff == 0 || tbl + foff >= n { return 0 }
+    tbl + foff
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fb_deref(buf: [u8], fpos: u64) -> u64 {
+    let n = buf.len()
+    if fpos == 0 || fpos + 4 > n { return 0 }
+    let rel = std.bytes.load_u32_le(buf, fpos).to_u64()
+    if rel > n - fpos { return 0 }
+    let dst = fpos + rel
+    if dst >= n { 0 } else { dst }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fb_vec(buf: [u8], fpos: u64) -> (u64, u64) {
+    let vec = fb_deref(buf, fpos)
+    if vec == 0 || vec + 4 > buf.len() { return (0, 0) }
+    let vlen = std.bytes.load_u32_le(buf, vec).to_u64()
+    (vec + 4, vlen)
+}
+
+/// Parses one Arrow IPC encapsulated message header at `pos` with explicit `total_len` bound for body length.
+@overflow(wrap)
+priv fn arr_parse_msg_len(src: [u8], pos: u64, total_len: u64) -> (bool, u8, u64, u64, u64, u64) {
+    let n = src.len()
+    if pos + 8 > n || std.bytes.load_u32_le(src, pos) != 0xFFFF_FFFFu32 { return (false, 0, 0, 0, 0, 0) }
+    let mlen = std.bytes.load_u32_le(src, pos + 4).to_u64()
+    if mlen == 0 { return (true, 0, 0, pos + 8, 0, 0) } // EOS marker
+    let mstart = pos + 8
+    if mlen < 16 || mlen > 1_048_576 || mlen > n - mstart { return (false, 0, 0, 0, 0, 0) }
+    let mbuf = src[mstart..mstart + mlen]
+    let root = std.bytes.load_u32_le(mbuf, 0).to_u64()
+    if root == 0 || root + 4 > mlen { return (false, 0, 0, 0, 0, 0) }
+    let p_ht = fb_field(mbuf, root, 6)
+    let ht = if p_ht > 0 { mbuf[p_ht] } else { 0u8 }
+    let hdr = fb_deref(mbuf, fb_field(mbuf, root, 8))
+    let p_bl = fb_field(mbuf, root, 10)
+    let bl_i: i64 = if p_bl > 0 && p_bl + 8 <= mlen { std.bytes.load_u64_le(mbuf, p_bl).to_i64() } else { 0 }
+    if bl_i < 0 { return (false, 0, 0, 0, 0, 0) }
+    let bl = bl_i.to_u64()
+    if mstart + mlen > total_len || bl > total_len - (mstart + mlen) { return (false, 0, 0, 0, 0, 0) }
+    (true, ht, hdr, mstart, mlen, bl)
+}
+
+@inline(always)
+priv fn arr_parse_msg(src: [u8], pos: u64) -> (bool, u8, u64, u64, u64, u64) {
+    arr_parse_msg_len(src, pos, src.len())
+}
+
+/// Zero-schema Apache Arrow IPC File (Feather v2) & Stream detector (supports header-only prefix via `total_len`).
+@overflow(wrap)
+pub fn detect_arrow_ipc_len(src: [u8], total_len: u64) -> ArrowHint {
+    let n = src.len()
+    if n < 256 { return ArrowHint.none() }
+    let is_file: u8 = 0
+    let pos: u64 = 0
+    if src[0] == 65u8 && src[1] == 82u8 && src[2] == 82u8 && src[3] == 79u8
+        && src[4] == 87u8 && src[5] == 49u8 && src[6] == 0u8 && src[7] == 0u8
+    {
+        is_file = 1
+        pos = 8
+    } else if std.bytes.load_u32_le(src, 0) == 0xFFFF_FFFFu32 {
+        is_file = 0
+        pos = 0
+    } else {
+        return ArrowHint.none()
+    }
+
+    let (ok0, ht0, hdr0, mstart0, mlen0, bl0) = arr_parse_msg(src, pos)
+    if !ok0 || ht0 != 1 || hdr0 == 0 || bl0 != 0 { return ArrowHint.none() }
+    let mbuf = src[mstart0..mstart0 + mlen0]
+    let (fstart, flen) = fb_vec(mbuf, fb_field(mbuf, hdr0, 6))
+    if flen == 0 || flen > ARR_MAX_COLS || fstart + flen * 4 > mlen0 { return ArrowHint.none() }
+
+    let col_nib = [0u8; 28]
+    for fi in 0..flen {
+        let ftbl = fb_deref(mbuf, fstart + fi * 4)
+        if ftbl == 0 { return ArrowHint.none() }
+        // Require non-dictionary flat primitive/string/binary leaf fields for exact buffer-count mapping
+        if fb_field(mbuf, ftbl, 12) != 0 { return ArrowHint.none() }
+        let (_, nchild) = fb_vec(mbuf, fb_field(mbuf, ftbl, 14))
+        if nchild != 0 { return ArrowHint.none() }
+        let p_tt = fb_field(mbuf, ftbl, 8)
+        let tt = if p_tt > 0 { mbuf[p_tt] } else { 0u8 }
+        let ty_tbl = fb_deref(mbuf, fb_field(mbuf, ftbl, 10))
+        let ct: u8 = 0
+        if tt == 2 && ty_tbl > 0 { // Int
+            let p_bw = fb_field(mbuf, ty_tbl, 4)
+            let bw = if p_bw > 0 && p_bw + 4 <= mlen0 { std.bytes.load_u32_le(mbuf, p_bw) } else { 0 }
+            ct = if bw == 8 { ARR_T_INT8 } else if bw == 16 { ARR_T_INT16 } else if bw == 32 { ARR_T_INT32 } else if bw == 64 { ARR_T_INT64 } else { 0 }
+        } else if tt == 3 && ty_tbl > 0 { // FloatingPoint (0=HALF, 1=SINGLE, 2=DOUBLE)
+            let p_pr = fb_field(mbuf, ty_tbl, 4)
+            let pr = if p_pr > 0 && p_pr + 2 <= mlen0 { std.bytes.load_u16_le(mbuf, p_pr) } else { 99 }
+            ct = if pr == 0 { ARR_T_RAW2 } else if pr == 1 { ARR_T_F32 } else if pr == 2 { ARR_T_F64 } else { 0 }
+        } else if tt == 4 || tt == 5 { // Binary / Utf8
+            ct = ARR_T_UTF8
+        } else if tt == 6 { // Bool
+            ct = ARR_T_BOOL
+        } else if tt == 7 || tt == 15 { // Decimal / FixedSizeBinary
+            ct = ARR_T_RAW2
+        } else if tt == 8 { // Date (unit: 0=DAY i32, 1=MS i64; default 1 in Arrow!)
+            let p_u = fb_field(mbuf, ty_tbl, 4)
+            let u = if p_u > 0 && p_u + 2 <= mlen0 { std.bytes.load_u16_le(mbuf, p_u) } else { 1 }
+            ct = if u == 0 { ARR_T_INT32 } else { ARR_T_INT64 }
+        } else if tt == 9 && ty_tbl > 0 { // Time
+            let p_bw = fb_field(mbuf, ty_tbl, 6)
+            let bw = if p_bw > 0 && p_bw + 4 <= mlen0 { std.bytes.load_u32_le(mbuf, p_bw) } else { 32 }
+            ct = if bw == 64 { ARR_T_INT64 } else { ARR_T_INT32 }
+        } else if tt == 10 || tt == 18 { // Timestamp / Duration
+            ct = ARR_T_INT64
+        } else if tt == 19 || tt == 20 { // LargeBinary / LargeUtf8
+            ct = ARR_T_LARGE_UTF8
+        }
+        if ct == 0 { return ArrowHint.none() }
+        arr_set_col(mut col_nib, fi, ct)
+    }
+
+    let first_rb = mstart0 + mlen0
+    // Confirm at least one uncompressed RecordBatch immediately follows Schema!
+    let (ok1, ht1, hdr1, mstart1, mlen1, bl1) = arr_parse_msg_len(src, first_rb, total_len)
+    if !ok1 || ht1 != 3 || hdr1 == 0 || bl1 < 128 { return ArrowHint.none() }
+    let mb1 = src[mstart1..mstart1 + mlen1]
+    if fb_field(mb1, hdr1, 10) != 0 { return ArrowHint.none() } // already Arrow-compressed!
+    ArrowHint { n_cols: flen.to_u8(), is_file, _pad: 0, first_rb_off: first_rb.to_u32(), col_nib }
+}
+
+pub fn detect_arrow_ipc(src: [u8]) -> ArrowHint {
+    detect_arrow_ipc_len(src, src.len())
+}
+
+/// Plans exact RecordBatch-aligned `(offs, lens)` frame spans `<= max_blk` over an entire Arrow IPC file/stream.
+@overflow(wrap)
+pub fn arrow_plan_frames(src: [u8], hint: ArrowHint, max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if hint.n_cols == 0 || max_blk < 65_536 { return (offs, lens) }
+    let pos = hint.first_rb_off.to_u64()
+    if pos >= n { return (offs, lens) }
+    let cur_start: u64 = 0
+    let cur_rbs: u64 = 0
+    let target_merge = std.num.min(max_blk, 2_097_152)
+
+    while pos + 8 <= n {
+        let (ok, ht, hdr, mstart, mlen, bl) = arr_parse_msg(src, pos)
+        if !ok { return ([], []) }
+        if mlen == 0 {
+            if offs.len() > 0 && cur_start == pos {
+                let last_i = offs.len() - 1
+                let ll = lens[last_i]
+                if ll + (n - pos) <= max_blk {
+                    let lm = lens.items.slice_mut(last_i, last_i + 1)
+                    lm[0] = ll + (n - pos)
+                    return (offs, lens)
+                }
+            }
+            if n - cur_start <= max_blk {
+                offs.push(cur_start); lens.push(n - cur_start)
+                return (offs, lens)
+            }
+            return ([], [])
+        }
+        let msg_end = mstart + mlen + bl
+        if ht != 3 || hdr == 0 { return ([], []) }
+        let mb = src[mstart..mstart + mlen]
+        if fb_field(mb, hdr, 10) != 0 { return ([], []) }
+        let msg_sz = msg_end - pos
+        if msg_sz > max_blk { return ([], []) }
+
+        if cur_rbs > 0 && (msg_end - cur_start > target_merge || msg_end - cur_start > max_blk) {
+            offs.push(cur_start); lens.push(pos - cur_start)
+            cur_start = pos
+            cur_rbs = 0
+        }
+        cur_rbs += 1
+        pos = msg_end
+        if pos - cur_start > max_blk { return ([], []) }
+    }
+    if cur_start < n {
+        if n - cur_start > max_blk { return ([], []) }
+        offs.push(cur_start); lens.push(n - cur_start)
+    }
+    (offs, lens)
+}
+
+/// Encodes one fixed-width numeric Arrow buffer (`INT16`/`INT32`/`INT64`/`F32`/`F64`).
+@overflow(wrap)
+priv fn arr_enc_num_buf(
+    body: [u8], boff: u64, blen: u64, ty: u8, nrows: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if blen == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+    if ty == ARR_T_INT8 || ty == ARR_T_BOOL || ty == ARR_T_RAW2 {
+        let sz = ct_enc_stream_flags(body[boff..boff + blen], mut dst, d_at, d_end, sflags | 4u8)
+        return sz
+    }
+    let eb: u64 = if ty == ARR_T_INT16 { 2 } else if ty == ARR_T_INT32 || ty == ARR_T_F32 { 4 } else { 8 }
+    if blen != nrows * eb || nrows < 4 {
+        dst[d_at] = 0u8 // raw stream fallback
+        let sz = ct_enc_stream_flags(body[boff..boff + blen], mut dst, d_at + 1, d_end, sflags | 4u8)
+        return if sz == 0 { 0 } else { 1 + sz }
+    }
+
+    if ty == ARR_T_INT16 || ty == ARR_T_INT32 || ty == ARR_T_INT64 {
+        let iv = Vec.filled(nrows, 0i64)
+        let ivm = iv.items.slice_mut(0, nrows)
+        if ty == ARR_T_INT16 {
+            for r in 0..nrows { ivm[r] = std.bytes.load_u16_le(body, boff + r * 2).to_i16().to_i64() }
+        } else if ty == ARR_T_INT32 {
+            for r in 0..nrows { ivm[r] = std.bytes.load_u32_le(body, boff + r * 4).to_i32().to_i64() }
+        } else {
+            for r in 0..nrows { ivm[r] = std.bytes.load_u64_le(body, boff + r * 8).to_i64() }
+        }
+        dst[d_at] = 1u8 // INT_COL
+        let sz = sql_encode_i64_col(iv, mut dst, d_at + 1, d_end, sflags)
+        return if sz == 0 { 0 } else { 1 + sz }
+    }
+
+    // Float64 / Float32: SIGMOD-2024 Exact ALP (`mode = 2`) vs `FLT_AST` (`mode = 3`)!
+    let se: u8 = if ty == ARR_T_F64 {
+        alp_pick_ch_f64(body, boff, nrows, 1, 0).0
+    } else {
+        alp_pick_ch_f32(body, boff, nrows, 1, 0).0
+    }
+    if se != 255 {
+        dst[d_at] = 2u8 // ALP!
+        dst[d_at + 1] = se
+        let p = d_at + 2
+        let iv = Vec.filled(nrows, 0i64)
+        let ivm = iv.items.slice_mut(0, nrows)
+        let exc_idx: Vec<u32> = []
+        let exc_u64: Vec<u64> = []
+        let exc_u32: Vec<u32> = []
+        if ty == ARR_T_F64 {
+            for r in 0..nrows {
+                let u = std.bytes.load_u64_le(body, boff + r * 8)
+                let (ok, v) = alp_try_round_f64(u, se)
+                if ok { ivm[r] = v }
+                else { ivm[r] = if r > 0 { ivm[r - 1] } else { 0 }; exc_idx.push(r.to_u32()); exc_u64.push(u) }
+            }
+        } else {
+            for r in 0..nrows {
+                let u = std.bytes.load_u32_le(body, boff + r * 4)
+                let (ok, v) = alp_try_round_f32(u, se)
+                if ok { ivm[r] = v }
+                else { ivm[r] = if r > 0 { ivm[r - 1] } else { 0 }; exc_idx.push(r.to_u32()); exc_u32.push(u) }
+            }
+        }
+        let isz = sql_encode_i64_col(iv, mut dst, p, d_end, sflags)
+        if isz == 0 { return 0 }
+        p += isz
+        let nexc = exc_idx.len()
+        if p + 8 + nexc * (eb + 5) > d_end { return 0 }
+        p = put_varint(mut dst, p, nexc.to_u32())
+        let prev_r: u64 = 0
+        for ei in 0..nexc {
+            let idx = exc_idx[ei].to_u64()
+            p = put_varint(mut dst, p, (idx - prev_r).to_u32())
+            prev_r = idx + 1
+            if ty == ARR_T_F64 {
+                std.bytes.store_u64_le_slice(mut dst, p, exc_u64[ei]); p += 8
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, p, exc_u32[ei]); p += 4
+            }
+        }
+        return p - d_at
+    }
+
+    // Continuous non-decimal float -> `FLT_AST` (`ORD+D2` / `ROT1`)!
+    dst[d_at] = 3u8
+    let fsz = flt_compress(body[boff..boff + blen], eb, 1, 3, mut dst, d_at + 5, d_end, (sflags & 1) != 0)
+    if fsz == 0 { return 0 }
+    std.bytes.store_u32_le_slice(mut dst, d_at + 1, fsz.to_u32())
+    5 + fsz
+}
+
+/// Decodes one fixed-width numeric Arrow buffer into `dst[out_at..out_at + blen]`.
+@overflow(wrap)
+priv fn arr_dec_num_buf(
+    src: [u8], mut pos: u64, s_end: u64, ty: u8, nrows: u64,
+    mut dst: [u8], out_at: u64, blen: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if blen == 0 { return true }
+    if pos >= s_end || out_at + blen > dst.len() { return false }
+    if ty == ARR_T_INT8 || ty == ARR_T_BOOL || ty == ARR_T_RAW2 {
+        return ct_dec_stream(src, mut pos, s_end, mut dst, out_at, blen, mut hdec, mut f10)
+    }
+    let mode = src[pos]; pos += 1
+    if mode == 0 {
+        return ct_dec_stream(src, mut pos, s_end, mut dst, out_at, blen, mut hdec, mut f10)
+    }
+    let eb: u64 = if ty == ARR_T_INT16 { 2 } else if ty == ARR_T_INT32 || ty == ARR_T_F32 { 4 } else { 8 }
+    if blen != nrows * eb || nrows < 4 { return false }
+
+    if mode == 1 {
+        let iv = Vec.filled(nrows, 0i64)
+        let ivm = iv.items.slice_mut(0, nrows)
+        if !sql_decode_i64_col(src, mut pos, s_end, nrows, mut ivm, mut hdec, mut f10) { return false }
+        if ty == ARR_T_INT16 {
+            for r in 0..nrows { std.bytes.store_u16_le_slice(mut dst, out_at + r * 2, iv[r].to_u16()) }
+        } else if ty == ARR_T_INT32 {
+            for r in 0..nrows { std.bytes.store_u32_le_slice(mut dst, out_at + r * 4, iv[r].to_u32()) }
+        } else if ty == ARR_T_INT64 {
+            for r in 0..nrows { std.bytes.store_u64_le_slice(mut dst, out_at + r * 8, iv[r].to_u64()) }
+        } else { return false }
+        return true
+    }
+
+    if mode == 2 {
+        if pos >= s_end { return false }
+        let se = src[pos]; pos += 1
+        let ok_se = (ty == ARR_T_F64 && (se <= 14 || (se >= 129 && se <= 134)))
+            || (ty == ARR_T_F32 && (se <= 6 || (se >= 129 && se <= 133)))
+        if !ok_se { return false }
+        let iv = Vec.filled(nrows, 0i64)
+        let ivm = iv.items.slice_mut(0, nrows)
+        if !sql_decode_i64_col(src, mut pos, s_end, nrows, mut ivm, mut hdec, mut f10) { return false }
+        if ty == ARR_T_F64 {
+            if se == 0 {
+                for r in 0..nrows { std.bytes.store_u64_le_slice(mut dst, out_at + r * 8, iv[r].to_f64().to_bits()) }
+            } else if se <= 14 {
+                let d10 = alp_f64_pow10(se.to_u64())
+                for r in 0..nrows { std.bytes.store_u64_le_slice(mut dst, out_at + r * 8, (iv[r].to_f64() / d10).to_bits()) }
+            } else {
+                let m10 = alp_f64_pow10((se - 128).to_u64())
+                for r in 0..nrows { std.bytes.store_u64_le_slice(mut dst, out_at + r * 8, (iv[r].to_f64() * m10).to_bits()) }
+            }
+        } else {
+            if se == 0 {
+                for r in 0..nrows { std.bytes.store_u32_le_slice(mut dst, out_at + r * 4, std.f32.to_bits(iv[r].to_f32())) }
+            } else if se <= 6 {
+                let d10 = alp_f32_pow10(se.to_u64())
+                for r in 0..nrows {
+                    let fv: f32 = iv[r].to_f32() / d10
+                    std.bytes.store_u32_le_slice(mut dst, out_at + r * 4, std.f32.to_bits(fv))
+                }
+            } else {
+                let m10 = alp_f32_pow10((se - 128).to_u64())
+                for r in 0..nrows {
+                    let fv: f32 = iv[r].to_f32() * m10
+                    std.bytes.store_u32_le_slice(mut dst, out_at + r * 4, std.f32.to_bits(fv))
+                }
+            }
+        }
+        let .Some(ne32) = get_varint(src, mut pos, s_end) else { return false }
+        let nexc = ne32.to_u64()
+        if nexc > nrows { return false }
+        let cur_r: u64 = 0
+        for _ in 0..nexc {
+            let .Some(g32) = get_varint(src, mut pos, s_end) else { return false }
+            let g = g32.to_u64()
+            if g > nrows - cur_r { return false }
+            cur_r += g
+            if cur_r >= nrows || s_end - pos < eb { return false }
+            if ty == ARR_T_F64 {
+                std.bytes.store_u64_le_slice(mut dst, out_at + cur_r * 8, std.bytes.load_u64_le(src, pos)); pos += 8
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, out_at + cur_r * 4, std.bytes.load_u32_le(src, pos)); pos += 4
+            }
+            cur_r += 1
+        }
+        return true
+    }
+
+    if mode == 3 {
+        if s_end - pos < 4 { return false }
+        let fsz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if fsz == 0 || fsz > s_end - pos { return false }
+        let ok = flt_decompress(src, pos, pos + fsz, mut dst, out_at, blen)
+        pos += fsz
+        return ok
+    }
+    false
+}
+
+/// Encodes a paired Arrow `Utf8`/`Binary` or `LargeUtf8`/`LargeBinary` `(offsets, data)` column!
+///   - Mode 1 (`ARROW_STR_DICT`): `<= 255` unique strings -> reconstructs BOTH offsets & data (`30x`!)
+///   - Mode 2 (`ARROW_STR_DELTA`): `off0` + `sql_encode_i64_col(lengths)` + `ct_enc_stream_flags(data, sflags | 6)`
+///   - Mode 0 (`RAW`): fallback streams
+@overflow(wrap)
+priv fn arr_enc_str_pair(
+    body: [u8], o_off: u64, o_len: u64, d_off: u64, d_len: u64, is_large: bool, nrows: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    let osz: u64 = if is_large { 8 } else { 4 }
+    let can_parse = nrows >= 4 && o_len == (nrows + 1) * osz
+    if can_parse {
+        let off0: i64 = if is_large {
+            std.bytes.load_u64_le(body, o_off).to_i64()
+        } else {
+            std.bytes.load_u32_le(body, o_off).to_i32().to_i64()
+        }
+        let mono = off0 >= 0
+        let lens = Vec.filled(nrows, 0i64)
+        let lm = lens.items.slice_mut(0, nrows)
+        let prev = off0
+        for r in 0..nrows {
+            let nxt: i64 = if is_large {
+                std.bytes.load_u64_le(body, o_off + (r + 1) * 8).to_i64()
+            } else {
+                std.bytes.load_u32_le(body, o_off + (r + 1) * 4).to_i32().to_i64()
+            }
+            if nxt < prev || nxt.to_u64() > d_len { mono = false; break }
+            lm[r] = nxt - prev
+            prev = nxt
+        }
+        if mono {
+            // Try Mode 1: Fused `ARROW_STR_DICT` when `off0 == 0 && prev == d_len` and unique <= min(255, nrows/4)
+            if off0 == 0 && prev.to_u64() == d_len {
+                let dict_o: Vec<u64> = []
+                let dict_l: Vec<u32> = []
+                let htab = [0xFFFFu16; 1024]
+                let idxs = Vec.filled(nrows, 0u8)
+                let im = idxs.items.slice_mut(0, nrows)
+                let dict_ok = true
+                let dict_bytes: u64 = 0
+                let cur_o: u64 = 0
+                for r in 0..nrows {
+                    let rl = lens[r].to_u64()
+                    let ro = d_off + cur_o
+                    cur_o += rl
+                    let h = if rl > 0 { hash64(body[ro..ro + rl], 0xA440u64) } else { 0xA440u64 }
+                    let slot = (h ^ (h >> 10)) & 1023u64
+                    let found: u64 = 0xFFFF
+                    loop {
+                        let e = htab[slot].to_u64()
+                        if e == 0xFFFF { break }
+                        if dict_l[e].to_u64() == rl && (rl == 0 || sql_eq_slice(body, ro, dict_o[e], rl)) {
+                            found = e; break
+                        }
+                        slot = (slot + 1) & 1023u64
+                    }
+                    if found == 0xFFFF {
+                        if dict_o.len() >= 255 || dict_bytes + rl + 4 > 32_768 { dict_ok = false; break }
+                        let nid = dict_o.len()
+                        htab[slot] = nid.to_u16()
+                        dict_o.push(ro); dict_l.push(rl.to_u32())
+                        dict_bytes += rl + 4
+                        im[r] = nid.to_u8()
+                    } else {
+                        im[r] = found.to_u8()
+                    }
+                }
+                if dict_ok && dict_o.len() > 0 && dict_o.len() * 4 <= nrows {
+                    let p = d_at
+                    dst[p] = 1u8; p += 1
+                    dst[p] = dict_o.len().to_u8(); p += 1
+                    for di in 0..dict_o.len() {
+                        let dl = dict_l[di].to_u64()
+                        if p + 8 + dl >= d_end { return 0 }
+                        p = put_varint(mut dst, p, dl.to_u32())
+                        if dl > 0 { copy_bytes(mut dst, p, body, dict_o[di], dl); p += dl }
+                    }
+                    let isz = ct_enc_stream_flags(idxs, mut dst, p, d_end, sflags | 6u8)
+                    if isz == 0 { return 0 }
+                    return (p + isz) - d_at
+                }
+            }
+
+            // Mode 2: `D1` string lengths + compressed data stream
+            let p = d_at
+            dst[p] = 2u8; p += 1
+            p = sql_put_varint(mut dst, p, off0.to_u64())
+            let lsz = sql_encode_i64_col(lens, mut dst, p, d_end, sflags)
+            if lsz == 0 { return 0 }
+            p += lsz
+            if d_len > 0 {
+                let dsz = ct_enc_stream_flags(body[d_off..d_off + d_len], mut dst, p, d_end, sflags | 6u8)
+                if dsz == 0 { return 0 }
+                p += dsz
+            }
+            return p - d_at
+        }
+    }
+
+    // Mode 0: Raw streams fallback
+    let p = d_at
+    dst[p] = 0u8; p += 1
+    if o_len > 0 {
+        let os = ct_enc_stream_flags(body[o_off..o_off + o_len], mut dst, p, d_end, sflags | 4u8)
+        if os == 0 { return 0 }
+        p += os
+    }
+    if d_len > 0 {
+        let ds = ct_enc_stream_flags(body[d_off..d_off + d_len], mut dst, p, d_end, sflags | 6u8)
+        if ds == 0 { return 0 }
+        p += ds
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn arr_dec_str_pair(
+    src: [u8], mut pos: u64, s_end: u64, is_large: bool, nrows: u64,
+    mut dst: [u8], o_at: u64, o_len: u64, d_at: u64, d_len: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end { return false }
+    let mode = src[pos]; pos += 1
+    if mode == 0 {
+        if o_len > 0 && !ct_dec_stream(src, mut pos, s_end, mut dst, o_at, o_len, mut hdec, mut f10) { return false }
+        if d_len > 0 && !ct_dec_stream(src, mut pos, s_end, mut dst, d_at, d_len, mut hdec, mut f10) { return false }
+        return true
+    }
+    let osz: u64 = if is_large { 8 } else { 4 }
+    if o_len != (nrows + 1) * osz || o_at + o_len > dst.len() || d_at + d_len > dst.len() { return false }
+
+    if mode == 1 {
+        if pos >= s_end { return false }
+        let nd = src[pos].to_u64(); pos += 1
+        if nd == 0 { return false }
+        let d_off = [0u64; 256]
+        let d_ln = [0u64; 256]
+        let d_tot: u64 = 0
+        for di in 0..nd {
+            let .Some(l32) = get_varint(src, mut pos, s_end) else { return false }
+            let l = l32.to_u64()
+            if l > s_end - pos { return false }
+            d_off[di] = pos; d_ln[di] = l
+            d_tot += l
+            pos += l
+        }
+        // Pack dictionary into a contiguous L1-hot buffer with +16B zero pad for branchless 8/16B copies!
+        let dbuf = Vec.filled(d_tot + 16, 0u8)
+        let dbm = dbuf.items.slice_mut(0, d_tot + 16)
+        let dp_off = [0u64; 256]
+        let dcur: u64 = 0
+        for di in 0..nd {
+            dp_off[di] = dcur
+            let l = d_ln[di]
+            if l > 0 { copy_bytes(mut dbm, dcur, src, d_off[di], l); dcur += l }
+        }
+        let idxs = Vec.filled(nrows, 0u8)
+        let im = idxs.items.slice_mut(0, nrows)
+        if !ct_dec_stream(src, mut pos, s_end, mut im, 0, nrows, mut hdec, mut f10) { return false }
+        if is_large { std.bytes.store_u64_le_slice(mut dst, o_at, 0u64) }
+        else { std.bytes.store_u32_le_slice(mut dst, o_at, 0u32) }
+        let cur: u64 = 0
+        for r in 0..nrows {
+            let idx = idxs[r].to_u64()
+            if idx >= nd { return false }
+            let dl = d_ln[idx]
+            if dl > d_len - cur { return false }
+            if dl > 0 {
+                let so = dp_off[idx]
+                if dl <= 8 && d_len - cur >= 8 {
+                    std.bytes.store_u64_le_slice(mut dst, d_at + cur, std.bytes.load_u64_le(dbuf, so))
+                } else if dl <= 16 && d_len - cur >= 16 {
+                    std.bytes.store_u64_le_slice(mut dst, d_at + cur, std.bytes.load_u64_le(dbuf, so))
+                    std.bytes.store_u64_le_slice(mut dst, d_at + cur + 8, std.bytes.load_u64_le(dbuf, so + 8))
+                } else {
+                    copy_bytes(mut dst, d_at + cur, dbuf, so, dl)
+                }
+            }
+            cur += dl
+            if is_large { std.bytes.store_u64_le_slice(mut dst, o_at + (r + 1) * 8, cur) }
+            else { std.bytes.store_u32_le_slice(mut dst, o_at + (r + 1) * 4, cur.to_u32()) }
+        }
+        return cur == d_len
+    }
+
+    if mode == 2 {
+        let .Some((off0, _)) = sql_get_varint(src, mut pos, s_end) else { return false }
+        let lens = Vec.filled(nrows, 0i64)
+        let lm = lens.items.slice_mut(0, nrows)
+        if !sql_decode_i64_col(src, mut pos, s_end, nrows, mut lm, mut hdec, mut f10) { return false }
+        let cur = off0
+        if is_large { std.bytes.store_u64_le_slice(mut dst, o_at, cur) }
+        else { std.bytes.store_u32_le_slice(mut dst, o_at, cur.to_u32()) }
+        for r in 0..nrows {
+            if lens[r] < 0 { return false }
+            cur += lens[r].to_u64()
+            if is_large { std.bytes.store_u64_le_slice(mut dst, o_at + (r + 1) * 8, cur) }
+            else { std.bytes.store_u32_le_slice(mut dst, o_at + (r + 1) * 4, cur.to_u32()) }
+        }
+        if d_len > 0 && !ct_dec_stream(src, mut pos, s_end, mut dst, d_at, d_len, mut hdec, mut f10) { return false }
+        return true
+    }
+    false
+}
+
+/// Compresses one RecordBatch-aligned Arrow IPC frame `src[0..n]` bit-identically into `dst[d_at..d_end]`.
+@overflow(wrap)
+pub fn arrow_compress_frame(
+    src: [u8], hint: ArrowHint, blk_off: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let n = src.len()
+    let nc = hint.n_cols.to_u64()
+    if nc == 0 || nc > ARR_MAX_COLS || n < 64 || d_end <= d_at + 64 { return 0 }
+    let exp_nbufs: u64 = 0
+    for c in 0..nc { exp_nbufs += arr_col_nbufs(arr_get_col(hint.col_nib, c)) }
+
+    // 1. Scan all complete uncompressed RecordBatch messages in `src[0..n]`
+    let pos: u64 = if blk_off == 0 { hint.first_rb_off.to_u64() } else { 0 }
+    if pos >= n { return 0 }
+    let rb_hdr_start: Vec<u64> = []
+    let rb_body_start: Vec<u64> = []
+    let rb_body_len: Vec<u64> = []
+    let rb_rows: Vec<u64> = []
+    let rb_bstart: Vec<u64> = [] // offset into `src` of FlatBuffer Buffer[] vector
+
+    let scan = pos
+    while scan + 8 <= n {
+        let (ok, ht, hdr, mstart, mlen, bl) = arr_parse_msg(src, scan)
+        if !ok { return 0 }
+        if mlen == 0 { break } // EOS + Footer tail
+        if ht != 3 || hdr == 0 { return 0 }
+        let mb = src[mstart..mstart + mlen]
+        if fb_field(mb, hdr, 10) != 0 { return 0 } // compressed batch
+        let p_rl = fb_field(mb, hdr, 4)
+        let rlen_i: i64 = if p_rl > 0 && p_rl + 8 <= mlen { std.bytes.load_u64_le(mb, p_rl).to_i64() } else { -1 }
+        if rlen_i < 0 { return 0 }
+        let (bs_rel, nbufs) = fb_vec(mb, fb_field(mb, hdr, 8))
+        if nbufs != exp_nbufs || bs_rel + nbufs * 16 > mlen { return 0 }
+        // Verify non-overlapping non-decreasing buffers inside `[0..bl]`
+        let prev_e: u64 = 0
+        for bi in 0..nbufs {
+            let bo_i = std.bytes.load_u64_le(mb, bs_rel + bi * 16).to_i64()
+            let bl_i = std.bytes.load_u64_le(mb, bs_rel + bi * 16 + 8).to_i64()
+            if bo_i < 0 || bl_i < 0 { return 0 }
+            let bo = bo_i.to_u64(); let bl_u = bl_i.to_u64()
+            if bo < prev_e || bo > bl || bl_u > bl - bo { return 0 }
+            prev_e = bo + bl_u
+        }
+        rb_hdr_start.push(scan)
+        rb_body_start.push(mstart + mlen)
+        rb_body_len.push(bl)
+        rb_rows.push(rlen_i.to_u64())
+        rb_bstart.push(mstart + bs_rel)
+        scan = mstart + mlen + bl
+    }
+    let nrb = rb_body_start.len()
+    if nrb == 0 || nrb > 1_024 { return 0 }
+
+    // 2. Collect ALL verbatim non-buffer bytes (magic, Schema, RB headers, alignment gaps, EOS+Footer) into `meta_raw`
+    let meta_raw: Vec<u8> = Vec.with_capacity(4_096)
+    let pfx_lens = Vec.filled(nrb + 1, 0u32)
+    let pm = pfx_lens.items.slice_mut(0, nrb + 1)
+    let prev_end: u64 = 0
+    for ri in 0..nrb {
+        let bs = rb_body_start[ri]
+        let bl = rb_body_len[ri]
+        let pl = bs - prev_end
+        pm[ri] = pl.to_u32()
+        for k in prev_end..bs { meta_raw.push(src[k]) }
+        let bvec = rb_bstart[ri]
+        let bcur: u64 = 0
+        for bi in 0..exp_nbufs {
+            let bo = std.bytes.load_u64_le(src, bvec + bi * 16)
+            let bsz = std.bytes.load_u64_le(src, bvec + bi * 16 + 8)
+            for k in bcur..bo { meta_raw.push(src[bs + k]) }
+            bcur = bo + bsz
+        }
+        for k in bcur..bl { meta_raw.push(src[bs + k]) }
+        prev_end = bs + bl
+    }
+    let tail_l = n - prev_end
+    pm[nrb] = tail_l.to_u32()
+    for k in prev_end..n { meta_raw.push(src[k]) }
+
+    // 3. Emit header + compressed `meta_raw` + encoded column buffers
+    let nib_bytes = (nc + 1) >> 1
+    let p = d_at
+    if p + 8 + nib_bytes + (nrb + 1) * 5 >= d_end { return 0 }
+    dst[p] = ARROW_AST_MAGIC; p += 1
+    dst[p] = nc.to_u8(); p += 1
+    for i in 0..nib_bytes { dst[p] = hint.col_nib[i]; p += 1 }
+    std.bytes.store_u16_le_slice(mut dst, p, nrb.to_u16()); p += 2
+    std.bytes.store_u32_le_slice(mut dst, p, meta_raw.len().to_u32()); p += 4
+    for i in 0..=nrb {
+        if p + 5 >= d_end { return 0 }
+        p = put_varint(mut dst, p, pfx_lens[i])
+    }
+    let sflags: u8 = if try_fse10 { 1u8 } else { 0u8 }
+    let msz = ct_enc_stream_flags(meta_raw, mut dst, p, d_end, sflags | 6u8)
+    if msz == 0 { return 0 }
+    p += msz
+
+    for ri in 0..nrb {
+        let bs = rb_body_start[ri]
+        let bl = rb_body_len[ri]
+        let body = src[bs..bs + bl]
+        let nrows = rb_rows[ri]
+        let bvec = rb_bstart[ri]
+        let bi: u64 = 0
+        for c in 0..nc {
+            let ty = arr_get_col(hint.col_nib, c)
+            // Buffer 0 of every column: validity bitmap
+            let v_off = std.bytes.load_u64_le(src, bvec + bi * 16)
+            let v_len = std.bytes.load_u64_le(src, bvec + bi * 16 + 8)
+            bi += 1
+            if v_len > 0 {
+                let vsz = ct_enc_stream_flags(body[v_off..v_off + v_len], mut dst, p, d_end, sflags | 4u8)
+                if vsz == 0 { return 0 }
+                p += vsz
+            }
+            if ty == ARR_T_UTF8 || ty == ARR_T_LARGE_UTF8 {
+                let o_off = std.bytes.load_u64_le(src, bvec + bi * 16)
+                let o_len = std.bytes.load_u64_le(src, bvec + bi * 16 + 8)
+                let d_off = std.bytes.load_u64_le(src, bvec + (bi + 1) * 16)
+                let d_len = std.bytes.load_u64_le(src, bvec + (bi + 1) * 16 + 8)
+                bi += 2
+                let ssz = arr_enc_str_pair(body, o_off, o_len, d_off, d_len, ty == ARR_T_LARGE_UTF8, nrows, mut dst, p, d_end, sflags)
+                if ssz == 0 { return 0 }
+                p += ssz
+            } else {
+                let bo = std.bytes.load_u64_le(src, bvec + bi * 16)
+                let bsz = std.bytes.load_u64_le(src, bvec + bi * 16 + 8)
+                bi += 1
+                if bsz > 0 {
+                    let nsz = arr_enc_num_buf(body, bo, bsz, ty, nrows, mut dst, p, d_end, sflags)
+                    if nsz == 0 { return 0 }
+                    p += nsz
+                }
+            }
+        }
+    }
+    p - d_at
+}
+
+/// Decompresses an `ARROW_AST` frame bit-identically into `dst[d_at..d_at + orig_n]` (strict fail-closed!).
+@overflow(wrap)
+pub fn arrow_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let pos = s_at
+    if s_end - pos < 8 || src[pos] != ARROW_AST_MAGIC { return false }
+    pos += 1
+    let nc = src[pos].to_u64(); pos += 1
+    if nc == 0 || nc > ARR_MAX_COLS { return false }
+    let nib_bytes = (nc + 1) >> 1
+    if s_end - pos < nib_bytes + 6 { return false }
+    let col_nib = [0u8; 28]
+    for i in 0..nib_bytes { col_nib[i] = src[pos]; pos += 1 }
+    let exp_nbufs: u64 = 0
+    for c in 0..nc {
+        let ty = arr_get_col(col_nib, c)
+        if ty < 1 || ty > 10 { return false }
+        exp_nbufs += arr_col_nbufs(ty)
+    }
+    let nrb = std.bytes.load_u16_le(src, pos).to_u64(); pos += 2
+    let meta_len = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+    if nrb == 0 || nrb > 1_024 || meta_len > orig_n { return false }
+    let pfx_lens = Vec.filled(nrb + 1, 0u64)
+    let pm = pfx_lens.items.slice_mut(0, nrb + 1)
+    for i in 0..=nrb {
+        let .Some(pl32) = get_varint(src, mut pos, s_end) else { return false }
+        pm[i] = pl32.to_u64()
+    }
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let meta_buf = Vec.filled(meta_len, 0u8)
+    let mm = meta_buf.items.slice_mut(0, meta_len)
+    if !ct_dec_stream(src, mut pos, s_end, mut mm, 0, meta_len, mut hdec, mut f10) { return false }
+
+    let mpos: u64 = 0
+    let opos = d_at
+    let oend = d_at + orig_n
+    for ri in 0..nrb {
+        let pl = pfx_lens[ri]
+        if pl > meta_len - mpos || pl > oend - opos { return false }
+        copy_bytes(mut dst, opos, meta_buf, mpos, pl)
+        mpos += pl
+        let body_at = opos + pl
+        // Locate the RecordBatch FlatBuffer header immediately preceding `body_at` inside `dst[opos..body_at]`!
+        // Search backward from `body_at` for the last `0xFFFF_FFFF` + valid `mlen` ending exactly at `body_at`
+        // (for `ri > 0`, `opos` itself is the exact start of the RecordBatch message!).
+        let msg_at: u64 = if ri > 0 {
+            opos
+        } else {
+            // Walk from `d_at` (skipping `"ARROW1\0\0"` if present) over Message 0 (Schema) -> exact RB message!
+            let w: u64 = if pl >= 8 && dst[d_at] == 65u8 && dst[d_at + 1] == 82u8 && dst[d_at + 2] == 82u8
+                && dst[d_at + 3] == 79u8 && dst[d_at + 4] == 87u8 && dst[d_at + 5] == 49u8 && dst[d_at + 6] == 0u8 && dst[d_at + 7] == 0u8
+            { d_at + 8 } else { d_at }
+            while w + 8 < body_at {
+                if std.bytes.load_u32_le(dst, w) != 0xFFFF_FFFFu32 { return false }
+                let ml = std.bytes.load_u32_le(dst, w + 4).to_u64()
+                if ml == 0 || w + 8 + ml > body_at { return false }
+                if w + 8 + ml == body_at { break }
+                w += 8 + ml
+            }
+            w
+        }
+        if msg_at + 8 > body_at || std.bytes.load_u32_le(dst, msg_at) != 0xFFFF_FFFFu32 { return false }
+        let mlen = std.bytes.load_u32_le(dst, msg_at + 4).to_u64()
+        if msg_at + 8 + mlen != body_at || mlen < 16 { return false }
+        // Parse RecordBatch header straight from `meta_buf` (avoids aliasing `dst`!)
+        let mb_off = mpos - mlen
+        let mb = meta_buf[mb_off..mpos]
+        let root = std.bytes.load_u32_le(mb, 0).to_u64()
+        if root == 0 || root + 4 > mlen { return false }
+        let p_ht = fb_field(mb, root, 6)
+        if p_ht == 0 || mb[p_ht] != 3u8 { return false }
+        let hdr = fb_deref(mb, fb_field(mb, root, 8))
+        let p_bl = fb_field(mb, root, 10)
+        if hdr == 0 || p_bl == 0 || p_bl + 8 > mlen { return false }
+        let bl_i = std.bytes.load_u64_le(mb, p_bl).to_i64()
+        if bl_i < 0 { return false }
+        let bl = bl_i.to_u64()
+        if bl > oend - body_at { return false }
+        let p_rl = fb_field(mb, hdr, 4)
+        if p_rl == 0 || p_rl + 8 > mlen { return false }
+        let rlen_i = std.bytes.load_u64_le(mb, p_rl).to_i64()
+        if rlen_i < 0 { return false }
+        let nrows = rlen_i.to_u64()
+        let (bs_rel, nbufs) = fb_vec(mb, fb_field(mb, hdr, 8))
+        if nbufs != exp_nbufs || bs_rel + nbufs * 16 > mlen { return false }
+
+        // Copy inter-buffer alignment gaps from `meta_buf` first (exact order matching encoder!)
+        let bcur: u64 = 0
+        for bi in 0..nbufs {
+            let bo_i = std.bytes.load_u64_le(mb, bs_rel + bi * 16).to_i64()
+            let bsz_i = std.bytes.load_u64_le(mb, bs_rel + bi * 16 + 8).to_i64()
+            if bo_i < 0 || bsz_i < 0 { return false }
+            let bo = bo_i.to_u64(); let bsz = bsz_i.to_u64()
+            if bo < bcur || bo > bl || bsz > bl - bo { return false }
+            let gap = bo - bcur
+            if gap > 0 {
+                if gap > meta_len - mpos { return false }
+                copy_bytes(mut dst, body_at + bcur, meta_buf, mpos, gap)
+                mpos += gap
+            }
+            bcur = bo + bsz
+        }
+        let end_gap = bl - bcur
+        if end_gap > 0 {
+            if end_gap > meta_len - mpos { return false }
+            copy_bytes(mut dst, body_at + bcur, meta_buf, mpos, end_gap)
+            mpos += end_gap
+        }
+
+        // Decode every column's buffers directly into `dst[body_at + bo..]`!
+        let bi: u64 = 0
+        for c in 0..nc {
+            let ty = arr_get_col(col_nib, c)
+            let v_off = std.bytes.load_u64_le(mb, bs_rel + bi * 16)
+            let v_len = std.bytes.load_u64_le(mb, bs_rel + bi * 16 + 8)
+            bi += 1
+            if v_len > 0 && !ct_dec_stream(src, mut pos, s_end, mut dst, body_at + v_off, v_len, mut hdec, mut f10) {
+                return false
+            }
+            if ty == ARR_T_UTF8 || ty == ARR_T_LARGE_UTF8 {
+                let o_off = std.bytes.load_u64_le(mb, bs_rel + bi * 16)
+                let o_len = std.bytes.load_u64_le(mb, bs_rel + bi * 16 + 8)
+                let d_off = std.bytes.load_u64_le(mb, bs_rel + (bi + 1) * 16)
+                let d_len = std.bytes.load_u64_le(mb, bs_rel + (bi + 1) * 16 + 8)
+                bi += 2
+                if !arr_dec_str_pair(src, mut pos, s_end, ty == ARR_T_LARGE_UTF8, nrows, mut dst, body_at + o_off, o_len, body_at + d_off, d_len, mut hdec, mut f10) {
+                    return false
+                }
+            } else {
+                let bo = std.bytes.load_u64_le(mb, bs_rel + bi * 16)
+                let bsz = std.bytes.load_u64_le(mb, bs_rel + bi * 16 + 8)
+                bi += 1
+                if bsz > 0 && !arr_dec_num_buf(src, mut pos, s_end, ty, nrows, mut dst, body_at + bo, bsz, mut hdec, mut f10) {
+                    return false
+                }
+            }
+        }
+        opos = body_at + bl
+    }
+
+    let tl = pfx_lens[nrb]
+    if tl > meta_len - mpos || tl != oend - opos { return false }
+    if tl > 0 { copy_bytes(mut dst, opos, meta_buf, mpos, tl); mpos += tl }
+    mpos == meta_len && pos == s_end
 }

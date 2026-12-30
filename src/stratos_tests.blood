@@ -3726,3 +3726,267 @@ test "v122_sqlite_alp_and_wasm_ast_regression" {
         assert detect_wasm_module(tel).1 == 0
     }
 }
+
+/// Builds a synthetic valid Apache Arrow IPC File (Feather v2) with Int64, Float64 (decimal + NaN/null),
+/// Float32 (decimal), Utf8 (low-card DICT), and Utf8 (high-card DELTA), plus non-zero inter-buffer padding!
+@overflow(wrap)
+priv fn v124_build_synthetic_arrow_file(nbatches: u64, nrows: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // 1. Feather v2 magic: "ARROW1\0\0"
+    out.push_str("ARROW1")
+    out.push_byte(0u8); out.push_byte(0u8)
+
+    // Helper: append one FlatBuffer Schema message (5 columns: i64, f64, f32, utf8_dict, utf8_uniq)
+    let sm = std.bytes.Bytes.new()
+    // Build minimal spec-compliant FlatBuffer Schema message (Message + Schema + 5 Field + 3 Type tables)
+    sm.push_u32_le(20)
+    sm.push_u16_le(12); sm.push_u16_le(20); sm.push_u16_le(4); sm.push_u16_le(6); sm.push_u16_le(8); sm.push_u16_le(12)
+    sm.push_u32_le(0) // align 16..20
+    // Message @ 20 (soff = 20 - 4 = 16)
+    sm.push_u32_le(16); sm.push_u16_le(4); sm.push_byte(1u8); sm.push_byte(0u8); sm.push_u32_le(20); sm.push_u64_le(0) // @28: 28+20=48!
+    // Schema vtable @ 40
+    sm.push_u16_le(8); sm.push_u16_le(8); sm.push_u16_le(0); sm.push_u16_le(4)
+    // Schema table @ 48 (soff = 8)
+    sm.push_u32_le(8); sm.push_u32_le(4) // @52: 52+4=56!
+    // Fields vector @ 56 (len=5)
+    sm.push_u32_le(5)
+    for fi in 0..5u64 {
+        let ep = 60 + fi * 4
+        let ftbl = 88 + fi * 48 + 16
+        sm.push_u32_le((ftbl - ep).to_u32())
+    }
+    sm.push_u64_le(0) // pad 80..88
+    let f_tts: [u8; 5] = [2u8, 3u8, 3u8, 5u8, 5u8] // Int, Float, Float, Utf8, Utf8
+    let f_vals: [u32; 5] = [64u32, 2u32, 1u32, 0u32, 0u32] // bw=64, prec=DOUBLE(2), prec=SINGLE(1), 0, 0
+    for fi in 0..5u64 {
+        // F+0..F+16: field_vtable (vlen=16, tlen=12, v4=0, v6=0, v8=4, v10=8, v12=0, v14=0)
+        sm.push_u16_le(16); sm.push_u16_le(12); sm.push_u16_le(0); sm.push_u16_le(0)
+        sm.push_u16_le(4); sm.push_u16_le(8); sm.push_u16_le(0); sm.push_u16_le(0)
+        // F+16..F+28: Field table (soff=16, +4: tt, +8: rel to F+36 = 12)
+        sm.push_u32_le(16); sm.push_byte(f_tts[fi]); sm.push_byte(0u8); sm.push_byte(0u8); sm.push_byte(0u8); sm.push_u32_le(12)
+        // F+28..F+36: type_vtable (vlen=8, tlen=8, v4=4, v6=0)
+        sm.push_u16_le(8); sm.push_u16_le(8); sm.push_u16_le(4); sm.push_u16_le(0)
+        // F+36..F+44: Type table (soff=8, +4: val)
+        sm.push_u32_le(8); sm.push_u32_le(f_vals[fi])
+        // F+44..F+48: pad
+        sm.push_u32_le(0)
+    }
+    while (sm.len() & 7) != 0 { sm.push_byte(0u8) }
+    out.push_u32_le(0xFFFF_FFFFu32)
+    out.push_u32_le(sm.len().to_u32())
+    out.push_bytes(sm.view_of())
+
+    // 2. Append `nbatches` RecordBatch messages (12 buffers per batch: 2+2+2+3+3!)
+    let svcs = ["auth-api", "billing", "checkout", "search"]
+    for bi in 0..nbatches {
+        let body = std.bytes.Bytes.new()
+        let boffs = [0u64; 12]
+        let blens = [0u64; 12]
+
+        // Col 0: Int64 (valid=0, data=nrows*8)
+        boffs[0] = 0; blens[0] = 0
+        boffs[1] = body.len(); blens[1] = nrows * 8
+        for r in 0..nrows { body.push_u64_le(1_700_000_000_000u64 + (bi * nrows + r) * 1000 + (r & 31)) }
+        // Inject 8 bytes of NON-ZERO alignment padding to verify verbatim gap preservation!
+        body.push_u64_le(0xDEAD_BEEF_CAFE_BABEu64)
+
+        // Col 1: Float64 (valid=(nrows+7)/8, data=nrows*8 w/ decimal prices + NaN & -0.0!)
+        boffs[2] = body.len()
+        let vlen = (nrows + 7) / 8
+        blens[2] = vlen
+        for i in 0..vlen { body.push_byte(if i == 0 { 0xFCu8 } else { 0xFFu8 }) }
+        while (body.len() & 7) != 0 { body.push_byte(0xAAu8) }
+        boffs[3] = body.len(); blens[3] = nrows * 8
+        for r in 0..nrows {
+            let u: u64 = if r == 0 { 0x7FF8_0000_0000_1234u64 } // NaN w/ payload!
+                else if r == 1 { 0x8000_0000_0000_0000u64 }    // -0.0!
+                else { ((10000 + (r * 7 + bi * 13) % 5000).to_f64() / 100.0).to_bits() }
+            body.push_u64_le(u)
+        }
+
+        // Col 2: Float32 (valid=0, data=nrows*4 w/ 1-decimal temps)
+        boffs[4] = body.len(); blens[4] = 0
+        boffs[5] = body.len(); blens[5] = nrows * 4
+        for r in 0..nrows {
+            let fv: f32 = (200 + ((r + bi * 3) % 150)).to_f32() / 10.0
+            body.push_u32_le(std.f32.to_bits(fv))
+        }
+
+        // Col 3: Utf8 low-card DICT (valid=0, offsets=(nrows+1)*4, data)
+        boffs[6] = body.len(); blens[6] = 0
+        let d3 = std.bytes.Bytes.new()
+        boffs[7] = body.len(); blens[7] = (nrows + 1) * 4
+        body.push_u32_le(0u32)
+        for r in 0..nrows {
+            let s = svcs[(r + bi) & 3]
+            d3.push_str(s)
+            body.push_u32_le(d3.len().to_u32())
+        }
+        while (body.len() & 7) != 0 { body.push_byte(0x55u8) }
+        boffs[8] = body.len(); blens[8] = d3.len()
+        body.push_bytes(d3.view_of())
+        while (body.len() & 7) != 0 { body.push_byte(0x33u8) }
+
+        // Col 4: Utf8 high-card DELTA (valid=0, offsets=(nrows+1)*4, data)
+        boffs[9] = body.len(); blens[9] = 0
+        let d4 = std.bytes.Bytes.new()
+        boffs[10] = body.len(); blens[10] = (nrows + 1) * 4
+        body.push_u32_le(0u32)
+        for r in 0..nrows {
+            d4.push_str("/v2/item/"); d4.push_u64(bi * nrows + r)
+            body.push_u32_le(d4.len().to_u32())
+        }
+        while (body.len() & 7) != 0 { body.push_byte(0u8) }
+        boffs[11] = body.len(); blens[11] = d4.len()
+        body.push_bytes(d4.view_of())
+        while (body.len() & 7) != 0 { body.push_byte(0x77u8) }
+
+        // Build RecordBatch Message FlatBuffer:
+        //   0..4: root = 20
+        //   4..16: msg_vtable (vlen=12, tlen=20, v4=4, v6=6, v8=8, v10=12)
+        //   20..40: Message table (soff=16, ver=4, ht=3, pad, hdr_rel=24 -> 52, bl=body.len())
+        //   40..52: rb_vtable (vlen=12, tlen=16, v4=4, v6=0, v8=12, v10=0)
+        //   52..68: RecordBatch table (soff=12 -> 40, +4: nrows(u64), +12: bufs_rel=4 -> 68)
+        //   68..72: bufs vector len = 12
+        //   72..264: 12 x Buffer { offset: u64, length: u64 }
+        let rm = std.bytes.Bytes.new()
+        rm.push_u32_le(20)
+        rm.push_u16_le(12); rm.push_u16_le(20); rm.push_u16_le(4); rm.push_u16_le(6); rm.push_u16_le(8); rm.push_u16_le(12)
+        rm.push_u32_le(0)
+        rm.push_u32_le(16); rm.push_u16_le(4); rm.push_byte(3u8); rm.push_byte(0u8); rm.push_u32_le(24); rm.push_u64_le(body.len())
+        rm.push_u16_le(12); rm.push_u16_le(16); rm.push_u16_le(4); rm.push_u16_le(0); rm.push_u16_le(12); rm.push_u16_le(0)
+        rm.push_u32_le(12); rm.push_u64_le(nrows); rm.push_u32_le(4)
+        rm.push_u32_le(12)
+        for k in 0..12u64 { rm.push_u64_le(boffs[k]); rm.push_u64_le(blens[k]) }
+        while (rm.len() & 7) != 0 { rm.push_byte(0u8) }
+
+        out.push_u32_le(0xFFFF_FFFFu32)
+        out.push_u32_le(rm.len().to_u32())
+        out.push_bytes(rm.view_of())
+        out.push_bytes(body.view_of())
+    }
+    // 3. EOS + dummy footer + "ARROW1"
+    out.push_u32_le(0xFFFF_FFFFu32); out.push_u32_le(0u32)
+    out.push_str("FOOTER_PLACEHOLDER_BYTES")
+    out.push_u32_le(24u32)
+    out.push_str("ARROW1")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v124_alp_npy_and_arrow_ipc_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. NumPy .npy v1.0 float64 decimal (4 channels, mixed scales + odd lots + -0.0 + NaN + Inf)
+        let npy_b = std.bytes.Bytes.new()
+        npy_b.push_byte(0x93u8); npy_b.push_str("NUMPY"); npy_b.push_byte(1u8); npy_b.push_byte(0u8)
+        let hdr_str = "{'descr': '<f8', 'fortran_order': False, 'shape': (2048, 4), }       \n" // 70B + 10B = 80B (non-multiple of 32B row_sz!)
+        npy_b.push_u16_le(hdr_str.len().to_u16())
+        npy_b.push_str(hdr_str)
+        for r in 0..2048u64 {
+            let bid = (18425 + (r & 63)).to_f64() / 100.0
+            let ask = if r == 7 { f64.from_bits(0x7FF8_0000_0000_0077u64) } // NaN payload
+                else if r == 11 { f64.from_bits(0x8000_0000_0000_0000u64) } // -0.0
+                else if r == 13 { f64.from_bits(0x7FF0_0000_0000_0000u64) } // +Inf
+                else { (18427 + (r & 63)).to_f64() / 100.0 }
+            let lat = 37.774929 + (r.to_f64() * 0.000001)
+            let lot = ((1 + (r & 7)) * 100).to_f64()
+            npy_b.push_u64_le(bid.to_bits())
+            npy_b.push_u64_le(ask.to_bits())
+            npy_b.push_u64_le(lat.to_bits())
+            npy_b.push_u64_le(lot.to_bits())
+        }
+        let npy64 = std.bytes.Bytes.into_vec(move npy_b)
+        let fh64 = detect_npy_float_header(npy64)
+        assert fh64.data_off == 80 && fh64.elem_bytes == 8 && fh64.ch == 4 && fh64.pmode == 4
+
+        // Test Engine (Fast, High, ArchivalMax) + multi-block CStream alignment with 80B non-row-aligned header!
+        let npy_profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for pi in 0..5u64 {
+            let pr = Params.default_for(npy_profs[pi])
+            let cap = compress_bound(npy64.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(npy64, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < npy64.len() * 25 // > 75% reduction via ALP-F64!
+            let dec = Vec.filled(npy64.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, npy64.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == npy64.len() && eq_bytes(npy64, dec)
+        }
+        // Multi-block CStream with 16 KiB blocks (forces non-zero alignment prefix on Block 1..4!)
+        let cs_p = Params.default_for(.Fast); cs_p.block_size = 16_384
+        let cstr = CStream.new()
+        assert cstr.init(cs_p, npy64.len(), Dict.empty()) == .Ok
+        let s_out = Vec.filled(compress_bound(npy64.len(), cs_p), 0u8)
+        let so_pos: u64 = 0; let si_pos: u64 = 0
+        assert cstr.step(mut s_out.items.slice_mut(0, s_out.len()), mut so_pos, npy64, mut si_pos, .End) == .StreamEnd
+        let s_dec = Vec.filled(npy64.len(), 0u8)
+        let .Ok(s_dsz) = eng.decompress(s_out[0..so_pos], mut s_dec.items.slice_mut(0, npy64.len()), Dict.empty(), 0) else { assert false; return }
+        assert s_dsz == npy64.len() && eq_bytes(npy64, s_dec)
+
+        // 2. Headerless raw f32 decimal array (ALP-F32 via detect_float_tensor!)
+        let f32_b = std.bytes.Bytes.new()
+        for r in 0..4096u64 {
+            let t: f32 = (2135 + (r & 31)).to_f32() / 100.0
+            let h: f32 = (580 + (r & 15)).to_f32() / 10.0
+            f32_b.push_u32_le(std.f32.to_bits(t))
+            f32_b.push_u32_le(std.f32.to_bits(h))
+        }
+        let raw32 = std.bytes.Bytes.into_vec(move f32_b)
+        let (eb32, ch32, pm32) = detect_float_tensor(raw32)
+        assert eb32 == 4 && ch32 == 2 && pm32 == 4
+        let cb32 = Vec.filled(compress_bound(raw32.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(sz32) = eng.compress(raw32, mut cb32.items.slice_mut(0, cb32.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        assert sz32 * 100 < raw32.len() * 20
+        let d32 = Vec.filled(raw32.len(), 0u8)
+        let .Ok(dsz32) = eng.decompress(cb32[0..sz32], mut d32.items.slice_mut(0, raw32.len()), Dict.empty(), 0) else { assert false; return }
+        assert dsz32 == raw32.len() && eq_bytes(raw32, d32)
+
+        // 3. Apache Arrow IPC File (Feather v2, 3 RecordBatches w/ non-zero padding + NaN + -0.0 + DICT & DELTA Utf8 + STSK seek!)
+        let arr = v124_build_synthetic_arrow_file(3, 512)
+        let ah = detect_arrow_ipc(arr)
+        assert ah.n_cols == 5 && ah.is_file == 1
+        let arr_profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+        for pi in 0..5u64 {
+            let pr = Params.default_for(arr_profs[pi])
+            pr.flags |= FLAG_WRITE_SEEK_TBL
+            let cap = compress_bound(arr.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(arr, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < arr.len() * 35 // > 65% reduction on multi-column Arrow IPC!
+            let dec = Vec.filled(arr.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, arr.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == arr.len() && eq_bytes(arr, dec)
+            // O(1) STSK seek read across Arrow archive!
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sl = Vec.filled(1024, 0u8)
+            let .Ok(got) = seek_read_range(cb[0..csz], sidx, arr.len() / 2, 1024, mut sl.items.slice_mut(0, 1024), Dict.empty()) else { assert false; return }
+            assert got == 1024 && eq_bytes(arr[arr.len() / 2..arr.len() / 2 + 1024], sl)
+            // Fail-closed corruption check
+            let bad = cb.slice(0, csz)
+            bad[STR5_HDR_BYTES + STR5_FRAME_HDR + 3] ^= 0x3Cu8
+            let d2 = Vec.filled(arr.len(), 0u8)
+            assert eng.decompress(bad, mut d2.items.slice_mut(0, arr.len()), Dict.empty(), 0).is_err()
+        }
+
+        // 4. Zero false positives on random / telemetry + 1T >64-frame multi-wave regression
+        let rnd = gen_random(16_384, 124)
+        let tel = gen_telemetry(16_384, 32)
+        assert detect_npy_float_header(rnd).elem_bytes == 0
+        assert detect_npy_float_header(tel).elem_bytes == 0
+        assert detect_arrow_ipc(rnd).n_cols == 0
+        assert detect_arrow_ipc(tel).n_cols == 0
+
+        let big1t = gen_telemetry(409_600, 32) // 100 x 4 KiB frames (> 64!) at 1T
+        for pi in 0..2u64 {
+            let pr = Params.default_for(if pi == 0 { Profile.Turbo } else { Profile.Fast })
+            pr.block_size = 4_096
+            pr.num_threads = 1
+            let cap = compress_bound(big1t.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(big1t, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            let dec = Vec.filled(big1t.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, big1t.len()), Dict.empty(), 1) else { assert false; return }
+            assert dsz == big1t.len() && eq_bytes(big1t, dec)
+        }
+    }
+}
