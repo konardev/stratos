@@ -1836,7 +1836,7 @@ pub fn qlfc_encode_multi(
 
 /// Zero-copy multi-tile parallel QLFC decoder (writes directly into disjoint `dst` chunks via `par_for_chunks_mut`!).
 @overflow(wrap)
-priv fn qlfc_decode_multi_pooled(
+pub fn qlfc_decode_multi_pooled(
     src: [u8], s_at: u64, s_len: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut fallback_mdl: QlfcModel, qpool: std.sync.Mutex<Vec<QlfcModel>>, use_pool: bool, parallel: bool,
 ) -> bool needs { std.tasks.Tasks } {
@@ -3684,6 +3684,19 @@ priv fn fastdec_decode_v2(
     (true, 0)
 }
 
+pub fn fastdec_decode_v2_simple(
+    src: [u8], s_at: u64, s_len: u64, mut dst: [u8], d_at: u64, orig_n: u64, parallel: bool,
+) -> bool needs { std.tasks.Tasks } {
+    let luts: Vec<u32> = []
+    let thist: Vec<u32> = []
+    let thist_a: Vec<std.sync.Atomic<u64>> = []
+    let hdec = HufDecTable.new()
+    let (ok, _) = fastdec_decode_v2(
+        src, s_at, s_len, mut dst, d_at, orig_n, mut luts, mut thist, thist_a, mut hdec, parallel,
+    )
+    ok
+}
+
 // ============================================================================
 // 4B. MED16_V3 — PARALLEL 16-BIT MEDICAL/SCIENTIFIC IMAGING CODEC (ARCH_TF_MED16_V3 = 8)
 //     4-predictor local-error-weighted WP4 + flat-region guard + 365-ctx bias C[q]
@@ -4952,6 +4965,16 @@ priv fn arch_compress_block_inner(
                 return 1 + lsz
             }
         }
+        if detect_svg_stream(src) {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_v = DcEncWs.new()
+            let vlvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
+            let vsz = svg_compress_frame(src, mut dst, d_at + 1, max_out, vlvl, mut dws_v)
+            if vsz > 0 && 1 + vsz < n + 1 {
+                dst[d_at] = ARCH_TF_SVG
+                return 1 + vsz
+            }
+        }
         if detect_xml_stream(src) {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let dws_x = DcEncWs.new()
@@ -5027,6 +5050,17 @@ priv fn arch_compress_block_inner(
             if ssz > 0 && 1 + ssz < n + 1 {
                 dst[d_at] = ARCH_TF_SST
                 return 1 + ssz
+            }
+        }
+        if detect_font_stream(src, n) > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_f = DcEncWs.new()
+            let flvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
+            let amode: u8 = if mode == .Max { 2u8 } else { 1u8 }
+            let fsz = font_compress_frame_arch(src, 0, src, mut dst, d_at + 1, max_out, flvl, amode, mut dws_f)
+            if fsz > 0 && 1 + fsz < n + 1 {
+                dst[d_at] = ARCH_TF_FONT
+                return 1 + fsz
             }
         }
         let mh = detect_med16_header(src, n)
@@ -5733,6 +5767,21 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_SST {
         if !sst_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_FONT {
+        let dws_f = DcDecWs.new()
+        if !font_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut dws_f) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_SVG {
+        if !svg_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
             return .None
         }
         h.done = true

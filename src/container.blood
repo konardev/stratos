@@ -964,6 +964,8 @@ pub struct FileHints {
     pub yamltoml_mode: u8   // 1 = YAML_AST, 2 = TOML_AST
     pub hdf5sst_mode: u8    // 1 = HDF5_AST, 2 = SST_AST
     pub hdf5_hdr_end: u32
+    pub vecfont_mode: u8    // 1 = FONT_AST, 2 = SVG_AST
+    pub font_hdr_end: u32
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -995,6 +997,8 @@ pub fn FileHints.none() -> FileHints {
         yamltoml_mode: 0u8,
         hdf5sst_mode: 0u8,
         hdf5_hdr_end: 0u32,
+        vecfont_mode: 0u8,
+        font_hdr_end: 0u32,
     }
 }
 
@@ -1005,6 +1009,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
         || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0 || h.geo_mode > 0
         || h.mlsci_mode > 0 || h.logxml_mode > 0 || h.ggufsql_mode > 0
         || h.dicom_hdr_end > 0 || h.dexcls_mode > 0 || h.yamltoml_mode > 0 || h.hdf5sst_mode > 0
+        || h.vecfont_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1086,6 +1091,12 @@ priv fn detect_file_hints(
             let h5h = detect_hdf5_stream(src, total_size)
             if h5h > 0 { h.hdf5sst_mode = 1u8; h.hdf5_hdr_end = h5h; return h }
         }
+        if (b0 == 0u8 && src[1] == 1u8 && src[2] == 0u8 && src[3] == 0u8)
+            || (b0 == 116u8 && src[1] == 114u8 && src[2] == 117u8 && src[3] == 101u8)
+        {
+            let fhe = detect_font_stream(src, total_size)
+            if fhe > 0 { h.vecfont_mode = 1u8; h.font_hdr_end = fhe; return h }
+        }
         if b0 == 0u8 && src[1] <= 127u8 {
             if detect_sst_stream(src, total_size) { h.hdf5sst_mode = 2u8; return h }
         }
@@ -1098,6 +1109,7 @@ priv fn detect_file_hints(
             }
             if detect_log_stream(src) { h.logxml_mode = 1u8; return h }
             if b0 == 60 || b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 0xEF {
+                if detect_svg_stream(src) { h.vecfont_mode = 2u8; return h }
                 if detect_xml_stream(src) { h.logxml_mode = 2u8; return h }
             }
             let ytm = detect_yamltoml_stream(src)
@@ -1407,6 +1419,24 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + hsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.vecfont_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_b = match std.mem.take(mut w.dc) { .Some(d) => d, .None => Box.new(move DcEncWs.new()) }
+            let dws_m = dws_b.view_of_mut()
+            let vlvl = if prof == .ArchivalMax { LzLevel.High } else { LzLevel.Fast }
+            let vsz = if hints.vecfont_mode == 1u8 {
+                let hdr_src: [u8] = if file_hdr.len() >= 128 { file_hdr } else if blk_off == 0 { src } else { [] }
+                let amode: u8 = if prof == .ArchivalMax { 2u8 } else { 1u8 }
+                if hdr_src.len() >= 128 { font_compress_frame_arch(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, vlvl, amode, mut dws_m[0]) } else { 0 }
+            } else {
+                svg_compress_frame(src, mut dst, d_at + 1, max_out, vlvl, mut dws_m[0])
+            }
+            w.dc = .Some(move dws_b)
+            if vsz > 0 && 1 + vsz < n {
+                dst[d_at] = if hints.vecfont_mode == 1u8 { ARCH_TF_FONT } else { ARCH_TF_SVG }
+                return (1 + vsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1663,6 +1693,21 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = if hints.hdf5sst_mode == 1u8 { DC_TF_HDF5 } else { DC_TF_SST }
             w.dc = .Some(move dws_b)
             return (1 + hsz, CODEC_DC_AST)
+        }
+    }
+    if hints.vecfont_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let vlvl = if prof == .High { LzLevel.High } else if prof == .Balanced { LzLevel.Balanced } else if prof == .Turbo { LzLevel.Turbo } else { LzLevel.Fast }
+        let vsz = if hints.vecfont_mode == 1u8 {
+            let hdr_src: [u8] = if file_hdr.len() >= 128 { file_hdr } else if blk_off == 0 { src } else { [] }
+            if hdr_src.len() >= 128 { font_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, vlvl, false, mut dws[0]) } else { 0 }
+        } else {
+            svg_compress_frame(src, mut dst, d_at + 1, max_out, vlvl, mut dws[0])
+        }
+        if vsz > 0 && 1 + vsz < n {
+            dst[d_at] = if hints.vecfont_mode == 1u8 { DC_TF_FONT } else { DC_TF_SVG }
+            w.dc = .Some(move dws_b)
+            return (1 + vsz, CODEC_DC_AST)
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2587,6 +2632,8 @@ priv fn plan_var_frames(
     if hints.yamltoml_mode > 0 { return yamltoml_plan_frames(src, hints.yamltoml_mode, span_max_blk, is_arch) }
     if hints.hdf5sst_mode == 1u8 { return hdf5_plan_frames(src, span_max_blk, is_arch) }
     if hints.hdf5sst_mode == 2u8 { return sst_plan_frames(src, span_max_blk, is_arch) }
+    if hints.vecfont_mode == 1u8 { return font_plan_frames(src, span_max_blk, is_arch) }
+    if hints.vecfont_mode == 2u8 { return svg_plan_frames(src, span_max_blk, is_arch) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2751,7 +2798,7 @@ priv fn tar_plan_frames(
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
             || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0 || fh.geo_mode > 0
             || fh.mlsci_mode > 0 || fh.logxml_mode > 0 || fh.ggufsql_mode > 0
-            || fh.dicom_hdr_end > 0 || fh.dexcls_mode > 0 || fh.yamltoml_mode > 0 || fh.hdf5sst_mode > 0
+            || fh.dicom_hdr_end > 0 || fh.dexcls_mode > 0 || fh.yamltoml_mode > 0 || fh.hdf5sst_mode > 0 || fh.vecfont_mode > 0
             || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
@@ -2831,7 +2878,7 @@ pub fn Engine.compress(
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
             || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0 || fhints.geo_mode > 0
             || fhints.mlsci_mode > 0 || fhints.logxml_mode > 0 || fhints.ggufsql_mode > 0
-            || fhints.dicom_hdr_end > 0 || fhints.dexcls_mode > 0 || fhints.yamltoml_mode > 0 || fhints.hdf5sst_mode > 0
+            || fhints.dicom_hdr_end > 0 || fhints.dexcls_mode > 0 || fhints.yamltoml_mode > 0 || fhints.hdf5sst_mode > 0 || fhints.vecfont_mode > 0
             || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
@@ -2850,6 +2897,7 @@ pub fn Engine.compress(
     if fhints.ggufsql_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.ggufsql_mode = 0; fhints.gguf_hdr_end = 0 }
     if fhints.yamltoml_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.yamltoml_mode = 0 }
     if fhints.hdf5sst_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.hdf5sst_mode = 0; fhints.hdf5_hdr_end = 0 }
+    if fhints.vecfont_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.vecfont_mode = 0; fhints.font_hdr_end = 0 }
     if fhints.dicom_hdr_end > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.dicom_hdr_end = 0 }
     if fhints.dexcls_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.dexcls_mode = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
@@ -3110,8 +3158,8 @@ pub fn Engine.compress(
                         if dm[0].hint_stride == 0 { dm[0].hint_stride = sh_pre }
                         wm[0].dc = .Some(move d0)
                     }
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else { 0 }
-                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0) && off >= ro_i {
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else if fh_i.font_hdr_end > 0 { fh_i.font_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0 || fh_i.vecfont_mode == 1u8) && off >= ro_i {
                         src[off - ro_i..n]
                     } else if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
@@ -3261,8 +3309,8 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else { 0 }
-                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0) && off >= ro_i {
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else if fh_i.font_hdr_end > 0 { fh_i.font_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0 || fh_i.vecfont_mode == 1u8) && off >= ro_i {
                         src[off - ro_i..n]
                     } else if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
@@ -3304,8 +3352,8 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else { 0 }
-                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0) && off >= ro_i {
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else if fh_i.dicom_hdr_end > 0 { fh_i.dicom_hdr_end.to_u64() } else if fh_i.hdf5_hdr_end > 0 { fh_i.hdf5_hdr_end.to_u64() } else if fh_i.font_hdr_end > 0 { fh_i.font_hdr_end.to_u64() } else { 0 }
+                    let fhdr_v: [u8] = if (fh_i.dexcls_mode == 1u8 || fh_i.hdf5sst_mode > 0 || fh_i.vecfont_mode == 1u8) && off >= ro_i {
                         src[off - ro_i..n]
                     } else if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
@@ -3502,6 +3550,7 @@ priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
             || tf0 == ARCH_TF_LOG || tf0 == ARCH_TF_XML
             || tf0 == ARCH_TF_GGUF || tf0 == ARCH_TF_SQLDUMP || tf0 == ARCH_TF_DICOM
             || tf0 == ARCH_TF_YAML || tf0 == ARCH_TF_TOML || tf0 == ARCH_TF_HDF5 || tf0 == ARCH_TF_SST
+            || tf0 == ARCH_TF_SVG || tf0 == ARCH_TF_FONT
             || (tf0 == ARCH_TF_DEXCLASS && fr.ctf == CODEC_ARCH_FAST)
         {
             return true
@@ -3558,6 +3607,11 @@ priv fn decode_arch_bwt_free_into(
     if tf0 == ARCH_TF_YAML || tf0 == ARCH_TF_TOML { return yamltoml_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_HDF5 { return hdf5_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p) }
     if tf0 == ARCH_TF_SST { return sst_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_SVG { return svg_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
+    if tf0 == ARCH_TF_FONT {
+        let dws_f = DcDecWs.new()
+        return font_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, mut dws_f)
+    }
     if tf0 == ARCH_TF_DEXCLASS {
         let dws_j = DcDecWs.new()
         return dexclass_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, mut dws_j)
@@ -3699,7 +3753,20 @@ priv fn decompress_arch_var_wave(
     let hx_v = std.sync.Atomic.new<u64>(0)
     let s0_v: u64 = 0
     while s0_v < wcnt && err_v.load(.Relaxed) == 0 && chk_v.load(.Relaxed) == 0 {
-        let sc_v = std.num.min(sub_cap_v, wcnt - s0_v)
+        let bf_run: u64 = 0
+        let max_bf = std.num.max(1, std.num.min(req_t, 33_554_432 / max_u_v))
+        while s0_v + bf_run < wcnt && bf_run < max_bf && is_arch_bwt_free_frame(wave[s0_v + bf_run], src) {
+            bf_run += 1
+        }
+        let sc_v: u64 = if bf_run > 0 {
+            bf_run
+        } else {
+            let nb_run: u64 = 1
+            while s0_v + nb_run < wcnt && nb_run < sub_cap_v && !is_arch_bwt_free_frame(wave[s0_v + nb_run], src) {
+                nb_run += 1
+            }
+            nb_run
+        }
         let need_f = sc_v * max_u_v
         if flat.len() < need_f { flat = Vec.filled(need_f, 0u8) }
         let sw_v = wave[s0_v..s0_v + sc_v]
@@ -4661,6 +4728,12 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
     } else if cs.hints.hdf5sst_mode == 2u8 {
         let c = sst_find_pipe_cut(bv)
         if c > 0 && c < max_cut { return c }
+    } else if cs.hints.vecfont_mode == 1u8 {
+        let c = font_find_pipe_cut(bv, blk_off, cs.avro_hdr.view_of())
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.vecfont_mode == 2u8 {
+        let c = svg_find_pipe_cut(bv)
+        if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2
         let hdr = if blk_off == 0 { cs.hints.med16.hdr_len.to_u64() } else { 0 }
@@ -4734,6 +4807,16 @@ priv fn CStream.probe_file_hints_pipe(mut cs: CStream, probe_len: u64, tot_sz: u
         } else {
             cs.hints.hdf5sst_mode = 0
             cs.hints.hdf5_hdr_end = 0
+        }
+    } else if cs.hints.vecfont_mode == 1u8 && cs.hints.font_hdr_end > 0 {
+        let hl = cs.hints.font_hdr_end.to_u64()
+        if hl <= probe_len {
+            cs.avro_hdr = Vec.filled(hl, 0u8)
+            let ahm = cs.avro_hdr.items.slice_mut(0, hl)
+            copy_bytes(mut ahm, 0, bv, 0, hl)
+        } else {
+            cs.hints.vecfont_mode = 0
+            cs.hints.font_hdr_end = 0
         }
     }
     if !cs.hints.any() && probe_len >= 16_384 && !is_block_incompressible(bv) {

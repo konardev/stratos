@@ -239,9 +239,9 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (6, fsize >= 4_096)
     }
-    // Group 1: Columnar text, Logs, Structured XML, SQL Dumps & YAML/TOML Lockfiles (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML/SQL/YAML/TOML/LOCK >= 8 KiB, JSON >= 32 KiB)
+    // Group 1: Columnar text, Logs, Structured XML, SVG Vector Graphics, SQL Dumps & YAML/TOML Lockfiles
     if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl"
-        || ext == "log" || ext == "syslog" || ext == "xml" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
+        || ext == "log" || ext == "syslog" || ext == "xml" || ext == "svg" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
         || ext == "sql" || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "lock"
     {
         return (1, fsize >= 8_192)
@@ -271,7 +271,7 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
         || ext == "avro" || ext == "pcap" || ext == "pcapng" || ext == "cap"
         || ext == "safetensors" || ext == "nc" || ext == "nc3" || ext == "cdf"
         || ext == "h5" || ext == "hdf5" || ext == "h5ad" || ext == "keras"
-        || ext == "sst" || ext == "ldb"
+        || ext == "sst" || ext == "ldb" || ext == "ttf" || ext == "ttc" || ext == "otf"
     {
         return (5, fsize >= 4_096)
     }
@@ -1897,6 +1897,115 @@ priv fn stpk_plan_hdf5sst_fd(
     (0u8, 0u32, empty_h, empty_l)
 }
 
+/// Streams glyph-aligned TrueType `.ttf` (`mode=1`) or newline-aligned `.svg` (`mode=2`) frames from disk in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_vecfont_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, u32, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, 0u32, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 1_048_576)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+    }
+    let fhe = detect_font_stream(head, file_size)
+    if fhe > 0u32 {
+        let (_, lens) = font_plan_frames(head, max_blk, is_arch)
+        if lens.len() == 0 {
+            // `font_plan_frames` validates against `head.len()`; build glyph-aligned lengths directly via `file_size`!
+            let sfnt = std.bytes.load_u32_be(head, 0)
+            let ntbl = std.bytes.load_u16_be(head, 4).to_u64()
+            if (sfnt == 0x0001_0000u32 || sfnt == 0x7472_7565u32) && ntbl >= 4 && 12 + ntbl * 16 <= head_len {
+                let head_o: u64 = 0; let maxp_o: u64 = 0
+                let loca_o: u64 = 0; let loca_l: u64 = 0
+                let glyf_o: u64 = 0; let glyf_l: u64 = 0
+                for ti in 0..ntbl {
+                    let p = 12 + ti * 16
+                    let toff = std.bytes.load_u32_be(head, p + 8).to_u64()
+                    let tlen = std.bytes.load_u32_be(head, p + 12).to_u64()
+                    if head[p] == 104u8 && head[p + 1] == 101u8 && head[p + 2] == 97u8 && head[p + 3] == 100u8 { head_o = toff }
+                    else if head[p] == 109u8 && head[p + 1] == 97u8 && head[p + 2] == 120u8 && head[p + 3] == 112u8 { maxp_o = toff }
+                    else if head[p] == 108u8 && head[p + 1] == 111u8 && head[p + 2] == 99u8 && head[p + 3] == 97u8 { loca_o = toff; loca_l = tlen }
+                    else if head[p] == 103u8 && head[p + 1] == 108u8 && head[p + 2] == 121u8 && head[p + 3] == 102u8 { glyf_o = toff; glyf_l = tlen }
+                }
+                if loca_l >= 8 && loca_o + loca_l <= head_len && glyf_l >= 4_096 && glyf_o + glyf_l <= file_size {
+                    let lfmt = std.bytes.load_u16_be(head, head_o + 50).to_u8()
+                    let ng = std.bytes.load_u16_be(head, maxp_o + 4).to_u64()
+                    let tgt = std.num.min(max_blk, if is_arch { 1_572_864 } else { 1_048_576 })
+                    let flens: Vec<u64> = []
+                    let cur: u64 = 0
+                    while cur < glyf_o {
+                        let take = std.num.min(tgt, glyf_o - cur)
+                        flens.push(take); cur += take
+                    }
+                    let gs_off: u64 = 0; let prev_loc: u64 = 0
+                    let ok_l = for g in 0..=ng {
+                        let loc = if lfmt == 0u8 {
+                            std.bytes.load_u16_be(head, loca_o + g * 2).to_u64() * 2
+                        } else {
+                            std.bytes.load_u32_be(head, loca_o + g * 4).to_u64()
+                        }
+                        if loc < prev_loc || loc > glyf_l { break false }
+                        if loc > gs_off && loc - gs_off >= tgt && prev_loc > gs_off {
+                            flens.push(prev_loc - gs_off); gs_off = prev_loc
+                        }
+                        prev_loc = loc
+                    } else { true }
+                    if ok_l {
+                        if glyf_l > gs_off {
+                            let rem = glyf_l - gs_off
+                            while rem > 0 {
+                                let take = std.num.min(max_blk, rem)
+                                flens.push(take); rem -= take
+                            }
+                        }
+                        cur = glyf_o + glyf_l
+                        while cur < file_size {
+                            let take = std.num.min(tgt, file_size - cur)
+                            flens.push(take); cur += take
+                        }
+                        let hl = std.num.min(head_len, fhe.to_u64())
+                        return (1u8, hl.to_u32(), head.slice(0, hl), move flens)
+                    }
+                }
+            }
+            return (0u8, 0u32, empty_h, empty_l)
+        }
+        let hl = std.num.min(head_len, fhe.to_u64())
+        return (1u8, hl.to_u32(), head.slice(0, hl), move lens)
+    }
+    if detect_svg_stream(head) {
+        let tgt = std.num.min(max_blk, 1_179_648)
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        while cur < file_size {
+            if file_size - cur <= max_blk && file_size - cur <= tgt + (tgt >> 2) {
+                lens.push(file_size - cur); break
+            }
+            let want = cur + tgt
+            let win_s = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+            let win_l = want - win_s
+            let cut = want
+            match try std.sys.Fs.read_exact_at(fd, win_s, win_l) {
+                .Ok(win) => {
+                    let i = win_l
+                    while i > 0 {
+                        i -= 1
+                        if win[i] == 10u8 { cut = win_s + i + 1; break }
+                    }
+                }
+                .Err(_) => {}
+            }
+            if cut <= cur || cut >= file_size { cut = std.num.min(file_size, cur + max_blk) }
+            lens.push(cut - cur); cur = cut
+        }
+        return (2u8, 0u32, empty_h, move lens)
+    }
+    (0u8, 0u32, empty_h, empty_l)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -2221,6 +2330,9 @@ pub fn stpk_pack(
                 } else if it.ext == "h5" || it.ext == "hdf5" || it.ext == "h5ad" || it.ext == "keras" || it.ext == "sst" || it.ext == "ldb" {
                     let (hsm, hshe, hshdr, hsl) = stpk_plan_hdf5sst_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if hsm > 0 && hsl.len() > 0 { plan_h.hdf5sst_mode = hsm; plan_h.hdf5_hdr_end = hshe; plan_avro_hdr = move hshdr; plan_lens = move hsl }
+                } else if it.ext == "ttf" || it.ext == "svg" {
+                    let (vfm, vfhe, vfhdr, vfl) = stpk_plan_vecfont_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if vfm > 0 && vfl.len() > 0 { plan_h.vecfont_mode = vfm; plan_h.font_hdr_end = vfhe; plan_avro_hdr = move vfhdr; plan_lens = move vfl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
