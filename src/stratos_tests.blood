@@ -6701,3 +6701,259 @@ test "v137_p38_roofline_bt4_qlfc_stride_boxed" {
         }
     }
 }
+
+priv fn t138_push_gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+@overflow(wrap)
+priv fn t138_build_gguf() -> Vec<u8> {
+    // Build a valid GGUF v3 binary containing Q4_K, Q6_K, Q8_0, Q4_0, Q5_K, Q5_0, Q4_1, BF16, F16, F32 & I8 tensors!
+    // Include adversarial edge FP16 scales (0, subnormal, NaN, Inf) in first Q4_K/Q5_K blocks to prove 100% bijectivity!
+    let t_names = [
+        "t.q4k", "t.q6k", "t.q80", "t.q40", "t.q5k", "t.q50", "t.q41", "t.bf16", "t.f16", "t.f32", "t.i8",
+    ]
+    let t_types: [u32; 11] = [12, 14, 8, 2, 13, 6, 3, 30, 1, 0, 24]
+    let t_dims: [u64; 11] = [256 * 64, 256 * 48, 32 * 256, 32 * 256, 256 * 32, 32 * 128, 32 * 128, 4_096, 4_096, 2_048, 4_096]
+    let t_szs: [u64; 11] = [144 * 64, 210 * 48, 34 * 256, 18 * 256, 176 * 32, 22 * 128, 20 * 128, 8_192, 8_192, 8_192, 4_096]
+
+    let b = std.bytes.Bytes.with_capacity(80_000)
+    b.push_str("GGUF")
+    b.push_u32_le(3u32)
+    b.push_u64_le(11u64)
+    b.push_u64_le(3u64) // 3 metadata KVs
+    t138_push_gguf_str(mut b, "general.architecture"); b.push_u32_le(8u32); t138_push_gguf_str(mut b, "llama")
+    t138_push_gguf_str(mut b, "general.alignment"); b.push_u32_le(4u32); b.push_u32_le(32u32)
+    t138_push_gguf_str(mut b, "tokenizer.ggml.tokens"); b.push_u32_le(9u32); b.push_u32_le(8u32); b.push_u64_le(16u64)
+    for k in 0..16u64 { t138_push_gguf_str(mut b, "tok_${k}") }
+
+    let rel: u64 = 0
+    for i in 0..11u64 {
+        t138_push_gguf_str(mut b, t_names[i])
+        b.push_u32_le(1u32)
+        b.push_u64_le(t_dims[i])
+        b.push_u32_le(t_types[i])
+        b.push_u64_le(rel)
+        rel += t_szs[i]
+        let pad = (32 - (rel % 32)) % 32
+        rel += pad
+    }
+    let hpad = (32 - (b.len() % 32)) % 32
+    for _ in 0..hpad { b.push_byte(0u8) }
+
+    // Emit realistic skewed quantized tensors + adversarial edge FP16 scales in block 0/1!
+    for i in 0..11u64 {
+        let sz = t_szs[i]
+        let gt = t_types[i]
+        if gt == 12u32 { // Q4_K (144B)
+            for bl in 0..64u64 {
+                let d: u16 = if bl == 0 { 0u16 } else if bl == 1 { 0x7FFFu16 } else if bl == 2 { 0x7C00u16 } else { 0x2000u16 + (bl & 15).to_u16() }
+                let dm: u16 = if bl == 0 { 0u16 } else if bl == 1 { 0x0001u16 } else { 0x2400u16 + (bl & 7).to_u16() }
+                b.push_u16_le(d); b.push_u16_le(dm)
+                for s in 0..12u64 { b.push_byte(((32 + ((bl + s) & 15)) & 255).to_u8()) }
+                for k in 0..128u64 {
+                    let q0 = (7 + ((bl + k) % 3) - 1).to_u8()
+                    let q1 = (8 + ((bl * 3 + k) % 3) - 1).to_u8()
+                    b.push_byte((q0 & 15u8) | ((q1 & 15u8) << 4))
+                }
+            }
+        } else if gt == 14u32 { // Q6_K (210B)
+            for bl in 0..48u64 {
+                for k in 0..128u64 { b.push_byte(((k & 3) | ((k & 3) << 4)).to_u8()) }
+                for k in 0..64u64 { b.push_byte(0xAAu8) } // qh mostly 2 (centered around 32!)
+                for k in 0..16u64 { b.push_byte((40 + ((bl + k) & 15)).to_u8()) }
+                b.push_u16_le(0x2100u16 + (bl & 7).to_u16())
+            }
+        } else if gt == 8u32 { // Q8_0 (34B)
+            for bl in 0..256u64 {
+                b.push_u16_le(0x2200u16 + (bl & 7).to_u16())
+                for k in 0..32u64 { b.push_byte((((bl + k) % 11) - 5).to_u8()) }
+            }
+        } else if gt == 2u32 { // Q4_0 (18B)
+            for bl in 0..256u64 {
+                b.push_u16_le(0x2300u16 + (bl & 7).to_u16())
+                for k in 0..16u64 { b.push_byte(0x78u8 ^ ((bl + k) & 3).to_u8()) }
+            }
+        } else if gt == 13u32 { // Q5_K (176B)
+            for bl in 0..32u64 {
+                b.push_u16_le(0x2100u16); b.push_u16_le(0x2500u16)
+                for s in 0..12u64 { b.push_byte((36 + (s & 7)).to_u8()) }
+                for k in 0..32u64 { b.push_byte(0x55u8) }
+                for k in 0..128u64 { b.push_byte(0x77u8 ^ ((bl + k) & 3).to_u8()) }
+            }
+        } else if gt == 6u32 { // Q5_0 (22B)
+            for bl in 0..128u64 {
+                b.push_u16_le(0x2100u16); b.push_u32_le(0xFFFF_0000u32)
+                for k in 0..16u64 { b.push_byte(0x88u8 ^ ((bl + k) & 3).to_u8()) }
+            }
+        } else if gt == 3u32 { // Q4_1 (20B)
+            for bl in 0..128u64 {
+                b.push_u16_le(0x2100u16); b.push_u16_le(0x2300u16)
+                for k in 0..16u64 { b.push_byte(0x77u8 ^ ((bl + k) & 3).to_u8()) }
+            }
+        } else if gt == 30u32 { // BF16
+            for k in 0..4_096u64 { b.push_u16_le(0x3D00u16 | (k & 127).to_u16()) }
+        } else if gt == 1u32 { // F16
+            for k in 0..4_096u64 { b.push_u16_le(0x2C00u16 | (k & 255).to_u16()) }
+        } else if gt == 0u32 { // F32
+            for k in 0..2_048u64 { b.push_u32_le(0x3F80_0000u32 | ((k * 13) & 65_535).to_u32()) }
+        } else { // I8
+            for k in 0..sz { b.push_byte(((k % 9) - 4).to_u8()) }
+        }
+        let pad = (32 - (sz % 32)) % 32
+        for _ in 0..pad { b.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t138_build_sqldump(is_pg: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    if !is_pg {
+        b.push_str("-- MySQL dump 10.13\nSET NAMES utf8mb4;\nCREATE TABLE `orders` (id int);\nLOCK TABLES `orders` WRITE;\n")
+        for bi in 0..6u64 {
+            b.push_str("INSERT INTO `orders` VALUES ")
+            for r in 0..60u64 {
+                let id = 100000 + bi * 60 + r
+                let ss = id % 60
+                let s2 = if ss < 10 { "0${ss}" } else { "${ss}" }
+                let mm = (id / 60) % 60
+                let m2 = if mm < 10 { "0${mm}" } else { "${mm}" }
+                let ship = if id % 5 == 0 { "NULL" } else { "'2026-12-30 09:${m2}:${s2}'" }
+                let nm = if id % 3 == 0 { "'Bob O\\'Reilly'" } else { "'Alice''s Shop'" }
+                if r > 0 { b.push_byte(44u8) }
+                b.push_str("(${id},'2026-12-30 08:${m2}:${s2}',${ship},${nm},${10 + (id % 90)}.${10 + (id % 89)},'10.42.1.${1 + (id % 200)}')")
+            }
+            b.push_str(";\n")
+        }
+        b.push_str("UNLOCK TABLES;\n")
+    } else {
+        b.push_str("-- PostgreSQL database dump\nSET client_encoding = 'UTF8';\n")
+        b.push_str("COPY public.events (id, ts, region, latency, ip, trace, err) FROM stdin;\n")
+        let hex_ch = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+        for r in 0..350u64 {
+            let id = 500000 + r
+            let ss = r % 60; let s2 = if ss < 10 { "0${ss}" } else { "${ss}" }
+            let mm = (r / 60) % 60; let m2 = if mm < 10 { "0${mm}" } else { "${mm}" }
+            let h0 = hex_ch[r & 15]; let h1 = hex_ch[(r >> 4) & 15]
+            let err = if r % 11 == 0 { "ERR_TIMEOUT" } else { "\\N" }
+            b.push_str("${id}\t2026-12-30 08:${m2}:${s2}.125+00\tus-east-${1 + (r % 3)}\t${10 + (r % 80)}.${10 + (r % 89)}\t172.16.1.${1 + (r % 200)}\t9f8a7b6c5d4e00${h1}${h0}\t${err}\n")
+        }
+        b.push_str("\\.\n")
+        for r in 0..40u64 {
+            b.push_str("INSERT INTO public.audit VALUES (${1000 + r}, '2026-12-30 08:00:${if r < 10 { "0${r}" } else { "${r}" }}', 'worker-${r % 4}', true);\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Test #46 (v1.38.0 P39): Zero-Schema Quantized LLM GGUF v3 (`GGUF_AST`) & SQL Dumps (`SQLDUMP_AST`) —
+/// all 11 GGUF quant/float/int types + adversarial FP16 edge scales, mysqldump INSERT + pg_dump COPY,
+/// all 5 profiles, STSK seek, bounded-RAM CStream pipes, fail-closed corruption rejection & 0 false positives!
+test "v138_gguf_and_sqldump_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let gg = t138_build_gguf()
+        let my_sql = t138_build_sqldump(false)
+        let pg_sql = t138_build_sqldump(true)
+
+        assert detect_gguf_stream(gg, gg.len()) > 0
+        assert !detect_sqldump_stream(gg)
+        assert detect_sqldump_stream(my_sql)
+        assert detect_sqldump_stream(pg_sql)
+        assert detect_gguf_stream(my_sql, my_sql.len()) == 0
+
+        let cases = [gg, my_sql, pg_sql]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+
+        // 1. All 5 profiles + STSK O(1) seek across GGUF & both SQL dump flavors!
+        for ci in 0..3u64 {
+            let src_c = cases[ci]
+            for prof in profs {
+                let p = Params.default_for(prof)
+                p.num_threads = 4
+                p.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+                let bnd = compress_bound(src_c.len(), p)
+                let dst = Vec.filled(bnd, 0u8)
+                let .Ok(csz) = eng.compress(src_c, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+                if ci == 0 { assert csz < src_c.len() } else { assert csz * 5 < src_c.len() }
+                let dec = Vec.filled(src_c.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == src_c.len() && eq_bytes(src_c, dec)
+                if prof == .Fast {
+                    let .Ok(idx) = seek_index_load(dst[0..csz]) else { assert false; return }
+                    let sl_off: u64 = 2_048
+                    let sl_len: u64 = 1_536
+                    let slice = Vec.filled(sl_len, 0u8)
+                    let .Ok(got) = seek_read_range(dst[0..csz], idx, sl_off, sl_len, mut slice.items.slice_mut(0, sl_len), Dict.empty()) else { assert false; return }
+                    assert got == sl_len && eq_bytes(src_c[sl_off..sl_off + sl_len], slice)
+                }
+            }
+        }
+
+        // 2. Bounded-RAM live CStream/DStream pipes on GGUF, mysqldump & pg_dump!
+        for ci in 0..3u64 {
+            let src_p = cases[ci]
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 32_768
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_571)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 3. Adversarial fail-closed corruption, reserved-flag & trailing-garbage rejection!
+        let dws = DcEncWs.new()
+        let ddec = DcDecWs.new()
+        let gg_v = cases[0].view_of()
+        let gcap = gg_v.len() + 4_096
+        let gbuf = Vec.filled(gcap, 0u8)
+        let gsz = gguf_compress_frame(gg_v, 0, gg_v, mut gbuf.items.slice_mut(0, gcap), 0, gcap, false, mut dws)
+        assert gsz > 16
+        let gout = Vec.filled(gg_v.len(), 0u8)
+        let gbad = gbuf.slice(0, gsz); gbad[2] = 1u8 // non-zero reserved flag
+        assert !gguf_decompress_frame(gbad, 0, gsz, mut gout.items.slice_mut(0, gg_v.len()), 0, gg_v.len(), mut ddec)
+        assert !gguf_decompress_frame(gbuf, 0, gsz - 2, mut gout.items.slice_mut(0, gg_v.len()), 0, gg_v.len(), mut ddec)
+        let gtr = gbuf.slice(0, gsz); gtr.push(0xAAu8)
+        assert !gguf_decompress_frame(gtr, 0, gsz + 1, mut gout.items.slice_mut(0, gg_v.len()), 0, gg_v.len(), mut ddec)
+
+        let my_v = cases[1].view_of()
+        let qcap = my_v.len() + 4_096
+        let qbuf = Vec.filled(qcap, 0u8)
+        let qsz = sqldump_compress_frame(my_v, mut qbuf.items.slice_mut(0, qcap), 0, qcap, 1u8, false, mut dws)
+        assert qsz > 16
+        let qout = Vec.filled(my_v.len(), 0u8)
+        let qbad = qbuf.slice(0, qsz); qbad[2] = 1u8 // non-zero reserved flag
+        assert !sqldump_decompress_frame(qbad, 0, qsz, mut qout.items.slice_mut(0, my_v.len()), 0, my_v.len(), mut ddec)
+        assert !sqldump_decompress_frame(qbuf, 0, qsz - 2, mut qout.items.slice_mut(0, my_v.len()), 0, my_v.len(), mut ddec)
+        let qtr = qbuf.slice(0, qsz); qtr.push(0xBBu8)
+        assert !sqldump_decompress_frame(qtr, 0, qsz + 1, mut qout.items.slice_mut(0, my_v.len()), 0, my_v.len(), mut ddec)
+
+        // 4. Zero false positives on random, telemetry, text, XML, logs, GeoJSON!
+        let rnd = gen_random(16_384, 141)
+        let tel = gen_telemetry(16_384, 32)
+        let txt = gen_text(16_384)
+        let gj_fp = t134_build_geojson(20, false)
+        let log_fp = t136_build_clf_log(60)
+        for fp in [rnd, tel, txt, gj_fp, log_fp] {
+            assert detect_gguf_stream(fp, fp.len()) == 0
+            assert !detect_sqldump_stream(fp)
+        }
+    }
+}

@@ -239,9 +239,10 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (6, fsize >= 4_096)
     }
-    // Group 1: Columnar text, Logs & Structured XML (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML >= 8 KiB, JSON >= 32 KiB)
+    // Group 1: Columnar text, Logs, Structured XML & SQL Dumps (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML/SQL >= 8 KiB, JSON >= 32 KiB)
     if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl"
         || ext == "log" || ext == "syslog" || ext == "xml" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
+        || ext == "sql"
     {
         return (1, fsize >= 8_192)
     }
@@ -1534,6 +1535,71 @@ priv fn stpk_plan_mlsci_fd(
     (0u8, 0u32, empty_h, empty_l)
 }
 
+priv fn stpk_plan_ggufsql_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, u32, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 256 || max_blk < 65_536 { return (0u8, 0u32, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 131_072)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+    }
+    if head_len >= 32 && head[0] == 0x47u8 && head[1] == 0x47u8 && head[2] == 0x55u8 && head[3] == 0x46u8 {
+        let gbuf = head
+        let gds = detect_gguf_stream(gbuf, file_size)
+        if gds == 0 && file_size > head_len {
+            let need2 = std.num.min(file_size, 4_194_304)
+            gbuf = match try std.sys.Fs.read_exact_at(fd, 0, need2) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+            }
+            gds = detect_gguf_stream(gbuf, file_size)
+        }
+        if gds > 0 {
+            let lens = gguf_plan_stream_lens(gbuf, file_size, max_blk)
+            if lens.len() > 0 {
+                let htake = std.num.min(gds.to_u64(), gbuf.len())
+                return (1u8, gds, gbuf.slice(0, htake), move lens)
+            }
+        }
+        return (0u8, 0u32, empty_h, empty_l)
+    }
+    if detect_sqldump_stream(head) {
+        let target = std.num.min(max_blk, if is_arch { 2_097_152u64 } else { 1_048_576u64 })
+        let lens: Vec<u64> = []
+        let cur: u64 = 0
+        while cur < file_size {
+            if file_size - cur <= target + 16_384 && file_size - cur <= max_blk {
+                lens.push(file_size - cur); cur = file_size; break
+            }
+            let want = cur + target
+            let win_lo = if want > cur + 131_072 { want - 131_072 } else { cur + 1 }
+            let win_len = want - win_lo
+            let wbuf = match try std.sys.Fs.read_exact_at(fd, win_lo, win_len) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, 0u32, empty_h, empty_l)
+            }
+            let cut: u64 = 0
+            let i = win_len
+            while i > 0 {
+                i -= 1
+                if wbuf[i] == 10u8 { cut = win_lo + i + 1; break }
+            }
+            if cut <= cur || cut >= file_size {
+                lens.push(file_size - cur); cur = file_size; break
+            }
+            lens.push(cut - cur)
+            cur = cut
+        }
+        if cur == file_size && lens.len() > 0 {
+            return (2u8, 0u32, empty_h, move lens)
+        }
+    }
+    (0u8, 0u32, empty_h, empty_l)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -1846,6 +1912,9 @@ pub fn stpk_pack(
                 } else if it.ext == "log" || it.ext == "syslog" || it.ext == "xml" || it.ext == "gpx" || it.ext == "kml" || it.ext == "osm" || it.ext == "rss" {
                     let (lxm, lxl) = stpk_plan_logxml_fd(in_fd, it.file_size, lim_blk)
                     if lxm > 0 && lxl.len() > 0 { plan_h.logxml_mode = lxm; plan_lens = move lxl }
+                } else if it.ext == "gguf" || it.ext == "sql" {
+                    let (gm, ghe, ghdr, gl) = stpk_plan_ggufsql_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if gm > 0 && gl.len() > 0 { plan_h.ggufsql_mode = gm; plan_h.gguf_hdr_end = ghe; plan_avro_hdr = move ghdr; plan_lens = move gl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }

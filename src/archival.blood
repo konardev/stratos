@@ -4961,6 +4961,24 @@ priv fn arch_compress_block_inner(
                 return 1 + xsz
             }
         }
+        if detect_gguf_stream(src, n) > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_g = DcEncWs.new()
+            let gsz = gguf_compress_frame(src, 0, src, mut dst, d_at + 1, max_out, false, mut dws_g)
+            if gsz > 0 && 1 + gsz < n + 1 {
+                dst[d_at] = ARCH_TF_GGUF
+                return 1 + gsz
+            }
+        }
+        if detect_sqldump_stream(src) {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_q = DcEncWs.new()
+            let qsz = sqldump_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, mode == .Max, mut dws_q)
+            if qsz > 0 && 1 + qsz < n + 1 {
+                dst[d_at] = ARCH_TF_SQLDUMP
+                return 1 + qsz
+            }
+        }
         let mh = detect_med16_header(src, n)
         if mh.w > 0 {
             let max_out = std.num.min(d_end, d_at + n + 1)
@@ -5615,6 +5633,20 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_XML {
         if !xml_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_GGUF {
+        if !gguf_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_SQLDUMP {
+        if !sqldump_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
             return .None
         }
         h.done = true

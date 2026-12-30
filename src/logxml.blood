@@ -1245,7 +1245,7 @@ priv fn lx_enc_sub_tpl(
 // ============================================================================
 
 @overflow(wrap)
-priv fn lx_enc_col(
+pub fn lx_enc_col(
     data: [u8], offs: [u32], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
     sflags: u8, mut dws: DcEncWs, high_mode: bool, depth: u8,
 ) -> u64 {
@@ -1547,9 +1547,36 @@ priv fn lx_enc_col(
                     wp += 1
                 }
             }
+            let half = l0 >> 1
+            // Check if byte-lane transposition beats flat packed (e.g. constant prefix trace IDs `9f8a7b6c5d4eXXXX`!)
+            let use_tr = false
+            if half >= 2 && half <= 16 && n >= 16 {
+                let const_lanes: u64 = 0
+                for j in 0..half {
+                    let b0 = packed[j]
+                    let all_j = for i in 1..n {
+                        if packed[i * half + j] != b0 { break false }
+                    } else { true }
+                    if all_j { const_lanes += 1 }
+                }
+                if const_lanes > 0 { use_tr = true }
+            }
             if d_at + 4 < d_end {
                 dst[d_at] = LX_COL_HEX_PACK
                 dst[d_at + 1] = l0.to_u8()
+                if use_tr {
+                    dst[d_at + 2] = (if has_hi { 1u8 } else { 0u8 }) | 2u8
+                    let p = d_at + 3
+                    let lane = Vec.filled(n, 0u8)
+                    let lm = lane.items.slice_mut(0, n)
+                    let ok_tr = for j in 0..half {
+                        for i in 0..n { lm[i] = packed[i * half + j] }
+                        let lsz = ct_enc_stream_flags(lm, mut dst, p, d_end, sflags)
+                        if lsz == 0 { break false }
+                        p += lsz
+                    } else { true }
+                    if ok_tr { return p - d_at }
+                }
                 dst[d_at + 2] = if has_hi { 1u8 } else { 0u8 }
                 let hsz = ct_enc_stream_flags(packed, mut dst, d_at + 3, d_end, sflags)
                 if hsz > 0 { return 3 + hsz }
@@ -1801,7 +1828,7 @@ priv fn lx_enc_col(
 
 /// Unified 13-codec bijective column decoder -> returns `(ok, flat_data, offs)` (`offs.len() == n + 1`).
 @overflow(wrap)
-priv fn lx_dec_col(
+pub fn lx_dec_col(
     src: [u8], mut pos: u64, s_end: u64, n: u64,
     mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs, depth: u8,
 ) -> (bool, Vec<u8>, Vec<u32>) {
@@ -2136,12 +2163,24 @@ priv fn lx_dec_col(
     if cid == LX_COL_HEX_PACK {
         if pos + 2 > s_end { return (false, [], []) }
         let l0 = src[pos].to_u64(); pos += 1
-        let is_up = src[pos] != 0u8; pos += 1
+        let hfl = src[pos]; pos += 1
+        if (hfl & 0xFCu8) != 0u8 { return (false, [], []) }
+        let is_up = (hfl & 1u8) != 0u8
+        let is_tr = (hfl & 2u8) != 0u8
         if l0 < 2 || l0 > 64 || (l0 & 1) != 0 { return (false, [], []) }
         let half = l0 >> 1
         let packed = Vec.filled(n * half, 0u8)
         let pm = packed.items.slice_mut(0, n * half)
-        if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, n * half, mut hdec, mut f10) { return (false, [], []) }
+        if is_tr {
+            let lane = Vec.filled(n, 0u8)
+            let lm = lane.items.slice_mut(0, n)
+            for j in 0..half {
+                if !ct_dec_stream(src, mut pos, s_end, mut lm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+                for i in 0..n { pm[i * half + j] = lm[i] }
+            }
+        } else {
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, n * half, mut hdec, mut f10) { return (false, [], []) }
+        }
         let out_d: Vec<u8> = Vec.with_capacity(n * l0)
         let out_o: Vec<u32> = Vec.with_capacity(n + 1)
         out_o.push(0u32)

@@ -957,6 +957,8 @@ pub struct FileHints {
     pub mlsci_mode: u8      // 1 = SAFETENSORS_AST, 2 = NETCDF_AST
     pub mlsci_hdr_end: u32
     pub logxml_mode: u8     // 1 = LOG_AST, 2 = XML_AST
+    pub ggufsql_mode: u8    // 1 = GGUF_AST, 2 = SQLDUMP_AST
+    pub gguf_hdr_end: u32
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -981,6 +983,8 @@ pub fn FileHints.none() -> FileHints {
         mlsci_mode: 0u8,
         mlsci_hdr_end: 0u32,
         logxml_mode: 0u8,
+        ggufsql_mode: 0u8,
+        gguf_hdr_end: 0u32,
     }
 }
 
@@ -989,7 +993,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
         || h.arrow.n_cols > 0 || h.med16.w > 0 || h.proto_mode > 0 || h.mp_mode > 0
         || h.bson_mode > 0 || h.stride > 0 || h.avro_hdr_end > 0 || h.pcap_mode > 0
         || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0 || h.geo_mode > 0
-        || h.mlsci_mode > 0 || h.logxml_mode > 0
+        || h.mlsci_mode > 0 || h.logxml_mode > 0 || h.ggufsql_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1053,7 +1057,12 @@ priv fn detect_file_hints(
             let nch = detect_netcdf_stream(src, total_size)
             if nch > 0 { h.mlsci_mode = 2u8; h.mlsci_hdr_end = nch; return h }
         }
+        if b0 == 71 && src[1] == 71 && src[2] == 85 && src[3] == 70 {
+            let gds = detect_gguf_stream(src, total_size)
+            if gds > 0 { h.ggufsql_mode = 1u8; h.gguf_hdr_end = gds; return h }
+        }
         if is_ascii_start {
+            if detect_sqldump_stream(src) { h.ggufsql_mode = 2u8; return h }
             if detect_vcf_stream(src, total_size) { h.bio_mode = 1u8; return h }
             if detect_sam_stream(src, total_size) { h.bio_mode = 2u8; return h }
             if b0 == 123 || b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 0xEF {
@@ -1298,6 +1307,22 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + lsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.ggufsql_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_b = match std.mem.take(mut w.dc) { .Some(d) => d, .None => Box.new(move DcEncWs.new()) }
+            let dws_m = dws_b.view_of_mut()
+            let gsz = if hints.ggufsql_mode == 1u8 {
+                let hdr_src: [u8] = if file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+                if hdr_src.len() >= 32 { gguf_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, false, mut dws_m[0]) } else { 0 }
+            } else {
+                sqldump_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, prof == .ArchivalMax, mut dws_m[0])
+            }
+            w.dc = .Some(move dws_b)
+            if gsz > 0 && 1 + gsz < n {
+                dst[d_at] = if hints.ggufsql_mode == 1u8 { ARCH_TF_GGUF } else { ARCH_TF_SQLDUMP }
+                return (1 + gsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1493,6 +1518,21 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = if hints.logxml_mode == 1u8 { DC_TF_LOG } else { DC_TF_XML }
             w.dc = .Some(move dws_b)
             return (1 + lsz, CODEC_DC_AST)
+        }
+    }
+    if hints.ggufsql_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let gsz = if hints.ggufsql_mode == 1u8 {
+            let hdr_src: [u8] = if file_hdr.len() >= hints.gguf_hdr_end.to_u64() { file_hdr } else if blk_off == 0 { src } else { [] }
+            if hdr_src.len() >= 32 { gguf_compress_frame(src, blk_off, hdr_src, mut dst, d_at + 1, max_out, prof == .Turbo, mut dws[0]) } else { 0 }
+        } else {
+            let qfl: u8 = if prof != .Turbo { 1u8 } else { 0u8 }
+            sqldump_compress_frame(src, mut dst, d_at + 1, max_out, qfl, prof == .High, mut dws[0])
+        }
+        if gsz > 0 && 1 + gsz < n {
+            dst[d_at] = if hints.ggufsql_mode == 1u8 { DC_TF_GGUF } else { DC_TF_SQLDUMP }
+            w.dc = .Some(move dws_b)
+            return (1 + gsz, CODEC_DC_AST)
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2409,6 +2449,8 @@ priv fn plan_var_frames(
     if hints.mlsci_mode == 1u8 { return st_plan_frames(src, span_max_blk) }
     if hints.mlsci_mode == 2u8 { return nc_plan_frames(src, span_max_blk, is_arch) }
     if hints.logxml_mode > 0 { return logxml_plan_frames(src, span_max_blk, is_arch) }
+    if hints.ggufsql_mode == 1u8 { return gguf_plan_frames(src, span_max_blk) }
+    if hints.ggufsql_mode == 2u8 { return sqldump_plan_frames(src, span_max_blk, is_arch) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2572,7 +2614,7 @@ priv fn tar_plan_frames(
         let var_done = false
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
             || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0 || fh.geo_mode > 0
-            || fh.mlsci_mode > 0 || fh.logxml_mode > 0 || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
+            || fh.mlsci_mode > 0 || fh.logxml_mode > 0 || fh.ggufsql_mode > 0 || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
             if so.len() > 0 {
@@ -2650,7 +2692,7 @@ pub fn Engine.compress(
     let (arr_offs, arr_lens) = if params.block_size == 0
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
             || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0 || fhints.geo_mode > 0
-            || fhints.mlsci_mode > 0 || fhints.logxml_mode > 0 || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
+            || fhints.mlsci_mode > 0 || fhints.logxml_mode > 0 || fhints.ggufsql_mode > 0 || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
     } else {
@@ -2665,6 +2707,7 @@ pub fn Engine.compress(
     if fhints.geo_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.geo_mode = 0 }
     if fhints.mlsci_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mlsci_mode = 0; fhints.mlsci_hdr_end = 0 }
     if fhints.logxml_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.logxml_mode = 0 }
+    if fhints.ggufsql_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.ggufsql_mode = 0; fhints.gguf_hdr_end = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
     if fhints.bson_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.bson_mode = 0 }
     if fhints.proto_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.proto_mode = 0 }
@@ -2923,7 +2966,7 @@ pub fn Engine.compress(
                         if dm[0].hint_stride == 0 { dm[0].hint_stride = sh_pre }
                         wm[0].dc = .Some(move d0)
                     }
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else { 0 }
                     let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
@@ -3072,7 +3115,7 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else { 0 }
                     let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
@@ -3113,7 +3156,7 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else { 0 }
+                    let mhl: u64 = if fh_i.avro_hdr_end > 0 { fh_i.avro_hdr_end.to_u64() } else if fh_i.mlsci_hdr_end > 0 { fh_i.mlsci_hdr_end.to_u64() } else if fh_i.gguf_hdr_end > 0 { fh_i.gguf_hdr_end.to_u64() } else { 0 }
                     let fhdr_v: [u8] = if mhl > 0 && off >= ro_i && (off - ro_i) + mhl <= n {
                         src[off - ro_i..(off - ro_i) + mhl]
                     } else { [] }
@@ -4431,6 +4474,12 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
     } else if cs.hints.logxml_mode > 0 {
         let c = logxml_find_last_cut(bv)
         if c > 0 && c < max_cut { return c }
+    } else if cs.hints.ggufsql_mode == 1u8 {
+        let c = gguf_find_last_cut(bv, blk_off, cs.avro_hdr.view_of())
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.ggufsql_mode == 2u8 {
+        let c = sqldump_find_last_cut(bv)
+        if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2
         let hdr = if blk_off == 0 { cs.hints.med16.hdr_len.to_u64() } else { 0 }
@@ -4469,6 +4518,16 @@ priv fn CStream.probe_file_hints_pipe(mut cs: CStream, probe_len: u64, tot_sz: u
         } else {
             cs.hints.mlsci_mode = 0
             cs.hints.mlsci_hdr_end = 0
+        }
+    } else if cs.hints.ggufsql_mode == 1u8 && cs.hints.gguf_hdr_end > 0 {
+        let hl = cs.hints.gguf_hdr_end.to_u64()
+        if hl <= probe_len {
+            cs.avro_hdr = Vec.filled(hl, 0u8)
+            let ahm = cs.avro_hdr.items.slice_mut(0, hl)
+            copy_bytes(mut ahm, 0, bv, 0, hl)
+        } else {
+            cs.hints.ggufsql_mode = 0
+            cs.hints.gguf_hdr_end = 0
         }
     }
     if !cs.hints.any() && probe_len >= 16_384 && !is_block_incompressible(bv) {

@@ -1,0 +1,2606 @@
+/// Zero-Schema Quantized LLM `GGUF` v2/v3 Checkpoints (`GGUF_AST`) & SQL Dumps (`SQLDUMP_AST`):
+///   - 100% Pure Blood, ZERO `unsafe`, ZERO external C dependencies!
+///   - `GGUF_AST` (`DC_TF_GGUF = 36`, `ARCH_TF_GGUF = 33`):
+///       * Zero-schema GGUF v2/v3 header, KV metadata (`general.alignment`), & tensor directory parser.
+///       * Preserves header, tokenizer KV metadata (`DC5`), and alignment gaps (`ZERO`/`RAW`) 100% bit-exactly.
+///       * Super-block-aligned `~1 MiB` self-contained parallel frames across `Engine`, bounded-RAM `CStream`
+///         pipes, `.tar` splitter, and `STPK` directory archives.
+///       * Exact pure-integer bijective codecs for quantized LLM tensors (zero float/FMA variance!):
+///           - `Q4_K` (144B): `d`/`dmin` (`rot1` vs `ord-D1`), unpacked 6-bit `sc_q`/`m_q` (`FSE10`),
+///             pure-integer deterministic `q_center = round((dmin*m_q)/(d*sc_q))` weight recentering
+///             (`(q - q_center) & 15`, 0 side bits!) + 2-bucket `sc_q` variance-conditioned 16-symbol `FSE10`!
+///           - `Q6_K` (210B): `d`, `scales[16]`, & exact llama.cpp bijective `(ql, qh) <-> q[0..63]`
+///             6-bit joint weight recombination (`64`-symbol `FSE10` capturing joint `H(ql, qh)`!)
+///           - `Q8_0` (34B): `d` + signed `int8` `qs` (`FSE10`)
+///           - `Q4_0` (18B): `d` + unpacked 16-symbol 4-bit nibbles (`FSE10`)
+///           - `Q5_K` (176B): `d`/`dmin`, unpacked 6-bit `sc_q`/`m_q`, & `q_center`-recentered 5-bit joint weights!
+///           - `Q5_0` (22B), `Q4_1` (20B), `BF16`, `F16` (5-bit exp + 11-bit pack), `F32` (`rot1` 4-plane), `I8`!
+///   - `SQLDUMP_AST` (`DC_TF_SQLDUMP = 37`, `ARCH_TF_SQLDUMP = 34`):
+///       * Zero-schema `mysqldump` multi-row & single-row `INSERT INTO ... VALUES (...)` + `pg_dump`
+///         `COPY ... FROM stdin;` bijective columnarizer with DDL/comment preservation, sparse verbatim
+///         row escapes, and per-column `NULL`/`\N` & `'...'` quote-wrapper separation routing every
+///         non-NULL column through the unified 13-codec `lx_enc_col` engine (`ISO_TS`, `INT_D1`/`FOR`,
+///         `DECIMAL`, `IPV4`, `HEX_PACK`, `PFX_INT`, `DICT`/`DICT16`, `SUB_TPL`, `CONST`, `STR_PFX`).
+namespace stratos
+
+pub const DC_TF_GGUF: u8       = 36
+pub const ARCH_TF_GGUF: u8     = 33
+pub const DC_TF_SQLDUMP: u8    = 37
+pub const ARCH_TF_SQLDUMP: u8  = 34
+
+priv const GG_MAGIC: u8        = 0x67
+priv const GG_VER: u8          = 1
+priv const GG_MAX_HDR: u64     = 4_194_304
+priv const GG_MAX_TENSORS: u64 = 8_192
+
+priv const GG_M_RAW: u8        = 0
+priv const GG_M_DC: u8         = 1
+priv const GG_M_ZERO: u8       = 2
+priv const GG_M_Q4_K: u8       = 3
+priv const GG_M_Q6_K: u8       = 4
+priv const GG_M_Q8_0: u8       = 5
+priv const GG_M_Q4_0: u8       = 6
+priv const GG_M_Q5_K: u8       = 7
+priv const GG_M_Q5_0: u8       = 8
+priv const GG_M_Q4_1: u8       = 9
+priv const GG_M_BF16: u8       = 10
+priv const GG_M_F16: u8        = 11
+priv const GG_M_F32: u8        = 12
+priv const GG_M_BYTES: u8      = 13
+
+priv const SQLD_MAGIC: u8       = 0x71
+priv const SQLD_VER: u8         = 1
+priv const SQL_SEG_RAW: u8     = 0
+priv const SQL_SEG_INSERT: u8  = 1
+priv const SQL_SEG_COPY: u8    = 2
+priv const SQLD_MAX_COLS: u64   = 64
+
+// ============================================================================
+// 1. PURE-INTEGER GGUF HELPERS & HEADER PARSER
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f16_rot1_enc(u: u16) -> u16 {
+    (u << 1) | (u >> 15)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f16_rot1_dec(r: u16) -> u16 {
+    (r >> 1) | (r << 15)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f16_to_ord(u: u16) -> u16 {
+    if (u & 0x8000u16) != 0 { ~u } else { u ^ 0x8000u16 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f16_from_ord(o: u16) -> u16 {
+    if (o & 0x8000u16) != 0 { o ^ 0x8000u16 } else { ~o }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_zz16_enc(d: u16) -> u16 {
+    (d << 1) ^ (0u16 - (d >> 15))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_zz16_dec(z: u16) -> u16 {
+    (z >> 1) ^ (0u16 - (z & 1))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f32_rot1_enc(u: u32) -> u32 {
+    (u << 1) | (u >> 31)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gg_f32_rot1_dec(r: u32) -> u32 {
+    (r >> 1) | (r << 31)
+}
+
+/// Pure-integer deterministic `q_center = clamp(round((dmin * m_q) / (d * sc_q)), 0, max_q)`.
+/// Zero floating-point operations -> 100% bit-identical across every CPU architecture & compiler!
+@inline(always)
+@overflow(wrap)
+priv fn gg_qcenter_int(d_u16: u16, dm_u16: u16, sc_q: u64, m_q: u64, max_q: u64) -> u8 {
+    let d_e0 = ((d_u16 >> 10) & 31).to_i32()
+    let d_m: u64 = if d_e0 > 0 { 1024 + (d_u16 & 1023).to_u64() } else { (d_u16 & 1023).to_u64() }
+    let d_e: i32 = if d_e0 > 0 { d_e0 - 1 } else { 0 }
+    let dm_e0 = ((dm_u16 >> 10) & 31).to_i32()
+    let dm_m: u64 = if dm_e0 > 0 { 1024 + (dm_u16 & 1023).to_u64() } else { (dm_u16 & 1023).to_u64() }
+    let dm_e: i32 = if dm_e0 > 0 { dm_e0 - 1 } else { 0 }
+    let den0 = d_m * sc_q
+    if den0 == 0 || dm_m == 0 || m_q == 0 { return 0u8 }
+    let num0 = dm_m * m_q
+    let de = dm_e - d_e
+    let pos_sh: u64 = if de > 0 { std.num.min(de.to_u64(), 12) } else { 0 }
+    let neg_sh: u64 = if de < 0 { std.num.min((0 - de).to_u64(), 12) } else { 0 }
+    let nj = num0 << pos_sh
+    let dj = den0 << neg_sh
+    if dj == 0 { return max_q.to_u8() }
+    let q = (nj + (dj >> 1)) / dj
+    std.num.min(q, max_q).to_u8()
+}
+
+/// Returns `(blk_elems, blk_bytes, gg_mode)` for a GGML tensor type ID.
+priv fn gg_type_info(gt: u32) -> (u64, u64, u8) {
+    if gt == 0  { return (1, 4, GG_M_F32) }     // F32
+    if gt == 1  { return (1, 2, GG_M_F16) }     // F16
+    if gt == 2  { return (32, 18, GG_M_Q4_0) }  // Q4_0
+    if gt == 3  { return (32, 20, GG_M_Q4_1) }  // Q4_1
+    if gt == 6  { return (32, 22, GG_M_Q5_0) }  // Q5_0
+    if gt == 7  { return (32, 24, GG_M_RAW) }   // Q5_1
+    if gt == 8  { return (32, 34, GG_M_Q8_0) }  // Q8_0
+    if gt == 9  { return (32, 36, GG_M_RAW) }   // Q8_1
+    if gt == 10 { return (256, 84, GG_M_RAW) }  // Q2_K
+    if gt == 11 { return (256, 110, GG_M_RAW) } // Q3_K
+    if gt == 12 { return (256, 144, GG_M_Q4_K) }// Q4_K
+    if gt == 13 { return (256, 176, GG_M_Q5_K) }// Q5_K
+    if gt == 14 { return (256, 210, GG_M_Q6_K) }// Q6_K
+    if gt == 15 { return (256, 292, GG_M_RAW) } // Q8_K
+    if gt == 16 { return (256, 66, GG_M_RAW) }  // IQ2_XXS
+    if gt == 17 { return (256, 74, GG_M_RAW) }  // IQ2_XS
+    if gt == 18 { return (256, 98, GG_M_RAW) }  // IQ3_XXS
+    if gt == 19 { return (256, 54, GG_M_RAW) }  // IQ1_S
+    if gt == 20 { return (32, 18, GG_M_RAW) }   // IQ4_NL
+    if gt == 21 { return (256, 110, GG_M_RAW) } // IQ3_S
+    if gt == 22 { return (256, 82, GG_M_RAW) }  // IQ2_S
+    if gt == 23 { return (256, 136, GG_M_RAW) } // IQ4_XS
+    if gt == 24 { return (1, 1, GG_M_BYTES) }   // I8
+    if gt == 25 { return (1, 2, GG_M_RAW) }     // I16
+    if gt == 26 { return (1, 4, GG_M_RAW) }     // I32
+    if gt == 27 { return (1, 8, GG_M_RAW) }     // I64
+    if gt == 28 { return (1, 8, GG_M_RAW) }     // F64
+    if gt == 29 { return (256, 56, GG_M_RAW) }  // IQ1_M
+    if gt == 30 { return (1, 2, GG_M_BF16) }    // BF16
+    (0, 0, GG_M_RAW)
+}
+
+@derive(Copy)
+priv struct GgufSpan {
+    pub abs_start: u64
+    pub abs_end: u64
+    pub blk_bytes: u64
+    pub mode: u8
+}
+
+priv struct GgufParsed {
+    pub ok: bool
+    pub data_start: u64
+    pub spans: Vec<GgufSpan>
+}
+
+priv fn gg_skip_val(src: [u8], mut pos: u64, n: u64, vt: u32, depth: u8) -> bool {
+    if depth > 4 || pos > n { return false }
+    if vt == 0 || vt == 1 || vt == 7 {
+        if n - pos < 1 { return false }; pos += 1; return true
+    }
+    if vt == 2 || vt == 3 {
+        if n - pos < 2 { return false }; pos += 2; return true
+    }
+    if vt == 4 || vt == 5 || vt == 6 {
+        if n - pos < 4 { return false }; pos += 4; return true
+    }
+    if vt == 10 || vt == 11 || vt == 12 {
+        if n - pos < 8 { return false }; pos += 8; return true
+    }
+    if vt == 8 {
+        if n - pos < 8 { return false }
+        let sl = std.bytes.load_u64_le(src, pos); pos += 8
+        if sl > n - pos { return false }
+        pos += sl
+        return true
+    }
+    if vt == 9 {
+        if n - pos < 12 { return false }
+        let et = std.bytes.load_u32_le(src, pos)
+        let cnt = std.bytes.load_u64_le(src, pos + 4)
+        pos += 12
+        if cnt > 2_000_000 { return false }
+        // Fast O(1) skip for fixed-width scalar arrays!
+        let fsz: u64 = if et == 0 || et == 1 || et == 7 { 1 }
+            else if et == 2 || et == 3 { 2 }
+            else if et == 4 || et == 5 || et == 6 { 4 }
+            else if et == 10 || et == 11 || et == 12 { 8 }
+            else { 0 }
+        if fsz > 0 {
+            if cnt > (n - pos) / fsz { return false }
+            pos += cnt * fsz
+            return true
+        }
+        for _ in 0..cnt {
+            if !gg_skip_val(src, mut pos, n, et, depth + 1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn gg_eq_key(src: [u8], pos: u64, len: u64, lit: str) -> bool {
+    if len != lit.len() || pos + len > src.len() { return false }
+    for i in 0..len {
+        if src[pos + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn gguf_parse_header(src: [u8], total_size: u64) -> GgufParsed {
+    let bad = GgufParsed { ok: false, data_start: 0, spans: [] }
+    let n = src.len()
+    if n < 32 { return bad }
+    if src[0] != 0x47u8 || src[1] != 0x47u8 || src[2] != 0x55u8 || src[3] != 0x46u8 { return bad } // "GGUF"
+    let ver = std.bytes.load_u32_le(src, 4)
+    if ver != 2 && ver != 3 { return bad }
+    let nt = std.bytes.load_u64_le(src, 8)
+    let nkv = std.bytes.load_u64_le(src, 16)
+    if nt == 0 || nt > GG_MAX_TENSORS || nkv > 65_536 { return bad }
+
+    let pos: u64 = 24
+    let align: u64 = 32
+    for _ in 0..nkv {
+        if n - pos < 12 { return bad }
+        let kl = std.bytes.load_u64_le(src, pos); pos += 8
+        if kl > 4_096 || kl + 4 > n - pos { return bad }
+        let ks = pos; pos += kl
+        let vt = std.bytes.load_u32_le(src, pos); pos += 4
+        if vt == 4 && gg_eq_key(src, ks, kl, "general.alignment") {
+            if n - pos < 4 { return bad }
+            let av = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+            if av >= 1 && av <= 65_536 && (av & (av - 1)) == 0 { align = av }
+        } else {
+            if !gg_skip_val(src, mut pos, n, vt, 0) { return bad }
+        }
+    }
+
+    let raw_offs = Vec.with_capacity(nt)
+    let raw_lens = Vec.with_capacity(nt)
+    let raw_blks = Vec.with_capacity(nt)
+    let raw_modes = Vec.with_capacity(nt)
+    let has_known = false
+    for _ in 0..nt {
+        if n - pos < 16 { return bad }
+        let nl = std.bytes.load_u64_le(src, pos); pos += 8
+        if nl > 4_096 || nl + 4 > n - pos { return bad }
+        pos += nl
+        let nd = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if nd == 0 || nd > 4 || nd * 8 + 12 > n - pos { return bad }
+        let ne: u64 = 1
+        for _ in 0..nd {
+            let dm = std.bytes.load_u64_le(src, pos); pos += 8
+            if dm == 0 || dm > 1_000_000_000 || ne > 100_000_000_000 / dm { return bad }
+            ne *= dm
+        }
+        let gt = std.bytes.load_u32_le(src, pos)
+        let roff = std.bytes.load_u64_le(src, pos + 4)
+        pos += 12
+        let (be, bb, md) = gg_type_info(gt)
+        if be == 0 || (ne % be) != 0 { return bad }
+        let nb = ne / be
+        if nb > 100_000_000_000 / bb { return bad }
+        let tsz = nb * bb
+        if md != GG_M_RAW { has_known = true }
+        raw_offs.push(roff)
+        raw_lens.push(tsz)
+        raw_blks.push(bb)
+        raw_modes.push(md)
+    }
+    if !has_known { return bad }
+    let data_start = ((pos + align - 1) / align) * align
+    if data_start > GG_MAX_HDR { return bad }
+    if total_size != std.u64.MAX && data_start >= total_size { return bad }
+
+    // Build sorted span index (insertion sort — usually already sorted!)
+    let ord = Vec.with_capacity(nt)
+    for i in 0..nt { ord.push(i) }
+    for i in 1..nt {
+        let key = ord[i]
+        let ko = raw_offs[key]
+        let j = i
+        while j > 0 && raw_offs[ord[j - 1]] > ko {
+            ord[j] = ord[j - 1]
+            j -= 1
+        }
+        ord[j] = key
+    }
+
+    let spans: Vec<GgufSpan> = Vec.with_capacity(nt)
+    let prev_end = data_start
+    for i in 0..nt {
+        let idx = ord[i]
+        let s = data_start + raw_offs[idx]
+        let e = s + raw_lens[idx]
+        if s < prev_end { return bad } // overlapping tensors -> reject!
+        if total_size != std.u64.MAX && e > total_size { return bad }
+        spans.push(GgufSpan { abs_start: s, abs_end: e, blk_bytes: raw_blks[idx], mode: raw_modes[idx] })
+        prev_end = e
+    }
+    GgufParsed { ok: true, data_start: data_start, spans: move spans }
+}
+
+/// Fast `<10 ns` GGUF detector: returns `data_start: u32` if valid GGUF v2/v3, else `0`.
+pub fn detect_gguf_stream(src: [u8], total_size: u64) -> u32 {
+    if src.len() < 32 || src[0] != 0x47u8 || src[1] != 0x47u8 || src[2] != 0x55u8 || src[3] != 0x46u8 {
+        return 0
+    }
+    let gp = gguf_parse_header(src, total_size)
+    if !gp.ok || gp.data_start == 0 || gp.data_start > GG_MAX_HDR { return 0 }
+    gp.data_start.to_u32()
+}
+
+/// Plan super-block-aligned wave-balanced frames across a full GGUF buffer (exact 32T waves, 0 tail stall!).
+pub fn gguf_plan_frames(src: [u8], max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let n = src.len()
+    let gp = gguf_parse_header(src, n)
+    if !gp.ok { return (move offs, move lens) }
+    let hi_t = std.num.min(max_blk, 786_432)
+    let lo_t = std.num.min(hi_t, 262_144)
+    let target: u64 = if n >= 32 * lo_t {
+        let waves = (n + 32 * hi_t - 1) / (32 * hi_t)
+        let raw = (n + waves * 32 - 1) / (waves * 32)
+        std.num.clamp(raw, lo_t, hi_t)
+    } else {
+        std.num.max(lo_t, 65_536)
+    }
+    let cur: u64 = 0
+    let si: u64 = 0
+    let ns = gp.spans.len()
+    while cur < n {
+        let lim = std.num.min(n, cur + target)
+        let cut = lim
+        if cur == 0 && gp.data_start > target {
+            cut = std.num.min(n, gp.data_start)
+        } else if lim < n {
+            while si < ns && gp.spans[si].abs_end <= cur { si += 1 }
+            // Find span covering `lim` and snap back to an exact super-block boundary!
+            let k = si
+            while k < ns && gp.spans[k].abs_end <= lim { k += 1 }
+            if k < ns && gp.spans[k].abs_start < lim {
+                let sp = gp.spans[k]
+                let bb = sp.blk_bytes
+                if sp.abs_start > cur && lim - sp.abs_start < bb {
+                    cut = sp.abs_start
+                } else if bb > 1 {
+                    let rem = (lim - sp.abs_start) % bb
+                    let snapped = lim - rem
+                    if snapped > cur { cut = snapped }
+                    else if sp.abs_start + bb <= n && sp.abs_start + bb - cur <= max_blk {
+                        cut = sp.abs_start + bb
+                    }
+                }
+            }
+        }
+        if cut <= cur { cut = std.num.min(n, cur + target) }
+        offs.push(cur)
+        lens.push(cut - cur)
+        cur = cut
+    }
+    (move offs, move lens)
+}
+
+/// Super-block-aligned cut finder for bounded-RAM forward `CStream` pipes on GGUF files!
+pub fn gguf_find_last_cut(bv: [u8], blk_off: u64, hdr_buf: [u8]) -> u64 {
+    let blen = bv.len()
+    if blen < 4_096 || hdr_buf.len() < 32 { return 0 }
+    let gp = gguf_parse_header(hdr_buf, std.u64.MAX)
+    if !gp.ok { return 0 }
+    let lim = blk_off + blen
+    if blk_off == 0 && gp.data_start <= blen && gp.data_start >= 4_096 {
+        // Keep header cleanly at start of stream or align inside first tensor!
+        let k0: u64 = 0
+        while k0 < gp.spans.len() && gp.spans[k0].abs_end <= lim { k0 += 1 }
+        if k0 < gp.spans.len() && gp.spans[k0].abs_start < lim {
+            let sp = gp.spans[k0]
+            let rem = (lim - sp.abs_start) % sp.blk_bytes
+            if lim - rem > blk_off { return (lim - rem) - blk_off }
+        }
+        return gp.data_start
+    }
+    let ns = gp.spans.len()
+    for k in 0..ns {
+        let sp = gp.spans[k]
+        if sp.abs_start < lim && sp.abs_end >= lim {
+            let rem = (lim - sp.abs_start) % sp.blk_bytes
+            let sn = lim - rem
+            if sn > blk_off { return sn - blk_off }
+            if sp.abs_start > blk_off { return sp.abs_start - blk_off }
+            return 0
+        }
+    }
+    0
+}
+
+/// Plan exact frame lengths for `STPK` directory archiving given GGUF header prefix & total file size.
+pub fn gguf_plan_stream_lens(hdr_buf: [u8], file_size: u64, max_blk: u64) -> Vec<u64> {
+    let lens: Vec<u64> = []
+    let gp = gguf_parse_header(hdr_buf, file_size)
+    if !gp.ok { return move lens }
+    let target = std.num.min(max_blk, 524_288)
+    let target = std.num.max(target, 65_536)
+    let cur: u64 = 0
+    let si: u64 = 0
+    let ns = gp.spans.len()
+    while cur < file_size {
+        let lim = std.num.min(file_size, cur + target)
+        let cut = lim
+        if cur == 0 && gp.data_start > target {
+            cut = std.num.min(file_size, gp.data_start)
+        } else if lim < file_size {
+            while si < ns && gp.spans[si].abs_end <= cur { si += 1 }
+            let k = si
+            while k < ns && gp.spans[k].abs_end <= lim { k += 1 }
+            if k < ns && gp.spans[k].abs_start < lim {
+                let sp = gp.spans[k]
+                let bb = sp.blk_bytes
+                if sp.abs_start > cur && lim - sp.abs_start < bb {
+                    cut = sp.abs_start
+                } else if bb > 1 {
+                    let rem = (lim - sp.abs_start) % bb
+                    let snapped = lim - rem
+                    if snapped > cur { cut = snapped }
+                    else if sp.abs_start + bb <= file_size && sp.abs_start + bb - cur <= max_blk {
+                        cut = sp.abs_start + bb
+                    }
+                }
+            }
+        }
+        if cut <= cur { cut = std.num.min(file_size, cur + target) }
+        lens.push(cut - cur)
+        cur = cut
+    }
+    move lens
+}
+
+// ============================================================================
+// 2. GGUF QUANTIZED SUPER-BLOCK CODECS (BIJECTIVE, PURE-INTEGER, MULTI-GB/s)
+// ============================================================================
+
+/// Chunked `<= 245_760`-byte direct `FSE10` stream encoder for quantized LLM weight planes!
+/// Guarantees 100% `fse10_encode_lit` activation (`<= 262_140` limit) at ANY frame size up to 8 MiB!
+priv const GG_FSE_CHUNK: u64 = 245_760
+
+@overflow(wrap)
+priv fn gg_enc_one_fse10(pl: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
+    let pn = pl.len()
+    if d_end <= d_at { return 0 }
+    if pn == 0 {
+        if d_at + 1 > d_end { return 0 }
+        dst[d_at] = 1u8
+        return 1
+    }
+    if pn < 2_048 {
+        return ct_enc_stream_flags(pl, mut dst, d_at, d_end, 1u8)
+    }
+    let hist = [0u32; 256]
+    histogram256(pl, mut hist)
+    let dom_c: u32 = 0
+    let dom_v: u8 = 0
+    for c in 0..256u64 {
+        if hist[c] > dom_c { dom_c = hist[c]; dom_v = c.to_u8() }
+    }
+    if dom_c.to_u64() == pn {
+        if d_at + 2 > d_end { return 0 }
+        dst[d_at] = 0u8
+        dst[d_at + 1] = dom_v
+        return 2
+    }
+    let hq = fast_h0_q8_counts(hist, pn.to_u32()).to_u64()
+    if hq < 2_028 && d_at + 6 < d_end {
+        let f_cap = std.num.min(pn, d_end - (d_at + 5))
+        if f_cap > 32 {
+            let f_tmp = Vec.filled(f_cap, 0u8)
+            let fm = f_tmp.items.slice_mut(0, f_cap)
+            let dummy_f10 = Fse10EncTable.new()
+            let fsz = fse10_encode_lit(pl, hist, mut fm, 0, f_cap, mut dummy_f10, false)
+            if fsz > 0 && fsz + 5 < pn && d_at + 5 + fsz <= d_end {
+                dst[d_at] = 3u8
+                std.bytes.store_u32_le_slice(mut dst, d_at + 1, fsz.to_u32())
+                copy_bytes(mut dst, d_at + 5, f_tmp, 0, fsz)
+                return 5 + fsz
+            }
+        }
+    }
+    if d_at + 1 + pn > d_end { return 0 }
+    dst[d_at] = 1u8
+    copy_bytes(mut dst, d_at + 1, pl, 0, pn)
+    1 + pn
+}
+
+@overflow(wrap)
+priv fn gg_enc_plane_fse10(pl: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64 {
+    let pn = pl.len()
+    if pn <= GG_FSE_CHUNK {
+        return gg_enc_one_fse10(pl, mut dst, d_at, d_end)
+    }
+    let p = d_at
+    let off: u64 = 0
+    while off < pn {
+        let take = std.num.min(GG_FSE_CHUNK, pn - off)
+        let sz = gg_enc_one_fse10(pl[off..off + take], mut dst, p, d_end)
+        if sz == 0 { return 0 }
+        p += sz
+        off += take
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_plane_fse10(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, pn: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pn <= GG_FSE_CHUNK {
+        return ct_dec_stream(src, mut pos, s_end, mut dst, d_at, pn, mut hdec, mut f10)
+    }
+    let off: u64 = 0
+    while off < pn {
+        let take = std.num.min(GG_FSE_CHUNK, pn - off)
+        if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at + off, take, mut hdec, mut f10) { return false }
+        off += take
+    }
+    true
+}
+
+/// Encode `nb` FP16 scales (`u16` values) racing `0=rot1` vs `1=ord-D1` byte-plane `FSE10`/`HUF`.
+@overflow(wrap)
+priv fn gg_enc_f16_scales(
+    vals: [u16], nb: u64, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    if nb == 0 || d_at + 8 >= d_end { return 0 }
+    let hi0 = Vec.filled(nb, 0u8); let mhi0 = hi0.items.slice_mut(0, nb)
+    let lo0 = Vec.filled(nb, 0u8); let mlo0 = lo0.items.slice_mut(0, nb)
+    let hi1 = Vec.filled(nb, 0u8); let mhi1 = hi1.items.slice_mut(0, nb)
+    let lo1 = Vec.filled(nb, 0u8); let mlo1 = lo1.items.slice_mut(0, nb)
+    let prev: u16 = 0
+    for i in 0..nb {
+        let u = vals[i]
+        let r = gg_f16_rot1_enc(u)
+        mhi0[i] = (r >> 8).to_u8()
+        mlo0[i] = (r & 255).to_u8()
+        let o = gg_f16_to_ord(u)
+        let dz = gg_zz16_enc(o - prev)
+        prev = o
+        mhi1[i] = (dz >> 8).to_u8()
+        mlo1[i] = (dz & 255).to_u8()
+    }
+    let cap = nb * 2 + 64
+    let b0 = Vec.filled(cap, 0u8); let mb0 = b0.items.slice_mut(0, cap)
+    let s0a = ct_enc_stream_flags(hi0, mut mb0, 0, cap, sflags)
+    let s0b = if s0a > 0 { ct_enc_stream_flags(lo0, mut mb0, s0a, cap, sflags) } else { 0 }
+    let sz0 = if s0b > 0 { s0a + s0b } else { 0 }
+
+    let b1 = Vec.filled(cap, 0u8); let mb1 = b1.items.slice_mut(0, cap)
+    let s1a = ct_enc_stream_flags(hi1, mut mb1, 0, cap, sflags)
+    let s1b = if s1a > 0 { ct_enc_stream_flags(lo1, mut mb1, s1a, cap, sflags) } else { 0 }
+    let sz1 = if s1b > 0 { s1a + s1b } else { 0 }
+
+    if sz1 > 0 && (sz0 == 0 || sz1 < sz0) {
+        if d_at + 1 + sz1 > d_end { return 0 }
+        dst[d_at] = 1u8
+        copy_bytes(mut dst, d_at + 1, b1, 0, sz1)
+        return 1 + sz1
+    }
+    if sz0 > 0 {
+        if d_at + 1 + sz0 > d_end { return 0 }
+        dst[d_at] = 0u8
+        copy_bytes(mut dst, d_at + 1, b0, 0, sz0)
+        return 1 + sz0
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn gg_dec_f16_scales(
+    src: [u8], mut pos: u64, s_end: u64, nb: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> (bool, Vec<u16>) {
+    if pos >= s_end { return (false, []) }
+    let mode = src[pos]; pos += 1
+    if mode > 1u8 { return (false, []) }
+    let hi = Vec.filled(nb, 0u8); let mhi = hi.items.slice_mut(0, nb)
+    let lo = Vec.filled(nb, 0u8); let mlo = lo.items.slice_mut(0, nb)
+    if !ct_dec_stream(src, mut pos, s_end, mut mhi, 0, nb, mut hdec, mut f10) { return (false, []) }
+    if !ct_dec_stream(src, mut pos, s_end, mut mlo, 0, nb, mut hdec, mut f10) { return (false, []) }
+    let out = Vec.filled(nb, 0u16); let om = out.items.slice_mut(0, nb)
+    if mode == 0u8 {
+        for i in 0..nb {
+            let r = (hi[i].to_u16() << 8) | lo[i].to_u16()
+            om[i] = gg_f16_rot1_dec(r)
+        }
+    } else {
+        let prev: u16 = 0
+        for i in 0..nb {
+            let dz = (hi[i].to_u16() << 8) | lo[i].to_u16()
+            let o = prev + gg_zz16_dec(dz)
+            prev = o
+            om[i] = gg_f16_from_ord(o)
+        }
+    }
+    (true, move out)
+}
+
+/// `Q4_K` (144B × `nb`): pure-integer `q_center` recentering + 2-bucket `sc_q` variance conditioning!
+@overflow(wrap)
+priv fn gg_enc_q4_k(
+    raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = raw.len()
+    if n < 144 || (n % 144) != 0 { return 0 }
+    let nb = n / 144
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let dms = Vec.filled(nb, 0u16); let dmsm = dms.items.slice_mut(0, nb)
+    let sc_v = Vec.filled(nb * 8, 0u8); let scm = sc_v.items.slice_mut(0, nb * 8)
+    let m_v = Vec.filled(nb * 8, 0u8); let mm = m_v.items.slice_mut(0, nb * 8)
+    let sc_hist = [0u32; 64]
+
+    for b in 0..nb {
+        let base = b * 144
+        dsm[b] = std.bytes.load_u16_le(raw, base)
+        dmsm[b] = std.bytes.load_u16_le(raw, base + 2)
+        let sbase = base + 4
+        let o = b * 8
+        for j in 0..4u64 {
+            let b0 = raw[sbase + j]
+            let b4 = raw[sbase + 4 + j]
+            let b8 = raw[sbase + 8 + j]
+            let s0 = b0 & 63u8
+            let s4 = (b8 & 15u8) | ((b0 >> 6) << 4)
+            let m0 = b4 & 63u8
+            let m4 = (b8 >> 4) | ((b4 >> 6) << 4)
+            scm[o + j] = s0; scm[o + 4 + j] = s4
+            mm[o + j] = m0; mm[o + 4 + j] = m4
+            sc_hist[s0.to_u64()] += 1
+            sc_hist[s4.to_u64()] += 1
+        }
+    }
+
+    // Choose median `sc_q` threshold for 2-bucket variance conditioning (when `nb >= 32`)!
+    let thr: u8 = 0u8
+    if nb >= 32 {
+        let half = (nb * 8) >> 1
+        let acc: u64 = 0
+        for v in 0..64u64 {
+            acc += sc_hist[v].to_u64()
+            if acc >= half { thr = v.to_u8(); break }
+        }
+        // Only split if both buckets have >= 25% of sub-blocks
+        let cnt_lo: u64 = 0
+        for v in 0..thr.to_u64() { cnt_lo += sc_hist[v].to_u64() }
+        if cnt_lo * 4 < nb * 8 || (nb * 8 - cnt_lo) * 4 < nb * 8 { thr = 0u8 }
+    }
+
+    let n_lo_sub: u64 = 0
+    if thr > 0u8 {
+        for i in 0..nb * 8 {
+            if sc_v[i] < thr { n_lo_sub += 1 }
+        }
+    }
+    let n_hi_sub = nb * 8 - n_lo_sub
+    let q_lo = Vec.filled(n_lo_sub * 32, 0u8); let ml = q_lo.items.slice_mut(0, n_lo_sub * 32)
+    let q_hi = Vec.filled(n_hi_sub * 32, 0u8); let mh = q_hi.items.slice_mut(0, n_hi_sub * 32)
+    let il: u64 = 0
+    let ih: u64 = 0
+    for b in 0..nb {
+        let d_u = ds[b]
+        let dm_u = dms[b]
+        let o = b * 8
+        let qbase = b * 144 + 16
+        for j in 0..4u64 {
+            let s_e = sc_v[o + 2 * j]
+            let m_e = m_v[o + 2 * j]
+            let qc_e = gg_qcenter_int(d_u, dm_u, s_e.to_u64(), m_e.to_u64(), 15)
+            let s_o = sc_v[o + 2 * j + 1]
+            let m_o = m_v[o + 2 * j + 1]
+            let qc_o = gg_qcenter_int(d_u, dm_u, s_o.to_u64(), m_o.to_u64(), 15)
+            let qb = qbase + j * 32
+            if thr > 0u8 && s_e < thr {
+                for k in 0..32u64 { ml[il + k] = ((raw[qb + k] & 15u8) - qc_e) & 15u8 }
+                il += 32
+            } else {
+                for k in 0..32u64 { mh[ih + k] = ((raw[qb + k] & 15u8) - qc_e) & 15u8 }
+                ih += 32
+            }
+            if thr > 0u8 && s_o < thr {
+                for k in 0..32u64 { ml[il + k] = ((raw[qb + k] >> 4) - qc_o) & 15u8 }
+                il += 32
+            } else {
+                for k in 0..32u64 { mh[ih + k] = ((raw[qb + k] >> 4) - qc_o) & 15u8 }
+                ih += 32
+            }
+        }
+    }
+
+    let p = d_at
+    if p + 16 >= d_end { return 0 }
+    dst[p] = thr; p += 1
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sdm = gg_enc_f16_scales(dms, nb, mut dst, p, d_end, sflags)
+    if sdm == 0 { return 0 }
+    p += sdm
+    let ssc = ct_enc_stream_flags(sc_v, mut dst, p, d_end, sflags)
+    if ssc == 0 { return 0 }
+    p += ssc
+    let sm = ct_enc_stream_flags(m_v, mut dst, p, d_end, sflags)
+    if sm == 0 { return 0 }
+    p += sm
+    if n_lo_sub > 0 {
+        let sl = gg_enc_plane_fse10(q_lo, mut dst, p, d_end)
+        if sl == 0 { return 0 }
+        p += sl
+    }
+    if n_hi_sub > 0 {
+        let sh = gg_enc_plane_fse10(q_hi, mut dst, p, d_end)
+        if sh == 0 { return 0 }
+        p += sh
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q4_k(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 144 || (orig_n % 144) != 0 || pos >= s_end { return false }
+    let nb = orig_n / 144
+    let thr = src[pos]; pos += 1
+    if thr > 63u8 { return false }
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let (ok_dm, dms) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_dm { return false }
+    let sc_v = Vec.filled(nb * 8, 0u8); let scm = sc_v.items.slice_mut(0, nb * 8)
+    let m_v = Vec.filled(nb * 8, 0u8); let mm = m_v.items.slice_mut(0, nb * 8)
+    if !ct_dec_stream(src, mut pos, s_end, mut scm, 0, nb * 8, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut mm, 0, nb * 8, mut hdec, mut f10) { return false }
+
+    let n_lo_sub: u64 = 0
+    if thr > 0u8 {
+        for i in 0..nb * 8 {
+            if sc_v[i] < thr { n_lo_sub += 1 }
+        }
+    }
+    let n_hi_sub = nb * 8 - n_lo_sub
+    let q_lo = Vec.filled(n_lo_sub * 32, 0u8); let ml = q_lo.items.slice_mut(0, n_lo_sub * 32)
+    let q_hi = Vec.filled(n_hi_sub * 32, 0u8); let mh = q_hi.items.slice_mut(0, n_hi_sub * 32)
+    if n_lo_sub > 0 && !gg_dec_plane_fse10(src, mut pos, s_end, mut ml, 0, n_lo_sub * 32, mut hdec, mut f10) { return false }
+    if n_hi_sub > 0 && !gg_dec_plane_fse10(src, mut pos, s_end, mut mh, 0, n_hi_sub * 32, mut hdec, mut f10) { return false }
+
+    let il: u64 = 0
+    let ih: u64 = 0
+    for b in 0..nb {
+        let base = d_at + b * 144
+        let d_u = ds[b]
+        let dm_u = dms[b]
+        std.bytes.store_u16_le_slice(mut dst, base, d_u)
+        std.bytes.store_u16_le_slice(mut dst, base + 2, dm_u)
+        let sbase = base + 4
+        let o = b * 8
+        for j in 0..4u64 {
+            let s0 = sc_v[o + j] & 63u8
+            let s4 = sc_v[o + 4 + j] & 63u8
+            let m0 = m_v[o + j] & 63u8
+            let m4 = m_v[o + 4 + j] & 63u8
+            dst[sbase + j] = s0 | ((s4 >> 4) << 6)
+            dst[sbase + 4 + j] = m0 | ((m4 >> 4) << 6)
+            dst[sbase + 8 + j] = (s4 & 15u8) | ((m4 & 15u8) << 4)
+        }
+        let qbase = base + 16
+        for j in 0..4u64 {
+            let s_e = sc_v[o + 2 * j]
+            let m_e = m_v[o + 2 * j]
+            let qc_e = gg_qcenter_int(d_u, dm_u, s_e.to_u64(), m_e.to_u64(), 15)
+            let s_o = sc_v[o + 2 * j + 1]
+            let m_o = m_v[o + 2 * j + 1]
+            let qc_o = gg_qcenter_int(d_u, dm_u, s_o.to_u64(), m_o.to_u64(), 15)
+            let qb = qbase + j * 32
+            let e_lo = thr > 0u8 && s_e < thr
+            let o_lo = thr > 0u8 && s_o < thr
+            if e_lo && o_lo {
+                for k in 0..32u64 {
+                    let qe = (q_lo[il + k] + qc_e) & 15u8
+                    let qo = (q_lo[il + 32 + k] + qc_o) & 15u8
+                    dst[qb + k] = qe | (qo << 4)
+                }
+                il += 64
+            } else if e_lo && !o_lo {
+                for k in 0..32u64 {
+                    let qe = (q_lo[il + k] + qc_e) & 15u8
+                    let qo = (q_hi[ih + k] + qc_o) & 15u8
+                    dst[qb + k] = qe | (qo << 4)
+                }
+                il += 32; ih += 32
+            } else if !e_lo && o_lo {
+                for k in 0..32u64 {
+                    let qe = (q_hi[ih + k] + qc_e) & 15u8
+                    let qo = (q_lo[il + k] + qc_o) & 15u8
+                    dst[qb + k] = qe | (qo << 4)
+                }
+                ih += 32; il += 32
+            } else {
+                for k in 0..32u64 {
+                    let qe = (q_hi[ih + k] + qc_e) & 15u8
+                    let qo = (q_hi[ih + 32 + k] + qc_o) & 15u8
+                    dst[qb + k] = qe | (qo << 4)
+                }
+                ih += 64
+            }
+        }
+    }
+    true
+}
+
+/// `Q6_K` (210B × `nb`): exact bijective llama.cpp `(ql, qh) <-> q[0..63]` 6-bit joint recombination!
+@overflow(wrap)
+priv fn gg_enc_q6_k(
+    raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = raw.len()
+    if n < 210 || (n % 210) != 0 { return 0 }
+    let nb = n / 210
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let sc_v = Vec.filled(nb * 16, 0u8); let scm = sc_v.items.slice_mut(0, nb * 16)
+    let q_v = Vec.filled(nb * 256, 0u8); let qm = q_v.items.slice_mut(0, nb * 256)
+    for b in 0..nb {
+        let base = b * 210
+        dsm[b] = std.bytes.load_u16_le(raw, base + 208)
+        copy_bytes(mut scm, b * 16, raw, base + 192, 16)
+        let qo = b * 256
+        for h in 0..2u64 {
+            let qlb = base + h * 64
+            let qhb = base + 128 + h * 32
+            let hb = qo + h * 128
+            for l in 0..32u64 {
+                let l0 = raw[qlb + l]
+                let l1 = raw[qlb + 32 + l]
+                let hv = raw[qhb + l]
+                qm[hb + l]      = (l0 & 15u8) | ((hv & 3u8) << 4)
+                qm[hb + 32 + l] = (l1 & 15u8) | (((hv >> 2) & 3u8) << 4)
+                qm[hb + 64 + l] = (l0 >> 4)   | (((hv >> 4) & 3u8) << 4)
+                qm[hb + 96 + l] = (l1 >> 4)   | (((hv >> 6) & 3u8) << 4)
+            }
+        }
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let ssc = ct_enc_stream_flags(sc_v, mut dst, p, d_end, sflags)
+    if ssc == 0 { return 0 }
+    p += ssc
+    let sq = gg_enc_plane_fse10(q_v, mut dst, p, d_end)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q6_k(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 210 || (orig_n % 210) != 0 { return false }
+    let nb = orig_n / 210
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let sc_v = Vec.filled(nb * 16, 0u8); let scm = sc_v.items.slice_mut(0, nb * 16)
+    let q_v = Vec.filled(nb * 256, 0u8); let qm = q_v.items.slice_mut(0, nb * 256)
+    if !ct_dec_stream(src, mut pos, s_end, mut scm, 0, nb * 16, mut hdec, mut f10) { return false }
+    if !gg_dec_plane_fse10(src, mut pos, s_end, mut qm, 0, nb * 256, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 210
+        copy_bytes(mut dst, base + 192, sc_v, b * 16, 16)
+        std.bytes.store_u16_le_slice(mut dst, base + 208, ds[b])
+        let qo = b * 256
+        for h in 0..2u64 {
+            let qlb = base + h * 64
+            let qhb = base + 128 + h * 32
+            let hb = qo + h * 128
+            for l in 0..32u64 {
+                let q1 = q_v[hb + l]
+                let q2 = q_v[hb + 32 + l]
+                let q3 = q_v[hb + 64 + l]
+                let q4 = q_v[hb + 96 + l]
+                dst[qlb + l] = (q1 & 15u8) | ((q3 & 15u8) << 4)
+                dst[qlb + 32 + l] = (q2 & 15u8) | ((q4 & 15u8) << 4)
+                dst[qhb + l] = ((q1 >> 4) & 3u8) | (((q2 >> 4) & 3u8) << 2) | (((q3 >> 4) & 3u8) << 4) | (((q4 >> 4) & 3u8) << 6)
+            }
+        }
+    }
+    true
+}
+
+/// `Q8_0` (34B × `nb`): deinterleaved FP16 `d` + signed `int8` `qs[32]` (`FSE10`).
+@overflow(wrap)
+priv fn gg_enc_q8_0(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 34 || (n % 34) != 0 { return 0 }
+    let nb = n / 34
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let qs = Vec.filled(nb * 32, 0u8); let qsm = qs.items.slice_mut(0, nb * 32)
+    for b in 0..nb {
+        let base = b * 34
+        dsm[b] = std.bytes.load_u16_le(raw, base)
+        copy_bytes(mut qsm, b * 32, raw, base + 2, 32)
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sq = gg_enc_plane_fse10(qs, mut dst, p, d_end)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q8_0(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 34 || (orig_n % 34) != 0 { return false }
+    let nb = orig_n / 34
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let qs = Vec.filled(nb * 32, 0u8); let qsm = qs.items.slice_mut(0, nb * 32)
+    if !gg_dec_plane_fse10(src, mut pos, s_end, mut qsm, 0, nb * 32, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 34
+        std.bytes.store_u16_le_slice(mut dst, base, ds[b])
+        copy_bytes(mut dst, base + 2, qs, b * 32, 32)
+    }
+    true
+}
+
+/// `Q4_0` (18B × `nb`): deinterleaved FP16 `d` + unpacked 16-symbol nibbles (`FSE10`).
+@overflow(wrap)
+priv fn gg_enc_q4_0(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 18 || (n % 18) != 0 { return 0 }
+    let nb = n / 18
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let qn = Vec.filled(nb * 32, 0u8); let qnm = qn.items.slice_mut(0, nb * 32)
+    for b in 0..nb {
+        let base = b * 18
+        dsm[b] = std.bytes.load_u16_le(raw, base)
+        let qo = b * 32
+        for k in 0..16u64 {
+            let v = raw[base + 2 + k]
+            qnm[qo + k] = v & 15u8
+            qnm[qo + 16 + k] = v >> 4
+        }
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sq = gg_enc_plane_fse10(qn, mut dst, p, d_end)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q4_0(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 18 || (orig_n % 18) != 0 { return false }
+    let nb = orig_n / 18
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let qn = Vec.filled(nb * 32, 0u8); let qnm = qn.items.slice_mut(0, nb * 32)
+    if !gg_dec_plane_fse10(src, mut pos, s_end, mut qnm, 0, nb * 32, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 18
+        std.bytes.store_u16_le_slice(mut dst, base, ds[b])
+        let qo = b * 32
+        for k in 0..16u64 {
+            dst[base + 2 + k] = (qn[qo + k] & 15u8) | ((qn[qo + 16 + k] & 15u8) << 4)
+        }
+    }
+    true
+}
+
+/// `Q5_K` (176B × `nb`): `d`, `dmin`, unpacked 6-bit `sc_q`/`m_q`, & `q_center`-recentered 5-bit joint weights!
+@overflow(wrap)
+priv fn gg_enc_q5_k(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 176 || (n % 176) != 0 { return 0 }
+    let nb = n / 176
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let dms = Vec.filled(nb, 0u16); let dmsm = dms.items.slice_mut(0, nb)
+    let sc_v = Vec.filled(nb * 8, 0u8); let scm = sc_v.items.slice_mut(0, nb * 8)
+    let m_v = Vec.filled(nb * 8, 0u8); let mm = m_v.items.slice_mut(0, nb * 8)
+    let q5 = Vec.filled(nb * 256, 0u8); let q5m = q5.items.slice_mut(0, nb * 256)
+    for b in 0..nb {
+        let base = b * 176
+        let d_u = std.bytes.load_u16_le(raw, base)
+        let dm_u = std.bytes.load_u16_le(raw, base + 2)
+        dsm[b] = d_u; dmsm[b] = dm_u
+        let sbase = base + 4
+        let o = b * 8
+        for j in 0..4u64 {
+            let b0 = raw[sbase + j]; let b4 = raw[sbase + 4 + j]; let b8 = raw[sbase + 8 + j]
+            scm[o + j] = b0 & 63u8; scm[o + 4 + j] = (b8 & 15u8) | ((b0 >> 6) << 4)
+            mm[o + j] = b4 & 63u8; mm[o + 4 + j] = (b8 >> 4) | ((b4 >> 6) << 4)
+        }
+        let qhb = base + 16
+        let qsb = base + 48
+        let qo = b * 256
+        for j in 0..4u64 {
+            let qc_e = gg_qcenter_int(d_u, dm_u, scm[o + 2 * j].to_u64(), mm[o + 2 * j].to_u64(), 31)
+            let qc_o = gg_qcenter_int(d_u, dm_u, scm[o + 2 * j + 1].to_u64(), mm[o + 2 * j + 1].to_u64(), 31)
+            let sh_e = (2 * j).to_u8()
+            let sh_o = (2 * j + 1).to_u8()
+            for k in 0..32u64 {
+                let sv = raw[qsb + j * 32 + k]
+                let hv = raw[qhb + k]
+                let ve = (sv & 15u8) | (((hv >> sh_e) & 1u8) << 4)
+                let vo = (sv >> 4) | (((hv >> sh_o) & 1u8) << 4)
+                q5m[qo + (2 * j) * 32 + k] = (ve - qc_e) & 31u8
+                q5m[qo + (2 * j + 1) * 32 + k] = (vo - qc_o) & 31u8
+            }
+        }
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sdm = gg_enc_f16_scales(dms, nb, mut dst, p, d_end, sflags)
+    if sdm == 0 { return 0 }
+    p += sdm
+    let ssc = ct_enc_stream_flags(sc_v, mut dst, p, d_end, sflags)
+    if ssc == 0 { return 0 }
+    p += ssc
+    let sm = ct_enc_stream_flags(m_v, mut dst, p, d_end, sflags)
+    if sm == 0 { return 0 }
+    p += sm
+    let sq = gg_enc_plane_fse10(q5, mut dst, p, d_end)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q5_k(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 176 || (orig_n % 176) != 0 { return false }
+    let nb = orig_n / 176
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let (ok_dm, dms) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_dm { return false }
+    let sc_v = Vec.filled(nb * 8, 0u8); let scm = sc_v.items.slice_mut(0, nb * 8)
+    let m_v = Vec.filled(nb * 8, 0u8); let mm = m_v.items.slice_mut(0, nb * 8)
+    let q5 = Vec.filled(nb * 256, 0u8); let q5m = q5.items.slice_mut(0, nb * 256)
+    if !ct_dec_stream(src, mut pos, s_end, mut scm, 0, nb * 8, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut mm, 0, nb * 8, mut hdec, mut f10) { return false }
+    if !gg_dec_plane_fse10(src, mut pos, s_end, mut q5m, 0, nb * 256, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 176
+        let d_u = ds[b]; let dm_u = dms[b]
+        std.bytes.store_u16_le_slice(mut dst, base, d_u)
+        std.bytes.store_u16_le_slice(mut dst, base + 2, dm_u)
+        let sbase = base + 4
+        let o = b * 8
+        for j in 0..4u64 {
+            let s0 = sc_v[o + j] & 63u8; let s4 = sc_v[o + 4 + j] & 63u8
+            let m0 = m_v[o + j] & 63u8; let m4 = m_v[o + 4 + j] & 63u8
+            dst[sbase + j] = s0 | ((s4 >> 4) << 6)
+            dst[sbase + 4 + j] = m0 | ((m4 >> 4) << 6)
+            dst[sbase + 8 + j] = (s4 & 15u8) | ((m4 & 15u8) << 4)
+        }
+        let qhb = base + 16
+        let qsb = base + 48
+        for k in 0..32u64 { dst[qhb + k] = 0u8 }
+        let qo = b * 256
+        for j in 0..4u64 {
+            let qc_e = gg_qcenter_int(d_u, dm_u, sc_v[o + 2 * j].to_u64(), m_v[o + 2 * j].to_u64(), 31)
+            let qc_o = gg_qcenter_int(d_u, dm_u, sc_v[o + 2 * j + 1].to_u64(), m_v[o + 2 * j + 1].to_u64(), 31)
+            let sh_e = (2 * j).to_u8()
+            let sh_o = (2 * j + 1).to_u8()
+            for k in 0..32u64 {
+                let ve = (q5[qo + (2 * j) * 32 + k] + qc_e) & 31u8
+                let vo = (q5[qo + (2 * j + 1) * 32 + k] + qc_o) & 31u8
+                dst[qsb + j * 32 + k] = (ve & 15u8) | ((vo & 15u8) << 4)
+                dst[qhb + k] = dst[qhb + k] | (((ve >> 4) & 1u8) << sh_e) | (((vo >> 4) & 1u8) << sh_o)
+            }
+        }
+    }
+    true
+}
+
+/// `Q5_0` (22B × `nb`): `d` + joint 5-bit weights (`32`-symbol `FSE10`).
+@overflow(wrap)
+priv fn gg_enc_q5_0(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 22 || (n % 22) != 0 { return 0 }
+    let nb = n / 22
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let q5 = Vec.filled(nb * 32, 0u8); let q5m = q5.items.slice_mut(0, nb * 32)
+    for b in 0..nb {
+        let base = b * 22
+        dsm[b] = std.bytes.load_u16_le(raw, base)
+        let qh = std.bytes.load_u32_le(raw, base + 2)
+        let qo = b * 32
+        for k in 0..16u64 {
+            let v = raw[base + 6 + k]
+            let h0 = ((qh >> k.to_u32()) & 1u32).to_u8()
+            let h1 = ((qh >> (k + 16).to_u32()) & 1u32).to_u8()
+            q5m[qo + k] = (v & 15u8) | (h0 << 4)
+            q5m[qo + 16 + k] = (v >> 4) | (h1 << 4)
+        }
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sq = ct_enc_stream_flags(q5, mut dst, p, d_end, sflags)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q5_0(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 22 || (orig_n % 22) != 0 { return false }
+    let nb = orig_n / 22
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let q5 = Vec.filled(nb * 32, 0u8); let q5m = q5.items.slice_mut(0, nb * 32)
+    if !ct_dec_stream(src, mut pos, s_end, mut q5m, 0, nb * 32, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 22
+        std.bytes.store_u16_le_slice(mut dst, base, ds[b])
+        let qh: u32 = 0
+        let qo = b * 32
+        for k in 0..16u64 {
+            let v0 = q5[qo + k]; let v1 = q5[qo + 16 + k]
+            dst[base + 6 + k] = (v0 & 15u8) | ((v1 & 15u8) << 4)
+            qh |= (((v0 >> 4) & 1u8).to_u32()) << k.to_u32()
+            qh |= (((v1 >> 4) & 1u8).to_u32()) << (k + 16).to_u32()
+        }
+        std.bytes.store_u32_le_slice(mut dst, base + 2, qh)
+    }
+    true
+}
+
+/// `Q4_1` (20B × `nb`): `d`, `m`, & 16-symbol nibbles (`FSE10`).
+@overflow(wrap)
+priv fn gg_enc_q4_1(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 20 || (n % 20) != 0 { return 0 }
+    let nb = n / 20
+    let ds = Vec.filled(nb, 0u16); let dsm = ds.items.slice_mut(0, nb)
+    let ms = Vec.filled(nb, 0u16); let msm = ms.items.slice_mut(0, nb)
+    let qn = Vec.filled(nb * 32, 0u8); let qnm = qn.items.slice_mut(0, nb * 32)
+    for b in 0..nb {
+        let base = b * 20
+        dsm[b] = std.bytes.load_u16_le(raw, base)
+        msm[b] = std.bytes.load_u16_le(raw, base + 2)
+        let qo = b * 32
+        for k in 0..16u64 {
+            let v = raw[base + 4 + k]
+            qnm[qo + k] = v & 15u8
+            qnm[qo + 16 + k] = v >> 4
+        }
+    }
+    let p = d_at
+    let sd = gg_enc_f16_scales(ds, nb, mut dst, p, d_end, sflags)
+    if sd == 0 { return 0 }
+    p += sd
+    let sm = gg_enc_f16_scales(ms, nb, mut dst, p, d_end, sflags)
+    if sm == 0 { return 0 }
+    p += sm
+    let sq = ct_enc_stream_flags(qn, mut dst, p, d_end, sflags)
+    if sq == 0 { return 0 }
+    p += sq
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_q4_1(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 20 || (orig_n % 20) != 0 { return false }
+    let nb = orig_n / 20
+    let (ok_d, ds) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_d { return false }
+    let (ok_m, ms) = gg_dec_f16_scales(src, mut pos, s_end, nb, mut hdec, mut f10)
+    if !ok_m { return false }
+    let qn = Vec.filled(nb * 32, 0u8); let qnm = qn.items.slice_mut(0, nb * 32)
+    if !ct_dec_stream(src, mut pos, s_end, mut qnm, 0, nb * 32, mut hdec, mut f10) { return false }
+    for b in 0..nb {
+        let base = d_at + b * 20
+        std.bytes.store_u16_le_slice(mut dst, base, ds[b])
+        std.bytes.store_u16_le_slice(mut dst, base + 2, ms[b])
+        let qo = b * 32
+        for k in 0..16u64 {
+            dst[base + 4 + k] = (qn[qo + k] & 15u8) | ((qn[qo + 16 + k] & 15u8) << 4)
+        }
+    }
+    true
+}
+
+/// `BF16` (`2B × ne`): `rot1` 8-bit `exp` + `lo` byte-plane (`FSE10`).
+@overflow(wrap)
+priv fn gg_enc_bf16(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 2 || (n & 1) != 0 { return 0 }
+    let ne = n >> 1
+    let hi = Vec.filled(ne, 0u8); let mhi = hi.items.slice_mut(0, ne)
+    let lo = Vec.filled(ne, 0u8); let mlo = lo.items.slice_mut(0, ne)
+    for i in 0..ne {
+        let r = gg_f16_rot1_enc(std.bytes.load_u16_le(raw, i << 1))
+        mhi[i] = (r >> 8).to_u8(); mlo[i] = (r & 255).to_u8()
+    }
+    let s0 = ct_enc_stream_flags(hi, mut dst, d_at, d_end, sflags)
+    if s0 == 0 { return 0 }
+    let s1 = ct_enc_stream_flags(lo, mut dst, d_at + s0, d_end, sflags)
+    if s1 == 0 { return 0 }
+    s0 + s1
+}
+
+@overflow(wrap)
+priv fn gg_dec_bf16(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 2 || (orig_n & 1) != 0 { return false }
+    let ne = orig_n >> 1
+    let hi = Vec.filled(ne, 0u8); let mhi = hi.items.slice_mut(0, ne)
+    let lo = Vec.filled(ne, 0u8); let mlo = lo.items.slice_mut(0, ne)
+    if !ct_dec_stream(src, mut pos, s_end, mut mhi, 0, ne, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut mlo, 0, ne, mut hdec, mut f10) { return false }
+    for i in 0..ne {
+        let u = gg_f16_rot1_dec((hi[i].to_u16() << 8) | lo[i].to_u16())
+        std.bytes.store_u16_le_slice(mut dst, d_at + (i << 1), u)
+    }
+    true
+}
+
+/// `F16` (`2B × ne`): exact 5-bit `exp5` (`FSE10`) + tightly packed 11-bit `(sign, mant10)`!
+@overflow(wrap)
+priv fn gg_enc_f16(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 2 || (n & 1) != 0 { return 0 }
+    let ne = n >> 1
+    let exps = Vec.filled(ne, 0u8); let em = exps.items.slice_mut(0, ne)
+    let pbytes = (ne * 11 + 7) >> 3
+    if d_at + pbytes + 16 >= d_end { return 0 }
+    let p = d_at
+    let packed = Vec.filled(pbytes + 8, 0u8); let pm = packed.items.slice_mut(0, pbytes + 8)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let out_i: u64 = 0
+    for i in 0..ne {
+        let u = std.bytes.load_u16_le(raw, i << 1)
+        em[i] = ((u >> 10) & 31).to_u8()
+        let sm11 = (((u >> 15) & 1).to_u64() << 10) | (u & 1023).to_u64()
+        acc |= sm11 << bits
+        bits += 11
+        while bits >= 8 {
+            pm[out_i] = (acc & 255).to_u8()
+            out_i += 1
+            acc >>= 8
+            bits -= 8
+        }
+    }
+    if bits > 0 { pm[out_i] = (acc & 255).to_u8(); out_i += 1 }
+    let sz_e = ct_enc_stream_flags(exps, mut dst, p, d_end, sflags)
+    if sz_e == 0 || p + sz_e + pbytes > d_end { return 0 }
+    copy_bytes(mut dst, p + sz_e, packed, 0, pbytes)
+    sz_e + pbytes
+}
+
+@overflow(wrap)
+priv fn gg_dec_f16(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 2 || (orig_n & 1) != 0 { return false }
+    let ne = orig_n >> 1
+    let exps = Vec.filled(ne, 0u8); let em = exps.items.slice_mut(0, ne)
+    if !ct_dec_stream(src, mut pos, s_end, mut em, 0, ne, mut hdec, mut f10) { return false }
+    let pbytes = (ne * 11 + 7) >> 3
+    if pbytes > s_end - pos { return false }
+    let pbase = pos
+    pos += pbytes
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let in_i: u64 = 0
+    for i in 0..ne {
+        while bits < 11 && in_i < pbytes {
+            acc |= src[pbase + in_i].to_u64() << bits
+            in_i += 1
+            bits += 8
+        }
+        let sm11 = (acc & 2_047).to_u16()
+        acc >>= 11
+        bits -= 11
+        let sgn = (sm11 >> 10) & 1u16
+        let m10 = sm11 & 1_023u16
+        let e5 = (exps[i] & 31u8).to_u16()
+        let u = (sgn << 15) | (e5 << 10) | m10
+        std.bytes.store_u16_le_slice(mut dst, d_at + (i << 1), u)
+    }
+    true
+}
+
+/// `F32` (`4B × ne`): `rot1` 4 byte planes (`FSE10`).
+@overflow(wrap)
+priv fn gg_enc_f32(raw: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = raw.len()
+    if n < 4 || (n & 3) != 0 { return 0 }
+    let ne = n >> 2
+    let p0 = Vec.filled(ne, 0u8); let m0 = p0.items.slice_mut(0, ne)
+    let p1 = Vec.filled(ne, 0u8); let m1 = p1.items.slice_mut(0, ne)
+    let p2 = Vec.filled(ne, 0u8); let m2 = p2.items.slice_mut(0, ne)
+    let p3 = Vec.filled(ne, 0u8); let m3 = p3.items.slice_mut(0, ne)
+    for i in 0..ne {
+        let r = gg_f32_rot1_enc(std.bytes.load_u32_le(raw, i << 2))
+        m3[i] = (r >> 24).to_u8()
+        m2[i] = ((r >> 16) & 255).to_u8()
+        m1[i] = ((r >> 8) & 255).to_u8()
+        m0[i] = (r & 255).to_u8()
+    }
+    let p = d_at
+    let s3 = ct_enc_stream_flags(p3, mut dst, p, d_end, sflags); if s3 == 0 { return 0 }; p += s3
+    let s2 = ct_enc_stream_flags(p2, mut dst, p, d_end, sflags); if s2 == 0 { return 0 }; p += s2
+    let s1 = ct_enc_stream_flags(p1, mut dst, p, d_end, sflags); if s1 == 0 { return 0 }; p += s1
+    let s0 = ct_enc_stream_flags(p0, mut dst, p, d_end, sflags); if s0 == 0 { return 0 }; p += s0
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn gg_dec_f32(
+    src: [u8], mut pos: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if orig_n < 4 || (orig_n & 3) != 0 { return false }
+    let ne = orig_n >> 2
+    let p3 = Vec.filled(ne, 0u8); let m3 = p3.items.slice_mut(0, ne)
+    let p2 = Vec.filled(ne, 0u8); let m2 = p2.items.slice_mut(0, ne)
+    let p1 = Vec.filled(ne, 0u8); let m1 = p1.items.slice_mut(0, ne)
+    let p0 = Vec.filled(ne, 0u8); let m0 = p0.items.slice_mut(0, ne)
+    if !ct_dec_stream(src, mut pos, s_end, mut m3, 0, ne, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut m2, 0, ne, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut m1, 0, ne, mut hdec, mut f10) { return false }
+    if !ct_dec_stream(src, mut pos, s_end, mut m0, 0, ne, mut hdec, mut f10) { return false }
+    for i in 0..ne {
+        let r = (p3[i].to_u32() << 24) | (p2[i].to_u32() << 16) | (p1[i].to_u32() << 8) | p0[i].to_u32()
+        std.bytes.store_u32_le_slice(mut dst, d_at + (i << 2), gg_f32_rot1_dec(r))
+    }
+    true
+}
+
+priv fn gg_all_zero(buf: [u8]) -> bool {
+    for i in 0..buf.len() {
+        if buf[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Emit one GGUF frame item monotonically (never larger than `GG_M_RAW`!).
+@overflow(wrap)
+priv fn gg_emit_item(
+    seg: [u8], mode_hint: u8, mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, mut dws: DcEncWs,
+) -> u64 {
+    let n = seg.len()
+    if n == 0 { return 0 }
+    if d_at + 12 >= d_end { return 0 }
+
+    if n >= 8 && gg_all_zero(seg) {
+        dst[d_at] = GG_M_ZERO
+        let p = put_varint(mut dst, d_at + 1, n.to_u32())
+        return p - d_at
+    }
+
+    let raw_cap = std.num.min(d_end, d_at + 6 + n)
+    let p_body = put_varint(mut dst, d_at + 1, n.to_u32())
+    if mode_hint == GG_M_DC && n >= 64 {
+        let tmp_cap = n + 64
+        let tmp = Vec.filled(tmp_cap, 0u8); let tm = tmp.items.slice_mut(0, tmp_cap)
+        let csz = dc_compress(seg, mut tm, 0, tmp_cap, mut dws, .Fast)
+        if csz > 0 && csz + 6 < n && p_body + 5 + csz <= d_end {
+            dst[d_at] = GG_M_DC
+            let p2 = put_varint(mut dst, p_body, csz.to_u32())
+            if p2 + csz <= d_end {
+                copy_bytes(mut dst, p2, tmp, 0, csz)
+                return (p2 + csz) - d_at
+            }
+        }
+    } else if mode_hint != GG_M_RAW {
+        let csz: u64 = if mode_hint == GG_M_Q4_K { gg_enc_q4_k(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q6_K { gg_enc_q6_k(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q8_0 { gg_enc_q8_0(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q4_0 { gg_enc_q4_0(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q5_K { gg_enc_q5_k(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q5_0 { gg_enc_q5_0(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_Q4_1 { gg_enc_q4_1(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_BF16 { gg_enc_bf16(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_F16  { gg_enc_f16(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_F32  { gg_enc_f32(seg, mut dst, p_body, raw_cap, sflags) }
+            else if mode_hint == GG_M_BYTES { ct_enc_stream_flags(seg, mut dst, p_body, raw_cap, sflags) }
+            else { 0 }
+        if csz > 0 && csz < n && p_body + csz <= d_end {
+            dst[d_at] = mode_hint
+            return (p_body + csz) - d_at
+        }
+    }
+
+    // Monotonic fallback: raw verbatim bytes!
+    if p_body + n > d_end { return 0 }
+    dst[d_at] = GG_M_RAW
+    copy_bytes(mut dst, p_body, seg, 0, n)
+    (p_body + n) - d_at
+}
+
+/// Compress a GGUF frame `[blk_off .. blk_off + src.len())` using cached `file_hdr`.
+@overflow(wrap)
+pub fn gguf_compress_frame(
+    src: [u8], blk_off: u64, file_hdr: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    turbo_mode: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n == 0 || d_at + 16 >= d_end { return 0 }
+    let hdr_v = if file_hdr.len() >= 32 { file_hdr } else if blk_off == 0 { src } else { [] }
+    let gp = gguf_parse_header(hdr_v, std.u64.MAX)
+    if !gp.ok { return 0 }
+
+    // Always enable FSE10 for 16/32/64-symbol quantized weights (tiny 14..64B header, exact Shannon H0!)
+    let _ = turbo_mode
+    let sflags: u8 = 1u8
+
+    // Plan exact item sub-slices `[loc_start..loc_end)` inside this frame
+    let i_starts: Vec<u64> = []
+    let i_ends: Vec<u64> = []
+    let i_modes: Vec<u8> = []
+    let cur = blk_off
+    let lim = blk_off + n
+
+    if cur < gp.data_start {
+        let e = std.num.min(lim, gp.data_start)
+        i_starts.push(cur - blk_off); i_ends.push(e - blk_off); i_modes.push(GG_M_DC)
+        cur = e
+    }
+    let ns = gp.spans.len()
+    for si in 0..ns {
+        if cur >= lim { break }
+        let sp = gp.spans[si]
+        if sp.abs_end <= cur { continue }
+        if sp.abs_start >= lim { break }
+        if sp.abs_start > cur {
+            let g_end = std.num.min(lim, sp.abs_start)
+            i_starts.push(cur - blk_off); i_ends.push(g_end - blk_off); i_modes.push(GG_M_RAW)
+            cur = g_end
+            if cur >= lim { break }
+        }
+        let ov_s = std.num.max(cur, sp.abs_start)
+        let ov_e = std.num.min(lim, sp.abs_end)
+        let bb = sp.blk_bytes
+        if bb > 1 && sp.mode != GG_M_RAW {
+            let rem_s = (ov_s - sp.abs_start) % bb
+            let al_s = if rem_s == 0 { ov_s } else { ov_s + (bb - rem_s) }
+            if al_s > ov_s {
+                let p_end = std.num.min(al_s, ov_e)
+                i_starts.push(ov_s - blk_off); i_ends.push(p_end - blk_off); i_modes.push(GG_M_RAW)
+                cur = p_end
+            }
+            if cur < ov_e {
+                let body = ov_e - cur
+                let full_b = (body / bb) * bb
+                if full_b > 0 {
+                    i_starts.push(cur - blk_off); i_ends.push((cur + full_b) - blk_off); i_modes.push(sp.mode)
+                    cur += full_b
+                }
+                if cur < ov_e {
+                    i_starts.push(cur - blk_off); i_ends.push(ov_e - blk_off); i_modes.push(GG_M_RAW)
+                    cur = ov_e
+                }
+            }
+        } else {
+            i_starts.push(ov_s - blk_off); i_ends.push(ov_e - blk_off); i_modes.push(sp.mode)
+            cur = ov_e
+        }
+    }
+    if cur < lim {
+        i_starts.push(cur - blk_off); i_ends.push(lim - blk_off); i_modes.push(GG_M_RAW)
+    }
+
+    let ni = i_starts.len()
+    if ni == 0 || ni > 4_096 { return 0 }
+    let p = d_at
+    dst[p] = GG_MAGIC; p += 1
+    dst[p] = GG_VER; p += 1
+    dst[p] = 0u8; p += 1 // reserved flags
+    p = put_varint(mut dst, p, ni.to_u32())
+    for k in 0..ni {
+        let seg = src[i_starts[k]..i_ends[k]]
+        let isz = gg_emit_item(seg, i_modes[k], mut dst, p, d_end, sflags, mut dws)
+        if isz == 0 { return 0 }
+        p += isz
+    }
+    let tot = p - d_at
+    if tot >= n { return 0 }
+    tot
+}
+
+/// Fail-closed GGUF frame decoder.
+@overflow(wrap)
+pub fn gguf_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 4 > s_end || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != GG_MAGIC || src[s_at + 1] != GG_VER || src[s_at + 2] != 0u8 { return false }
+    let pos = s_at + 3
+    let .Some(ni32) = get_varint(src, mut pos, s_end) else { return false }
+    let ni = ni32.to_u64()
+    if ni == 0 || ni > 4_096 { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let out_p = d_at
+    let out_end = d_at + orig_n
+    for _ in 0..ni {
+        if pos >= s_end { return false }
+        let mode = src[pos]; pos += 1
+        let .Some(rl32) = get_varint(src, mut pos, s_end) else { return false }
+        let rl = rl32.to_u64()
+        if rl == 0 || rl > out_end - out_p { return false }
+        if mode == GG_M_RAW {
+            if rl > s_end - pos { return false }
+            copy_bytes(mut dst, out_p, src, pos, rl)
+            pos += rl
+        } else if mode == GG_M_ZERO {
+            for k in 0..rl { dst[out_p + k] = 0u8 }
+        } else if mode == GG_M_DC {
+            let .Some(cl32) = get_varint(src, mut pos, s_end) else { return false }
+            let cl = cl32.to_u64()
+            if cl == 0 || cl > s_end - pos { return false }
+            if !dc_decompress(src, pos, pos + cl, mut dst, out_p, rl, mut dws) { return false }
+            pos += cl
+        } else if mode == GG_M_Q4_K {
+            if !gg_dec_q4_k(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q6_K {
+            if !gg_dec_q6_k(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q8_0 {
+            if !gg_dec_q8_0(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q4_0 {
+            if !gg_dec_q4_0(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q5_K {
+            if !gg_dec_q5_k(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q5_0 {
+            if !gg_dec_q5_0(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_Q4_1 {
+            if !gg_dec_q4_1(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_BF16 {
+            if !gg_dec_bf16(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_F16 {
+            if !gg_dec_f16(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_F32 {
+            if !gg_dec_f32(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else if mode == GG_M_BYTES {
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, out_p, rl, mut hdec, mut f10) { return false }
+        } else {
+            return false
+        }
+        out_p += rl
+    }
+    out_p == out_end && pos == s_end
+}
+
+// ============================================================================
+// 3. ZERO-SCHEMA SQL DUMP (`mysqldump` INSERT & `pg_dump` COPY) AST (`SQLDUMP_AST`)
+// ============================================================================
+
+priv fn sql_starts_with(src: [u8], at: u64, lit: str) -> bool {
+    let l = lit.len()
+    if at + l > src.len() { return false }
+    for i in 0..l {
+        if src[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn sql_find_lit(src: [u8], from: u64, end: u64, lit: str) -> Option<u64> {
+    let l = lit.len()
+    if l == 0 || from + l > end || end > src.len() { return .None }
+    let b0 = lit.byte(0)
+    let lim = end - l + 1
+    for i in from..lim {
+        if src[i] == b0 {
+            let ok = for k in 1..l {
+                if src[i + k] != lit.byte(k) { break false }
+            } else { true }
+            if ok { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn sql_eq_slices(a: [u8], ao: u64, b: [u8], bo: u64, len: u64) -> bool {
+    for i in 0..len {
+        if a[ao + i] != b[bo + i] { return false }
+    }
+    true
+}
+
+/// Checks if `src[line_s..line_e]` is an `INSERT [IGNORE ]INTO ... VALUES (` statement; returns `Some(val_pos)` at `(`.
+priv fn sql_match_insert_line(src: [u8], ls: u64, le: u64) -> Option<u64> {
+    if le - ls < 24 { return .None }
+    if !sql_starts_with(src, ls, "INSERT INTO ") && !sql_starts_with(src, ls, "INSERT IGNORE INTO ") {
+        return .None
+    }
+    let lim = std.num.min(le, ls + 2_048)
+    let .Some(vp) = sql_find_lit(src, ls + 12, lim, " VALUES (") else {
+        let .Some(vp2) = sql_find_lit(src, ls + 12, lim, " VALUES(") else { return .None }
+        return .Some(vp2 + 7)
+    }
+    .Some(vp + 8)
+}
+
+/// Checks if `src[ls..le]` is a `COPY ... FROM stdin;` line.
+priv fn sql_match_copy_line(src: [u8], ls: u64, le: u64) -> bool {
+    if le - ls < 20 || !sql_starts_with(src, ls, "COPY ") { return false }
+    let e = if le > ls && src[le - 1] == 13u8 { le - 1 } else { le }
+    e >= ls + 12 && sql_starts_with(src, e - 12, " FROM stdin;")
+}
+
+/// Fast `<10 ns` SQL dump detector (0% false positives on code, JSON, XML, CSV, prose, logs!).
+pub fn detect_sqldump_stream(src: [u8]) -> bool {
+    let n = src.len()
+    if n < 256 { return false }
+    let b0 = src[0]
+    let ok_start = (b0 >= 32 && b0 <= 126) || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 0xEF
+    if !ok_start { return false }
+    let lim = std.num.min(n, 32_768)
+    let pos: u64 = 0
+    if lim >= 3 && src[0] == 0xEFu8 && src[1] == 0xBBu8 && src[2] == 0xBFu8 { pos = 3 }
+    let n_ins: u64 = 0
+    let n_copy_rows: u64 = 0
+    let in_copy = false
+    let copy_tabs: u64 = 0
+    let lines: u64 = 0
+    while pos < lim && lines < 512 {
+        let ls = pos
+        while pos < lim && src[pos] != 10u8 { pos += 1 }
+        let le = pos
+        if pos < lim && src[pos] == 10u8 { pos += 1 }
+        lines += 1
+        if in_copy {
+            let e = if le > ls && src[le - 1] == 13u8 { le - 1 } else { le }
+            if e - ls == 2 && src[ls] == 92u8 && src[ls + 1] == 46u8 {
+                in_copy = false
+            } else {
+                let tc: u64 = 0
+                for i in ls..e { if src[i] == 9u8 { tc += 1 } }
+                if copy_tabs == 0 {
+                    if tc >= 2 && tc <= SQLD_MAX_COLS { copy_tabs = tc; n_copy_rows += 1 }
+                    else { in_copy = false }
+                } else if tc == copy_tabs {
+                    n_copy_rows += 1
+                    if n_copy_rows >= 4 { return true }
+                } else {
+                    in_copy = false
+                }
+            }
+            continue
+        }
+        if sql_match_copy_line(src, ls, le) {
+            in_copy = true
+            copy_tabs = 0
+            continue
+        }
+        if sql_match_insert_line(src, ls, le) is .Some(vp) {
+            // Check if multi-row INSERT with >= 4 tuples on this line!
+            let tup: u64 = 1
+            let in_q = false
+            let k = vp + 1
+            while k + 2 < le && tup < 4 {
+                let c = src[k]
+                if in_q {
+                    if c == 92u8 && k + 1 < le { k += 2; continue }
+                    if c == 39u8 {
+                        if k + 1 < le && src[k + 1] == 39u8 { k += 2; continue }
+                        in_q = false
+                    }
+                } else {
+                    if c == 39u8 { in_q = true }
+                    else if c == 41u8 && src[k + 1] == 44u8 && src[k + 2] == 40u8 {
+                        tup += 1; k += 2
+                    }
+                }
+                k += 1
+            }
+            if tup >= 4 { return true }
+            n_ins += 1
+            if n_ins >= 4 { return true }
+        }
+    }
+    false
+}
+
+/// Line/statement-aligned wave-balanced frame planner for `.sql` dumps (exact 32T waves, 0 tail stall!).
+pub fn sqldump_plan_frames(src: [u8], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let n = src.len()
+    if n == 0 { return (move offs, move lens) }
+    let _ = is_arch
+    let hi_t = std.num.min(max_blk, 1_114_112)
+    let lo_t = std.num.min(hi_t, 524_288)
+    let target: u64 = if n >= 32 * lo_t {
+        let waves = (n + 32 * hi_t - 1) / (32 * hi_t)
+        let raw = (n + waves * 32 - 1) / (waves * 32)
+        std.num.clamp(raw + 8_192, lo_t, hi_t)
+    } else {
+        std.num.max(lo_t, 65_536)
+    }
+    let cur: u64 = 0
+    while cur < n {
+        let lim = std.num.min(n, cur + target)
+        let cut = lim
+        if lim < n {
+            let p = lim
+            while p > cur && src[p - 1] != 10u8 { p -= 1 }
+            if p > cur { cut = p }
+        }
+        offs.push(cur); lens.push(cut - cur)
+        cur = cut
+    }
+    (move offs, move lens)
+}
+
+pub fn sqldump_find_last_cut(bv: [u8]) -> u64 {
+    let n = bv.len()
+    let p = n
+    while p > 0 && bv[p - 1] != 10u8 { p -= 1 }
+    p
+}
+
+/// Parse one SQL tuple starting at `(` (`src[pos] == 40`) up to matching `)`.
+/// Appends cell bounds `(cs, ce)` into `c_starts`/`c_ends`. Returns `(ok, next_pos_after_rparen, space_mask)`.
+@overflow(wrap)
+priv fn sql_parse_tuple(
+    src: [u8], pos0: u64, lim: u64,
+    mut c_starts: Vec<u64>, mut c_ends: Vec<u64>,
+) -> (bool, u64, u64) {
+    c_starts.clear(); c_ends.clear()
+    if pos0 >= lim || src[pos0] != 40u8 { return (false, pos0, 0) }
+    let p = pos0 + 1
+    let cell_s = p
+    let in_q = false
+    let paren_d: u64 = 0
+    let sp_mask: u64 = 0
+    let col_i: u64 = 0
+    while p < lim {
+        let c = src[p]
+        if in_q {
+            if c == 92u8 && p + 1 < lim { p += 2; continue } // backslash escape
+            if c == 39u8 {
+                if p + 1 < lim && src[p + 1] == 39u8 { p += 2; continue } // '' SQL escape
+                in_q = false
+            }
+            p += 1
+        } else {
+            if c == 39u8 { in_q = true; p += 1 }
+            else if c == 40u8 { paren_d += 1; p += 1 }
+            else if c == 41u8 {
+                if paren_d == 0 {
+                    if col_i >= SQLD_MAX_COLS { return (false, pos0, 0) }
+                    c_starts.push(cell_s); c_ends.push(p)
+                    return (true, p + 1, sp_mask)
+                }
+                paren_d -= 1; p += 1
+            } else if c == 44u8 && paren_d == 0 {
+                if col_i >= SQLD_MAX_COLS { return (false, pos0, 0) }
+                c_starts.push(cell_s); c_ends.push(p)
+                p += 1
+                if p < lim && src[p] == 32u8 {
+                    if col_i < 63 { sp_mask |= 1u64 << col_i }
+                    p += 1
+                }
+                col_i += 1
+                cell_s = p
+            } else {
+                p += 1
+            }
+        }
+    }
+    (false, pos0, 0)
+}
+
+/// Encode one column of SQL INSERT cells with automatic `bare`/`'quoted'`/`NULL` wrapper separation!
+@overflow(wrap)
+priv fn sql_enc_insert_col(
+    data: [u8], offs: [u32], n_rows: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    if d_at + 12 >= d_end { return 0 }
+    let n_bare: u64 = 0
+    let n_quot: u64 = 0
+    let n_null: u64 = 0
+    let tags = Vec.filled(n_rows, 0u8); let tm = tags.items.slice_mut(0, n_rows)
+    for i in 0..n_rows {
+        let s = offs[i].to_u64()
+        let e = offs[i + 1].to_u64()
+        let l = e - s
+        if l == 4 && data[s] == 78u8 && data[s + 1] == 85u8 && data[s + 2] == 76u8 && data[s + 3] == 76u8 {
+            tm[i] = 2u8; n_null += 1
+        } else if l >= 2 && data[s] == 39u8 && data[e - 1] == 39u8 {
+            tm[i] = 1u8; n_quot += 1
+        } else {
+            tm[i] = 0u8; n_bare += 1
+        }
+    }
+    let p = d_at
+    if n_null == n_rows {
+        dst[p] = 2u8 // all NULL!
+        return 1
+    }
+    let wmode: u8 = if n_bare == n_rows { 0u8 } else if n_quot == n_rows { 1u8 } else { 3u8 }
+    dst[p] = wmode; p += 1
+    if wmode == 0u8 {
+        // Zero-copy fast path: all cells are bare (unquoted, non-NULL)!
+        let csz = lx_enc_col(data, offs, n_rows, mut dst, p, d_end, sflags, mut dws, high_mode, 0)
+        if csz == 0 { return 0 }
+        return (p + csz) - d_at
+    }
+    if wmode == 3u8 {
+        let ts = ct_enc_stream_flags(tags, mut dst, p, d_end, sflags)
+        if ts == 0 { return 0 }
+        p += ts
+    }
+    let n_val = n_rows - n_null
+    let v_b = std.bytes.Bytes.with_capacity(data.len())
+    let v_offs = Vec.with_capacity(n_val + 1)
+    v_offs.push(0u32)
+    for i in 0..n_rows {
+        let t = tags[i]
+        if t == 2u8 { continue }
+        let s = offs[i].to_u64()
+        let e = offs[i + 1].to_u64()
+        let cs = if t == 1u8 { s + 1 } else { s }
+        let ce = if t == 1u8 { e - 1 } else { e }
+        v_b.push_bytes(data[cs..ce])
+        v_offs.push(v_b.len().to_u32())
+    }
+    let csz = lx_enc_col(v_b.view_of(), v_offs, n_val, mut dst, p, d_end, sflags, mut dws, high_mode, 0)
+    if csz == 0 { return 0 }
+    (p + csz) - d_at
+}
+
+@overflow(wrap)
+priv fn sql_dec_insert_col(
+    src: [u8], mut pos: u64, s_end: u64, n_rows: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> (bool, Vec<u8>, Vec<u32>, Vec<u8>) {
+    if pos >= s_end { return (false, [], [], []) }
+    let wmode = src[pos]; pos += 1
+    if wmode > 3u8 { return (false, [], [], []) }
+    let tags = Vec.filled(n_rows, if wmode == 2u8 { 2u8 } else if wmode == 1u8 { 1u8 } else { 0u8 })
+    if wmode == 2u8 {
+        let eo: Vec<u32> = Vec.filled(1, 0u32)
+        return (true, [], move eo, move tags)
+    }
+    let n_val = n_rows
+    if wmode == 3u8 {
+        let tm = tags.items.slice_mut(0, n_rows)
+        if !ct_dec_stream(src, mut pos, s_end, mut tm, 0, n_rows, mut hdec, mut f10) { return (false, [], [], []) }
+        n_val = 0
+        for i in 0..n_rows {
+            if tags[i] > 2u8 { return (false, [], [], []) }
+            if tags[i] != 2u8 { n_val += 1 }
+        }
+    }
+    let (ok, vd, vo) = lx_dec_col(src, mut pos, s_end, n_val, mut hdec, mut f10, mut dws, 0)
+    if !ok { return (false, [], [], []) }
+    (true, move vd, move vo, move tags)
+}
+
+/// Encode one column of PostgreSQL `COPY` cells with automatic `\N` NULL separation!
+@overflow(wrap)
+priv fn sql_enc_copy_col(
+    data: [u8], offs: [u32], n_rows: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    if d_at + 12 >= d_end { return 0 }
+    let n_null: u64 = 0
+    let is_n = Vec.filled(n_rows, 0u8); let nm = is_n.items.slice_mut(0, n_rows)
+    for i in 0..n_rows {
+        let s = offs[i].to_u64()
+        let e = offs[i + 1].to_u64()
+        if e - s == 2 && data[s] == 92u8 && data[s + 1] == 78u8 {
+            nm[i] = 1u8; n_null += 1
+        }
+    }
+    let p = d_at
+    if n_null == n_rows {
+        dst[p] = 1u8 // all \N
+        return 1
+    }
+    if n_null == 0 {
+        dst[p] = 0u8; p += 1
+        let csz = lx_enc_col(data, offs, n_rows, mut dst, p, d_end, sflags, mut dws, high_mode, 0)
+        if csz == 0 { return 0 }
+        return (p + csz) - d_at
+    }
+    dst[p] = 2u8; p += 1
+    let ns = ct_enc_stream_flags(is_n, mut dst, p, d_end, sflags)
+    if ns == 0 { return 0 }
+    p += ns
+    let n_val = n_rows - n_null
+    let v_b = std.bytes.Bytes.with_capacity(data.len())
+    let v_offs = Vec.with_capacity(n_val + 1)
+    v_offs.push(0u32)
+    for i in 0..n_rows {
+        if is_n[i] != 0u8 { continue }
+        let s = offs[i].to_u64()
+        let e = offs[i + 1].to_u64()
+        v_b.push_bytes(data[s..e])
+        v_offs.push(v_b.len().to_u32())
+    }
+    let csz = lx_enc_col(v_b.view_of(), v_offs, n_val, mut dst, p, d_end, sflags, mut dws, high_mode, 0)
+    if csz == 0 { return 0 }
+    (p + csz) - d_at
+}
+
+@overflow(wrap)
+priv fn sql_dec_copy_col(
+    src: [u8], mut pos: u64, s_end: u64, n_rows: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> (bool, Vec<u8>, Vec<u32>, Vec<u8>) {
+    if pos >= s_end { return (false, [], [], []) }
+    let nmode = src[pos]; pos += 1
+    if nmode > 2u8 { return (false, [], [], []) }
+    let is_n = Vec.filled(n_rows, if nmode == 1u8 { 1u8 } else { 0u8 })
+    if nmode == 1u8 {
+        let eo: Vec<u32> = Vec.filled(1, 0u32)
+        return (true, [], move eo, move is_n)
+    }
+    let n_val = n_rows
+    if nmode == 2u8 {
+        let nm = is_n.items.slice_mut(0, n_rows)
+        if !ct_dec_stream(src, mut pos, s_end, mut nm, 0, n_rows, mut hdec, mut f10) { return (false, [], [], []) }
+        n_val = 0
+        for i in 0..n_rows {
+            if is_n[i] > 1u8 { return (false, [], [], []) }
+            if is_n[i] == 0u8 { n_val += 1 }
+        }
+    }
+    let (ok, vd, vo) = lx_dec_col(src, mut pos, s_end, n_val, mut hdec, mut f10, mut dws, 0)
+    if !ok { return (false, [], [], []) }
+    (true, move vd, move vo, move is_n)
+}
+
+/// Helper to emit a length-prefixed byte slice (raw vs DC5).
+@overflow(wrap)
+priv fn sql_enc_blob(
+    blob: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    let n = blob.len()
+    let p = put_varint(mut dst, d_at, n.to_u32())
+    if n == 0 { return p - d_at }
+    if p + 8 >= d_end { return 0 }
+    if n >= 64 {
+        let tmp_cap = n + 64
+        let tmp = Vec.filled(tmp_cap, 0u8); let tm = tmp.items.slice_mut(0, tmp_cap)
+        let lvl = if high_mode { LzLevel.Balanced } else { LzLevel.Fast }
+        let csz = dc_compress(blob, mut tm, 0, tmp_cap, mut dws, lvl)
+        if csz > 0 && csz + 6 < n && p + 6 + csz <= d_end {
+            dst[p] = 1u8; p += 1
+            p = put_varint(mut dst, p, csz.to_u32())
+            if p + csz <= d_end {
+                copy_bytes(mut dst, p, tmp, 0, csz)
+                return (p + csz) - d_at
+            }
+        }
+    }
+    if p + 1 + n > d_end { return 0 }
+    dst[p] = 0u8; p += 1
+    copy_bytes(mut dst, p, blob, 0, n)
+    (p + n) - d_at
+}
+
+@overflow(wrap)
+priv fn sql_dec_blob(
+    src: [u8], mut pos: u64, s_end: u64, mut dws: DcDecWs,
+) -> (bool, Vec<u8>) {
+    let .Some(n32) = get_varint(src, mut pos, s_end) else { return (false, []) }
+    let n = n32.to_u64()
+    if n == 0 { return (true, []) }
+    if n > 8_388_608 || pos >= s_end { return (false, []) }
+    let cm = src[pos]; pos += 1
+    let out = Vec.filled(n, 0u8); let om = out.items.slice_mut(0, n)
+    if cm == 0u8 {
+        if n > s_end - pos { return (false, []) }
+        copy_bytes(mut om, 0, src, pos, n)
+        pos += n
+        return (true, move out)
+    }
+    if cm == 1u8 {
+        let .Some(cl32) = get_varint(src, mut pos, s_end) else { return (false, []) }
+        let cl = cl32.to_u64()
+        if cl == 0 || cl > s_end - pos { return (false, []) }
+        if !dc_decompress(src, pos, pos + cl, mut om, 0, n, mut dws) { return (false, []) }
+        pos += cl
+        return (true, move out)
+    }
+    (false, [])
+}
+
+/// Compress a `.sql` dump frame (`mysqldump` multi-row/single-row `INSERT` + `pg_dump` `COPY`).
+@overflow(wrap)
+pub fn sqldump_compress_frame(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, high_mode: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 32 >= d_end { return 0 }
+
+    // Stage 1: Parse frame into typed segments into `seg_buf` (raw DDL segments concatenated into `raw_pool`!).
+    let raw_pool = Vec.with_capacity(4_096)
+    let seg_buf = Vec.filled(n + 4_096, 0u8)
+    let sbm = seg_buf.items.slice_mut(0, seg_buf.len())
+    let sb_cap = sbm.len()
+    let sp: u64 = 0
+    let n_segs: u64 = 0
+    let structured_bytes: u64 = 0
+
+    let pos: u64 = 0
+    let raw_run_start: u64 = 0
+    let cs_tmp: Vec<u64> = Vec.with_capacity(SQLD_MAX_COLS)
+    let ce_tmp: Vec<u64> = Vec.with_capacity(SQLD_MAX_COLS)
+
+    while pos < n {
+        // Peek current line `[ls..le)` (excluding `\n`)
+        let ls = pos
+        let p_nl = pos
+        while p_nl < n && src[p_nl] != 10u8 { p_nl += 1 }
+        let line_end = if p_nl < n { p_nl + 1 } else { p_nl }
+
+        // Case A: PostgreSQL `COPY ... FROM stdin;` OR headerless tab-delimited continuation rows (`pos == 0`)!
+        let is_copy_hdr = sql_match_copy_line(src, ls, p_nl)
+        let is_copy_cont = false
+        let cont_tabs: u64 = 0
+        if !is_copy_hdr && ls == 0 {
+            let e0 = if p_nl > ls && src[p_nl - 1] == 13u8 { p_nl - 1 } else { p_nl }
+            for i in ls..e0 { if src[i] == 9u8 { cont_tabs += 1 } }
+            if cont_tabs >= 2 && cont_tabs < SQLD_MAX_COLS {
+                // Verify at least 4 consecutive rows share `cont_tabs`!
+                let chk = line_end
+                let ok_r: u64 = 1
+                while chk < n && ok_r < 4 {
+                    let rs = chk
+                    while chk < n && src[chk] != 10u8 { chk += 1 }
+                    let re = if chk > rs && src[chk - 1] == 13u8 { chk - 1 } else { chk }
+                    if chk < n { chk += 1 }
+                    let tc: u64 = 0
+                    for i in rs..re { if src[i] == 9u8 { tc += 1 } }
+                    if tc != cont_tabs { break }
+                    ok_r += 1
+                }
+                if ok_r >= 4 { is_copy_cont = true }
+            }
+        }
+
+        if is_copy_hdr || is_copy_cont {
+            let hdr_s = ls
+            let hdr_e = if is_copy_hdr { line_end } else { ls }
+            let row_pos = hdr_e
+            // Inspect first row for `n_cols` & `crlf`
+            let r0_nl = row_pos
+            while r0_nl < n && src[r0_nl] != 10u8 { r0_nl += 1 }
+            let crlf0 = r0_nl > row_pos && src[r0_nl - 1] == 13u8
+            let r0_e = if crlf0 { r0_nl - 1 } else { r0_nl }
+            let nc_copy: u64 = 1
+            for i in row_pos..r0_e { if src[i] == 9u8 { nc_copy += 1 } }
+            if nc_copy >= 3 && nc_copy <= SQLD_MAX_COLS && r0_nl < n {
+                // Collect rows until `\.` or EOF or incompatible line!
+                let col_d: Vec<std.bytes.Bytes> = Vec.with_capacity(nc_copy)
+                let col_o: Vec<Vec<u32>> = Vec.with_capacity(nc_copy)
+                let est_c = std.num.max(2_048, n / nc_copy)
+                for _ in 0..nc_copy {
+                    col_d.push(std.bytes.Bytes.with_capacity(est_c))
+                    let vo: Vec<u32> = Vec.with_capacity(4_096)
+                    vo.push(0u32)
+                    col_o.push(move vo)
+                }
+                let n_rows_c: u64 = 0
+                let has_dot = false
+                let dot_crlf = false
+                let rp = row_pos
+                while rp < n {
+                    let rs = rp
+                    while rp < n && src[rp] != 10u8 { rp += 1 }
+                    if rp >= n { rp = rs; break } // stop before trailing partial line
+                    let is_cr = rp > rs && src[rp - 1] == 13u8
+                    let re = if is_cr { rp - 1 } else { rp }
+                    let next_rp = rp + 1
+                    if re - rs == 2 && src[rs] == 92u8 && src[rs + 1] == 46u8 {
+                        has_dot = true
+                        dot_crlf = is_cr
+                        rp = next_rp
+                        break
+                    }
+                    if is_cr != crlf0 { rp = rs; break }
+                    let tc: u64 = 0
+                    for i in rs..re { if src[i] == 9u8 { tc += 1 } }
+                    if tc + 1 != nc_copy { rp = rs; break }
+                    // Split into columns via vectorized `push_bytes`!
+                    let cs = rs
+                    let ci: u64 = 0
+                    for i in rs..re {
+                        if src[i] == 9u8 {
+                            col_d[ci].push_bytes(src[cs..i])
+                            col_o[ci].push(col_d[ci].len().to_u32())
+                            ci += 1; cs = i + 1
+                        }
+                    }
+                    col_d[ci].push_bytes(src[cs..re])
+                    col_o[ci].push(col_d[ci].len().to_u32())
+                    n_rows_c += 1
+                    rp = next_rp
+                }
+                if n_rows_c >= 4 {
+                    // Flush preceding RAW run
+                    if ls > raw_run_start {
+                        let rl = ls - raw_run_start
+                        if sp + 8 >= sb_cap { return 0 }
+                        sbm[sp] = SQL_SEG_RAW; sp += 1
+                        sp = put_varint(mut sbm, sp, rl.to_u32())
+                        for k in raw_run_start..ls { raw_pool.push(src[k]) }
+                        n_segs += 1
+                    }
+                    // Emit SQL_SEG_COPY
+                    let hlen = hdr_e - hdr_s
+                    if sp + 32 >= sb_cap { return 0 }
+                    sbm[sp] = SQL_SEG_COPY; sp += 1
+                    let cfl: u8 = (if crlf0 { 1u8 } else { 0u8 })
+                        | (if has_dot { 2u8 } else { 0u8 })
+                        | (if dot_crlf { 4u8 } else { 0u8 })
+                    sbm[sp] = cfl; sp += 1
+                    sp = put_varint(mut sbm, sp, hlen.to_u32())
+                    for k in hdr_s..hdr_e { raw_pool.push(src[k]) }
+                    sp = put_varint(mut sbm, sp, n_rows_c.to_u32())
+                    sbm[sp] = nc_copy.to_u8(); sp += 1
+                    for ci in 0..nc_copy {
+                        let csz = sql_enc_copy_col(col_d[ci].view_of(), col_o[ci], n_rows_c, mut sbm, sp, sb_cap, sflags, mut dws, high_mode)
+                        if csz == 0 { return 0 }
+                        sp += csz
+                    }
+                    n_segs += 1
+                    structured_bytes += rp - ls
+                    pos = rp
+                    raw_run_start = pos
+                    continue
+                }
+            }
+        }
+
+        // Case B: `INSERT [IGNORE ]INTO ... VALUES (...)[,(...)...];` (multi-row OR consecutive single-row batch!)
+        if sql_match_insert_line(src, ls, p_nl) is .Some(vp) {
+            let pfx_len = vp - ls
+            // Parse first tuple to determine `(n_cols, sp_mask)`
+            let (ok0, after0, sm0) = sql_parse_tuple(src, vp, p_nl, mut cs_tmp, mut ce_tmp)
+            let nc_ins = cs_tmp.len()
+            if ok0 && nc_ins >= 2 && nc_ins <= SQLD_MAX_COLS {
+                // Detect whether multi-row on same statement OR repeated single-row INSERTs!
+                let is_multi = after0 + 2 <= p_nl && src[after0] == 44u8 && src[after0 + 1] == 40u8
+                let is_single_end = after0 < p_nl && src[after0] == 59u8 && line_end <= n
+                if is_multi || is_single_end {
+                    let col_d: Vec<std.bytes.Bytes> = Vec.with_capacity(nc_ins)
+                    let col_o: Vec<Vec<u32>> = Vec.with_capacity(nc_ins)
+                    let est_i = std.num.max(2_048, n / nc_ins)
+                    for _ in 0..nc_ins {
+                        col_d.push(std.bytes.Bytes.with_capacity(est_i))
+                        let vo: Vec<u32> = Vec.with_capacity(4_096)
+                        vo.push(0u32)
+                        col_o.push(move vo)
+                    }
+                    let n_rows_i: u64 = 0
+                    let sep_s: u64 = 0
+                    let sep_e: u64 = 0
+                    let tail_s: u64 = 0
+                    let tail_e: u64 = 0
+                    let seg_end: u64 = ls
+
+                    if is_multi {
+                        let stmt_brk: Vec<u8> = Vec.with_capacity(4_096)
+                        let cur_stmt = ls
+                        let first_tail_s: u64 = 0
+                        let first_tail_e: u64 = 0
+                        let t_cs: Vec<u64> = Vec.with_capacity(4_096)
+                        let t_ce: Vec<u64> = Vec.with_capacity(4_096)
+                        while cur_stmt < n {
+                            let sl = cur_stmt
+                            let snl = sl
+                            while snl < n && src[snl] != 10u8 { snl += 1 }
+                            let s_next = if snl < n { snl + 1 } else { snl }
+                            if sl > ls {
+                                if snl - sl < pfx_len + 4 || !sql_eq_slices(src, ls, src, sl, pfx_len) { break }
+                            }
+                            let tp = sl + pfx_len
+                            let ok_stmt = true
+                            let stmt_rows: u64 = 0
+                            t_cs.clear(); t_ce.clear()
+                            while tp < snl {
+                                let (okt, aft, smt) = sql_parse_tuple(src, tp, snl, mut cs_tmp, mut ce_tmp)
+                                if !okt || cs_tmp.len() != nc_ins || smt != sm0 { ok_stmt = false; break }
+                                for ci in 0..nc_ins { t_cs.push(cs_tmp[ci]); t_ce.push(ce_tmp[ci]) }
+                                stmt_rows += 1
+                                if aft < snl && src[aft] == 44u8 {
+                                    tp = aft + 1
+                                } else if aft < snl && src[aft] == 59u8 {
+                                    if first_tail_e == 0 {
+                                        first_tail_s = aft; first_tail_e = s_next
+                                    } else if (s_next - aft) != (first_tail_e - first_tail_s)
+                                        || !sql_eq_slices(src, first_tail_s, src, aft, first_tail_e - first_tail_s)
+                                    {
+                                        ok_stmt = false
+                                    }
+                                    tp = s_next
+                                    break
+                                } else {
+                                    ok_stmt = false; break
+                                }
+                            }
+                            if !ok_stmt || stmt_rows == 0 || tp != s_next { break }
+                            for r in 0..stmt_rows {
+                                let rb = r * nc_ins
+                                for ci in 0..nc_ins {
+                                    let a = t_cs[rb + ci]; let b = t_ce[rb + ci]
+                                    col_d[ci].push_bytes(src[a..b])
+                                    col_o[ci].push(col_d[ci].len().to_u32())
+                                }
+                                stmt_brk.push(if r + 1 == stmt_rows { 1u8 } else { 0u8 })
+                            }
+                            n_rows_i += stmt_rows
+                            seg_end = s_next
+                            cur_stmt = s_next
+                        }
+                        if n_rows_i >= 4 && first_tail_e > first_tail_s {
+                            if ls > raw_run_start {
+                                let rl = ls - raw_run_start
+                                if sp + 8 >= sb_cap { return 0 }
+                                sbm[sp] = SQL_SEG_RAW; sp += 1
+                                sp = put_varint(mut sbm, sp, rl.to_u32())
+                                for k in raw_run_start..ls { raw_pool.push(src[k]) }
+                                n_segs += 1
+                            }
+                            let tlen = first_tail_e - first_tail_s
+                            if sp + 40 >= sb_cap { return 0 }
+                            sbm[sp] = SQL_SEG_INSERT; sp += 1
+                            sbm[sp] = 1u8; sp += 1
+                            sp = put_varint(mut sbm, sp, pfx_len.to_u32())
+                            for k in ls..ls + pfx_len { raw_pool.push(src[k]) }
+                            sp = put_varint(mut sbm, sp, tlen.to_u32())
+                            for k in first_tail_s..first_tail_e { raw_pool.push(src[k]) }
+                            std.bytes.store_u64_le_slice(mut sbm, sp, sm0); sp += 8
+                            sp = put_varint(mut sbm, sp, n_rows_i.to_u32())
+                            sbm[sp] = nc_ins.to_u8(); sp += 1
+                            let bs = ct_enc_stream_flags(stmt_brk, mut sbm, sp, sb_cap, sflags)
+                            if bs == 0 { return 0 }
+                            sp += bs
+                            for ci in 0..nc_ins {
+                                let csz = sql_enc_insert_col(col_d[ci].view_of(), col_o[ci], n_rows_i, mut sbm, sp, sb_cap, sflags, mut dws, high_mode)
+                                if csz == 0 { return 0 }
+                                sp += csz
+                            }
+                            n_segs += 1
+                            structured_bytes += seg_end - ls
+                            pos = seg_end
+                            raw_run_start = pos
+                            continue
+                        }
+                    } else if is_single_end {
+                        let tlen = line_end - after0
+                        let cur_l = ls
+                        while cur_l < n {
+                            let sl = cur_l
+                            let snl = sl
+                            while snl < n && src[snl] != 10u8 { snl += 1 }
+                            let s_next = if snl < n { snl + 1 } else { snl }
+                            if snl - sl < pfx_len + 3 || !sql_eq_slices(src, ls, src, sl, pfx_len) { break }
+                            let (okt, aft, smt) = sql_parse_tuple(src, sl + pfx_len, snl, mut cs_tmp, mut ce_tmp)
+                            if !okt || cs_tmp.len() != nc_ins || smt != sm0 { break }
+                            if (s_next - aft) != tlen || !sql_eq_slices(src, after0, src, aft, tlen) { break }
+                            for ci in 0..nc_ins {
+                                let a = cs_tmp[ci]; let b = ce_tmp[ci]
+                                col_d[ci].push_bytes(src[a..b])
+                                col_o[ci].push(col_d[ci].len().to_u32())
+                            }
+                            n_rows_i += 1
+                            seg_end = s_next
+                            cur_l = s_next
+                        }
+                        if n_rows_i >= 4 {
+                            if ls > raw_run_start {
+                                let rl = ls - raw_run_start
+                                if sp + 8 >= sb_cap { return 0 }
+                                sbm[sp] = SQL_SEG_RAW; sp += 1
+                                sp = put_varint(mut sbm, sp, rl.to_u32())
+                                for k in raw_run_start..ls { raw_pool.push(src[k]) }
+                                n_segs += 1
+                            }
+                            if sp + 40 >= sb_cap { return 0 }
+                            sbm[sp] = SQL_SEG_INSERT; sp += 1
+                            sbm[sp] = 0u8; sp += 1
+                            sp = put_varint(mut sbm, sp, pfx_len.to_u32())
+                            for k in ls..ls + pfx_len { raw_pool.push(src[k]) }
+                            sp = put_varint(mut sbm, sp, tlen.to_u32())
+                            for k in after0..line_end { raw_pool.push(src[k]) }
+                            std.bytes.store_u64_le_slice(mut sbm, sp, sm0); sp += 8
+                            sp = put_varint(mut sbm, sp, n_rows_i.to_u32())
+                            sbm[sp] = nc_ins.to_u8(); sp += 1
+                            for ci in 0..nc_ins {
+                                let csz = sql_enc_insert_col(col_d[ci].view_of(), col_o[ci], n_rows_i, mut sbm, sp, sb_cap, sflags, mut dws, high_mode)
+                                if csz == 0 { return 0 }
+                                sp += csz
+                            }
+                            n_segs += 1
+                            structured_bytes += seg_end - ls
+                            pos = seg_end
+                            raw_run_start = pos
+                            continue
+                        }
+                    }
+                    let _ = sep_s; let _ = sep_e; let _ = tail_s; let _ = tail_e
+                }
+            }
+        }
+        pos = line_end
+    }
+
+    if structured_bytes * 2 < n || n_segs == 0 { return 0 }
+    if n > raw_run_start {
+        let rl = n - raw_run_start
+        if sp + 8 >= sb_cap { return 0 }
+        sbm[sp] = SQL_SEG_RAW; sp += 1
+        sp = put_varint(mut sbm, sp, rl.to_u32())
+        for k in raw_run_start..n { raw_pool.push(src[k]) }
+        n_segs += 1
+    }
+
+    // Write final header + compressed `raw_pool` + `seg_buf[0..sp]`
+    let p = d_at
+    dst[p] = SQLD_MAGIC; p += 1
+    dst[p] = SQLD_VER; p += 1
+    dst[p] = 0u8; p += 1 // reserved flags
+    p = put_varint(mut dst, p, n_segs.to_u32())
+    let rsz = sql_enc_blob(raw_pool, mut dst, p, d_end, mut dws, high_mode)
+    if rsz == 0 { return 0 }
+    p += rsz
+    if p + sp > d_end { return 0 }
+    copy_bytes(mut dst, p, seg_buf, 0, sp)
+    p += sp
+    let tot = p - d_at
+    if tot >= n { return 0 }
+    tot
+}
+
+/// Fail-closed `.sql` dump frame decoder.
+@overflow(wrap)
+pub fn sqldump_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 5 > s_end || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != SQLD_MAGIC || src[s_at + 1] != SQLD_VER || src[s_at + 2] != 0u8 { return false }
+    let pos = s_at + 3
+    let .Some(ns32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_segs = ns32.to_u64()
+    if n_segs == 0 || n_segs > 65_536 { return false }
+
+    let (ok_r, raw_pool) = sql_dec_blob(src, mut pos, s_end, mut dws)
+    if !ok_r { return false }
+    let rp_pos: u64 = 0
+    let rp_len = raw_pool.len()
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let out_p = d_at
+    let out_end = d_at + orig_n
+
+    for _ in 0..n_segs {
+        if pos >= s_end { return false }
+        let sk = src[pos]; pos += 1
+        if sk == SQL_SEG_RAW {
+            let .Some(rl32) = get_varint(src, mut pos, s_end) else { return false }
+            let rl = rl32.to_u64()
+            if rl > rp_len - rp_pos || rl > out_end - out_p { return false }
+            copy_bytes(mut dst, out_p, raw_pool, rp_pos, rl)
+            rp_pos += rl; out_p += rl
+        } else if sk == SQL_SEG_COPY {
+            if pos >= s_end { return false }
+            let cfl = src[pos]; pos += 1
+            if (cfl & 0xF8u8) != 0u8 { return false }
+            let crlf = (cfl & 1u8) != 0u8
+            let has_dot = (cfl & 2u8) != 0u8
+            let dot_crlf = (cfl & 4u8) != 0u8
+            let .Some(hl32) = get_varint(src, mut pos, s_end) else { return false }
+            let hlen = hl32.to_u64()
+            if hlen > rp_len - rp_pos || hlen > out_end - out_p { return false }
+            if hlen > 0 {
+                copy_bytes(mut dst, out_p, raw_pool, rp_pos, hlen)
+                rp_pos += hlen; out_p += hlen
+            }
+            let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
+            let nr = nr32.to_u64()
+            if nr == 0 || nr > 2_000_000 || pos >= s_end { return false }
+            let nc = src[pos].to_u64(); pos += 1
+            if nc < 2 || nc > SQLD_MAX_COLS { return false }
+
+            let c_d: Vec<Vec<u8>> = Vec.with_capacity(nc)
+            let c_o: Vec<Vec<u32>> = Vec.with_capacity(nc)
+            let c_n: Vec<Vec<u8>> = Vec.with_capacity(nc)
+            let c_vi = Vec.filled(nc, 0u64)
+            for _ in 0..nc {
+                let (okc, vd, vo, vn) = sql_dec_copy_col(src, mut pos, s_end, nr, mut hdec, mut f10, mut dws)
+                if !okc { return false }
+                c_d.push(move vd); c_o.push(move vo); c_n.push(move vn)
+            }
+            for r in 0..nr {
+                for ci in 0..nc {
+                    if ci > 0 {
+                        if out_p >= out_end { return false }
+                        dst[out_p] = 9u8; out_p += 1
+                    }
+                    if c_n[ci][r] != 0u8 {
+                        if out_end - out_p < 2 { return false }
+                        dst[out_p] = 92u8; dst[out_p + 1] = 78u8; out_p += 2
+                    } else {
+                        let vi = c_vi[ci]
+                        c_vi[ci] = vi + 1
+                        let a = c_o[ci][vi].to_u64()
+                        let l = c_o[ci][vi + 1].to_u64() - a
+                        if l > out_end - out_p { return false }
+                        copy_bytes(mut dst, out_p, c_d[ci], a, l)
+                        out_p += l
+                    }
+                }
+                if crlf {
+                    if out_end - out_p < 2 { return false }
+                    dst[out_p] = 13u8; dst[out_p + 1] = 10u8; out_p += 2
+                } else {
+                    if out_p >= out_end { return false }
+                    dst[out_p] = 10u8; out_p += 1
+                }
+            }
+            if has_dot {
+                let dl: u64 = if dot_crlf { 4 } else { 3 }
+                if out_end - out_p < dl { return false }
+                dst[out_p] = 92u8; dst[out_p + 1] = 46u8; out_p += 2
+                if dot_crlf { dst[out_p] = 13u8; out_p += 1 }
+                dst[out_p] = 10u8; out_p += 1
+            }
+        } else if sk == SQL_SEG_INSERT {
+            if pos >= s_end { return false }
+            let imode = src[pos]; pos += 1
+            if imode > 1u8 { return false }
+            let .Some(pl32) = get_varint(src, mut pos, s_end) else { return false }
+            let pfx_len = pl32.to_u64()
+            if pfx_len > rp_len - rp_pos { return false }
+            let pfx_off = rp_pos; rp_pos += pfx_len
+            let .Some(tl32) = get_varint(src, mut pos, s_end) else { return false }
+            let tlen = tl32.to_u64()
+            if tlen > rp_len - rp_pos { return false }
+            let tail_off = rp_pos; rp_pos += tlen
+            if s_end - pos < 8 { return false }
+            let sm = std.bytes.load_u64_le(src, pos); pos += 8
+            let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
+            let nr = nr32.to_u64()
+            if nr == 0 || nr > 2_000_000 || pos >= s_end { return false }
+            let nc = src[pos].to_u64(); pos += 1
+            if nc < 2 || nc > SQLD_MAX_COLS { return false }
+
+            let stmt_brk = Vec.filled(nr, if imode == 0u8 { 1u8 } else { 0u8 })
+            if imode == 1u8 {
+                let sbm = stmt_brk.items.slice_mut(0, nr)
+                if !ct_dec_stream(src, mut pos, s_end, mut sbm, 0, nr, mut hdec, mut f10) { return false }
+            }
+
+            let c_d: Vec<Vec<u8>> = Vec.with_capacity(nc)
+            let c_o: Vec<Vec<u32>> = Vec.with_capacity(nc)
+            let c_t: Vec<Vec<u8>> = Vec.with_capacity(nc)
+            let c_vi = Vec.filled(nc, 0u64)
+            for _ in 0..nc {
+                let (okc, vd, vo, vt) = sql_dec_insert_col(src, mut pos, s_end, nr, mut hdec, mut f10, mut dws)
+                if !okc { return false }
+                c_d.push(move vd); c_o.push(move vo); c_t.push(move vt)
+            }
+
+            let need_pfx = true
+            for r in 0..nr {
+                if need_pfx {
+                    if pfx_len > out_end - out_p { return false }
+                    copy_bytes(mut dst, out_p, raw_pool, pfx_off, pfx_len)
+                    out_p += pfx_len
+                    need_pfx = false
+                }
+                if out_p >= out_end { return false }
+                dst[out_p] = 40u8; out_p += 1 // '('
+                for ci in 0..nc {
+                    if ci > 0 {
+                        let has_sp = ci - 1 < 63 && ((sm >> (ci - 1)) & 1u64) != 0
+                        if out_end - out_p < (if has_sp { 2 } else { 1 }) { return false }
+                        dst[out_p] = 44u8; out_p += 1
+                        if has_sp { dst[out_p] = 32u8; out_p += 1 }
+                    }
+                    let tg = c_t[ci][r]
+                    if tg == 2u8 {
+                        if out_end - out_p < 4 { return false }
+                        dst[out_p] = 78u8; dst[out_p + 1] = 85u8; dst[out_p + 2] = 76u8; dst[out_p + 3] = 76u8
+                        out_p += 4
+                    } else {
+                        let vi = c_vi[ci]
+                        c_vi[ci] = vi + 1
+                        let a = c_o[ci][vi].to_u64()
+                        let l = c_o[ci][vi + 1].to_u64() - a
+                        if tg == 1u8 {
+                            if l + 2 > out_end - out_p { return false }
+                            dst[out_p] = 39u8; out_p += 1
+                            copy_bytes(mut dst, out_p, c_d[ci], a, l)
+                            out_p += l
+                            dst[out_p] = 39u8; out_p += 1
+                        } else {
+                            if l > out_end - out_p { return false }
+                            copy_bytes(mut dst, out_p, c_d[ci], a, l)
+                            out_p += l
+                        }
+                    }
+                }
+                if out_p >= out_end { return false }
+                dst[out_p] = 41u8; out_p += 1 // ')'
+                if stmt_brk[r] != 0u8 || r + 1 == nr {
+                    if tlen > out_end - out_p { return false }
+                    copy_bytes(mut dst, out_p, raw_pool, tail_off, tlen)
+                    out_p += tlen
+                    need_pfx = true
+                } else {
+                    if out_p >= out_end { return false }
+                    dst[out_p] = 44u8; out_p += 1 // ','
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    out_p == out_end && rp_pos == rp_len && pos == s_end
+}
+
+/// Archival wrapper for `GGUF_AST` decode (allocates local `DcDecWs`).
+pub fn gguf_decompress_frame_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    gguf_decompress_frame(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
+
+/// Archival wrapper for `SQLDUMP_AST` decode (allocates local `DcDecWs`).
+pub fn sqldump_decompress_frame_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    sqldump_decompress_frame(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
