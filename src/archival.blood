@@ -4999,6 +4999,17 @@ priv fn arch_compress_block_inner(
                 return 1 + jsz
             }
         }
+        let ytm = detect_yamltoml_stream(src)
+        if ytm > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_y = DcEncWs.new()
+            let ylvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
+            let ysz = yamltoml_compress_frame(src, ytm, mut dst, d_at + 1, max_out, ylvl, mut dws_y)
+            if ysz > 0 && 1 + ysz < n + 1 {
+                dst[d_at] = if ytm == 1u8 { ARCH_TF_YAML } else { ARCH_TF_TOML }
+                return 1 + ysz
+            }
+        }
         let mh = detect_med16_header(src, n)
         if mh.w > 0 {
             let max_out = std.num.min(d_end, d_at + n + 1)
@@ -5682,6 +5693,13 @@ priv fn arch_decode_phase1_pooled(
     if h.tf_id == ARCH_TF_DEXCLASS {
         let dws_j = DcDecWs.new()
         if !dexclass_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut dws_j) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_YAML || h.tf_id == ARCH_TF_TOML {
+        if !yamltoml_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
             return .None
         }
         h.done = true

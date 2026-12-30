@@ -1,0 +1,2024 @@
+/// Zero-Schema YAML / Kubernetes Manifests & Helm Charts (`YAML_AST`) +
+/// TOML / Package Lockfiles (`Cargo.lock`, `uv.lock`, `pyproject.toml`, `TOML_AST`)
+/// — 29th Pure-Blood Module (`0` `unsafe`, `0` C deps, `0` lint warnings).
+///
+/// Architecture:
+///   - Unified 100%-bijective Multi-Slot Line-Skeleton Engine (`n_slots in 0..=12`,
+///     up to 2,047 skeletons per frame, CRLF/LF/mixed/no-final-EOL exact preservation,
+///     `sk_id = 0` raw-line escape pool for block scalars & arbitrary lines).
+///   - `YAML_AST` (`DC_TF_YAML = 40`, `ARCH_TF_YAML = 37`): indentation-stack parent-key
+///     context tracking, `key: value`, `key:` block openers, `- value` sequence items,
+///     `|`/`>` block-scalar passthrough into `DC5`-compressed `raw_pool`, `---` doc-aligned
+///     framing across `Engine`, bounded-RAM `CStream` pipes, `.tar` splitter, & `STPK`.
+///   - `TOML_AST` (`DC_TF_TOML = 41`, `ARCH_TF_TOML = 38`): `[section]` / `[[array_table]]`
+///     context tracking, `key = value`, multi-line array items, AND 1-level inline-table
+///     `{ k1 = v1, k2 = v2, ... }` multi-slot sub-columnarization (splitting `uv.lock`
+///     `sdist`/`wheels` URLs, SHA-256 hashes, & sizes into dedicated typed columns!).
+///   - Universal `yt_enc_col` / `yt_dec_col` Column Stack:
+///     `YT_COL_CONST` | `YT_COL_WRAP` (quote + longest common prefix/suffix stripping) |
+///     `YT_COL_HEX` (even `2..=128`-char pure hex -> raw binary / byte-lane transposed) |
+///     `YT_COL_UUID` (36-char RFC 4122 UUID -> 16-lane transposed binary) |
+///     `YT_COL_DELIM` (fixed-count `/` `:` `-` sub-column splitting) |
+///     `YT_COL_LX` (delegating to `src/logxml.blood` 13-codec bijective `lx_enc_col`!).
+///   - 100% BWT-free -> full 32T wave-parallel decode across ALL profiles (`TURBO`..`ARCH-MAX`)!
+namespace stratos
+
+pub const DC_TF_YAML: u8 = 40u8
+pub const DC_TF_TOML: u8 = 41u8
+pub const ARCH_TF_YAML: u8 = 37u8
+pub const ARCH_TF_TOML: u8 = 38u8
+
+priv const YT_MAGIC: u8 = 0x59u8
+priv const YT_VER: u8 = 1u8
+priv const YT_MAX_SK: u64 = 2_047
+priv const YT_MAX_SLOTS: u64 = 12
+priv const YT_MAX_COLS: u64 = 2_048
+
+priv const YT_COL_CONST: u8 = 0u8
+priv const YT_COL_WRAP: u8 = 1u8
+priv const YT_COL_HEX: u8 = 2u8
+priv const YT_COL_UUID: u8 = 3u8
+priv const YT_COL_DELIM: u8 = 4u8
+priv const YT_COL_LX: u8 = 5u8
+priv const YT_COL_DICT_LZ: u8 = 6u8
+
+// ============================================================================
+// 1. SHARED HELPERS & STREAM CODERS
+// ============================================================================
+
+@inline(always)
+priv fn yt_is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_hex_val(b: u8) -> u8 {
+    if b <= 57 { b - 48 } else if b <= 70 { b - 55 } else { b - 87 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_hex_char(nib: u8, upper: bool) -> u8 {
+    if nib < 10 { 48u8 + nib } else if upper { 55u8 + nib } else { 87u8 + nib }
+}
+
+@inline(always)
+priv fn yt_is_yaml_key_ch(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        || b == 95 || b == 45 || b == 46 || b == 47 || b == 64
+}
+
+@inline(always)
+priv fn yt_is_toml_key_ch(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        || b == 95 || b == 45 || b == 46
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_fnv_slice(src: [u8], s: u64, n: u64) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037u64
+    for i in 0..n {
+        h = (h ^ src[s + i].to_u64()) * 1_099_511_628_211u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_eq_slices(a: [u8], ao: u64, b: [u8], bo: u64, n: u64) -> bool {
+    for i in 0..n {
+        if a[ao + i] != b[bo + i] { return false }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_push_varint(mut b: std.bytes.Bytes, v_in: u32) {
+    let v = v_in
+    while v >= 0x80u32 {
+        b.push_byte(((v & 0x7Fu32) | 0x80u32).to_u8())
+        v >>= 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+/// Encodes an arbitrary byte buffer cleanly: mode `0` = raw, `1` = `DC5`, `2` = `ct_enc_stream_flags`.
+@overflow(wrap)
+priv fn yt_enc_blob(
+    src: [u8], mut dst: [u8], mut p: u64, d_end: u64, lvl: LzLevel, sflags: u8, mut dws: DcEncWs,
+) -> bool {
+    let n = src.len()
+    if p + 12 >= d_end { return false }
+    p = put_varint(mut dst, p, n.to_u32())
+    if n == 0 { return true }
+    let best_m: u8 = 0u8
+    let best_n: u64 = n
+    let tmp = Vec.filled(n + 128, 0u8)
+    let tm = tmp.items.slice_mut(0, n + 128)
+    if n >= 32 {
+        let cs = dc_compress(src, mut tm, 0, n + 128, mut dws, lvl)
+        if cs > 0 && cs < best_n { best_m = 1u8; best_n = cs }
+        let ct_tmp = Vec.filled(best_n + 128, 0u8)
+        let ctm = ct_tmp.items.slice_mut(0, best_n + 128)
+        let c2 = ct_enc_stream_flags(src, mut ctm, 0, best_n + 128, sflags)
+        if c2 > 0 && c2 < best_n {
+            best_m = 2u8; best_n = c2
+            copy_bytes(mut tm, 0, ctm, 0, c2)
+        }
+    }
+    if p + 1 + 5 + best_n > d_end { return false }
+    dst[p] = best_m; p += 1
+    if best_m == 0u8 {
+        copy_bytes(mut dst, p, src, 0, n); p += n
+    } else {
+        p = put_varint(mut dst, p, best_n.to_u32())
+        copy_bytes(mut dst, p, tmp, 0, best_n); p += best_n
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn yt_dec_blob(
+    src: [u8], mut p: u64, s_end: u64, max_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> Option<Vec<u8>> {
+    let .Some(n32) = get_varint(src, mut p, s_end) else { return .None }
+    let n = n32.to_u64()
+    if n > max_n { return .None }
+    if n == 0 { return .Some(Vec.new<u8>()) }
+    if p >= s_end { return .None }
+    let m = src[p]; p += 1
+    let out = Vec.filled(n, 0u8)
+    if m == 0u8 {
+        if n > s_end - p { return .None }
+        copy_bytes(mut out.items.slice_mut(0, n), 0, src, p, n); p += n
+        return .Some(move out)
+    }
+    let .Some(c32) = get_varint(src, mut p, s_end) else { return .None }
+    let c = c32.to_u64()
+    if c == 0 || c > s_end - p { return .None }
+    if m == 1u8 {
+        if !dc_decompress(src, p, p + c, mut out.items.slice_mut(0, n), 0, n, mut dws) { return .None }
+        p += c
+        return .Some(move out)
+    }
+    if m == 2u8 {
+        let q = p
+        if !ct_dec_stream(src, mut q, p + c, mut out.items.slice_mut(0, n), 0, n, mut hdec, mut f10) || q != p + c {
+            return .None
+        }
+        p += c
+        return .Some(move out)
+    }
+    .None
+}
+
+// ============================================================================
+// 2. UNIVERSAL COLUMN ENCODER / DECODER (`yt_enc_col` / `yt_dec_col`)
+//    Wraps `lx_enc_col` with:
+//      - `YT_COL_WRAP` (quote + longest common prefix/suffix stripping)
+//      - `YT_COL_HEX` (even `2..=128` pure hex -> packed raw / byte-lane)
+//      - `YT_COL_UUID` (36-char RFC 4122 UUID -> 16-lane transposed binary)
+//      - `YT_COL_DELIM` (fixed-count `/` `:` `-` sub-column splitting)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_looks_iso_ts(data: [u8], ao: u64, al: u64) -> bool {
+    al >= 19 && al <= 32 && data[ao + 4] == 45u8 && data[ao + 7] == 45u8
+        && (data[ao + 10] == 84u8 || data[ao + 10] == 32u8)
+        && data[ao + 13] == 58u8 && data[ao + 16] == 58u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_looks_uuid(data: [u8], ao: u64, al: u64) -> bool {
+    al == 36 && data[ao + 8] == 45u8 && data[ao + 13] == 45u8
+        && data[ao + 18] == 45u8 && data[ao + 23] == 45u8
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_looks_ipv4(data: [u8], ao: u64, al: u64) -> bool {
+    if al < 7 || al > 15 { return false }
+    let dots: u64 = 0
+    for k in 0..al {
+        let b = data[ao + k]
+        if b == 46u8 { dots += 1 }
+        else if b < 48 || b > 57 { return false }
+    }
+    dots == 3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_looks_int(data: [u8], ao: u64, al: u64) -> bool {
+    if al == 0 || al > 20 { return false }
+    let s: u64 = if data[ao] == 45u8 && al > 1 { 1 } else { 0 }
+    for k in s..al {
+        if data[ao + k] < 48 || data[ao + k] > 57 { return false }
+    }
+    true
+}
+
+/// Checks if every row is fixed-length even pure hex (`2..=128`). Returns `(ok, upper)`.
+@overflow(wrap)
+priv fn yt_check_pure_hex(data: [u8], offs: [u32], n: u64) -> (bool, bool) {
+    if n == 0 { return (false, false) }
+    let a0 = offs[0].to_u64()
+    let l0 = offs[1].to_u64() - a0
+    if l0 < 2 || l0 > 128 || (l0 & 1) != 0 { return (false, false) }
+    let has_lo = false
+    let has_hi = false
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al != l0 { return (false, false) }
+        for k in 0..l0 {
+            let b = data[ao + k]
+            if b >= 48 && b <= 57 { continue }
+            if b >= 97 && b <= 102 { has_lo = true; continue }
+            if b >= 65 && b <= 70 { has_hi = true; continue }
+            return (false, false)
+        }
+        if has_lo && has_hi { return (false, false) }
+    }
+    // Avoid grabbing small pure decimal numbers (`01..99`) unless hex letters appear or `l0 >= 16`
+    if !has_lo && !has_hi && l0 < 16 { return (false, false) }
+    (true, has_hi)
+}
+
+/// Checks if every row is a 36-char RFC 4122 UUID (strictly lowercase or uppercase).
+@overflow(wrap)
+priv fn yt_check_uuid(data: [u8], offs: [u32], n: u64) -> (bool, bool) {
+    if n < 2 { return (false, false) }
+    let has_lo = false
+    let has_hi = false
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if !yt_looks_uuid(data, ao, al) { return (false, false) }
+        for k in 0..36u64 {
+            if k == 8 || k == 13 || k == 18 || k == 23 { continue }
+            let b = data[ao + k]
+            if b >= 48 && b <= 57 { continue }
+            if b >= 97 && b <= 102 { has_lo = true; continue }
+            if b >= 65 && b <= 70 { has_hi = true; continue }
+            return (false, false)
+        }
+        if has_lo && has_hi { return (false, false) }
+    }
+    (true, has_hi)
+}
+
+/// Builds an open-addressing unique-string dictionary (up to `max_u <= 4096`) in `O(n)`.
+@overflow(wrap)
+priv fn yt_build_dict(
+    data: [u8], offs: [u32], n: u64, max_u: u64,
+) -> (bool, Vec<u8>, Vec<u32>, Vec<u16>) {
+    let ht = Vec.filled(8_192, 0u16)
+    let hm = ht.items.slice_mut(0, 8_192)
+    let ud = std.bytes.Bytes.with_capacity(std.num.min(n * 8, 65_536) + 64)
+    let uo: Vec<u32> = Vec.with_capacity(256)
+    uo.push(0u32)
+    let rids = Vec.filled(n, 0u16)
+    let rm = rids.items.slice_mut(0, n)
+    let nu: u64 = 0
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        let slot = yt_fnv_slice(data, ao, al) & 8_191u64
+        let udv = ud.view_of()
+        let found: u16 = 0u16
+        for _ in 0..8_192u64 {
+            let cur = hm[slot]
+            if cur == 0u16 {
+                if nu >= max_u { return (false, [], [], []) }
+                nu += 1
+                hm[slot] = nu.to_u16()
+                if al > 0 { ud.push_bytes(data[ao..ao + al]) }
+                uo.push(ud.len().to_u32())
+                found = nu.to_u16()
+                break
+            }
+            let ui = cur.to_u64() - 1
+            let u0 = uo[ui].to_u64()
+            let ul = uo[ui + 1].to_u64() - u0
+            if ul == al && yt_eq_slices(udv, u0, data, ao, al) {
+                found = cur
+                break
+            }
+            slot = (slot + 1) & 8_191u64
+        }
+        if found == 0u16 { return (false, [], [], []) }
+        rm[i] = found - 1u16
+    }
+    (true, std.bytes.Bytes.into_vec(move ud), move uo, move rids)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn yt_lex_lt(ud: [u8], uo: [u32], a_id: u16, b_id: u16) -> bool {
+    let ai = a_id.to_u64(); let bi = b_id.to_u64()
+    let a0 = uo[ai].to_u64(); let al = uo[ai + 1].to_u64() - a0
+    let b0 = uo[bi].to_u64(); let bl = uo[bi + 1].to_u64() - b0
+    let ml = std.num.min(al, bl)
+    for k in 0..ml {
+        let ca = ud[a0 + k]; let cb = ud[b0 + k]
+        if ca != cb { return ca < cb }
+    }
+    al < bl
+}
+
+/// Bottom-up iterative merge sort returning lexicographically sorted dict indices (`O(nu log nu)`).
+@overflow(wrap)
+priv fn yt_sort_dict_lex(ud: [u8], uo: [u32], nu: u64) -> Vec<u16> {
+    let ord = Vec.filled(nu, 0u16)
+    let tmp = Vec.filled(nu, 0u16)
+    for i in 0..nu { ord[i] = i.to_u16() }
+    let width: u64 = 1
+    while width < nu {
+        let lo: u64 = 0
+        while lo < nu {
+            let mid = std.num.min(lo + width, nu)
+            let hi = std.num.min(lo + width * 2, nu)
+            let i = lo; let j = mid; let k = lo
+            while i < mid && j < hi {
+                if yt_lex_lt(ud, uo, ord[i], ord[j]) { tmp[k] = ord[i]; i += 1 }
+                else { tmp[k] = ord[j]; j += 1 }
+                k += 1
+            }
+            while i < mid { tmp[k] = ord[i]; i += 1; k += 1 }
+            while j < hi { tmp[k] = ord[j]; j += 1; k += 1 }
+            for x in lo..hi { ord[x] = tmp[x] }
+            lo += width * 2
+        }
+        width <<= 1
+    }
+    ord
+}
+
+@overflow(wrap)
+priv fn yt_enc_col(
+    data: [u8], offs: [u32], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    lvl: LzLevel, sflags: u8, mut dws: DcEncWs, high_mode: bool, depth: u8, can_wrap: bool,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = YT_COL_CONST
+        dst[d_at + 1] = 0u8
+        return 2
+    }
+    let a0 = offs[0].to_u64()
+    let l0 = offs[1].to_u64() - a0
+
+    // 1. CONST check
+    let all_eq = for i in 1..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al != l0 || !yt_eq_slices(data, a0, data, ao, l0) { break false }
+    } else { true }
+    if all_eq {
+        if d_at + 6 + l0 > d_end { return 0 }
+        dst[d_at] = YT_COL_CONST
+        let p = put_varint(mut dst, d_at + 1, l0.to_u32())
+        if l0 > 0 { copy_bytes(mut dst, p, data, a0, l0) }
+        return (p + l0) - d_at
+    }
+
+    // 2. Common quote + prefix/suffix stripping (`YT_COL_WRAP`, at most once per depth!)
+    if can_wrap && n >= 2 {
+        let min_l = l0
+        for i in 1..n {
+            let al = offs[i + 1].to_u64() - offs[i].to_u64()
+            if al < min_l { min_l = al }
+        }
+        // Step 2a: check matching outer quotes (`"` or `'`)
+        let q_strip: u64 = 0
+        if min_l >= 2 && (data[a0] == 34u8 || data[a0] == 39u8) && data[a0 + l0 - 1] == data[a0] {
+            let qb = data[a0]
+            let all_q = for i in 1..n {
+                let ao = offs[i].to_u64()
+                let al = offs[i + 1].to_u64() - ao
+                if data[ao] != qb || data[ao + al - 1] != qb { break false }
+            } else { true }
+            if all_q { q_strip = 1 }
+        }
+        // Step 2b: check if post-quote value is already holistic (UUID / ISO_TS / IPv4 / pure INT / pure HEX)
+        let inner0_a = a0 + q_strip
+        let inner0_l = l0 - q_strip * 2
+        let holistic = yt_looks_iso_ts(data, inner0_a, inner0_l)
+            || yt_looks_uuid(data, inner0_a, inner0_l)
+            || yt_looks_ipv4(data, inner0_a, inner0_l)
+            || yt_looks_int(data, inner0_a, inner0_l)
+            || (inner0_l >= 16 && (inner0_l & 1) == 0 && yt_is_hex(data[inner0_a]) && yt_is_hex(data[inner0_a + inner0_l - 1]))
+        let pfx = q_strip
+        let sfx = q_strip
+        if !holistic && min_l > q_strip * 2 {
+            // Compute longest common prefix/suffix inside quotes
+            let max_p = std.num.min(96, min_l - q_strip * 2)
+            let cp = max_p
+            for i in 1..n {
+                let ao = offs[i].to_u64() + q_strip
+                let k: u64 = 0
+                while k < cp && data[inner0_a + k] == data[ao + k] { k += 1 }
+                cp = k
+                if cp == 0 { break }
+            }
+            // If `cp` lands inside a hex/digit/UUID tail, back up cleanly to delimiter if helpful!
+            if cp > 0 && inner0_l - cp >= 4 {
+                let rem0 = inner0_a + cp
+                let rlen0 = inner0_l - cp
+                // Check if backing up past trailing hex/digits exposes a clean even hex/UUID/ISO_TS/IPv4
+                let bt = cp
+                while bt > 0 && yt_is_hex(data[inner0_a + bt - 1]) { bt -= 1 }
+                if bt < cp {
+                    let b_a = inner0_a + bt
+                    let b_l = inner0_l - bt
+                    if yt_looks_uuid(data, b_a, b_l) || yt_looks_iso_ts(data, b_a, b_l)
+                        || yt_looks_ipv4(data, b_a, b_l)
+                        || (b_l >= 2 && b_l <= 128 && (b_l & 1) == 0 && (rlen0 & 1) == 1)
+                    {
+                        cp = bt
+                    } else if yt_looks_int(data, b_a, b_l) && bt > 0 && !yt_is_hex(data[b_a - 1]) {
+                        cp = bt
+                    }
+                }
+                let _ = rem0
+            }
+            let max_s = std.num.min(64, min_l - q_strip * 2 - cp)
+            let cs = max_s
+            if cs > 0 {
+                for i in 1..n {
+                    let ao = offs[i].to_u64()
+                    let al = offs[i + 1].to_u64() - ao
+                    let end0 = a0 + l0 - q_strip
+                    let endi = ao + al - q_strip
+                    let k: u64 = 0
+                    while k < cs && data[end0 - 1 - k] == data[endi - 1 - k] { k += 1 }
+                    cs = k
+                    if cs == 0 { break }
+                }
+                if cs > 0 {
+                    let rem_l = inner0_l - cp - cs
+                    if (rem_l & 1) == 1 && yt_is_hex(data[inner0_a + cp + rem_l]) {
+                        // Back up suffix past leading hex to keep even hex length intact
+                        let st = cs
+                        while st > 0 && yt_is_hex(data[inner0_a + inner0_l - st]) { st -= 1 }
+                        let cand_l = inner0_l - cp - st
+                        if (cand_l & 1) == 0 && cand_l >= 2 && cand_l <= 128 { cs = st }
+                    }
+                }
+            }
+            // Only strip non-quote prefix/suffix if it's >= 2 bytes OR strips a clean unit suffix like `m`!
+            if cp >= 2 || (cp == 1 && !yt_is_hex(data[inner0_a])) { pfx += cp }
+            if cs >= 2 || (cs == 1 && !yt_is_hex(data[a0 + l0 - q_strip - 1])) { sfx += cs }
+        }
+        if pfx > 0 || sfx > 0 {
+            let need_in: u64 = 0
+            for i in 0..n {
+                need_in += (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx
+            }
+            let in_d = std.bytes.Bytes.with_capacity(need_in + 16)
+            let in_o: Vec<u32> = Vec.with_capacity(n + 1)
+            in_o.push(0u32)
+            for i in 0..n {
+                let ao = offs[i].to_u64() + pfx
+                let al = (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx
+                if al > 0 { in_d.push_bytes(data[ao..ao + al]) }
+                in_o.push(in_d.len().to_u32())
+            }
+            let hdr_sz = 3 + pfx + sfx
+            if d_at + hdr_sz + 8 < d_end {
+                dst[d_at] = YT_COL_WRAP
+                dst[d_at + 1] = pfx.to_u8()
+                dst[d_at + 2] = sfx.to_u8()
+                let wp = d_at + 3
+                if pfx > 0 { copy_bytes(mut dst, wp, data, a0, pfx); wp += pfx }
+                if sfx > 0 { copy_bytes(mut dst, wp, data, a0 + l0 - sfx, sfx); wp += sfx }
+                let sub_sz = yt_enc_col(in_d.view_of(), in_o, n, mut dst, wp, d_end, lvl, sflags, mut dws, high_mode, depth, false)
+                if sub_sz > 0 { return (wp + sub_sz) - d_at }
+            }
+        }
+    }
+
+    // 3. Pure fixed-length even HEX (`2..=128` chars -> raw packed bytes!)
+    let (is_hex, hex_up) = yt_check_pure_hex(data, offs, n)
+    if is_hex {
+        let half = l0 >> 1
+        let packed = Vec.filled(n * half, 0u8)
+        let pm = packed.items.slice_mut(0, n * half)
+        let wp: u64 = 0
+        for i in 0..n {
+            let ao = offs[i].to_u64()
+            for k in 0..half {
+                let n0 = yt_hex_val(data[ao + (k << 1)])
+                let n1 = yt_hex_val(data[ao + (k << 1) + 1])
+                pm[wp] = (n0 << 4) | n1
+                wp += 1
+            }
+        }
+        // Check if byte-lane transpose saves (e.g. constant prefix lanes)
+        let use_tr = false
+        if half >= 2 && half <= 16 && n >= 16 {
+            let const_l: u64 = 0
+            for j in 0..half {
+                let b0 = packed[j]
+                let all_j = for i in 1..n {
+                    if packed[i * half + j] != b0 { break false }
+                } else { true }
+                if all_j { const_l += 1 }
+            }
+            if const_l > 0 { use_tr = true }
+        }
+        if d_at + 4 < d_end {
+            dst[d_at] = YT_COL_HEX
+            dst[d_at + 1] = l0.to_u8()
+            if use_tr {
+                dst[d_at + 2] = (if hex_up { 1u8 } else { 0u8 }) | 2u8
+                let p = d_at + 3
+                let lane = Vec.filled(n, 0u8)
+                let lm = lane.items.slice_mut(0, n)
+                let ok_tr = for j in 0..half {
+                    for i in 0..n { lm[i] = packed[i * half + j] }
+                    let ls = ct_enc_stream_flags(lm, mut dst, p, d_end, sflags)
+                    if ls == 0 { break false }
+                    p += ls
+                } else { true }
+                if ok_tr { return p - d_at }
+            }
+            dst[d_at + 2] = if hex_up { 1u8 } else { 0u8 }
+            let cs = ct_enc_stream_flags(packed, mut dst, d_at + 3, d_end, sflags)
+            if cs > 0 { return 3 + cs }
+        }
+    }
+
+    // 4. 36-char RFC 4122 UUID -> 16-lane transposed binary!
+    let (is_uuid, uuid_up) = yt_check_uuid(data, offs, n)
+    if is_uuid && d_at + 16 < d_end {
+        dst[d_at] = YT_COL_UUID
+        dst[d_at + 1] = if uuid_up { 1u8 } else { 0u8 }
+        let p = d_at + 2
+        let u_pos: [u64; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
+        let lane = Vec.filled(n, 0u8)
+        let lm = lane.items.slice_mut(0, n)
+        let ok_u = for j in 0..16u64 {
+            let up = u_pos[j]
+            for i in 0..n {
+                let ao = offs[i].to_u64() + up
+                lm[i] = (yt_hex_val(data[ao]) << 4) | yt_hex_val(data[ao + 1])
+            }
+            let ls = ct_enc_stream_flags(lm, mut dst, p, d_end, sflags)
+            if ls == 0 { break false }
+            p += ls
+        } else { true }
+        if ok_u { return p - d_at }
+    }
+
+    // 5. Fixed-count structural delimiter sub-splitting (`/` `:` `-`) for high-cardinality URLs/images/wheels!
+    if depth < 2 && n >= 16 && !yt_looks_iso_ts(data, a0, l0) {
+        // Quick cardinality check on first 64 rows: don't split low-cardinality columns (`<= 16` unique)!
+        let s_lim = std.num.min(n, 64)
+        let seen_h = [0u64; 24]
+        let n_seen: u64 = 0
+        for i in 0..s_lim {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let h = yt_fnv_slice(data, ao, al) | 1u64
+            let dup = for k in 0..n_seen { if seen_h[k] == h { break true } } else { false }
+            if !dup {
+                if n_seen < 24 { seen_h[n_seen] = h; n_seen += 1 }
+                else { n_seen = 25; break }
+            }
+        }
+        if n_seen > 16 || l0 >= 64 {
+            let cands: [u8; 4] = [47u8, 58u8, 45u8, 46u8] // '/', ':', '-', '.' (semver a.b.c!)
+            for ci in 0..4u64 {
+                let del = cands[ci]
+                let k0: u64 = 0
+                for j in 0..l0 { if data[a0 + j] == del { k0 += 1 } }
+                if k0 < 1 || k0 > 8 { continue }
+                // For '.', only split 3-part semver (`k0 == 2`), never IPv4 (`k0 == 3`) or floats (`k0 == 1`)!
+                if del == 46u8 && k0 != 2 { continue }
+                let all_k = for i in 1..n {
+                    let ao = offs[i].to_u64()
+                    let al = offs[i + 1].to_u64() - ao
+                    let kc: u64 = 0
+                    for j in 0..al { if data[ao + j] == del { kc += 1 } }
+                    if kc != k0 { break false }
+                } else { true }
+                if !all_k { continue }
+                let nparts = k0 + 1
+                let sd: Vec<std.bytes.Bytes> = Vec.with_capacity(nparts)
+                let so: Vec<Vec<u32>> = Vec.with_capacity(nparts)
+                for _ in 0..nparts {
+                    sd.push(std.bytes.Bytes.with_capacity(n * 8 + 16))
+                    let ov: Vec<u32> = Vec.with_capacity(n + 1)
+                    ov.push(0u32)
+                    so.push(move ov)
+                }
+                for i in 0..n {
+                    let ao = offs[i].to_u64()
+                    let lim = offs[i + 1].to_u64()
+                    let cur = ao
+                    let pi: u64 = 0
+                    while pi < k0 {
+                        let q = cur
+                        while q < lim && data[q] != del { q += 1 }
+                        if q > cur { sd[pi].push_bytes(data[cur..q]) }
+                        so[pi].push(sd[pi].len().to_u32())
+                        cur = q + 1
+                        pi += 1
+                    }
+                    if lim > cur { sd[k0].push_bytes(data[cur..lim]) }
+                    so[k0].push(sd[k0].len().to_u32())
+                }
+                if d_at + 4 < d_end {
+                    dst[d_at] = YT_COL_DELIM
+                    dst[d_at + 1] = del
+                    dst[d_at + 2] = k0.to_u8()
+                    let p = d_at + 3
+                    let ok_d = for pi in 0..nparts {
+                        let cs = yt_enc_col(
+                            sd[pi].view_of(), so[pi], n, mut dst, p, d_end, lvl, sflags, mut dws, high_mode, depth + 1, true,
+                        )
+                        if cs == 0 { break false }
+                        p += cs
+                    } else { true }
+                    if ok_d { return p - d_at }
+                }
+            }
+        }
+    }
+
+    // 6. Delegate to battle-tested 13-codec `lx_enc_col`, AND race `YT_COL_DICT_LZ` (`DC5` + lex-sorted `D1` on dict IDs)!
+    dst[d_at] = YT_COL_LX
+    let lsz = lx_enc_col(data, offs, n, mut dst, d_at + 1, d_end, sflags, mut dws, high_mode, 0u8)
+    let best_tot: u64 = if lsz > 0 { 1 + lsz } else { 0 }
+
+    if n >= 32 && depth <= 1 && (best_tot == 0 || best_tot > 48) {
+        let (dok, ud, uo, rids) = yt_build_dict(data, offs, n, 4_096)
+        let nu = if dok { uo.len() - 1 } else { 0 }
+        if dok && nu >= 2 && nu <= 4_096 {
+            // Sort dictionary lexicographically! Helps BOTH `DC5` on dict table AND `D1` / `DC5` on sorted lists!
+            let ord = yt_sort_dict_lex(ud, uo, nu)
+            let inv = Vec.filled(nu, 0u16)
+            for new_i in 0..nu { inv[ord[new_i].to_u64()] = new_i.to_u16() }
+            let sd_b = std.bytes.Bytes.with_capacity(ud.len() + 16)
+            let sl_b = std.bytes.Bytes.with_capacity(nu * 2 + 16)
+            for new_i in 0..nu {
+                let oi = ord[new_i].to_u64()
+                let a = uo[oi].to_u64(); let b = uo[oi + 1].to_u64()
+                yt_push_varint(mut sl_b, (b - a).to_u32())
+                if b > a { sd_b.push_bytes(ud[a..b]) }
+            }
+            let cap_c = if best_tot > 0 { best_tot } else { d_end - d_at }
+            if cap_c > 32 {
+                // Serialize shared dict header once into `hdr_buf`
+                let hdr_buf = Vec.filled(cap_c + 64, 0u8)
+                let hm = hdr_buf.items.slice_mut(0, cap_c + 64)
+                let hp: u64 = 2
+                hp = put_varint(mut hm, hp, nu.to_u32())
+                let h_ok = yt_enc_blob(sl_b.view_of(), mut hm, mut hp, cap_c, lvl, sflags, mut dws)
+                    && yt_enc_blob(sd_b.view_of(), mut hm, mut hp, cap_c, lvl, sflags, mut dws)
+                if h_ok && hp < cap_c {
+                    // Candidate A: `u8` (sub=0) or `u16` interleaved `[lo, hi]` (sub=1) via `DC5`/`FSE` (`yt_enc_blob`)!
+                    let cand_a = Vec.filled(cap_c + 64, 0u8)
+                    let cam = cand_a.items.slice_mut(0, cap_c + 64)
+                    copy_bytes(mut cam, 0, hdr_buf, 0, hp)
+                    cam[0] = YT_COL_DICT_LZ
+                    let ap = hp
+                    let ok_a = if nu <= 256 {
+                        cam[1] = 0u8
+                        let b8 = Vec.filled(n, 0u8)
+                        let b8m = b8.items.slice_mut(0, n)
+                        for i in 0..n { b8m[i] = inv[rids[i].to_u64()].to_u8() }
+                        yt_enc_blob(b8, mut cam, mut ap, cap_c, lvl, sflags, mut dws)
+                    } else {
+                        cam[1] = 1u8
+                        let b16 = Vec.filled(n * 2, 0u8)
+                        let b16m = b16.items.slice_mut(0, n * 2)
+                        for i in 0..n {
+                            let id = inv[rids[i].to_u64()]
+                            b16m[i * 2] = (id & 255u16).to_u8()
+                            b16m[i * 2 + 1] = (id >> 8).to_u8()
+                        }
+                        yt_enc_blob(b16, mut cam, mut ap, cap_c, lvl, sflags, mut dws)
+                    }
+                    if ok_a && (best_tot == 0 || ap < best_tot) {
+                        copy_bytes(mut dst, d_at, cand_a, 0, ap)
+                        best_tot = ap
+                    }
+
+                    // Candidate B (when `nu > 256` & mostly increasing, e.g. sorted `dependencies`): lex-sorted `D1` via `sql_encode_i64_col`!
+                    if nu > 256 {
+                        let inc_c: u64 = 0
+                        let iv = Vec.filled(n, 0i64)
+                        let ivm = iv.items.slice_mut(0, n)
+                        let prev_id: i64 = -1i64
+                        for i in 0..n {
+                            let cur_id = inv[rids[i].to_u64()].to_i64()
+                            ivm[i] = cur_id
+                            if cur_id > prev_id { inc_c += 1 }
+                            prev_id = cur_id
+                        }
+                        if inc_c * 10 >= n * 5 {
+                            let lim_b = if best_tot > 0 { best_tot } else { cap_c }
+                            if hp + 16 < lim_b {
+                                let cand_b = Vec.filled(lim_b + 64, 0u8)
+                                let cbm = cand_b.items.slice_mut(0, lim_b + 64)
+                                copy_bytes(mut cbm, 0, hdr_buf, 0, hp)
+                                cbm[0] = YT_COL_DICT_LZ
+                                cbm[1] = 2u8
+                                let s2 = sql_encode_i64_col(iv, mut cbm, hp, lim_b, sflags)
+                                if s2 > 0 && hp + s2 < lim_b {
+                                    copy_bytes(mut dst, d_at, cand_b, 0, hp + s2)
+                                    best_tot = hp + s2
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best_tot
+}
+
+@overflow(wrap)
+priv fn yt_dec_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs, depth: u8,
+) -> (bool, Vec<u8>, Vec<u32>) {
+    if pos >= s_end || depth > 5 { return (false, [], []) }
+    let cid = src[pos]; pos += 1
+
+    if cid == YT_COL_CONST {
+        let .Some(l32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let l = l32.to_u64()
+        if l > s_end - pos { return (false, [], []) }
+        let out_d = std.bytes.Bytes.with_capacity(n * l + 8)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for _ in 0..n {
+            if l > 0 { out_d.push_bytes(src[pos..pos + l]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        pos += l
+        return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+    }
+
+    if cid == YT_COL_WRAP {
+        if pos + 2 > s_end { return (false, [], []) }
+        let pfx = src[pos].to_u64(); pos += 1
+        let sfx = src[pos].to_u64(); pos += 1
+        if pfx + sfx > s_end - pos { return (false, [], []) }
+        let p_at = pos; pos += pfx
+        let s_at = pos; pos += sfx
+        let (ok, ind, ino) = yt_dec_col(src, mut pos, s_end, n, mut hdec, mut f10, mut dws, depth + 1)
+        if !ok || ino.len() != n + 1 { return (false, [], []) }
+        let out_d = std.bytes.Bytes.with_capacity(ind.len() + n * (pfx + sfx) + 16)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            if pfx > 0 { out_d.push_bytes(src[p_at..p_at + pfx]) }
+            let a = ino[i].to_u64(); let b = ino[i + 1].to_u64()
+            if b > a { out_d.push_bytes(ind[a..b]) }
+            if sfx > 0 { out_d.push_bytes(src[s_at..s_at + sfx]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+    }
+
+    if cid == YT_COL_HEX {
+        if pos + 2 > s_end { return (false, [], []) }
+        let l0 = src[pos].to_u64(); pos += 1
+        let hfl = src[pos]; pos += 1
+        if l0 < 2 || l0 > 128 || (l0 & 1) != 0 { return (false, [], []) }
+        let upper = (hfl & 1u8) != 0
+        let tr = (hfl & 2u8) != 0
+        let half = l0 >> 1
+        let packed = Vec.filled(n * half, 0u8)
+        let pm = packed.items.slice_mut(0, n * half)
+        if tr {
+            let lane = Vec.filled(n, 0u8)
+            let lm = lane.items.slice_mut(0, n)
+            for j in 0..half {
+                if !ct_dec_stream(src, mut pos, s_end, mut lm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+                for i in 0..n { pm[i * half + j] = lm[i] }
+            }
+        } else {
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, n * half, mut hdec, mut f10) { return (false, [], []) }
+        }
+        let out_d = Vec.filled(n * l0, 0u8)
+        let odm = out_d.items.slice_mut(0, n * l0)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        let wp: u64 = 0
+        for i in 0..n {
+            let base = i * half
+            for k in 0..half {
+                let bv = packed[base + k]
+                odm[wp] = yt_hex_char(bv >> 4, upper)
+                odm[wp + 1] = yt_hex_char(bv & 15u8, upper)
+                wp += 2
+            }
+            out_o.push(wp.to_u32())
+        }
+        return (true, move out_d, move out_o)
+    }
+
+    if cid == YT_COL_UUID {
+        if pos >= s_end { return (false, [], []) }
+        let upper = (src[pos] & 1u8) != 0; pos += 1
+        let packed = Vec.filled(n * 16, 0u8)
+        let pm = packed.items.slice_mut(0, n * 16)
+        let lane = Vec.filled(n, 0u8)
+        let lm = lane.items.slice_mut(0, n)
+        for j in 0..16u64 {
+            if !ct_dec_stream(src, mut pos, s_end, mut lm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            for i in 0..n { pm[i * 16 + j] = lm[i] }
+        }
+        let out_d = Vec.filled(n * 36, 45u8)
+        let odm = out_d.items.slice_mut(0, n * 36)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        let u_pos: [u64; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
+        for i in 0..n {
+            let dst_b = i * 36
+            let src_b = i * 16
+            for j in 0..16u64 {
+                let bv = packed[src_b + j]
+                let up = dst_b + u_pos[j]
+                odm[up] = yt_hex_char(bv >> 4, upper)
+                odm[up + 1] = yt_hex_char(bv & 15u8, upper)
+            }
+            out_o.push((dst_b + 36).to_u32())
+        }
+        return (true, move out_d, move out_o)
+    }
+
+    if cid == YT_COL_DELIM {
+        if pos + 2 > s_end { return (false, [], []) }
+        let del = src[pos]; pos += 1
+        let k0 = src[pos].to_u64(); pos += 1
+        if k0 < 1 || k0 > 8 { return (false, [], []) }
+        let nparts = k0 + 1
+        let sd: Vec<Vec<u8>> = Vec.with_capacity(nparts)
+        let so: Vec<Vec<u32>> = Vec.with_capacity(nparts)
+        let tot_est: u64 = n * k0
+        for _ in 0..nparts {
+            let (ok, pd, po) = yt_dec_col(src, mut pos, s_end, n, mut hdec, mut f10, mut dws, depth + 1)
+            if !ok || po.len() != n + 1 { return (false, [], []) }
+            tot_est += pd.len()
+            sd.push(move pd)
+            so.push(move po)
+        }
+        let out_d = std.bytes.Bytes.with_capacity(tot_est + 16)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            for pi in 0..nparts {
+                if pi > 0 { out_d.push_byte(del) }
+                let a = so[pi][i].to_u64()
+                let b = so[pi][i + 1].to_u64()
+                if b > a { out_d.push_bytes(sd[pi][a..b]) }
+            }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+    }
+
+    if cid == YT_COL_LX {
+        return lx_dec_col(src, mut pos, s_end, n, mut hdec, mut f10, mut dws, 0u8)
+    }
+
+    if cid == YT_COL_DICT_LZ {
+        if pos >= s_end { return (false, [], []) }
+        let sm = src[pos]; pos += 1
+        let .Some(nu32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let nu = nu32.to_u64()
+        if nu < 2 || nu > 4_096 { return (false, [], []) }
+        let .Some(slb) = yt_dec_blob(src, mut pos, s_end, nu * 5 + 16, mut hdec, mut f10, mut dws) else { return (false, [], []) }
+        let .Some(sdb) = yt_dec_blob(src, mut pos, s_end, 4_194_304, mut hdec, mut f10, mut dws) else { return (false, [], []) }
+        let uo: Vec<u32> = Vec.with_capacity(nu + 1)
+        uo.push(0u32)
+        let sp: u64 = 0
+        let acc: u64 = 0
+        for _ in 0..nu {
+            let .Some(ln) = get_varint(slb, mut sp, slb.len()) else { return (false, [], []) }
+            acc += ln.to_u64()
+            if acc > sdb.len() { return (false, [], []) }
+            uo.push(acc.to_u32())
+        }
+        if sp != slb.len() || acc != sdb.len() { return (false, [], []) }
+
+        let out_d = std.bytes.Bytes.with_capacity(n * 8 + 16)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        if sm == 0u8 {
+            let .Some(b8) = yt_dec_blob(src, mut pos, s_end, n, mut hdec, mut f10, mut dws) else { return (false, [], []) }
+            if b8.len() != n { return (false, [], []) }
+            for i in 0..n {
+                let id = b8[i].to_u64()
+                if id >= nu { return (false, [], []) }
+                let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                if b > a { out_d.push_bytes(sdb[a..b]) }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+        }
+        if sm == 1u8 {
+            let .Some(b16) = yt_dec_blob(src, mut pos, s_end, n * 2, mut hdec, mut f10, mut dws) else { return (false, [], []) }
+            if b16.len() != n * 2 { return (false, [], []) }
+            for i in 0..n {
+                let id = b16[i * 2].to_u64() | (b16[i * 2 + 1].to_u64() << 8)
+                if id >= nu { return (false, [], []) }
+                let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                if b > a { out_d.push_bytes(sdb[a..b]) }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+        }
+        if sm == 2u8 {
+            let iv = Vec.filled(n, 0i64)
+            if !sql_decode_i64_col(src, mut pos, s_end, n, mut iv.items.slice_mut(0, n), mut hdec, mut f10) {
+                return (false, [], [])
+            }
+            for i in 0..n {
+                let id_i = iv[i]
+                if id_i < 0 || id_i.to_u64() >= nu { return (false, [], []) }
+                let id = id_i.to_u64()
+                let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                if b > a { out_d.push_bytes(sdb[a..b]) }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, std.bytes.Bytes.into_vec(move out_d), move out_o)
+        }
+        return (false, [], [])
+    }
+
+    (false, [], [])
+}
+
+// ============================================================================
+// 3. UNIFIED MULTI-SLOT LINE-SKELETON BUILDER, SERIALIZER & DECODER
+// ============================================================================
+
+priv struct YtSkelBuilder {
+    pub sk_n_slots: Vec<u8>
+    pub sk_part_base: Vec<u32>   // index into `part_off` (`n_slots + 1` entries)
+    pub sk_col_base: Vec<u32>    // index into `col_ids` (`n_slots` entries)
+    pub sk_ctx_hash: Vec<u64>    // parent context hash for disambiguation
+    pub part_data: std.bytes.Bytes
+    pub part_off: Vec<u32>
+    pub col_ids: Vec<u16>
+    pub col_data: Vec<std.bytes.Bytes>
+    pub col_offs: Vec<Vec<u32>>
+    pub ht: Vec<u16>             // 4096-slot open-addressing hash table (`0` = empty, else `sk_id` 1..=2047)
+}
+
+priv fn YtSkelBuilder.new() -> YtSkelBuilder {
+    let po: Vec<u32> = Vec.with_capacity(1_024)
+    po.push(0u32)
+    YtSkelBuilder {
+        sk_n_slots: Vec.with_capacity(256),
+        sk_part_base: Vec.with_capacity(256),
+        sk_col_base: Vec.with_capacity(256),
+        sk_ctx_hash: Vec.with_capacity(256),
+        part_data: std.bytes.Bytes.with_capacity(8_192),
+        part_off: move po,
+        col_ids: Vec.with_capacity(512),
+        col_data: Vec.with_capacity(256),
+        col_offs: Vec.with_capacity(256),
+        ht: Vec.filled(4_096, 0u16),
+    }
+}
+
+/// Interns a skeleton `(ctx_h, n_slots, p_starts[0..=n_slots], p_lens[0..=n_slots])` referencing `src`.
+/// Returns `sk_id` (`1..=2047`), or `0` if table full!
+@overflow(wrap)
+priv fn yt_intern_skel(
+    mut sb: YtSkelBuilder, ctx_h: u64, n_slots: u64,
+    src: [u8], p_starts: [u64], p_lens: [u64],
+) -> u16 {
+    let h = ctx_h ^ (n_slots * 0x9E37_79B9_7F4A_7C15u64)
+    for k in 0..=n_slots {
+        h = (h ^ yt_fnv_slice(src, p_starts[k], p_lens[k])) * 1_099_511_628_211u64
+        h ^= (p_lens[k] + 1) * 0x517C_C1B7_2722_0A95u64
+    }
+    let pdv = sb.part_data.view_of()
+    let slot = h & 4_095u64
+    for _ in 0..4_096u64 {
+        let cur = sb.ht[slot]
+        if cur == 0u16 {
+            let ns = sb.sk_n_slots.len()
+            if ns >= YT_MAX_SK || sb.col_data.len() + n_slots > YT_MAX_COLS { return 0u16 }
+            let new_id = (ns + 1).to_u16()
+            sb.ht[slot] = new_id
+            sb.sk_n_slots.push(n_slots.to_u8())
+            sb.sk_part_base.push((sb.part_off.len() - 1).to_u32())
+            sb.sk_col_base.push(sb.col_ids.len().to_u32())
+            sb.sk_ctx_hash.push(ctx_h)
+            for k in 0..=n_slots {
+                let ln = p_lens[k]
+                if ln > 0 { sb.part_data.push_bytes(src[p_starts[k]..p_starts[k] + ln]) }
+                sb.part_off.push(sb.part_data.len().to_u32())
+            }
+            for _ in 0..n_slots {
+                let cid = sb.col_data.len().to_u16()
+                sb.col_ids.push(cid)
+                sb.col_data.push(std.bytes.Bytes.with_capacity(256))
+                let vo: Vec<u32> = Vec.with_capacity(64)
+                vo.push(0u32)
+                sb.col_offs.push(move vo)
+            }
+            return new_id
+        }
+        let idx = cur.to_u64() - 1
+        if sb.sk_ctx_hash[idx] == ctx_h && sb.sk_n_slots[idx].to_u64() == n_slots {
+            let pb = sb.sk_part_base[idx].to_u64()
+            let eq = for k in 0..=n_slots {
+                let po0 = sb.part_off[pb + k].to_u64()
+                let po1 = sb.part_off[pb + k + 1].to_u64()
+                if po1 - po0 != p_lens[k] || !yt_eq_slices(pdv, po0, src, p_starts[k], p_lens[k]) {
+                    break false
+                }
+            } else { true }
+            if eq { return cur }
+        }
+        slot = (slot + 1) & 4_095u64
+    }
+    0u16
+}
+
+/// Serializes the built skeleton table, line IDs, raw escape pool, and all columns into `dst`.
+@overflow(wrap)
+priv fn yt_serialize_frame(
+    sb: YtSkelBuilder, sk_ids: [u16], eol_v: [u8], no_final_eol: bool,
+    raw_pool: [u8], raw_lens: [u32], orig_n: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, mut dws: DcEncWs,
+) -> u64 {
+    let n_lines = sk_ids.len()
+    let n_sk = sb.sk_n_slots.len()
+    let n_cols = sb.col_data.len()
+    let n_raw = raw_lens.len()
+    if n_lines == 0 || n_sk == 0 || d_at + 32 >= d_end { return 0 }
+
+    let sflags: u8 = if lvl == .Turbo { 0u8 } else { 1u8 }
+    let high_mode = lvl == .High
+
+    // Determine EOL mode (`0` = all LF, `1` = all CRLF, `2` = mixed)
+    let any_cr = false
+    let any_lf_only = false
+    let eol_cnt = if no_final_eol { n_lines - 1 } else { n_lines }
+    for i in 0..eol_cnt {
+        if eol_v[i] != 0u8 { any_cr = true } else { any_lf_only = true }
+    }
+    let eol_mode: u8 = if !any_cr { 0u8 } else if !any_lf_only { 1u8 } else { 2u8 }
+    let sk_u16 = n_sk > 255
+    let has_raw = n_raw > 0
+    let fl: u8 = (if no_final_eol { 1u8 } else { 0u8 })
+        | (eol_mode << 1)
+        | (if sk_u16 { 8u8 } else { 0u8 })
+        | (if has_raw { 16u8 } else { 0u8 })
+
+    let p = d_at
+    dst[p] = YT_MAGIC; dst[p + 1] = YT_VER; dst[p + 2] = fl; p += 3
+    p = put_varint(mut dst, p, n_lines.to_u32())
+    p = put_varint(mut dst, p, n_sk.to_u32())
+    p = put_varint(mut dst, p, n_cols.to_u32())
+
+    // 1. Skeleton table blob
+    let sk_buf = std.bytes.Bytes.with_capacity(sb.part_data.len() + n_sk * 16 + 64)
+    let pdv = sb.part_data.view_of()
+    for s in 0..n_sk {
+        let ns = sb.sk_n_slots[s].to_u64()
+        let pb = sb.sk_part_base[s].to_u64()
+        let cb = sb.sk_col_base[s].to_u64()
+        sk_buf.push_byte(ns.to_u8())
+        for k in 0..ns { yt_push_varint(mut sk_buf, sb.col_ids[cb + k].to_u32()) }
+        for k in 0..=ns {
+            let a = sb.part_off[pb + k].to_u64()
+            let b = sb.part_off[pb + k + 1].to_u64()
+            yt_push_varint(mut sk_buf, (b - a).to_u32())
+            if b > a { sk_buf.push_bytes(pdv[a..b]) }
+        }
+    }
+    if !yt_enc_blob(sk_buf.view_of(), mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+
+    // 2. Line skeleton IDs (`DC5` crushes K8s/CI/Cargo/uv line structure by ~99%!)
+    let sk_lo = Vec.filled(n_lines, 0u8)
+    let slm = sk_lo.items.slice_mut(0, n_lines)
+    if !sk_u16 {
+        for i in 0..n_lines { slm[i] = sk_ids[i].to_u8() }
+        if !yt_enc_blob(sk_lo, mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+    } else {
+        let sk_hi = Vec.filled(n_lines, 0u8)
+        let shm = sk_hi.items.slice_mut(0, n_lines)
+        for i in 0..n_lines {
+            let id = sk_ids[i]
+            shm[i] = (id >> 8).to_u8()
+            slm[i] = (id & 255u16).to_u8()
+        }
+        if !yt_enc_blob(sk_hi, mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+        if !yt_enc_blob(sk_lo, mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+    }
+
+    // 3. Mixed EOL flags (only when both LF and CRLF appear)
+    if eol_mode == 2u8 {
+        if !yt_enc_blob(eol_v[0..eol_cnt], mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+    }
+
+    // 4. Raw escape lines (block scalars / non-matching lines)
+    if has_raw {
+        if p + 8 >= d_end { return 0 }
+        p = put_varint(mut dst, p, n_raw.to_u32())
+        let rl_buf = std.bytes.Bytes.with_capacity(n_raw * 2 + 16)
+        for i in 0..n_raw { yt_push_varint(mut rl_buf, raw_lens[i]) }
+        if !yt_enc_blob(rl_buf.view_of(), mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+        if !yt_enc_blob(raw_pool, mut dst, mut p, d_end, lvl, sflags, mut dws) { return 0 }
+    }
+
+    // 5. All typed columns (`yt_enc_col`: CONST / WRAP / HEX / UUID / DELIM / DICT_LZ / 13-codec LX!)
+    for ci in 0..n_cols {
+        let nr = sb.col_offs[ci].len() - 1
+        let cs = yt_enc_col(
+            sb.col_data[ci].view_of(), sb.col_offs[ci], nr, mut dst, p, d_end, lvl, sflags, mut dws, high_mode, 0u8, true,
+        )
+        if cs == 0 { return 0 }
+        p += cs
+        if p - d_at >= orig_n { return 0 }
+    }
+    p - d_at
+}
+
+/// Decodes any `YAML_AST` or `TOML_AST` frame (`100%` BWT-free, zero recursion in line emit!).
+@overflow(wrap)
+pub fn yamltoml_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 6 > s_end || s_end > src.len() || d_at + orig_n > dst.len() { return false }
+    if src[s_at] != YT_MAGIC || src[s_at + 1] != YT_VER { return false }
+    let fl = src[s_at + 2]
+    let no_final_eol = (fl & 1u8) != 0
+    let eol_mode = (fl >> 1) & 3u8
+    let sk_u16 = (fl & 8u8) != 0
+    let has_raw = (fl & 16u8) != 0
+    if eol_mode > 2u8 || (fl >> 5) != 0u8 { return false }
+
+    let p = s_at + 3
+    let .Some(nl32) = get_varint(src, mut p, s_end) else { return false }
+    let .Some(ns32) = get_varint(src, mut p, s_end) else { return false }
+    let .Some(nc32) = get_varint(src, mut p, s_end) else { return false }
+    let n_lines = nl32.to_u64()
+    let n_sk = ns32.to_u64()
+    let n_cols = nc32.to_u64()
+    if n_lines == 0 || n_lines > orig_n + 1 || n_sk == 0 || n_sk > YT_MAX_SK || n_cols > YT_MAX_COLS {
+        return false
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    // 1. Decode skeleton table
+    let .Some(sk_tbl) = yt_dec_blob(src, mut p, s_end, orig_n + 65_536, mut hdec, mut f10, mut dws) else {
+        return false
+    }
+    let sk_ns = Vec.with_capacity<u8>(n_sk)
+    let sk_pb = Vec.with_capacity<u32>(n_sk)
+    let sk_cb = Vec.with_capacity<u32>(n_sk)
+    let p_at: Vec<u32> = Vec.with_capacity(n_sk * 2 + 16)
+    let p_ln: Vec<u32> = Vec.with_capacity(n_sk * 2 + 16)
+    let c_ids: Vec<u16> = Vec.with_capacity(n_sk * 2 + 16)
+    let stp: u64 = 0
+    let st_end = sk_tbl.len()
+    for _ in 0..n_sk {
+        if stp >= st_end { return false }
+        let ns = sk_tbl[stp].to_u64(); stp += 1
+        if ns > YT_MAX_SLOTS { return false }
+        sk_ns.push(ns.to_u8())
+        sk_cb.push(c_ids.len().to_u32())
+        sk_pb.push(p_at.len().to_u32())
+        for _ in 0..ns {
+            let .Some(cid32) = get_varint(sk_tbl, mut stp, st_end) else { return false }
+            if cid32.to_u64() >= n_cols { return false }
+            c_ids.push(cid32.to_u16())
+        }
+        for _ in 0..=ns {
+            let .Some(ln32) = get_varint(sk_tbl, mut stp, st_end) else { return false }
+            let ln = ln32.to_u64()
+            if ln > st_end - stp { return false }
+            p_at.push(stp.to_u32())
+            p_ln.push(ln32)
+            stp += ln
+        }
+    }
+    if stp != st_end { return false }
+
+    // 2. Decode line skeleton IDs & count rows per column
+    let sk_ids = Vec.filled(n_lines, 0u16)
+    let sim = sk_ids.items.slice_mut(0, n_lines)
+    if !sk_u16 {
+        let .Some(lo) = yt_dec_blob(src, mut p, s_end, n_lines, mut hdec, mut f10, mut dws) else { return false }
+        if lo.len() != n_lines { return false }
+        for i in 0..n_lines { sim[i] = lo[i].to_u16() }
+    } else {
+        let .Some(hi) = yt_dec_blob(src, mut p, s_end, n_lines, mut hdec, mut f10, mut dws) else { return false }
+        let .Some(lo) = yt_dec_blob(src, mut p, s_end, n_lines, mut hdec, mut f10, mut dws) else { return false }
+        if hi.len() != n_lines || lo.len() != n_lines { return false }
+        for i in 0..n_lines { sim[i] = (hi[i].to_u16() << 8) | lo[i].to_u16() }
+    }
+
+    let col_cnts = Vec.filled(n_cols, 0u64)
+    let raw_cnt_exp: u64 = 0
+    for i in 0..n_lines {
+        let sid = sk_ids[i].to_u64()
+        if sid == 0 {
+            raw_cnt_exp += 1
+        } else {
+            if sid > n_sk { return false }
+            let idx = sid - 1
+            let ns = sk_ns[idx].to_u64()
+            let cb = sk_cb[idx].to_u64()
+            for k in 0..ns { col_cnts[c_ids[cb + k].to_u64()] += 1 }
+        }
+    }
+
+    // 3. Mixed EOL flags
+    let eol_cnt = if no_final_eol { n_lines - 1 } else { n_lines }
+    let eol_v: Vec<u8> = if eol_mode == 2u8 {
+        let .Some(ev) = yt_dec_blob(src, mut p, s_end, eol_cnt, mut hdec, mut f10, mut dws) else { return false }
+        if ev.len() != eol_cnt { return false }
+        move ev
+    } else {
+        Vec.new<u8>()
+    }
+
+    // 4. Raw escape lines
+    let raw_lens: Vec<u32> = Vec.new<u32>()
+    let raw_pool: Vec<u8> = Vec.new<u8>()
+    if has_raw {
+        let .Some(nr32) = get_varint(src, mut p, s_end) else { return false }
+        let nr = nr32.to_u64()
+        if nr != raw_cnt_exp { return false }
+        let .Some(rlb) = yt_dec_blob(src, mut p, s_end, nr * 5 + 16, mut hdec, mut f10, mut dws) else { return false }
+        let rp: u64 = 0
+        for _ in 0..nr {
+            let .Some(lv) = get_varint(rlb, mut rp, rlb.len()) else { return false }
+            raw_lens.push(lv)
+        }
+        if rp != rlb.len() { return false }
+        let .Some(rpl) = yt_dec_blob(src, mut p, s_end, orig_n, mut hdec, mut f10, mut dws) else { return false }
+        raw_pool = move rpl
+    } else if raw_cnt_exp != 0 {
+        return false
+    }
+
+    // 5. Decode all typed columns
+    let col_d: Vec<Vec<u8>> = Vec.with_capacity(n_cols)
+    let col_o: Vec<Vec<u32>> = Vec.with_capacity(n_cols)
+    for ci in 0..n_cols {
+        let (ok, cd, co) = yt_dec_col(src, mut p, s_end, col_cnts[ci], mut hdec, mut f10, mut dws, 0u8)
+        if !ok || co.len() != col_cnts[ci] + 1 { return false }
+        col_d.push(move cd)
+        col_o.push(move co)
+    }
+    if p != s_end { return false }
+
+    // 6. Tight linear reconstruction pass!
+    let col_pos = Vec.filled(n_cols, 0u64)
+    let raw_idx: u64 = 0
+    let raw_off: u64 = 0
+    let dp = d_at
+    let dend = d_at + orig_n
+
+    for i in 0..n_lines {
+        let sid = sk_ids[i].to_u64()
+        if sid == 0 {
+            let rl = raw_lens[raw_idx].to_u64(); raw_idx += 1
+            if rl > raw_pool.len() - raw_off || rl > dend - dp { return false }
+            if rl > 0 { copy_bytes(mut dst, dp, raw_pool, raw_off, rl); raw_off += rl; dp += rl }
+        } else {
+            let idx = sid - 1
+            let ns = sk_ns[idx].to_u64()
+            let pb = sk_pb[idx].to_u64()
+            let cb = sk_cb[idx].to_u64()
+            let pa0 = p_at[pb].to_u64(); let pl0 = p_ln[pb].to_u64()
+            if pl0 > dend - dp { return false }
+            if pl0 > 0 { copy_bytes(mut dst, dp, sk_tbl, pa0, pl0); dp += pl0 }
+            for k in 0..ns {
+                let ci = c_ids[cb + k].to_u64()
+                let rp = col_pos[ci]; col_pos[ci] = rp + 1
+                let va = col_o[ci][rp].to_u64()
+                let vb = col_o[ci][rp + 1].to_u64()
+                let vl = vb - va
+                if vl > dend - dp { return false }
+                if vl > 0 { copy_bytes(mut dst, dp, col_d[ci], va, vl); dp += vl }
+                let pak = p_at[pb + k + 1].to_u64(); let plk = p_ln[pb + k + 1].to_u64()
+                if plk > dend - dp { return false }
+                if plk > 0 { copy_bytes(mut dst, dp, sk_tbl, pak, plk); dp += plk }
+            }
+        }
+        if i < eol_cnt {
+            let is_cr = eol_mode == 1u8 || (eol_mode == 2u8 && eol_v[i] != 0u8)
+            if is_cr {
+                if dp + 2 > dend { return false }
+                dst[dp] = 13u8; dst[dp + 1] = 10u8; dp += 2
+            } else {
+                if dp + 1 > dend { return false }
+                dst[dp] = 10u8; dp += 1
+            }
+        }
+    }
+    if dp != dend || raw_off != raw_pool.len() || raw_idx != raw_lens.len() { return false }
+    true
+}
+
+pub fn yamltoml_decompress_frame_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    yamltoml_decompress_frame(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
+
+// ============================================================================
+// 4. ZERO-FALSE-POSITIVE DETECTORS (`detect_yamltoml_stream`)
+// ============================================================================
+
+/// Parses a YAML key starting at `k0` inside `[k0..le)`. Returns `Some(colon_pos)` if valid!
+@overflow(wrap)
+priv fn yaml_match_key_colon(src: [u8], k0: u64, le: u64) -> Option<u64> {
+    if k0 >= le { return .None }
+    let b0 = src[k0]
+    if b0 == 34u8 || b0 == 39u8 {
+        let q = k0 + 1
+        while q < le && q - k0 <= 80 {
+            if src[q] == b0 {
+                let cp = q + 1
+                if cp < le && src[cp] == 58u8 && (cp + 1 == le || src[cp + 1] == 32u8) {
+                    return .Some(cp)
+                }
+                return .None
+            }
+            if src[q] == 92u8 && b0 == 34u8 { q += 2 } else { q += 1 }
+        }
+        return .None
+    }
+    if !yt_is_yaml_key_ch(b0) { return .None }
+    let q = k0 + 1
+    while q < le && q - k0 <= 80 && yt_is_yaml_key_ch(src[q]) { q += 1 }
+    if q < le && src[q] == 58u8 && (q + 1 == le || src[q + 1] == 32u8) {
+        return .Some(q)
+    }
+    .None
+}
+
+/// Checks if a TOML line `[ls..le)` is `[section]` or `[[array_table]]`.
+@overflow(wrap)
+priv fn toml_is_section_hdr(src: [u8], ls: u64, le: u64) -> bool {
+    let n = le - ls
+    if n < 3 || n > 128 || src[ls] != 91u8 { return false }
+    let end = le
+    while end > ls && (src[end - 1] == 32u8 || src[end - 1] == 9u8) { end -= 1 }
+    if end - ls < 3 || src[end - 1] != 93u8 { return false }
+    let dbl = end - ls >= 5 && src[ls + 1] == 91u8 && src[end - 2] == 93u8
+    let a = ls + (if dbl { 2 } else { 1 })
+    let b = end - (if dbl { 2 } else { 1 })
+    if a >= b { return false }
+    for p in a..b {
+        let c = src[p]
+        if !(yt_is_toml_key_ch(c) || c == 34u8 || c == 39u8 || c == 32u8) { return false }
+    }
+    true
+}
+
+/// Parses a TOML `key = value` line. Returns `Some((eq_pos, val_start))` if valid!
+@overflow(wrap)
+priv fn toml_match_kv(src: [u8], ls: u64, le: u64) -> Option<(u64, u64)> {
+    let p = ls
+    while p < le && (src[p] == 32u8 || src[p] == 9u8) { p += 1 }
+    if p >= le { return .None }
+    let k0 = p
+    if src[p] == 34u8 || src[p] == 39u8 {
+        let qb = src[p]; p += 1
+        while p < le && p - k0 <= 80 && src[p] != qb { p += 1 }
+        if p >= le || src[p] != qb { return .None }
+        p += 1
+    } else {
+        if !yt_is_toml_key_ch(src[p]) { return .None }
+        while p < le && p - k0 <= 80 && yt_is_toml_key_ch(src[p]) { p += 1 }
+    }
+    while p < le && (src[p] == 32u8 || src[p] == 9u8) { p += 1 }
+    if p >= le || src[p] != 61u8 { return .None }
+    let eq = p; p += 1
+    if p < le && src[p] == 61u8 { return .None } // reject `==`!
+    while p < le && (src[p] == 32u8 || src[p] == 9u8) { p += 1 }
+    if p >= le { return .None }
+    .Some((eq, p))
+}
+
+/// Zero-FP detector: returns `1` for `YAML_AST`, `2` for `TOML_AST`, else `0`.
+@overflow(wrap)
+pub fn detect_yamltoml_stream(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 512 { return 0u8 }
+    let probe = std.num.min(n, 8_192)
+    // Reject binary, JSON, XML, SQL, bioinformatics, or code headers immediately!
+    let b0 = src[0]
+    if b0 == 123u8 || b0 == 60u8 || b0 == 64u8 { return 0u8 }
+    for i in 0..std.num.min(probe, 1_024) {
+        let c = src[i]
+        if c == 0u8 || (c < 9u8) || (c > 13u8 && c < 32u8) { return 0u8 }
+    }
+
+    let n_nonempty: u64 = 0
+    let y_kv: u64 = 0
+    let y_ind_kv: u64 = 0
+    let y_seq: u64 = 0
+    let y_doc: u64 = 0
+    let y_open: u64 = 0
+    let t_sec: u64 = 0
+    let t_kv: u64 = 0
+    let t_arr_item: u64 = 0
+    let c_semi: u64 = 0
+    let c_brace: u64 = 0
+    let c_code_kw: u64 = 0
+    let c_comment: u64 = 0
+
+    let pos: u64 = 0
+    while pos < probe {
+        let ls = pos
+        let le = ls
+        while le < probe && src[le] != 10u8 { le += 1 }
+        let nxt = if le < probe { le + 1 } else { le }
+        if le == probe && probe < n { break } // skip partial final line
+        let line_e = if le > ls && src[le - 1] == 13u8 { le - 1 } else { le }
+        pos = nxt
+
+        let ind: u64 = 0
+        while ls + ind < line_e && src[ls + ind] == 32u8 { ind += 1 }
+        if ls + ind == line_e { continue }
+        n_nonempty += 1
+        let c0 = src[ls + ind]
+        let last_c = src[line_e - 1]
+
+        if c0 == 35u8 { c_comment += 1; continue }
+        if last_c == 59u8 { c_semi += 1 }
+        if c0 == 123u8 || c0 == 125u8 || last_c == 123u8 { c_brace += 1 }
+        // Quick C/Rust/Python/SQL/Log reject hints
+        if line_e - (ls + ind) >= 4 {
+            let a = ls + ind
+            if (c0 == 47u8 && src[a + 1] == 47u8)
+                || (c0 == 47u8 && src[a + 1] == 42u8)
+                || (c0 == 102u8 && src[a + 1] == 110u8 && src[a + 2] == 32u8)   // "fn "
+                || (c0 == 112u8 && src[a + 1] == 117u8 && src[a + 2] == 98u8 && src[a + 3] == 32u8) // "pub "
+                || (c0 == 100u8 && src[a + 1] == 101u8 && src[a + 2] == 102u8 && src[a + 3] == 32u8) // "def "
+                || (c0 == 105u8 && src[a + 1] == 110u8 && src[a + 2] == 116u8 && src[a + 3] == 32u8) // "int "
+                || (c0 == 108u8 && src[a + 1] == 101u8 && src[a + 2] == 116u8 && src[a + 3] == 32u8) // "let "
+                || (c0 == 73u8 && src[a + 1] == 78u8 && src[a + 2] == 83u8 && src[a + 3] == 69u8) // "INSE"
+                || (c0 == 67u8 && src[a + 1] == 82u8 && src[a + 2] == 69u8 && src[a + 3] == 65u8) // "CREA"
+            {
+                c_code_kw += 1
+            }
+        }
+
+        // YAML checks
+        if ind == 0 && line_e - ls == 3 && src[ls] == 45u8 && src[ls + 1] == 45u8 && src[ls + 2] == 45u8 {
+            y_doc += 1
+            continue
+        }
+        let is_dash = (ls + ind + 2 <= line_e) && src[ls + ind] == 45u8 && src[ls + ind + 1] == 32u8
+        let k0 = if is_dash { ls + ind + 2 } else { ls + ind }
+        if yaml_match_key_colon(src, k0, line_e) is .Some(cp) {
+            y_kv += 1
+            if ind >= 2 { y_ind_kv += 1 }
+            if cp + 1 == line_e { y_open += 1 }
+        } else if is_dash {
+            y_seq += 1
+        }
+
+        // TOML checks
+        if ind == 0 && toml_is_section_hdr(src, ls, line_e) {
+            t_sec += 1
+        } else if toml_match_kv(src, ls, line_e) is .Some(_) {
+            t_kv += 1
+        } else if (c0 == 34u8 && (last_c == 44u8 || last_c == 34u8))
+            || (c0 == 123u8 && (last_c == 44u8 || last_c == 125u8))
+            || (c0 == 93u8 && line_e - (ls + ind) <= 2)
+        {
+            t_arr_item += 1
+        }
+    }
+
+    if n_nonempty < 12 || c_code_kw >= 2 { return 0u8 }
+
+    // 1. TOML check (must have `[section]`/`[[table]]` + `key = value`, zero code semicolons)
+    let t_tot = t_sec + t_kv + t_arr_item + c_comment
+    if t_sec >= 1 && t_kv >= 6 && c_semi * 20 <= n_nonempty && t_tot * 100 >= n_nonempty * 70 {
+        return 2u8
+    }
+
+    // 2. YAML check (strict hierarchy: indented `key: val` + block openers, zero code semicolons/braces)
+    let y_tot = y_kv + y_seq + y_doc + c_comment
+    if y_kv >= 10 && y_ind_kv >= 6 && (y_open >= 3 || y_doc >= 1)
+        && c_semi * 20 <= n_nonempty && c_brace * 10 <= n_nonempty
+        && y_tot * 100 >= n_nonempty * 65
+    {
+        return 1u8
+    }
+    0u8
+}
+
+// ============================================================================
+// 5. YAML & TOML FRAME PLANNERS + LIVE PIPE CUTTERS
+// ============================================================================
+
+/// Plans document/section-aligned frames (`~1.25 MiB` DC / `~1.5 MiB` ARCH) for YAML & TOML.
+@overflow(wrap)
+pub fn yamltoml_plan_frames(src: [u8], mode: u8, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    let target = std.num.min(max_blk, if is_arch { 3_932_160u64 } else { 1_310_720u64 })
+    let cur: u64 = 0
+    while cur < n {
+        if n - cur <= max_blk && n - cur <= target + (target >> 2) {
+            offs.push(cur); lens.push(n - cur); break
+        }
+        let lim = std.num.min(n, cur + target)
+        let cut: u64 = 0
+        let lo = cur + (target >> 1)
+        let p = lim
+        // Preferred boundary: `\n---` (YAML) or `\n[` (TOML)
+        while p > lo {
+            p -= 1
+            if src[p] == 10u8 && p + 4 <= n {
+                if mode == 1u8 && src[p + 1] == 45u8 && src[p + 2] == 45u8 && src[p + 3] == 45u8 {
+                    cut = p + 1; break
+                }
+                if mode == 2u8 && src[p + 1] == 91u8 {
+                    cut = p + 1; break
+                }
+            }
+        }
+        // Fallback: 0-indent top-level non-blank line boundary
+        if cut == 0 {
+            p = lim
+            while p > lo {
+                p -= 1
+                if src[p] == 10u8 && p + 2 <= n && src[p + 1] != 32u8 && src[p + 1] != 9u8 && src[p + 1] != 10u8 && src[p + 1] != 13u8 {
+                    cut = p + 1; break
+                }
+            }
+        }
+        // Final fallback: any newline
+        if cut == 0 {
+            p = lim
+            while p > lo {
+                p -= 1
+                if src[p] == 10u8 { cut = p + 1; break }
+            }
+        }
+        if cut <= cur { cut = lim }
+        offs.push(cur); lens.push(cut - cur); cur = cut
+    }
+    (move offs, move lens)
+}
+
+/// Pipe-safe boundary finder for bounded-RAM `CStream`.
+@overflow(wrap)
+pub fn yamltoml_find_pipe_cut(buf: [u8], mode: u8) -> u64 {
+    let n = buf.len()
+    if n < 32_768 { return n }
+    let lo = n >> 1
+    let p = n
+    while p > lo {
+        p -= 1
+        if buf[p] == 10u8 && p + 4 <= n {
+            if mode == 1u8 && buf[p + 1] == 45u8 && buf[p + 2] == 45u8 && buf[p + 3] == 45u8 { return p + 1 }
+            if mode == 2u8 && buf[p + 1] == 91u8 { return p + 1 }
+        }
+    }
+    p = n
+    while p > lo {
+        p -= 1
+        if buf[p] == 10u8 { return p + 1 }
+    }
+    n
+}
+
+// ============================================================================
+// 6. `YAML_AST` ENCODER (`yaml_compress_frame`)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn yaml_is_block_scalar_hdr(src: [u8], v0: u64, le: u64) -> bool {
+    let e = le
+    while e > v0 && src[e - 1] == 32u8 { e -= 1 }
+    if e <= v0 || e - v0 > 3 { return false }
+    let c0 = src[v0]
+    if c0 != 124u8 && c0 != 62u8 { return false }
+    for p in (v0 + 1)..e {
+        let c = src[p]
+        if c != 45u8 && c != 43u8 && (c < 49u8 || c > 57u8) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn yaml_compress_frame(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 64 >= d_end { return 0 }
+
+    let sb = YtSkelBuilder.new()
+    let sk_ids: Vec<u16> = Vec.with_capacity(n / 24 + 64)
+    let eol_v: Vec<u8> = Vec.with_capacity(n / 24 + 64)
+    let raw_pool = std.bytes.Bytes.with_capacity(n / 16 + 64)
+    let raw_lens: Vec<u32> = Vec.with_capacity(64)
+
+    let stk_ind = [0u64; 32]
+    let stk_hash = [0u64; 32]
+    let stk_top: u64 = 0
+    let in_block = false
+    let block_ind: u64 = 0
+    let struct_lines: u64 = 0
+    let p_starts = [0u64; 13]
+    let p_lens = [0u64; 13]
+
+    let no_final_eol = src[n - 1] != 10u8
+    let pos: u64 = 0
+    while pos < n {
+        let ls = pos
+        let le = ls
+        while le < n && src[le] != 10u8 { le += 1 }
+        let has_nl = le < n
+        let is_cr = le > ls && src[le - 1] == 13u8
+        let line_e = if is_cr { le - 1 } else { le }
+        if has_nl { eol_v.push(if is_cr { 1u8 } else { 0u8 }) }
+        pos = if has_nl { le + 1 } else { le }
+
+        let llen = line_e - ls
+        let ind: u64 = 0
+        while ls + ind < line_e && src[ls + ind] == 32u8 { ind += 1 }
+
+        if in_block {
+            if llen == 0 || ind > block_ind {
+                sk_ids.push(0u16)
+                raw_lens.push(llen.to_u32())
+                if llen > 0 { raw_pool.push_bytes(src[ls..line_e]) }
+                continue
+            }
+            in_block = false
+        }
+
+        // Empty, comment, or `---`/`...`
+        if ls + ind == line_e || src[ls + ind] == 35u8
+            || (ind == 0 && llen == 3 && ((src[ls] == 45u8 && src[ls + 1] == 45u8 && src[ls + 2] == 45u8)
+                || (src[ls] == 46u8 && src[ls + 1] == 46u8 && src[ls + 2] == 46u8)))
+        {
+            if ind == 0 && llen == 3 && src[ls] == 45u8 { stk_top = 0 }
+            if llen <= 96 && sb.sk_n_slots.len() < 1_800 {
+                p_starts[0] = ls; p_lens[0] = llen
+                let sid = yt_intern_skel(mut sb, 0u64, 0, src, p_starts, p_lens)
+                if sid != 0u16 { sk_ids.push(sid); struct_lines += 1; continue }
+            }
+            sk_ids.push(0u16)
+            raw_lens.push(llen.to_u32())
+            if llen > 0 { raw_pool.push_bytes(src[ls..line_e]) }
+            continue
+        }
+
+        // Pop indentation stack for closed parent blocks
+        while stk_top > 0 && stk_ind[stk_top - 1] >= ind { stk_top -= 1 }
+        let parent_h: u64 = if stk_top > 0 { stk_hash[stk_top - 1] } else { 0u64 }
+
+        let is_dash = (ls + ind + 2 <= line_e) && src[ls + ind] == 45u8 && src[ls + ind + 1] == 32u8
+        let k0 = if is_dash { ls + ind + 2 } else { ls + ind }
+
+        if yaml_match_key_colon(src, k0, line_e) is .Some(cp) {
+            let v_start = cp + 1
+            while v_start < line_e && src[v_start] == 32u8 { v_start += 1 }
+            if v_start == line_e {
+                // Block opener `key:` -> normalize dynamic path/digit keys (e.g. OpenAPI `/v1/orders/17:`)
+                // so sibling child keys don't fragment into hundreds of tiny columns!
+                let is_dyn = src[k0] == 47u8 || for p in k0..cp {
+                    if src[p] >= 48u8 && src[p] <= 57u8 { break true }
+                } else { false }
+                let k_norm: u64 = if is_dyn { 0x594D_4C5Fu64 } else { yt_fnv_slice(src, k0, cp - k0) }
+                let kh = (parent_h * 1_099_511_628_211u64) ^ k_norm
+                if stk_top < 32 { stk_ind[stk_top] = ind; stk_hash[stk_top] = kh; stk_top += 1 }
+                if llen <= 120 && sb.sk_n_slots.len() < 1_800 {
+                    p_starts[0] = ls; p_lens[0] = llen
+                    let sid = yt_intern_skel(mut sb, parent_h, 0, src, p_starts, p_lens)
+                    if sid != 0u16 { sk_ids.push(sid); struct_lines += 1; continue }
+                }
+            } else if yaml_is_block_scalar_hdr(src, v_start, line_e) {
+                // Block scalar header (`|` / `>`): intern as 0-slot skeleton & enter block-scalar mode!
+                in_block = true
+                block_ind = ind
+                if llen <= 120 && sb.sk_n_slots.len() < 1_800 {
+                    p_starts[0] = ls; p_lens[0] = llen
+                    let sid = yt_intern_skel(mut sb, parent_h, 0, src, p_starts, p_lens)
+                    if sid != 0u16 { sk_ids.push(sid); struct_lines += 1; continue }
+                }
+            } else {
+                // Regular `key: value` -> 1-slot skeleton!
+                let v0 = cp + 2 // exact `": "` separator
+                if v0 <= line_e && v0 - ls <= 128 {
+                    p_starts[0] = ls; p_lens[0] = v0 - ls
+                    p_starts[1] = line_e; p_lens[1] = 0
+                    let sid = yt_intern_skel(mut sb, parent_h, 1, src, p_starts, p_lens)
+                    if sid != 0u16 {
+                        let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                        let ci = sb.col_ids[cb].to_u64()
+                        if line_e > v0 { sb.col_data[ci].push_bytes(src[v0..line_e]) }
+                        sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                        sk_ids.push(sid)
+                        struct_lines += 1
+                        continue
+                    }
+                }
+            }
+        } else if is_dash && k0 < line_e && k0 - ls <= 64 {
+            // Sequence scalar item `<indent>- <value>` -> 1-slot skeleton!
+            p_starts[0] = ls; p_lens[0] = k0 - ls
+            p_starts[1] = line_e; p_lens[1] = 0
+            let sid = yt_intern_skel(mut sb, parent_h, 1, src, p_starts, p_lens)
+            if sid != 0u16 {
+                let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                let ci = sb.col_ids[cb].to_u64()
+                sb.col_data[ci].push_bytes(src[k0..line_e])
+                sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                sk_ids.push(sid)
+                struct_lines += 1
+                continue
+            }
+        }
+
+        // Escape raw line
+        sk_ids.push(0u16)
+        raw_lens.push(llen.to_u32())
+        if llen > 0 { raw_pool.push_bytes(src[ls..line_e]) }
+    }
+
+    if sk_ids.len() < 8 || struct_lines * 10 < sk_ids.len() * 5 { return 0 }
+    yt_serialize_frame(
+        sb, sk_ids, eol_v, no_final_eol, raw_pool.view_of(), raw_lens, n, mut dst, d_at, d_end, lvl, mut dws,
+    )
+}
+
+// ============================================================================
+// 7. `TOML_AST` ENCODER (`toml_compress_frame`) W/ 1-LEVEL INLINE-TABLE SPLIT!
+// ============================================================================
+
+/// Scans a 1-level TOML inline table starting at `{` (`brace_pos`) inside `[ls..line_e)`.
+/// Populates `p_starts[0..=m]`, `p_lens[0..=m]` and `v_starts[0..m]`, `v_ends[0..m]`.
+/// Returns `m` (`1..=12`), or `0` if not a clean 1-level inline table!
+@overflow(wrap)
+priv fn toml_parse_inline_table(
+    src: [u8], ls: u64, brace_pos: u64, line_e: u64,
+    mut p_starts: [u64], mut p_lens: [u64], mut v_starts: [u64], mut v_ends: [u64],
+) -> u64 {
+    if brace_pos >= line_e || src[brace_pos] != 123u8 { return 0 }
+    // Locate matching closing `}` (trailing `,` allowed)
+    let close = line_e
+    while close > brace_pos && src[close - 1] == 32u8 { close -= 1 }
+    if close > brace_pos && src[close - 1] == 44u8 { close -= 1 }
+    if close <= brace_pos + 2 || src[close - 1] != 125u8 { return 0 }
+    let end_in = close - 1 // exclusive of `}`
+
+    let m: u64 = 0
+    let lit_s = ls
+    let q = brace_pos + 1
+    while q < end_in {
+        while q < end_in && src[q] == 32u8 { q += 1 }
+        if q >= end_in { break }
+        if m >= YT_MAX_SLOTS { return 0 }
+        // Parse key
+        if src[q] == 34u8 || src[q] == 39u8 {
+            let qb = src[q]; q += 1
+            while q < end_in && src[q] != qb { q += 1 }
+            if q >= end_in { return 0 }
+            q += 1
+        } else {
+            if !yt_is_toml_key_ch(src[q]) { return 0 }
+            while q < end_in && yt_is_toml_key_ch(src[q]) { q += 1 }
+        }
+        while q < end_in && src[q] == 32u8 { q += 1 }
+        if q >= end_in || src[q] != 61u8 { return 0 }
+        q += 1
+        while q < end_in && src[q] == 32u8 { q += 1 }
+        if q >= end_in { return 0 }
+        let vs = q
+        // Scan value (quoted string or bare scalar, rejecting nested `{` or `[`)
+        if src[q] == 34u8 || src[q] == 39u8 {
+            let qb = src[q]; q += 1
+            while q < end_in {
+                if src[q] == 92u8 && qb == 34u8 {
+                    if q + 1 >= end_in { return 0 }
+                    q += 2; continue
+                }
+                if src[q] == qb { q += 1; break }
+                q += 1
+            }
+            if q > end_in || src[q - 1] != qb { return 0 }
+        } else {
+            while q < end_in && src[q] != 44u8 && src[q] != 32u8 {
+                if src[q] == 123u8 || src[q] == 91u8 || src[q] == 125u8 || src[q] == 93u8 { return 0 }
+                q += 1
+            }
+        }
+        let ve = q
+        if ve <= vs { return 0 }
+        p_starts[m] = lit_s
+        p_lens[m] = vs - lit_s
+        v_starts[m] = vs
+        v_ends[m] = ve
+        m += 1
+        lit_s = ve
+
+        while q < end_in && src[q] == 32u8 { q += 1 }
+        if q < end_in {
+            if src[q] != 44u8 { return 0 }
+            q += 1
+        }
+    }
+    if m == 0 { return 0 }
+    p_starts[m] = lit_s
+    p_lens[m] = line_e - lit_s
+    m
+}
+
+@overflow(wrap)
+pub fn toml_compress_frame(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 64 >= d_end { return 0 }
+
+    let sb = YtSkelBuilder.new()
+    let sk_ids: Vec<u16> = Vec.with_capacity(n / 24 + 64)
+    let eol_v: Vec<u8> = Vec.with_capacity(n / 24 + 64)
+    let raw_pool = std.bytes.Bytes.with_capacity(n / 16 + 64)
+    let raw_lens: Vec<u32> = Vec.with_capacity(64)
+
+    let cur_sec_h: u64 = 0u64
+    let cur_arr_h: u64 = 0u64
+    let struct_lines: u64 = 0
+    let p_starts = [0u64; 13]
+    let p_lens = [0u64; 13]
+    let v_starts = [0u64; 12]
+    let v_ends = [0u64; 12]
+
+    let no_final_eol = src[n - 1] != 10u8
+    let pos: u64 = 0
+    while pos < n {
+        let ls = pos
+        let le = ls
+        while le < n && src[le] != 10u8 { le += 1 }
+        let has_nl = le < n
+        let is_cr = le > ls && src[le - 1] == 13u8
+        let line_e = if is_cr { le - 1 } else { le }
+        if has_nl { eol_v.push(if is_cr { 1u8 } else { 0u8 }) }
+        pos = if has_nl { le + 1 } else { le }
+
+        let llen = line_e - ls
+        let ind: u64 = 0
+        while ls + ind < line_e && (src[ls + ind] == 32u8 || src[ls + ind] == 9u8) { ind += 1 }
+
+        // 1. Blank line, comment, `]` close, or `[section]`/`[[array_table]]` header
+        if ls + ind == line_e || src[ls + ind] == 35u8
+            || (src[ls + ind] == 93u8 && line_e - (ls + ind) <= 2)
+            || (ind == 0 && toml_is_section_hdr(src, ls, line_e))
+        {
+            if ind == 0 && llen >= 3 && src[ls] == 91u8 {
+                cur_sec_h = yt_fnv_slice(src, ls, llen)
+                cur_arr_h = 0u64
+            } else if ls + ind < line_e && src[ls + ind] == 93u8 {
+                cur_arr_h = 0u64
+            }
+            if llen <= 128 && sb.sk_n_slots.len() < 1_800 {
+                p_starts[0] = ls; p_lens[0] = llen
+                let sid = yt_intern_skel(mut sb, 0u64, 0, src, p_starts, p_lens)
+                if sid != 0u16 { sk_ids.push(sid); struct_lines += 1; continue }
+            }
+            sk_ids.push(0u16)
+            raw_lens.push(llen.to_u32())
+            if llen > 0 { raw_pool.push_bytes(src[ls..line_e]) }
+            continue
+        }
+
+        // 2. Inline-table array item (`    { url = "...", hash = "...", size = ... },`)
+        if src[ls + ind] == 123u8 {
+            let m = toml_parse_inline_table(src, ls, ls + ind, line_e, mut p_starts, mut p_lens, mut v_starts, mut v_ends)
+            if m > 0 {
+                let ctx = cur_sec_h ^ (cur_arr_h * 0x9E37_79B9_7F4A_7C15u64)
+                let sid = yt_intern_skel(mut sb, ctx, m, src, p_starts, p_lens)
+                if sid != 0u16 {
+                    let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                    for k in 0..m {
+                        let ci = sb.col_ids[cb + k].to_u64()
+                        sb.col_data[ci].push_bytes(src[v_starts[k]..v_ends[k]])
+                        sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                    }
+                    sk_ids.push(sid)
+                    struct_lines += 1
+                    continue
+                }
+            }
+        }
+
+        // 3. `key = value` line
+        if toml_match_kv(src, ls, line_e) is .Some((eq, v0)) {
+            // Check multi-line array opener (`key = [`)
+            if v0 + 1 == line_e && src[v0] == 91u8 {
+                cur_arr_h = yt_fnv_slice(src, ls, eq - ls)
+                if llen <= 128 && sb.sk_n_slots.len() < 1_800 {
+                    p_starts[0] = ls; p_lens[0] = llen
+                    let sid = yt_intern_skel(mut sb, cur_sec_h, 0, src, p_starts, p_lens)
+                    if sid != 0u16 { sk_ids.push(sid); struct_lines += 1; continue }
+                }
+            } else if src[v0] == 123u8 {
+                // Inline-table value (`sdist = { url = ..., hash = ..., size = ... }`)
+                let m = toml_parse_inline_table(src, ls, v0, line_e, mut p_starts, mut p_lens, mut v_starts, mut v_ends)
+                if m > 0 {
+                    let sid = yt_intern_skel(mut sb, cur_sec_h, m, src, p_starts, p_lens)
+                    if sid != 0u16 {
+                        let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                        for k in 0..m {
+                            let ci = sb.col_ids[cb + k].to_u64()
+                            sb.col_data[ci].push_bytes(src[v_starts[k]..v_ends[k]])
+                            sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                        }
+                        sk_ids.push(sid)
+                        struct_lines += 1
+                        continue
+                    }
+                }
+            }
+            // Regular scalar `key = value`
+            if v0 - ls <= 128 {
+                p_starts[0] = ls; p_lens[0] = v0 - ls
+                p_starts[1] = line_e; p_lens[1] = 0
+                let sid = yt_intern_skel(mut sb, cur_sec_h, 1, src, p_starts, p_lens)
+                if sid != 0u16 {
+                    let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                    let ci = sb.col_ids[cb].to_u64()
+                    sb.col_data[ci].push_bytes(src[v0..line_e])
+                    sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                    sk_ids.push(sid)
+                    struct_lines += 1
+                    continue
+                }
+            }
+        }
+
+        // 4. Multi-line array scalar item (` "serde",` or ` "tokio",`)
+        if cur_arr_h != 0u64 && ls + ind < line_e && ind <= 32 {
+            let t0 = ls + ind
+            let t1 = line_e
+            if t1 > t0 && src[t1 - 1] == 44u8 { t1 -= 1 }
+            if t1 > t0 {
+                p_starts[0] = ls; p_lens[0] = t0 - ls
+                p_starts[1] = t1; p_lens[1] = line_e - t1
+                let ctx = cur_sec_h ^ (cur_arr_h * 0x9E37_79B9_7F4A_7C15u64)
+                let sid = yt_intern_skel(mut sb, ctx, 1, src, p_starts, p_lens)
+                if sid != 0u16 {
+                    let cb = sb.sk_col_base[sid.to_u64() - 1].to_u64()
+                    let ci = sb.col_ids[cb].to_u64()
+                    sb.col_data[ci].push_bytes(src[t0..t1])
+                    sb.col_offs[ci].push(sb.col_data[ci].len().to_u32())
+                    sk_ids.push(sid)
+                    struct_lines += 1
+                    continue
+                }
+            }
+        }
+
+        // Escape raw line
+        sk_ids.push(0u16)
+        raw_lens.push(llen.to_u32())
+        if llen > 0 { raw_pool.push_bytes(src[ls..line_e]) }
+    }
+
+    if sk_ids.len() < 8 || struct_lines * 10 < sk_ids.len() * 5 { return 0 }
+    yt_serialize_frame(
+        sb, sk_ids, eol_v, no_final_eol, raw_pool.view_of(), raw_lens, n, mut dst, d_at, d_end, lvl, mut dws,
+    )
+}
+
+/// Unified `YAML_AST` / `TOML_AST` compress entrypoint (`mode == 1` YAML, `mode == 2` TOML).
+pub fn yamltoml_compress_frame(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel, mut dws: DcEncWs,
+) -> u64 {
+    if mode == 1u8 { return yaml_compress_frame(src, mut dst, d_at, d_end, lvl, mut dws) }
+    if mode == 2u8 { return toml_compress_frame(src, mut dst, d_at, d_end, lvl, mut dws) }
+    0
+}

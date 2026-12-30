@@ -961,6 +961,7 @@ pub struct FileHints {
     pub gguf_hdr_end: u32
     pub dicom_hdr_end: u32  // >0 = DICOM_AST (exact pixel_off)
     pub dexcls_mode: u8     // 1 = DEX, 2 = Java .class
+    pub yamltoml_mode: u8   // 1 = YAML_AST, 2 = TOML_AST
 }
 
 pub fn FileHints.none() -> FileHints {
@@ -989,6 +990,7 @@ pub fn FileHints.none() -> FileHints {
         gguf_hdr_end: 0u32,
         dicom_hdr_end: 0u32,
         dexcls_mode: 0u8,
+        yamltoml_mode: 0u8,
     }
 }
 
@@ -998,7 +1000,7 @@ pub fn FileHints.any(h: FileHints) -> bool {
         || h.bson_mode > 0 || h.stride > 0 || h.avro_hdr_end > 0 || h.pcap_mode > 0
         || h.parquet_mode > 0 || h.stl_mode > 0 || h.bio_mode > 0 || h.geo_mode > 0
         || h.mlsci_mode > 0 || h.logxml_mode > 0 || h.ggufsql_mode > 0
-        || h.dicom_hdr_end > 0 || h.dexcls_mode > 0
+        || h.dicom_hdr_end > 0 || h.dexcls_mode > 0 || h.yamltoml_mode > 0
 }
 
 priv fn detect_file_hints(
@@ -1087,6 +1089,8 @@ priv fn detect_file_hints(
             if b0 == 60 || b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13 || b0 == 0xEF {
                 if detect_xml_stream(src) { h.logxml_mode = 2u8; return h }
             }
+            let ytm = detect_yamltoml_stream(src)
+            if ytm > 0 { h.yamltoml_mode = ytm; return h }
         }
         if b0 >= 0x80 {
             let mpm = detect_msgpack_cbor_stream(src)
@@ -1363,6 +1367,18 @@ priv fn compress_one_frame_payload_ex(
                 return (1 + jsz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if hints.yamltoml_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let dws_b = match std.mem.take(mut w.dc) { .Some(d) => d, .None => Box.new(move DcEncWs.new()) }
+            let dws_m = dws_b.view_of_mut()
+            let ylvl = if prof == .ArchivalMax { LzLevel.High } else { LzLevel.Fast }
+            let ysz = yamltoml_compress_frame(src, hints.yamltoml_mode, mut dst, d_at + 1, max_out, ylvl, mut dws_m[0])
+            w.dc = .Some(move dws_b)
+            if ysz > 0 && 1 + ysz < n {
+                dst[d_at] = if hints.yamltoml_mode == 1u8 { ARCH_TF_YAML } else { ARCH_TF_TOML }
+                return (1 + ysz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
             let max_out = std.num.min(d_end, d_at + n + 1)
             let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
@@ -1594,6 +1610,16 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = DC_TF_DEXCLASS
             w.dc = .Some(move dws_b)
             return (1 + jsz, CODEC_DC_AST)
+        }
+    }
+    if hints.yamltoml_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let ylvl = if prof == .High { LzLevel.High } else if prof == .Balanced { LzLevel.Balanced } else if prof == .Turbo { LzLevel.Turbo } else { LzLevel.Fast }
+        let ysz = yamltoml_compress_frame(src, hints.yamltoml_mode, mut dst, d_at + 1, max_out, ylvl, mut dws[0])
+        if ysz > 0 && 1 + ysz < n {
+            dst[d_at] = if hints.yamltoml_mode == 1u8 { DC_TF_YAML } else { DC_TF_TOML }
+            w.dc = .Some(move dws_b)
+            return (1 + ysz, CODEC_DC_AST)
         }
     }
     if hints.proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
@@ -2515,6 +2541,7 @@ priv fn plan_var_frames(
     if hints.dicom_hdr_end > 0 { return dicom_plan_frames(src, span_max_blk) }
     if hints.dexcls_mode == 1u8 { return dex_plan_frames(src, span_max_blk, is_arch) }
     if hints.dexcls_mode == 2u8 { return class_plan_frames(src, span_max_blk, is_arch) }
+    if hints.yamltoml_mode > 0 { return yamltoml_plan_frames(src, hints.yamltoml_mode, span_max_blk, is_arch) }
     if hints.mp_mode > 0 { return msgpack_plan_frames(src, hints.mp_mode, span_max_blk, is_arch) }
     if hints.bson_mode > 0 { return bson_plan_frames(src, span_max_blk, is_arch) }
     if hints.proto_mode > 0 { return proto_plan_frames(src, hints.proto_mode, span_max_blk, is_arch) }
@@ -2679,7 +2706,7 @@ priv fn tar_plan_frames(
         if fh.arrow.n_cols > 0 || fh.med16.w > 0 || fh.avro_hdr_end > 0 || fh.pcap_mode > 0
             || fh.parquet_mode > 0 || fh.stl_mode > 0 || fh.bio_mode > 0 || fh.geo_mode > 0
             || fh.mlsci_mode > 0 || fh.logxml_mode > 0 || fh.ggufsql_mode > 0
-            || fh.dicom_hdr_end > 0 || fh.dexcls_mode > 0
+            || fh.dicom_hdr_end > 0 || fh.dexcls_mode > 0 || fh.yamltoml_mode > 0
             || fh.mp_mode > 0 || fh.bson_mode > 0 || fh.proto_mode > 0
         {
             let (so, sl) = plan_var_frames(fslice, fh, span_max_blk, is_arch)
@@ -2759,7 +2786,7 @@ pub fn Engine.compress(
         && (fhints.arrow.n_cols > 0 || fhints.med16.w > 0 || fhints.avro_hdr_end > 0 || fhints.pcap_mode > 0
             || fhints.parquet_mode > 0 || fhints.stl_mode > 0 || fhints.bio_mode > 0 || fhints.geo_mode > 0
             || fhints.mlsci_mode > 0 || fhints.logxml_mode > 0 || fhints.ggufsql_mode > 0
-            || fhints.dicom_hdr_end > 0 || fhints.dexcls_mode > 0
+            || fhints.dicom_hdr_end > 0 || fhints.dexcls_mode > 0 || fhints.yamltoml_mode > 0
             || fhints.mp_mode > 0 || fhints.bson_mode > 0 || fhints.proto_mode > 0)
     {
         plan_var_frames(src, fhints, span_max_blk, is_arch_profile(prof))
@@ -2776,6 +2803,7 @@ pub fn Engine.compress(
     if fhints.mlsci_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mlsci_mode = 0; fhints.mlsci_hdr_end = 0 }
     if fhints.logxml_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.logxml_mode = 0 }
     if fhints.ggufsql_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.ggufsql_mode = 0; fhints.gguf_hdr_end = 0 }
+    if fhints.yamltoml_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.yamltoml_mode = 0 }
     if fhints.dicom_hdr_end > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.dicom_hdr_end = 0 }
     if fhints.dexcls_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.dexcls_mode = 0 }
     if fhints.mp_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { fhints.mp_mode = 0 }
@@ -3427,6 +3455,7 @@ priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
             || tf0 == ARCH_TF_SAFETENSORS || tf0 == ARCH_TF_NETCDF
             || tf0 == ARCH_TF_LOG || tf0 == ARCH_TF_XML
             || tf0 == ARCH_TF_GGUF || tf0 == ARCH_TF_SQLDUMP || tf0 == ARCH_TF_DICOM
+            || tf0 == ARCH_TF_YAML || tf0 == ARCH_TF_TOML
             || (tf0 == ARCH_TF_DEXCLASS && fr.ctf == CODEC_ARCH_FAST)
         {
             return true
@@ -3480,6 +3509,7 @@ priv fn decode_arch_bwt_free_into(
     if tf0 == ARCH_TF_GGUF { return gguf_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_SQLDUMP { return sqldump_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_DICOM { return dicom_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, inner_p) }
+    if tf0 == ARCH_TF_YAML || tf0 == ARCH_TF_TOML { return yamltoml_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen) }
     if tf0 == ARCH_TF_DEXCLASS {
         let dws_j = DcDecWs.new()
         return dexclass_decompress_frame_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, mut dws_j)
@@ -4573,6 +4603,9 @@ priv fn CStream.snap_record_cut(cs: CStream, max_cut: u64, blk_off: u64) -> u64 
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.dexcls_mode == 2u8 {
         let c = class_find_pipe_cut(bv)
+        if c > 0 && c < max_cut { return c }
+    } else if cs.hints.yamltoml_mode > 0 {
+        let c = yamltoml_find_pipe_cut(bv, cs.hints.yamltoml_mode)
         if c > 0 && c < max_cut { return c }
     } else if cs.hints.med16.w > 0 {
         let row_b = cs.hints.med16.w.to_u64() * 2

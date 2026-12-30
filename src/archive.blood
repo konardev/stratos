@@ -239,10 +239,10 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (6, fsize >= 4_096)
     }
-    // Group 1: Columnar text, Logs, Structured XML & SQL Dumps (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML/SQL >= 8 KiB, JSON >= 32 KiB)
+    // Group 1: Columnar text, Logs, Structured XML, SQL Dumps & YAML/TOML Lockfiles (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML/SQL/YAML/TOML/LOCK >= 8 KiB, JSON >= 32 KiB)
     if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl"
         || ext == "log" || ext == "syslog" || ext == "xml" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
-        || ext == "sql"
+        || ext == "sql" || ext == "yaml" || ext == "yml" || ext == "toml" || ext == "lock"
     {
         return (1, fsize >= 8_192)
     }
@@ -1714,6 +1714,63 @@ priv fn stpk_plan_dicomjvm_fd(
     (0u32, 0u8, empty_h, empty_l)
 }
 
+/// Streams document/section-aligned YAML / TOML frames from an open file in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_yamltoml_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 16_384)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let ytm = detect_yamltoml_stream(head)
+    if ytm == 0u8 { return (0u8, empty_l) }
+    let target = std.num.min(max_blk, if is_arch { 3_932_160u64 } else { 1_310_720u64 })
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    while cur < file_size {
+        if file_size - cur <= max_blk && file_size - cur <= target + (target >> 2) {
+            lens.push(file_size - cur); cur = file_size; break
+        }
+        let want = cur + target
+        let win_lo = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+        let win_len = want - win_lo
+        let wbuf = match try std.sys.Fs.read_exact_at(fd, win_lo, win_len) {
+            .Ok(v) => v
+            .Err(_) => return (0u8, empty_l)
+        }
+        let cut: u64 = 0
+        let i = win_len
+        while i > 0 {
+            i -= 1
+            if wbuf[i] == 10u8 && i + 4 <= win_len {
+                if ytm == 1u8 && wbuf[i + 1] == 45u8 && wbuf[i + 2] == 45u8 && wbuf[i + 3] == 45u8 {
+                    cut = win_lo + i + 1; break
+                }
+                if ytm == 2u8 && wbuf[i + 1] == 91u8 {
+                    cut = win_lo + i + 1; break
+                }
+            }
+        }
+        if cut == 0 {
+            i = win_len
+            while i > 0 {
+                i -= 1
+                if wbuf[i] == 10u8 { cut = win_lo + i + 1; break }
+            }
+        }
+        if cut <= cur || cut >= file_size {
+            lens.push(file_size - cur); cur = file_size; break
+        }
+        lens.push(cut - cur); cur = cut
+    }
+    if cur != file_size || lens.len() == 0 { return (0u8, empty_l) }
+    (ytm, move lens)
+}
+
 priv fn stpk_plan_geo_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
 ) -> (u8, Vec<u64>) needs { std.sys.Fs } {
@@ -2032,6 +2089,9 @@ pub fn stpk_pack(
                 } else if it.ext == "dcm" || it.ext == "dicom" || it.ext == "dex" || it.ext == "class" || it.ext == "bin" {
                     let (dhe, djm, djhdr, djl) = stpk_plan_dicomjvm_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if (dhe > 0 || djm > 0) && djl.len() > 0 { plan_h.dicom_hdr_end = dhe; plan_h.dexcls_mode = djm; plan_avro_hdr = move djhdr; plan_lens = move djl }
+                } else if it.ext == "yaml" || it.ext == "yml" || it.ext == "toml" || it.ext == "lock" {
+                    let (ytm, ytl) = stpk_plan_yamltoml_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if ytm > 0 && ytl.len() > 0 { plan_h.yamltoml_mode = ytm; plan_lens = move ytl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
