@@ -1,0 +1,1265 @@
+/// STRATOS `BSON_AST` — 20th Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+/// Zero-Schema MongoDB BSON 1.1 Binary Document Stream Columnarizer
+/// (`DC_TF_BSON = 23`, `ARCH_TF_BSON = 20`).
+///
+/// Automatically detects and bit-identically columnarizes concatenated BSON 1.1 document streams
+/// (e.g. `mongodump`, WiredTiger exports, MongoDB CDC/oplog streams):
+///   - Zero schema required; discovers up to 64 typed column slots & 64 recurring document templates
+///     (handling optional/nullable fields, mixed types, and multi-schema collections!).
+///   - 1-level nested embedded document (`0x03`) flattening (`BSON_VT_NEST_OPEN`) with zero-recursion
+///     in-place 4-byte `doc_size` patching on decode!
+///   - Specialized 12-byte MongoDB `ObjectId` (`0x07`) decomposition into:
+///       * 4B big-endian timestamp -> `sql_encode_i64_col` (`FOR`/`D1`/`D2`)
+///       * 5B process/random ID -> 6-byte `CONST` fast-path or 5-plane transposed `FSE10`/`HUF`
+///       * 3B big-endian counter -> `sql_encode_i64_col` (`D1-Step`!)
+///   - Reuses STRATOS SIMD codecs: `sql_encode_i64_col` (`i32`/`i64`/UTC `DateTime`/Mongo `Timestamp`),
+///     consecutive-window SIGMOD-2024 exact `ALP-F64` + `FLT_AST` (`double`), L1-hot `STR_DICT`
+///     (UTF-8 strings omitting redundant `\0` + arbitrary BSON arrays/binary/regex/Decimal128).
+///   - 100% mathematical bijectivity across ALL 19 BSON 1.1 element types!
+namespace stratos
+
+pub const DC_TF_BSON: u8 = 23
+pub const ARCH_TF_BSON: u8 = 20
+
+priv const BSON_CHUNK_MAGIC: u8 = 0x42
+priv const BSON_MULTI_MAGIC: u8 = 0x84
+priv const BSON_MAX_SLOTS: u64 = 64
+priv const BSON_MAX_TMPLS: u64 = 64
+priv const BSON_MAX_TMPL_LEN: u64 = 64
+priv const BSON_CHUNK_PAR_TARGET: u64 = 524_288
+
+priv const BSON_VT_I32: u8 = 0
+priv const BSON_VT_I64: u8 = 1
+priv const BSON_VT_DT: u8 = 2
+priv const BSON_VT_TS: u8 = 3
+priv const BSON_VT_F64: u8 = 4
+priv const BSON_VT_STR: u8 = 5
+priv const BSON_VT_OID: u8 = 6
+priv const BSON_VT_BOOL: u8 = 7
+priv const BSON_VT_NULL: u8 = 8
+priv const BSON_VT_RAW: u8 = 9
+priv const BSON_VT_NEST_OPEN: u8 = 10
+
+// ============================================================================
+// 1. STRICT BSON 1.1 WIRE PARSER & VALIDATOR
+// ============================================================================
+@derive(Copy)
+priv struct BsonVal {
+    ok: bool
+    vt: u8
+    aux: u16
+    ival: i64
+    ubits: u64
+    poff: u64
+    plen: u64
+    next: u64
+}
+
+priv fn BsonVal.bad(pos: u64) -> BsonVal {
+    BsonVal { ok: false, vt: 0, aux: 0, ival: 0, ubits: 0, poff: 0, plen: 0, next: pos }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bson_find_nul(src: [u8], pos: u64, end: u64, max_len: u64) -> (bool, u64) {
+    let lim = std.num.min(end, pos + max_len)
+    let p = pos
+    while p < lim {
+        if src[p] == 0u8 { return (true, p) }
+        p += 1
+    }
+    (false, pos)
+}
+
+/// Structurally validates a single BSON 1.1 document at `pos..end` (bounded recursion <= 6).
+/// Returns `(ok, next_pos, top_elem_count)`.
+@overflow(wrap)
+priv fn bson_validate_doc(src: [u8], pos: u64, end: u64, depth: u8) -> (bool, u64, u64) {
+    if depth > 6 || end - pos < 5 { return (false, pos, 0) }
+    let dsz_i = std.bytes.load_u32_le(src, pos).to_i32()
+    if dsz_i < 5 { return (false, pos, 0) }
+    let dsz = dsz_i.to_u64()
+    if dsz > 4_194_304 || dsz > end - pos { return (false, pos, 0) }
+    let dend = pos + dsz
+    if src[dend - 1] != 0u8 { return (false, pos, 0) }
+
+    let p = pos + 4
+    let cnt: u64 = 0
+    while p < dend - 1 {
+        let et = src[p]; p += 1
+        if et == 0u8 { return (false, pos, 0) }
+        let (nok, nul_at) = bson_find_nul(src, p, dend - 1, 256)
+        if !nok { return (false, pos, 0) }
+        p = nul_at + 1
+        let rem = (dend - 1) - p
+        if et == 0x01u8 || et == 0x09u8 || et == 0x11u8 || et == 0x12u8 {
+            if rem < 8 { return (false, pos, 0) }
+            p += 8
+        } else if et == 0x10u8 {
+            if rem < 4 { return (false, pos, 0) }
+            p += 4
+        } else if et == 0x08u8 {
+            if rem < 1 { return (false, pos, 0) }
+            p += 1
+        } else if et == 0x07u8 {
+            if rem < 12 { return (false, pos, 0) }
+            p += 12
+        } else if et == 0x0Au8 || et == 0x06u8 || et == 0xFFu8 || et == 0x7Fu8 {
+            // 0-byte value
+        } else if et == 0x02u8 || et == 0x0Du8 || et == 0x0Eu8 {
+            if rem < 5 { return (false, pos, 0) }
+            let sl_i = std.bytes.load_u32_le(src, p).to_i32()
+            if sl_i < 1 { return (false, pos, 0) }
+            let sl = sl_i.to_u64()
+            if 4 + sl > rem || src[p + 4 + sl - 1] != 0u8 { return (false, pos, 0) }
+            p += 4 + sl
+        } else if et == 0x03u8 || et == 0x04u8 {
+            let (sok, snp, _) = bson_validate_doc(src, p, dend - 1, depth + 1)
+            if !sok { return (false, pos, 0) }
+            p = snp
+        } else if et == 0x05u8 {
+            if rem < 5 { return (false, pos, 0) }
+            let bl_i = std.bytes.load_u32_le(src, p).to_i32()
+            if bl_i < 0 { return (false, pos, 0) }
+            let bl = bl_i.to_u64()
+            if 5 + bl > rem { return (false, pos, 0) }
+            p += 5 + bl
+        } else if et == 0x0Bu8 {
+            let (k1, n1) = bson_find_nul(src, p, dend - 1, 1024)
+            if !k1 { return (false, pos, 0) }
+            let (k2, n2) = bson_find_nul(src, n1 + 1, dend - 1, 256)
+            if !k2 { return (false, pos, 0) }
+            p = n2 + 1
+        } else if et == 0x13u8 {
+            if rem < 16 { return (false, pos, 0) }
+            p += 16
+        } else if et == 0x0Cu8 {
+            if rem < 17 { return (false, pos, 0) }
+            let sl_i = std.bytes.load_u32_le(src, p).to_i32()
+            if sl_i < 1 { return (false, pos, 0) }
+            let sl = sl_i.to_u64()
+            if 4 + sl + 12 > rem || src[p + 4 + sl - 1] != 0u8 { return (false, pos, 0) }
+            p += 4 + sl + 12
+        } else if et == 0x0Fu8 {
+            if rem < 14 { return (false, pos, 0) }
+            let cw_i = std.bytes.load_u32_le(src, p).to_i32()
+            if cw_i < 14 { return (false, pos, 0) }
+            let cw = cw_i.to_u64()
+            if cw > rem { return (false, pos, 0) }
+            p += cw
+        } else {
+            return (false, pos, 0)
+        }
+        cnt += 1
+    }
+    if p != dend - 1 || src[p] != 0u8 { return (false, pos, 0) }
+    (true, dend, cnt)
+}
+
+/// Fast-reject zero-schema BSON 1.1 stream detector (`~1 ns` reject on ASCII/text/binary).
+@overflow(wrap)
+pub fn detect_bson_stream(src: [u8]) -> bool {
+    let n = src.len()
+    if n < 64 { return false }
+    let d0_i = std.bytes.load_u32_le(src, 0).to_i32()
+    if d0_i < 12 { return false }
+    let d0 = d0_i.to_u64()
+    if d0 > 1_048_576 || d0 > n || src[d0 - 1] != 0u8 { return false }
+
+    let pos: u64 = 0
+    let docs: u64 = 0
+    let total_elems: u64 = 0
+    let lim = std.num.min(n, 32_768)
+    while pos < lim && docs < 32 {
+        let (ok, np, ec) = bson_validate_doc(src, pos, n, 0)
+        if !ok || ec == 0 || ec > 64 { break }
+        total_elems += ec
+        pos = np
+        docs += 1
+    }
+    docs >= 3 && total_elems >= docs * 2 && (pos >= 512 || pos == n)
+}
+
+/// Fast O(docs) jump-loop frame planner for BSON streams (`1` load per doc -> >10 GB/s scanning!).
+@overflow(wrap)
+pub fn bson_plan_frames(src: [u8], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if n < 64 { return (offs, lens) }
+    let _ = is_arch
+    let target: u64 = std.num.min(max_blk, 1_048_576)
+    let pos: u64 = 0
+    let cur_start: u64 = 0
+    let cur_recs: u64 = 0
+    while pos + 5 <= n {
+        let dsz_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if dsz_i < 5 { break }
+        let dsz = dsz_i.to_u64()
+        if dsz > 1_048_576 || dsz > n - pos || src[pos + dsz - 1] != 0u8 { break }
+        let np = pos + dsz
+        if cur_recs >= 16 && (np - cur_start) > target {
+            offs.push(cur_start)
+            lens.push(pos - cur_start)
+            cur_start = pos
+            cur_recs = 0
+        }
+        cur_recs += 1
+        pos = np
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if (cur_recs < 16 || rem < 32_768) && offs.len() > 0 && lens[lens.len() - 1] + rem <= max_blk {
+            let li = lens.len() - 1
+            let lm = lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            offs.push(cur_start)
+            lens.push(rem)
+        }
+    }
+    if offs.len() == 0 || pos * 100 < n * 95 {
+        return (Vec.new<u64>(), Vec.new<u64>())
+    }
+    (offs, lens)
+}
+
+/// Finds the last complete BSON document boundary inside `src` (for bounded-RAM `CStream` pipes!).
+@overflow(wrap)
+pub fn bson_find_last_record_end(src: [u8]) -> u64 {
+    let n = src.len()
+    let pos: u64 = 0
+    let last_good: u64 = 0
+    while pos + 5 <= n {
+        let dsz_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if dsz_i < 5 { break }
+        let dsz = dsz_i.to_u64()
+        if dsz > 1_048_576 || dsz > n - pos || src[pos + dsz - 1] != 0u8 { break }
+        pos += dsz
+        last_good = pos
+    }
+    last_good
+}
+
+// ============================================================================
+// 2. SINGLE-PASS VALUE PARSER & 12-BYTE MONGODB OBJECTID CODEC
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn bson_parse_val(src: [u8], et: u8, pos: u64, end: u64, allow_nest: bool) -> BsonVal {
+    let rem = end - pos
+    if et == 0x10u8 {
+        if rem < 4 { return BsonVal.bad(pos) }
+        let iv = std.bytes.load_u32_le(src, pos).to_i32().to_i64()
+        return BsonVal { ok: true, vt: BSON_VT_I32, aux: 0, ival: iv, ubits: 0, poff: 0, plen: 0, next: pos + 4 }
+    }
+    if et == 0x12u8 {
+        if rem < 8 { return BsonVal.bad(pos) }
+        let iv = std.bytes.load_u64_le(src, pos).to_i64()
+        return BsonVal { ok: true, vt: BSON_VT_I64, aux: 0, ival: iv, ubits: 0, poff: 0, plen: 0, next: pos + 8 }
+    }
+    if et == 0x09u8 {
+        if rem < 8 { return BsonVal.bad(pos) }
+        let iv = std.bytes.load_u64_le(src, pos).to_i64()
+        return BsonVal { ok: true, vt: BSON_VT_DT, aux: 0, ival: iv, ubits: 0, poff: 0, plen: 0, next: pos + 8 }
+    }
+    if et == 0x11u8 {
+        if rem < 8 { return BsonVal.bad(pos) }
+        let iv = std.bytes.load_u64_le(src, pos).to_i64()
+        return BsonVal { ok: true, vt: BSON_VT_TS, aux: 0, ival: iv, ubits: 0, poff: 0, plen: 0, next: pos + 8 }
+    }
+    if et == 0x01u8 {
+        if rem < 8 { return BsonVal.bad(pos) }
+        let ub = std.bytes.load_u64_le(src, pos)
+        return BsonVal { ok: true, vt: BSON_VT_F64, aux: 0, ival: 0, ubits: ub, poff: 0, plen: 0, next: pos + 8 }
+    }
+    if et == 0x02u8 {
+        if rem < 5 { return BsonVal.bad(pos) }
+        let sl_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if sl_i < 1 { return BsonVal.bad(pos) }
+        let sl = sl_i.to_u64()
+        if 4 + sl > rem || src[pos + 4 + sl - 1] != 0u8 { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_STR, aux: 0, ival: 0, ubits: 0, poff: pos + 4, plen: sl - 1, next: pos + 4 + sl }
+    }
+    if et == 0x07u8 {
+        if rem < 12 { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_OID, aux: 0, ival: 0, ubits: 0, poff: pos, plen: 12, next: pos + 12 }
+    }
+    if et == 0x08u8 {
+        if rem < 1 { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_BOOL, aux: 0, ival: 0, ubits: src[pos].to_u64(), poff: 0, plen: 0, next: pos + 1 }
+    }
+    if et == 0x0Au8 {
+        return BsonVal { ok: true, vt: BSON_VT_NULL, aux: 0, ival: 0, ubits: 0, poff: 0, plen: 0, next: pos }
+    }
+    if et == 0x03u8 {
+        let (ok, np, cnt) = bson_validate_doc(src, pos, end, 1)
+        if !ok { return BsonVal.bad(pos) }
+        if allow_nest && cnt >= 1 && cnt <= 16 {
+            // Return NEST_OPEN positioned at first child element (`pos + 4`); caller parses `cnt` children and consumes trailing `0x00`!
+            return BsonVal { ok: true, vt: BSON_VT_NEST_OPEN, aux: cnt.to_u16(), ival: 0, ubits: 0, poff: pos, plen: np - pos, next: pos + 4 }
+        }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: np - pos, next: np }
+    }
+    if et == 0x04u8 {
+        let (ok, np, _) = bson_validate_doc(src, pos, end, 1)
+        if !ok { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: np - pos, next: np }
+    }
+    if et == 0x05u8 {
+        if rem < 5 { return BsonVal.bad(pos) }
+        let bl_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if bl_i < 0 { return BsonVal.bad(pos) }
+        let bl = bl_i.to_u64()
+        if 5 + bl > rem { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: 5 + bl, next: pos + 5 + bl }
+    }
+    if et == 0x06u8 || et == 0xFFu8 || et == 0x7Fu8 {
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: 0, next: pos }
+    }
+    if et == 0x0Bu8 {
+        let (k1, n1) = bson_find_nul(src, pos, end, 1024)
+        if !k1 { return BsonVal.bad(pos) }
+        let (k2, n2) = bson_find_nul(src, n1 + 1, end, 256)
+        if !k2 { return BsonVal.bad(pos) }
+        let np = n2 + 1
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: np - pos, next: np }
+    }
+    if et == 0x0Du8 || et == 0x0Eu8 {
+        if rem < 5 { return BsonVal.bad(pos) }
+        let sl_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if sl_i < 1 { return BsonVal.bad(pos) }
+        let sl = sl_i.to_u64()
+        if 4 + sl > rem || src[pos + 4 + sl - 1] != 0u8 { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: 4 + sl, next: pos + 4 + sl }
+    }
+    if et == 0x13u8 {
+        if rem < 16 { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: 16, next: pos + 16 }
+    }
+    if et == 0x0Cu8 {
+        if rem < 17 { return BsonVal.bad(pos) }
+        let sl_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if sl_i < 1 { return BsonVal.bad(pos) }
+        let sl = sl_i.to_u64()
+        if 4 + sl + 12 > rem || src[pos + 4 + sl - 1] != 0u8 { return BsonVal.bad(pos) }
+        let np = pos + 4 + sl + 12
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: np - pos, next: np }
+    }
+    if et == 0x0Fu8 {
+        if rem < 14 { return BsonVal.bad(pos) }
+        let cw_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if cw_i < 14 { return BsonVal.bad(pos) }
+        let cw = cw_i.to_u64()
+        if cw > rem { return BsonVal.bad(pos) }
+        return BsonVal { ok: true, vt: BSON_VT_RAW, aux: et.to_u16(), ival: 0, ubits: 0, poff: pos, plen: cw, next: pos + cw }
+    }
+    BsonVal.bad(pos)
+}
+
+/// Encodes a column of 12-byte MongoDB ObjectIds (`[4B BE ts][5B mid][3B BE cnt]`)!
+@overflow(wrap)
+priv fn bson_enc_col_oid(
+    src: [u8], offs: [u64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let cnt = offs.len()
+    if cnt == 0 || d_at + 16 >= d_end { return 0 }
+    let ts_v = Vec.filled(cnt, 0i64)
+    let cnt_v = Vec.filled(cnt, 0i64)
+    let tsm = ts_v.items.slice_mut(0, cnt)
+    let cnm = cnt_v.items.slice_mut(0, cnt)
+
+    let o0 = offs[0]
+    let m0 = src[o0 + 4]; let m1 = src[o0 + 5]; let m2 = src[o0 + 6]
+    let m3 = src[o0 + 7]; let m4 = src[o0 + 8]
+    let all_same_mid = true
+    for i in 0..cnt {
+        let o = offs[i]
+        let t32 = std.bytes.load_u32_le(src, o).swap_bytes()
+        tsm[i] = t32.to_u64().to_i64()
+        if src[o + 4] != m0 || src[o + 5] != m1 || src[o + 6] != m2 || src[o + 7] != m3 || src[o + 8] != m4 {
+            all_same_mid = false
+        }
+        let c24 = (src[o + 9].to_u64() << 16) | (src[o + 10].to_u64() << 8) | src[o + 11].to_u64()
+        cnm[i] = c24.to_i64()
+    }
+
+    let p = d_at
+    let sz_ts = sql_encode_i64_col(ts_v, mut dst, p, d_end, sflags)
+    if sz_ts == 0 { return 0 }
+    p += sz_ts
+
+    if all_same_mid {
+        if p + 6 >= d_end { return 0 }
+        dst[p] = 0u8; p += 1
+        dst[p] = m0; dst[p + 1] = m1; dst[p + 2] = m2; dst[p + 3] = m3; dst[p + 4] = m4
+        p += 5
+    } else {
+        if p + 1 >= d_end { return 0 }
+        dst[p] = 1u8; p += 1
+        let plane = Vec.filled(cnt, 0u8)
+        for lane in 0..5u64 {
+            let pm = plane.items.slice_mut(0, cnt)
+            for i in 0..cnt { pm[i] = src[offs[i] + 4 + lane] }
+            let lsz = ct_enc_stream_flags(plane, mut dst, p, d_end, sflags | 6u8)
+            if lsz == 0 { return 0 }
+            p += lsz
+        }
+    }
+
+    let sz_cnt = sql_encode_i64_col(cnt_v, mut dst, p, d_end, sflags)
+    if sz_cnt == 0 { return 0 }
+    p += sz_cnt
+    p - d_at
+}
+
+/// Decodes a column of 12-byte MongoDB ObjectIds into a flat `12 * cnt` byte buffer!
+@overflow(wrap)
+priv fn bson_dec_col_oid(
+    src: [u8], mut pos: u64, s_end: u64, cnt: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> Option<Vec<u8>> {
+    let ts_v = Vec.filled(cnt, 0i64)
+    let tsm = ts_v.items.slice_mut(0, cnt)
+    if !sql_decode_i64_col(src, mut pos, s_end, cnt, mut tsm, mut hdec, mut f10) { return .None }
+    if pos >= s_end { return .None }
+    let mid_mode = src[pos]; pos += 1
+
+    let out = Vec.filled(cnt * 12, 0u8)
+    let om = out.items.slice_mut(0, cnt * 12)
+    if mid_mode == 0u8 {
+        if s_end - pos < 5 { return .None }
+        let m0 = src[pos]; let m1 = src[pos + 1]; let m2 = src[pos + 2]
+        let m3 = src[pos + 3]; let m4 = src[pos + 4]
+        pos += 5
+        for i in 0..cnt {
+            let b = i * 12
+            om[b + 4] = m0; om[b + 5] = m1; om[b + 6] = m2; om[b + 7] = m3; om[b + 8] = m4
+        }
+    } else if mid_mode == 1u8 {
+        let plane = Vec.filled(cnt, 0u8)
+        for lane in 0..5u64 {
+            let pm = plane.items.slice_mut(0, cnt)
+            if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, cnt, mut hdec, mut f10) { return .None }
+            for i in 0..cnt { om[i * 12 + 4 + lane] = plane[i] }
+        }
+    } else {
+        return .None
+    }
+
+    let cnt_v = Vec.filled(cnt, 0i64)
+    let cnm = cnt_v.items.slice_mut(0, cnt)
+    if !sql_decode_i64_col(src, mut pos, s_end, cnt, mut cnm, mut hdec, mut f10) { return .None }
+    for i in 0..cnt {
+        let b = i * 12
+        let t32 = ts_v[i].to_u64().to_u32()
+        std.bytes.store_u32_le_slice(mut om, b, t32.swap_bytes())
+        let c24 = cnt_v[i].to_u64()
+        om[b + 9] = ((c24 >> 16) & 255).to_u8()
+        om[b + 10] = ((c24 >> 8) & 255).to_u8()
+        om[b + 11] = (c24 & 255).to_u8()
+    }
+    .Some(move out)
+}
+
+// ============================================================================
+// 3. SINGLE-PASS COLUMNARIZER & ZERO-RECURSION RECONSTRUCTOR
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn bson_find_or_add_slot(
+    src: [u8], ks: u64, kl: u64, vt: u8, aux: u16, parent: i16, hint_c: u64,
+    mut slot_vt: [u8; 64], mut slot_aux: [u16; 64], mut slot_parent: [i16; 64],
+    mut slot_ko: [u64; 64], mut slot_kl: [u8; 64], mut slot_cnt: [u32; 64],
+    mut n_slots: u64,
+) -> Option<u64> {
+    if hint_c < n_slots && slot_vt[hint_c] == vt && slot_aux[hint_c] == aux && slot_parent[hint_c] == parent
+        && slot_kl[hint_c].to_u64() == kl && sql_eq_slice(src, ks, slot_ko[hint_c], kl)
+    {
+        slot_cnt[hint_c] += 1
+        return .Some(hint_c)
+    }
+    for c in 0..n_slots {
+        if c == hint_c { continue }
+        if slot_vt[c] == vt && slot_aux[c] == aux && slot_parent[c] == parent
+            && slot_kl[c].to_u64() == kl && sql_eq_slice(src, ks, slot_ko[c], kl)
+        {
+            slot_cnt[c] += 1
+            return .Some(c)
+        }
+    }
+    if n_slots >= BSON_MAX_SLOTS { return .None }
+    let id = n_slots
+    slot_vt[id] = vt
+    slot_aux[id] = aux
+    slot_parent[id] = parent
+    slot_ko[id] = ks
+    slot_kl[id] = kl.to_u8()
+    slot_cnt[id] = 1
+    n_slots += 1
+    .Some(id)
+}
+
+@inline(always)
+priv fn bson_is_int_vt(vt: u8) -> bool {
+    vt == BSON_VT_I32 || vt == BSON_VT_I64 || vt == BSON_VT_DT || vt == BSON_VT_TS
+}
+
+@inline(always)
+priv fn bson_push_val(
+    cid: u64, pv: BsonVal,
+    mut col_int: Vec<Vec<i64>>, mut col_f64: Vec<Vec<u64>>,
+    mut col_bo: Vec<Vec<u64>>, mut col_bl: Vec<Vec<i64>>,
+    mut col_oid: Vec<Vec<u64>>, mut col_bool: Vec<Vec<u8>>,
+) {
+    let vt = pv.vt
+    if bson_is_int_vt(vt) {
+        let vm = col_int.items.slice_mut(cid, cid + 1)
+        vm[0].push(pv.ival)
+    } else if vt == BSON_VT_F64 {
+        let fm = col_f64.items.slice_mut(cid, cid + 1)
+        fm[0].push(pv.ubits)
+    } else if vt == BSON_VT_STR || vt == BSON_VT_RAW {
+        let om = col_bo.items.slice_mut(cid, cid + 1)
+        let lm = col_bl.items.slice_mut(cid, cid + 1)
+        om[0].push(pv.poff)
+        lm[0].push(pv.plen.to_i64())
+    } else if vt == BSON_VT_OID {
+        let dm = col_oid.items.slice_mut(cid, cid + 1)
+        dm[0].push(pv.poff)
+    } else if vt == BSON_VT_BOOL {
+        let bm = col_bool.items.slice_mut(cid, cid + 1)
+        bm[0].push(pv.ubits.to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn bson_compress_chunk(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 32 >= d_end { return 0 }
+
+    let est_recs = n / 160 + 8
+    let rec_tmpl: Vec<u8> = Vec.with_capacity(est_recs)
+    let slot_vt = [0u8; 64]
+    let slot_aux = [0u16; 64]
+    let slot_parent = [-1i16; 64]
+    let slot_ko = [0u64; 64]
+    let slot_kl = [0u8; 64]
+    let slot_cnt = [0u32; 64]
+    let n_slots: u64 = 0
+
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(24)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(24)
+    let col_bo: Vec<Vec<u64>> = Vec.with_capacity(24)
+    let col_bl: Vec<Vec<i64>> = Vec.with_capacity(24)
+    let col_oid: Vec<Vec<u64>> = Vec.with_capacity(24)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(24)
+
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(256)
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    let n_tmpls: u64 = 0
+    let cur_seq = [0u8; 64]
+    let cur_vals = [BsonVal.bad(0); 64]
+
+    let pos: u64 = 0
+    let body_end: u64 = 0
+    while pos + 5 <= n {
+        let dsz_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if dsz_i < 5 { break }
+        let dsz = dsz_i.to_u64()
+        if dsz > 131_072 || dsz > n - pos || src[pos + dsz - 1] != 0u8 { break }
+        let dend = pos + dsz
+        let p = pos + 4
+        let slen: u64 = 0
+        let rec_ok = true
+        let saved_slots = n_slots
+        let saved_cnt = slot_cnt
+
+        while p < dend - 1 {
+            let ks = p // raw wire prefix: `[etype][ename][\0]`!
+            let et = src[p]; p += 1
+            if et == 0u8 { rec_ok = false; break }
+            let (nok, nul_at) = bson_find_nul(src, p, dend - 1, 62)
+            if !nok { rec_ok = false; break }
+            let ke = nul_at + 1
+            let kl = ke - ks
+            if kl > 64 { rec_ok = false; break }
+            let pv = bson_parse_val(src, et, ke, dend - 1, true)
+            if !pv.ok { rec_ok = false; break }
+
+            let prev_ns = n_slots
+            let .Some(cid) = bson_find_or_add_slot(
+                src, ks, kl, pv.vt, pv.aux, -1i16, slen,
+                mut slot_vt, mut slot_aux, mut slot_parent, mut slot_ko, mut slot_kl, mut slot_cnt, mut n_slots,
+            ) else { return 0 }
+            if n_slots > prev_ns {
+                let vt = pv.vt
+                col_int.push(if bson_is_int_vt(vt) { Vec.with_capacity(est_recs) } else { [] })
+                col_f64.push(if vt == BSON_VT_F64 { Vec.with_capacity(est_recs) } else { [] })
+                let is_b = vt == BSON_VT_STR || vt == BSON_VT_RAW
+                col_bo.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                col_bl.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                col_oid.push(if vt == BSON_VT_OID { Vec.with_capacity(est_recs) } else { [] })
+                col_bool.push(if vt == BSON_VT_BOOL { Vec.with_capacity(est_recs) } else { [] })
+            }
+            if slen >= BSON_MAX_TMPL_LEN { return 0 }
+            cur_seq[slen] = cid.to_u8()
+            cur_vals[slen] = pv
+            slen += 1
+
+            if pv.vt == BSON_VT_NEST_OPEN {
+                let sub_end = pv.poff + pv.plen
+                let sp = pv.next
+                let sc = pv.aux.to_u64()
+                for _ in 0..sc {
+                    if sp >= sub_end - 1 { rec_ok = false; break }
+                    let sks = sp
+                    let set = src[sp]; sp += 1
+                    if set == 0u8 { rec_ok = false; break }
+                    let (snok, snul) = bson_find_nul(src, sp, sub_end - 1, 62)
+                    if !snok { rec_ok = false; break }
+                    let ske = snul + 1
+                    let skl = ske - sks
+                    if skl > 64 { rec_ok = false; break }
+                    let spv = bson_parse_val(src, set, ske, sub_end - 1, false)
+                    if !spv.ok { rec_ok = false; break }
+                    let prev_ns2 = n_slots
+                    let .Some(scid) = bson_find_or_add_slot(
+                        src, sks, skl, spv.vt, spv.aux, cid.to_i16(), slen,
+                        mut slot_vt, mut slot_aux, mut slot_parent, mut slot_ko, mut slot_kl, mut slot_cnt, mut n_slots,
+                    ) else { return 0 }
+                    if n_slots > prev_ns2 {
+                        let vt = spv.vt
+                        col_int.push(if bson_is_int_vt(vt) { Vec.with_capacity(est_recs) } else { [] })
+                        col_f64.push(if vt == BSON_VT_F64 { Vec.with_capacity(est_recs) } else { [] })
+                        let is_b = vt == BSON_VT_STR || vt == BSON_VT_RAW
+                        col_bo.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                        col_bl.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                        col_oid.push(if vt == BSON_VT_OID { Vec.with_capacity(est_recs) } else { [] })
+                        col_bool.push(if vt == BSON_VT_BOOL { Vec.with_capacity(est_recs) } else { [] })
+                    }
+                    if slen >= BSON_MAX_TMPL_LEN { return 0 }
+                    cur_seq[slen] = scid.to_u8()
+                    cur_vals[slen] = spv
+                    slen += 1
+                    sp = spv.next
+                }
+                if !rec_ok || sp != sub_end - 1 || src[sp] != 0u8 { rec_ok = false; break }
+                p = sub_end
+            } else {
+                p = pv.next
+            }
+        }
+        if !rec_ok || p != dend - 1 || src[p] != 0u8 || slen == 0 {
+            n_slots = saved_slots
+            slot_cnt = saved_cnt
+            break
+        }
+
+        // Commit parsed record values directly into typed columns
+        for k in 0..slen {
+            let cid = cur_seq[k].to_u64()
+            let pv = cur_vals[k]
+            if pv.vt != BSON_VT_NEST_OPEN && pv.vt != BSON_VT_NULL {
+                bson_push_val(cid, pv, mut col_int, mut col_f64, mut col_bo, mut col_bl, mut col_oid, mut col_bool)
+            }
+        }
+
+        let tid = n_tmpls
+        for t in 0..n_tmpls {
+            if tmpl_len[t].to_u64() == slen {
+                let toff = tmpl_off[t].to_u64()
+                let same = for k in 0..slen {
+                    if tmpls_flat[toff + k] != cur_seq[k] { break false }
+                } else { true }
+                if same { tid = t; break }
+            }
+        }
+        if tid == n_tmpls {
+            if n_tmpls >= BSON_MAX_TMPLS { return 0 }
+            tmpl_off[n_tmpls] = tmpls_flat.len().to_u32()
+            tmpl_len[n_tmpls] = slen.to_u8()
+            for k in 0..slen { tmpls_flat.push(cur_seq[k]) }
+            n_tmpls += 1
+        }
+        rec_tmpl.push(tid.to_u8())
+        pos = dend
+        body_end = pos
+    }
+
+    let n_recs = rec_tmpl.len()
+    let tail_len = n - body_end
+    if n_recs < 16 || n_slots == 0 || n_tmpls == 0 || tail_len > 256 || body_end * 100 < n * 95 {
+        return 0
+    }
+
+    let p = d_at
+    if p + 32 >= d_end { return 0 }
+    dst[p] = BSON_CHUNK_MAGIC; p += 1
+    p = put_varint(mut dst, p, n_recs.to_u32())
+    p = put_varint(mut dst, p, tail_len.to_u32())
+    dst[p] = n_slots.to_u8(); p += 1
+    dst[p] = n_tmpls.to_u8(); p += 1
+
+    // Slot dictionary (`[vt][kl][raw_etype_ename_nul][opt aux][cnt]`)
+    for c in 0..n_slots {
+        let kl = slot_kl[c].to_u64()
+        if p + 12 + kl >= d_end { return 0 }
+        dst[p] = slot_vt[c]; p += 1
+        dst[p] = kl.to_u8(); p += 1
+        copy_bytes(mut dst, p, src, slot_ko[c], kl); p += kl
+        if slot_vt[c] == BSON_VT_NEST_OPEN {
+            dst[p] = slot_aux[c].to_u8(); p += 1
+        }
+        p = put_varint(mut dst, p, slot_cnt[c])
+    }
+
+    // Template table
+    for t in 0..n_tmpls {
+        let tl = tmpl_len[t].to_u64()
+        if p + 2 + tl >= d_end { return 0 }
+        dst[p] = tl.to_u8(); p += 1
+        let toff = tmpl_off[t].to_u64()
+        for k in 0..tl { dst[p] = tmpls_flat[toff + k]; p += 1 }
+    }
+
+    // Template ID stream (0 bytes if n_tmpls == 1)
+    if n_tmpls > 1 {
+        let tsz = ct_enc_stream_flags(rec_tmpl, mut dst, p, d_end, sflags | 6u8)
+        if tsz == 0 { return 0 }
+        p += tsz
+    }
+
+    // Typed SIMD column payloads
+    for c in 0..n_slots {
+        let vt = slot_vt[c]
+        if vt == BSON_VT_NEST_OPEN || vt == BSON_VT_NULL { continue }
+        let cnt = slot_cnt[c].to_u64()
+        if cnt == 0 { continue }
+        let csz: u64 = if bson_is_int_vt(vt) {
+            sql_encode_i64_col(col_int[c], mut dst, p, d_end, sflags)
+        } else if vt == BSON_VT_F64 {
+            proto_enc_col_fixed64(col_f64[c], mut dst, p, d_end, sflags)
+        } else if vt == BSON_VT_STR || vt == BSON_VT_RAW {
+            proto_enc_col_bytes(src, col_bo[c], col_bl[c], 1u8, mut dst, p, d_end, sflags)
+        } else if vt == BSON_VT_OID {
+            bson_enc_col_oid(src, col_oid[c], mut dst, p, d_end, sflags)
+        } else {
+            ct_enc_stream_flags(col_bool[c], mut dst, p, d_end, sflags | 6u8)
+        }
+        if csz == 0 { return 0 }
+        p += csz
+    }
+
+    if tail_len > 0 {
+        if p + tail_len > d_end { return 0 }
+        copy_bytes(mut dst, p, src, body_end, tail_len)
+        p += tail_len
+    }
+    if p - d_at >= n { return 0 }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn bson_decompress_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if s_end - s_at < 6 || src[s_at] != BSON_CHUNK_MAGIC { return false }
+    let pos = s_at + 1
+    let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tl32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_recs = nr32.to_u64()
+    let tail_len = tl32.to_u64()
+    if n_recs == 0 || n_recs > 2_097_152 || tail_len > orig_n || pos + 2 > s_end { return false }
+    let n_slots = src[pos].to_u64(); pos += 1
+    let n_tmpls = src[pos].to_u64(); pos += 1
+    if n_slots == 0 || n_slots > BSON_MAX_SLOTS || n_tmpls == 0 || n_tmpls > BSON_MAX_TMPLS { return false }
+
+    let slot_vt = [0u8; 64]
+    let slot_kl = [0u8; 64]
+    let slot_aux = [0u8; 64]
+    let slot_cnt = [0u64; 64]
+    let slot_ksrc = [0u64; 64]
+    let tot_kbytes: u64 = 0
+    for c in 0..n_slots {
+        if pos + 2 > s_end { return false }
+        let vt = src[pos]; pos += 1
+        let kl = src[pos].to_u64(); pos += 1
+        if vt > BSON_VT_NEST_OPEN || kl < 2 || kl > 64 || kl > s_end - pos { return false }
+        slot_vt[c] = vt
+        slot_kl[c] = kl.to_u8()
+        slot_ksrc[c] = pos
+        pos += kl
+        tot_kbytes += kl
+        if vt == BSON_VT_NEST_OPEN {
+            if pos >= s_end { return false }
+            let sc = src[pos]; pos += 1
+            if sc == 0 || sc > 16 { return false }
+            slot_aux[c] = sc
+        }
+        let .Some(cnt32) = get_varint(src, mut pos, s_end) else { return false }
+        if cnt32.to_u64() > n_recs * BSON_MAX_TMPL_LEN { return false }
+        slot_cnt[c] = cnt32.to_u64()
+    }
+    let key_buf = Vec.filled(tot_kbytes + 16, 0u8)
+    let kbm = key_buf.items.slice_mut(0, tot_kbytes + 16)
+    let slot_ko = [0u64; 64]
+    let kcur: u64 = 0
+    for c in 0..n_slots {
+        let kl = slot_kl[c].to_u64()
+        slot_ko[c] = kcur
+        copy_bytes(mut kbm, kcur, src, slot_ksrc[c], kl)
+        kcur += kl
+    }
+
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(256)
+    for t in 0..n_tmpls {
+        if pos >= s_end { return false }
+        let tl = src[pos].to_u64(); pos += 1
+        if tl == 0 || tl > BSON_MAX_TMPL_LEN || tl > s_end - pos { return false }
+        tmpl_off[t] = tmpls_flat.len().to_u32()
+        tmpl_len[t] = tl.to_u8()
+        for _ in 0..tl {
+            let cid = src[pos]; pos += 1
+            if cid.to_u64() >= n_slots { return false }
+            tmpls_flat.push(cid)
+        }
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let rec_tmpl = Vec.filled(n_recs, 0u8)
+    if n_tmpls > 1 {
+        let rtm = rec_tmpl.items.slice_mut(0, n_recs)
+        if !ct_dec_stream(src, mut pos, s_end, mut rtm, 0, n_recs, mut hdec, mut f10) { return false }
+        for r in 0..n_recs {
+            if rec_tmpl[r].to_u64() >= n_tmpls { return false }
+        }
+    }
+
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(n_slots)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(n_slots)
+    let col_bytes: Vec<DecBytesCol> = Vec.with_capacity(n_slots)
+    let col_oid: Vec<Vec<u8>> = Vec.with_capacity(n_slots)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(n_slots)
+
+    for c in 0..n_slots {
+        let vt = slot_vt[c]
+        let cnt = slot_cnt[c]
+        if bson_is_int_vt(vt) {
+            let iv = Vec.filled(cnt, 0i64)
+            let ivm = iv.items.slice_mut(0, cnt)
+            if !sql_decode_i64_col(src, mut pos, s_end, cnt, mut ivm, mut hdec, mut f10) { return false }
+            col_int.push(move iv)
+            col_f64.push([]); col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_oid.push([]); col_bool.push([])
+        } else if vt == BSON_VT_F64 {
+            let fv = Vec.filled(cnt, 0u64)
+            let fvm = fv.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed64(src, mut pos, s_end, cnt, mut fvm, mut hdec, mut f10) { return false }
+            col_int.push([]); col_f64.push(move fv)
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_oid.push([]); col_bool.push([])
+        } else if vt == BSON_VT_STR || vt == BSON_VT_RAW {
+            let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, cnt, 1u8, mut hdec, mut f10) else { return false }
+            col_int.push([]); col_f64.push([]); col_bytes.push(move bc); col_oid.push([]); col_bool.push([])
+        } else if vt == BSON_VT_OID {
+            let .Some(ov) = bson_dec_col_oid(src, mut pos, s_end, cnt, mut hdec, mut f10) else { return false }
+            col_int.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_oid.push(move ov); col_bool.push([])
+        } else if vt == BSON_VT_BOOL {
+            let bv = Vec.filled(cnt, 0u8)
+            let bvm = bv.items.slice_mut(0, cnt)
+            if !ct_dec_stream(src, mut pos, s_end, mut bvm, 0, cnt, mut hdec, mut f10) { return false }
+            col_int.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_oid.push([]); col_bool.push(move bv)
+        } else {
+            col_int.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_oid.push([]); col_bool.push([])
+        }
+    }
+
+    if pos + tail_len != s_end { return false }
+    let tail_off = pos
+
+    // Flat single-pass zero-recursion BSON wire reconstruction with in-place doc_size patching!
+    let opos = d_at
+    let body_end = d_at + orig_n - tail_len
+    let col_cur = [0u64; 64]
+
+    for r in 0..n_recs {
+        if body_end - opos < 5 { return false }
+        let doc_start = opos
+        opos += 4 // 4B doc_size placeholder
+        let tid = rec_tmpl[r].to_u64()
+        let toff = tmpl_off[tid].to_u64()
+        let tlen = tmpl_len[tid].to_u64()
+        let nest_rem: u64 = 0
+        let nest_start: u64 = 0
+
+        for k in 0..tlen {
+            let cid = tmpls_flat[toff + k].to_u64()
+            let kl = slot_kl[cid].to_u64()
+            if kl > body_end - opos { return false }
+            let ko = slot_ko[cid]
+            if kl <= 8 && opos + 8 <= body_end {
+                std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(key_buf, ko))
+            } else if kl <= 16 && opos + 16 <= body_end {
+                std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(key_buf, ko))
+                std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(key_buf, ko + 8))
+            } else {
+                copy_bytes(mut dst, opos, key_buf, ko, kl)
+            }
+            opos += kl
+
+            let vt = slot_vt[cid]
+            if vt == BSON_VT_NEST_OPEN {
+                if nest_rem > 0 || body_end - opos < 5 { return false }
+                nest_start = opos
+                opos += 4 // nested doc_size placeholder
+                nest_rem = slot_aux[cid].to_u64()
+                continue
+            }
+
+            if vt != BSON_VT_NULL {
+                let idx = col_cur[cid]
+                if idx >= slot_cnt[cid] { return false }
+                col_cur[cid] = idx + 1
+                if vt == BSON_VT_I32 {
+                    if body_end - opos < 4 { return false }
+                    std.bytes.store_u32_le_slice(mut dst, opos, col_int[cid][idx].to_i32().to_u32())
+                    opos += 4
+                } else if vt == BSON_VT_I64 || vt == BSON_VT_DT || vt == BSON_VT_TS {
+                    if body_end - opos < 8 { return false }
+                    std.bytes.store_u64_le_slice(mut dst, opos, col_int[cid][idx].to_u64())
+                    opos += 8
+                } else if vt == BSON_VT_F64 {
+                    if body_end - opos < 8 { return false }
+                    std.bytes.store_u64_le_slice(mut dst, opos, col_f64[cid][idx])
+                    opos += 8
+                } else if vt == BSON_VT_OID {
+                    if body_end - opos < 12 { return false }
+                    let ob = idx * 12
+                    let ov = col_oid[cid].view_of()
+                    std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(ov, ob))
+                    std.bytes.store_u32_le_slice(mut dst, opos + 8, std.bytes.load_u32_le(ov, ob + 8))
+                    opos += 12
+                } else if vt == BSON_VT_BOOL {
+                    if opos >= body_end { return false }
+                    dst[opos] = col_bool[cid][idx]
+                    opos += 1
+                } else if vt == BSON_VT_STR {
+                    let bl = col_bytes[cid].lens[idx].to_u64()
+                    let bo = col_bytes[cid].offs[idx].to_u64()
+                    if 5 + bl > body_end - opos { return false }
+                    std.bytes.store_u32_le_slice(mut dst, opos, (bl + 1).to_u32())
+                    opos += 4
+                    if bl > 0 {
+                        let bd = col_bytes[cid].data.view_of()
+                        if bl <= 8 && bo + 8 <= bd.len() && opos + 8 <= body_end {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(bd, bo))
+                        } else if bl <= 16 && bo + 16 <= bd.len() && opos + 16 <= body_end {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(bd, bo))
+                            std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(bd, bo + 8))
+                        } else {
+                            copy_bytes(mut dst, opos, bd, bo, bl)
+                        }
+                        opos += bl
+                    }
+                    dst[opos] = 0u8
+                    opos += 1
+                } else {
+                    // BSON_VT_RAW
+                    let bl = col_bytes[cid].lens[idx].to_u64()
+                    let bo = col_bytes[cid].offs[idx].to_u64()
+                    if bl > body_end - opos { return false }
+                    if bl > 0 {
+                        copy_bytes(mut dst, opos, col_bytes[cid].data.view_of(), bo, bl)
+                        opos += bl
+                    }
+                }
+            }
+
+            if nest_rem > 0 {
+                nest_rem -= 1
+                if nest_rem == 0 {
+                    if opos >= body_end { return false }
+                    dst[opos] = 0u8
+                    opos += 1
+                    std.bytes.store_u32_le_slice(mut dst, nest_start, (opos - nest_start).to_u32())
+                }
+            }
+        }
+        if nest_rem != 0 || opos >= body_end { return false }
+        dst[opos] = 0u8
+        opos += 1
+        std.bytes.store_u32_le_slice(mut dst, doc_start, (opos - doc_start).to_u32())
+    }
+
+    if opos != body_end { return false }
+    if tail_len > 0 {
+        copy_bytes(mut dst, opos, src, tail_off, tail_len)
+        opos += tail_len
+    }
+    opos == d_at + orig_n
+}
+
+// ============================================================================
+// 4. PUBLIC SEQUENTIAL & PARALLEL MULTI-CHUNK ENTRYPOINTS
+// ============================================================================
+pub fn bson_compress_seq(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let sflags: u8 = if try_fse10 { 1u8 } else { 0u8 }
+    bson_compress_chunk(src, mut dst, d_at, d_end, sflags)
+}
+
+@overflow(wrap)
+pub fn bson_compress_par(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, pflags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    let sflags = pflags & 1u8
+    let inner_par = (pflags & 2u8) != 0
+    if !inner_par || n <= 1_048_576 {
+        return bson_compress_chunk(src, mut dst, d_at, d_end, sflags)
+    }
+    let c_offs: Vec<u64> = []
+    let c_lens: Vec<u64> = []
+    let pos: u64 = 0
+    let cur_start: u64 = 0
+    let cur_recs: u64 = 0
+    while pos + 5 <= n {
+        let dsz_i = std.bytes.load_u32_le(src, pos).to_i32()
+        if dsz_i < 5 { break }
+        let dsz = dsz_i.to_u64()
+        if dsz > 1_048_576 || dsz > n - pos || src[pos + dsz - 1] != 0u8 { break }
+        let np = pos + dsz
+        if cur_recs >= 16 && (np - cur_start) > BSON_CHUNK_PAR_TARGET {
+            c_offs.push(cur_start)
+            c_lens.push(pos - cur_start)
+            cur_start = pos
+            cur_recs = 0
+        }
+        cur_recs += 1
+        pos = np
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if cur_recs < 16 && c_offs.len() > 0 {
+            let li = c_lens.len() - 1
+            let lm = c_lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            c_offs.push(cur_start)
+            c_lens.push(rem)
+        }
+    }
+    let nc = c_offs.len()
+    if nc <= 1 || nc > 64 {
+        return bson_compress_chunk(src, mut dst, d_at, d_end, sflags)
+    }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let so = co_v[ci]
+        let sl = cl_v[ci]
+        let cap = sl + 256
+        let buf = Vec.filled(cap, 0u8)
+        let bm = buf.items.slice_mut(0, cap)
+        let sz = bson_compress_chunk(src[so..so + sl], mut bm, 0, cap, sflags)
+        (sz, move buf)
+    })
+    let hdr_sz = 2 + nc * 8
+    let tot_c = hdr_sz
+    for i in 0..nc {
+        let sz = parts[i].0
+        if sz == 0 { return 0 }
+        tot_c += sz
+    }
+    if d_at + tot_c > d_end { return 0 }
+    let p = d_at
+    dst[p] = BSON_MULTI_MAGIC; p += 1
+    dst[p] = nc.to_u8(); p += 1
+    for i in 0..nc {
+        std.bytes.store_u32_le_slice(mut dst, p, c_lens[i].to_u32()); p += 4
+        std.bytes.store_u32_le_slice(mut dst, p, parts[i].0.to_u32()); p += 4
+    }
+    for i in 0..nc {
+        let sz = parts[i].0
+        copy_bytes(mut dst, p, parts[i].1, 0, sz)
+        p += sz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+pub fn bson_decompress_seq(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if src[s_at] == BSON_CHUNK_MAGIC {
+        return bson_decompress_chunk(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != BSON_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc == 0 || nc > 64 || s_end - s_at < 2 + nc * 8 { return false }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let op = d_at
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        if !bson_decompress_chunk(src, cp, cp + cl, mut dst, op, ul) { return false }
+        cp += cl; op += ul; sum_u += ul
+    }
+    cp == s_end && sum_u == orig_n
+}
+
+@overflow(wrap)
+pub fn bson_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if !inner_par || src[s_at] == BSON_CHUNK_MAGIC {
+        return bson_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != BSON_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc <= 1 || nc > 64 || s_end - s_at < 2 + nc * 8 {
+        return bson_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let c_offs = Vec.filled(nc, 0u64)
+    let c_lens = Vec.filled(nc, 0u64)
+    let u_offs = Vec.filled(nc, 0u64)
+    let u_lens = Vec.filled(nc, 0u64)
+    let com = c_offs.items.slice_mut(0, nc)
+    let clm = c_lens.items.slice_mut(0, nc)
+    let uom = u_offs.items.slice_mut(0, nc)
+    let ulm = u_lens.items.slice_mut(0, nc)
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        com[i] = cp; clm[i] = cl
+        uom[i] = sum_u; ulm[i] = ul
+        cp += cl; sum_u += ul
+    }
+    if cp != s_end || sum_u != orig_n { return false }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let ul_v = u_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let ul = ul_v[ci]
+        let out = Vec.filled(ul, 0u8)
+        let om = out.items.slice_mut(0, ul)
+        let ok = bson_decompress_chunk(src, co_v[ci], co_v[ci] + cl_v[ci], mut om, 0, ul)
+        (ok, move out)
+    })
+    for i in 0..nc {
+        if !parts[i].0 { return false }
+        copy_bytes(mut dst, d_at + u_offs[i], parts[i].1, 0, u_lens[i])
+    }
+    true
+}
+
+// ============================================================================
+// 5. ZERO-SCHEMA POSIX `ustar` / GNU / V7 `.tar` HEADER PARSER
+// ============================================================================
+/// Parses a 512-byte POSIX `ustar` / GNU / V7 `.tar` header with full checksum verification.
+/// Supports both ASCII octal and GNU base-256 binary sizes.
+/// Returns `(valid, file_size, typeflag)`.
+@overflow(wrap)
+pub fn tar_parse_header(hdr: [u8]) -> (bool, u64, u8) {
+    if hdr.len() < 512 { return (false, 0, 0) }
+    let b0 = hdr[0]
+    if b0 < 0x20u8 || b0 > 0x7Eu8 { return (false, 0, 0) }
+
+    // Parse octal checksum at [148..156]
+    let p: u64 = 148
+    while p < 156 && (hdr[p] == 0x20u8 || hdr[p] == 0u8) { p += 1 }
+    if p >= 156 { return (false, 0, 0) }
+    let stored_chk: u64 = 0
+    let digits: u64 = 0
+    while p < 156 && hdr[p] >= 48u8 && hdr[p] <= 55u8 {
+        stored_chk = (stored_chk << 3) | (hdr[p] - 48u8).to_u64()
+        digits += 1
+        p += 1
+    }
+    if digits == 0 { return (false, 0, 0) }
+    if p < 156 && hdr[p] != 0u8 && hdr[p] != 0x20u8 { return (false, 0, 0) }
+
+    // Verify unsigned and signed 512-byte sums (treating [148..156] as 8 spaces)
+    let usum: u64 = 8 * 32
+    let ssum: i64 = 8 * 32
+    for i in 0..148u64 {
+        let v = hdr[i]
+        usum += v.to_u64()
+        ssum += v.to_i8().to_i64()
+    }
+    for i in 156..512u64 {
+        let v = hdr[i]
+        usum += v.to_u64()
+        ssum += v.to_i8().to_i64()
+    }
+    let chk_ok = stored_chk == usum || (ssum >= 0 && stored_chk == ssum.to_u64())
+    if !chk_ok { return (false, 0, 0) }
+
+    // Check magic `"ustar"` at [257..262] OR strict valid typeflag for old V7 tar
+    let tf = hdr[156]
+    let is_ustar = hdr[257] == 0x75u8 && hdr[258] == 0x73u8 && hdr[259] == 0x74u8
+        && hdr[260] == 0x61u8 && hdr[261] == 0x72u8
+    let valid_tf = tf == 0u8 || (tf >= 48u8 && tf <= 55u8)
+        || tf == 0x78u8 || tf == 0x67u8 || tf == 0x4Cu8 || tf == 0x4Bu8
+        || tf == 0x4Du8 || tf == 0x53u8 || tf == 0x56u8
+    if !is_ustar && !valid_tf { return (false, 0, 0) }
+
+    // Parse size at [124..136] (GNU base-256 or standard octal)
+    let fsize: u64 = 0
+    if (hdr[124] & 0x80u8) != 0u8 {
+        if (hdr[124] & 0x40u8) != 0u8 { return (false, 0, 0) } // negative
+        for i in 125..136u64 {
+            if fsize > (std.u64.MAX >> 8) { return (false, 0, 0) }
+            fsize = (fsize << 8) | hdr[i].to_u64()
+        }
+    } else {
+        let sp: u64 = 124
+        while sp < 136 && (hdr[sp] == 0x20u8 || hdr[sp] == 0u8) { sp += 1 }
+        let sd: u64 = 0
+        while sp < 136 && hdr[sp] >= 48u8 && hdr[sp] <= 55u8 {
+            fsize = (fsize << 3) | (hdr[sp] - 48u8).to_u64()
+            sd += 1
+            sp += 1
+        }
+        if sd == 0 { return (false, 0, 0) }
+        if sp < 136 && hdr[sp] != 0u8 && hdr[sp] != 0x20u8 { return (false, 0, 0) }
+    }
+    (true, fsize, tf)
+}
+
+@inline(always)
+pub fn tar_is_zero_block(blk: [u8]) -> bool {
+    if blk.len() < 512 { return false }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < 512 {
+        acc |= std.bytes.load_u64_le(blk, i)
+        i += 8
+    }
+    acc == 0
+}

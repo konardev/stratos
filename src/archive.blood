@@ -939,7 +939,8 @@ priv fn stpk_plan_proto_fd(
     }
     let pm = detect_proto_stream(head)
     if pm == 0 { return (0u8, empty_l) }
-    let target = std.num.min(max_blk, if is_arch { max_blk } else { 1_048_576 })
+    let _ = is_arch
+    let target = std.num.min(max_blk, 1_048_576)
     let lens: Vec<u64> = []
     let cur_start: u64 = 0
     let cur_msgs: u64 = 0
@@ -1012,7 +1013,8 @@ priv fn stpk_plan_msgpack_fd(
     }
     let mpm = detect_msgpack_cbor_stream(head)
     if mpm == 0 { return (0u8, empty_l) }
-    let target = std.num.min(max_blk, if is_arch { max_blk } else { 1_048_576 })
+    let _ = is_arch
+    let target = std.num.min(max_blk, 1_048_576)
     let lens: Vec<u64> = []
     let cur_start: u64 = 0
     let cur_recs: u64 = 0
@@ -1063,6 +1065,67 @@ priv fn stpk_plan_msgpack_fd(
     }
     if lens.len() == 0 { return (0u8, Vec.new<u64>()) }
     (mpm, lens)
+}
+
+/// Streams BSON 1.1 document boundaries from an open file in bounded RAM (`256 KiB` sliding window!).
+@overflow(wrap)
+priv fn stpk_plan_bson_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 256 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    if !detect_bson_stream(head) { return (0u8, empty_l) }
+    let _ = is_arch
+    let target = std.num.min(max_blk, 1_048_576)
+    let lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let cur_recs: u64 = 0
+    let pos: u64 = 0
+    let win_off: u64 = 0
+    let win = move head
+    let win_len: u64 = head_len
+    while pos < file_size {
+        if pos < win_off || pos + 5 > win_off + win_len {
+            let want = std.num.min(262_144, file_size - pos)
+            win = match try std.sys.Fs.read_exact_at(fd, pos, want) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, Vec.new<u64>())
+            }
+            win_off = pos
+            win_len = want
+        }
+        let rel = pos - win_off
+        let dsz_i = std.bytes.load_u32_le(win, rel).to_i32()
+        if dsz_i < 5 { return (0u8, Vec.new<u64>()) }
+        let dsz = dsz_i.to_u64()
+        if dsz > 1_048_576 || dsz > max_blk || pos + dsz > file_size { return (0u8, Vec.new<u64>()) }
+        let doc_end = pos + dsz
+        if cur_recs >= 16 && (doc_end - cur_start > target || doc_end - cur_start > max_blk) {
+            lens.push(pos - cur_start)
+            cur_start = pos
+            cur_recs = 0
+        }
+        cur_recs += 1
+        pos = doc_end
+    }
+    if cur_start < file_size {
+        let rem = file_size - cur_start
+        if rem < 65_536 && lens.len() > 0 && lens[lens.len() - 1] + rem <= max_blk {
+            let li = lens.len() - 1
+            let lm = lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            if rem > max_blk { return (0u8, Vec.new<u64>()) }
+            lens.push(rem)
+        }
+    }
+    if lens.len() == 0 { return (0u8, empty_l) }
+    (1u8, lens)
 }
 
 /// Plans exact row-aligned frames for a FITS 16-bit / PGM16 file from its first 64 KiB header!
@@ -1259,6 +1322,9 @@ pub fn stpk_pack(
                 } else if it.ext == "msgpack" || it.ext == "mp" || it.ext == "cbor" {
                     let (mpm, mpl) = stpk_plan_msgpack_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mpm > 0 && mpl.len() > 0 { plan_h.mp_mode = mpm; plan_lens = move mpl }
+                } else if it.ext == "bson" {
+                    let (bm, bl) = stpk_plan_bson_fd(in_fd, it.file_size, lim_blk, is_arch)
+                    if bm > 0 && bl.len() > 0 { plan_h.bson_mode = bm; plan_lens = move bl }
                 } else if it.ext == "pb" || it.ext == "proto" || it.ext == "protobuf" || it.ext == "binpb" {
                     let (pm, pl) = stpk_plan_proto_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if pm > 0 && pl.len() > 0 { plan_h.proto_mode = pm; plan_lens = move pl }

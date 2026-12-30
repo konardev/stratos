@@ -4425,3 +4425,220 @@ test "v126_msgpack_cbor_and_fits16_regression" {
         assert detect_med16_header(gen_text(16_384), 16_384).w == 0
     }
 }
+
+priv fn t128_push_tar_entry(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    let hdr = [0u8; 512]
+    let nb = std.bytes.of_str(name)
+    let nl = std.num.min(nb.len(), 99)
+    for i in 0..nl { hdr[i] = nb[i] }
+    // mode "0000644\0"
+    let mode_b = std.bytes.of_str("0000644")
+    for i in 0..7u64 { hdr[100 + i] = mode_b[i] }
+    // uid/gid "0000000\0"
+    for i in 0..7u64 { hdr[108 + i] = 48u8; hdr[116 + i] = 48u8 }
+    // size in 11 octal digits at [124..135]
+    let sz = data.len()
+    for d in 0..11u64 {
+        let shift = (10 - d) * 3
+        hdr[124 + d] = (48 + ((sz >> shift) & 7)).to_u8()
+    }
+    // mtime "14000000000\0"
+    hdr[136] = 49u8; hdr[137] = 52u8
+    for i in 2..11u64 { hdr[136 + i] = 48u8 }
+    // typeflag '0'
+    hdr[156] = 48u8
+    // magic "ustar\0" + version "00"
+    hdr[257] = 0x75u8; hdr[258] = 0x73u8; hdr[259] = 0x74u8; hdr[260] = 0x61u8; hdr[261] = 0x72u8
+    hdr[263] = 48u8; hdr[264] = 48u8
+    // Compute checksum with [148..156] as spaces
+    for i in 148..156u64 { hdr[i] = 32u8 }
+    let sum: u64 = 0
+    for i in 0..512u64 { sum += hdr[i].to_u64() }
+    for d in 0..6u64 {
+        let shift = (5 - d) * 3
+        hdr[148 + d] = (48 + ((sum >> shift) & 7)).to_u8()
+    }
+    hdr[154] = 0u8
+    hdr[155] = 32u8
+    out.push_bytes(hdr)
+    out.push_bytes(data)
+    let pad = (512 - (sz & 511)) & 511
+    for _ in 0..pad { out.push_byte(0u8) }
+}
+
+priv fn t128_build_bson_stream(n_docs: u64, multi_host_oid: bool) -> Vec<u8> {
+    let svcs: [str; 4] = ["checkout", "payments", "inventory", "auth-gw"]
+    let out = std.bytes.Bytes.with_capacity(n_docs * 200)
+    let doc = std.bytes.Bytes.with_capacity(256)
+    let sub = std.bytes.Bytes.with_capacity(96)
+    for i in 0..n_docs {
+        doc.clear()
+        doc.push_u32_le(0u32) // placeholder doc_size
+
+        // _id: 0x07 12-byte MongoDB ObjectId
+        doc.push_byte(0x07u8); doc.push_str("_id"); doc.push_byte(0u8)
+        doc.push_u32_be((1_798_600_000 + i / 50).to_u32())
+        let mid_b: u8 = if multi_host_oid { (i & 3).to_u8() } else { 0x3Fu8 }
+        doc.push_byte(0x9Au8); doc.push_byte(mid_b); doc.push_byte(0x11u8); doc.push_byte(0xC4u8); doc.push_byte(0x7Eu8)
+        let cnt = 0x102030 + i
+        doc.push_byte(((cnt >> 16) & 255).to_u8()); doc.push_byte(((cnt >> 8) & 255).to_u8()); doc.push_byte((cnt & 255).to_u8())
+
+        // ts: 0x09 UTC datetime i64
+        doc.push_byte(0x09u8); doc.push_str("ts"); doc.push_byte(0u8)
+        doc.push_u64_le(1_798_600_000_000 + i * 20 + (i & 3))
+
+        // seq: 0x12 i64, status: 0x10 i32
+        doc.push_byte(0x12u8); doc.push_str("seq"); doc.push_byte(0u8)
+        doc.push_u64_le(10_000_000 + i)
+        doc.push_byte(0x10u8); doc.push_str("st"); doc.push_byte(0u8)
+        doc.push_u32_le(if (i % 10) == 0 { 503u32 } else { 200u32 })
+
+        // svc: 0x02 UTF-8 string
+        let sv = svcs[i & 3]
+        doc.push_byte(0x02u8); doc.push_str("svc"); doc.push_byte(0u8)
+        doc.push_u32_le((sv.len() + 1).to_u32()); doc.push_str(sv); doc.push_byte(0u8)
+
+        // px: 0x01 double (ALP-F64!)
+        let px: f64 = 19.95 + (i % 100).to_f64() * 0.25
+        doc.push_byte(0x01u8); doc.push_str("px"); doc.push_byte(0u8)
+        doc.push_u64_le(px.to_bits())
+
+        // ok: 0x08 bool
+        doc.push_byte(0x08u8); doc.push_str("ok"); doc.push_byte(0u8)
+        doc.push_byte(if (i % 10) == 0 { 0u8 } else { 1u8 })
+
+        // meta: 0x03 nested embedded document
+        sub.clear()
+        sub.push_u32_le(0u32)
+        sub.push_byte(0x10u8); sub.push_str("pod"); sub.push_byte(0u8)
+        sub.push_u32_le((i % 32).to_u32())
+        let cpu: f64 = 22.5 + (i % 40).to_f64() * 0.5
+        sub.push_byte(0x01u8); sub.push_str("cpu"); sub.push_byte(0u8)
+        sub.push_u64_le(cpu.to_bits())
+        sub.push_byte(0u8)
+        let sub_sz = sub.len()
+        let sub_m = sub.slice_mut(0, 4)
+        std.bytes.store_u32_le_slice(mut sub_m, 0, sub_sz.to_u32())
+        doc.push_byte(0x03u8); doc.push_str("meta"); doc.push_byte(0u8)
+        doc.push_bytes(sub.view_of())
+
+        // Multi-schema optional null / binary / regex / Decimal128!
+        if (i % 10) == 0 {
+            doc.push_byte(0x0Au8); doc.push_str("err"); doc.push_byte(0u8)
+            doc.push_byte(0x05u8); doc.push_str("tr"); doc.push_byte(0u8)
+            doc.push_u32_le(4u32); doc.push_byte(0u8); doc.push_u32_le((i & 15).to_u32())
+        } else if (i % 17) == 0 {
+            doc.push_byte(0x0Bu8); doc.push_str("rx"); doc.push_byte(0u8)
+            doc.push_str("^ok"); doc.push_byte(0u8); doc.push_str("i"); doc.push_byte(0u8)
+            doc.push_byte(0x13u8); doc.push_str("d128"); doc.push_byte(0u8)
+            doc.push_u64_le(i); doc.push_u64_le(0u64)
+        }
+
+        doc.push_byte(0u8)
+        let dsz = doc.len()
+        let doc_m = doc.slice_mut(0, 4)
+        std.bytes.store_u32_le_slice(mut doc_m, 0, dsz.to_u32())
+        out.push_bytes(doc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v128_tar_modality_and_bson_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. BSON_AST single-host & multi-host ObjectId + nested doc + ALP-F64 + optional binary/regex/Decimal128!
+        let bson1 = t128_build_bson_stream(900, false)
+        assert detect_bson_stream(bson1)
+        let profs_b: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs_b[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(bson1.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(bson1, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < bson1.len() * 10 // >90% reduction!
+            let dec = Vec.filled(bson1.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == bson1.len() && eq_bytes(bson1, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, bson1.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, bson1[bson1.len() / 2..bson1.len() / 2 + 1_024])
+        }
+        // Multi-host ObjectId (5-plane transposed mid_mode = 1)
+        let bson2 = t128_build_bson_stream(400, true)
+        assert detect_bson_stream(bson2)
+        let cb2 = Vec.filled(compress_bound(bson2.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(sz2) = eng.compress(bson2, mut cb2.items.slice_mut(0, cb2.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let d2 = Vec.filled(bson2.len(), 0u8)
+        let .Ok(ds2) = eng.decompress(cb2[0..sz2], mut d2.items.slice_mut(0, d2.len()), Dict.empty(), 0) else { assert false; return }
+        assert ds2 == bson2.len() && eq_bytes(bson2, d2)
+
+        // Corrupt BSON fail-closed rejection
+        let bad_b = cb2.slice(0, sz2)
+        bad_b[STR5_HDR_BYTES + STR5_FRAME_HDR + 5] ^= 0x3Cu8
+        let dbad = Vec.filled(bson2.len(), 0u8)
+        assert eng.decompress(bad_b, mut dbad.items.slice_mut(0, dbad.len()), Dict.empty(), 0).is_err()
+
+        // 2. Zero-Schema POSIX `ustar` `.tar` Modality-Aware Stream Splitter (one-shot + STSK seek + live CStream pipe!)
+        let tar_b = std.bytes.Bytes.with_capacity(512_000)
+        t128_push_tar_entry(mut tar_b, "proj/readme.txt", gen_text(4_096))
+        t128_push_tar_entry(mut tar_b, "proj/events.bson", bson1)
+        t128_push_tar_entry(mut tar_b, "proj/telemetry.bin", gen_telemetry(98_304, 32))
+        t128_push_tar_entry(mut tar_b, "proj/small.txt", gen_text(2_048))
+        // Standard 1024-byte zero EOF blocks
+        for _ in 0..1_024u64 { tar_b.push_byte(0u8) }
+        let tar_v = std.bytes.Bytes.into_vec(move tar_b)
+        let (tok, tsz0, _) = tar_parse_header(tar_v[0..512])
+        assert tok && tsz0 == 4_096
+
+        let profs_t: [Profile; 4] = [.Turbo, .Fast, .ArchivalFast, .ArchivalMax]
+        for pi in 0..4u64 {
+            let p = Params.default_for(profs_t[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(tar_v.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(tar_v, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < tar_v.len() * 18 // >82% across mixed modalities!
+            let dec = Vec.filled(tar_v.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == tar_v.len() && eq_bytes(tar_v, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(2_048, 0u8)
+            let sk_off = tar_v.len() / 2
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, sk_off, 2_048, mut sk.items.slice_mut(0, 2_048), Dict.empty()) else { assert false; return }
+            assert skn == 2_048 && eq_bytes(sk, tar_v[sk_off..sk_off + 2_048])
+        }
+
+        // 3. Live bounded-RAM `CStream` pipe on raw `.tar` (with tiny 2,777B irregular feed chunks!)
+        let cs = CStream.new()
+        let cp = Params.default_for(.Fast)
+        cp.block_size = 65_536
+        cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+        assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+        let s_out = Vec.filled(tar_v.len() + 65_536, 0u8)
+        let sm = s_out.items.slice_mut(0, s_out.len())
+        let sop: u64 = 0
+        let sip: u64 = 0
+        while sip < tar_v.len() {
+            let step_end = std.num.min(tar_v.len(), sip + 2_777)
+            let ip_c: u64 = 0
+            assert cs.step(mut sm, mut sop, tar_v[sip..step_end], mut ip_c, .Continue) == .Ok
+            sip += ip_c
+        }
+        let empty_in: [u8] = []
+        let ip_e: u64 = 0
+        assert cs.step(mut sm, mut sop, empty_in, mut ip_e, .End) == .StreamEnd
+        assert cs.mem_stats().peak_arena_bytes < 4_194_304
+        assert sop * 100 < tar_v.len() * 20
+        let dec_st = Vec.filled(tar_v.len(), 0u8)
+        let .Ok(ds_st) = eng.decompress(s_out[0..sop], mut dec_st.items.slice_mut(0, dec_st.len()), Dict.empty(), 0) else { assert false; return }
+        assert ds_st == tar_v.len() && eq_bytes(tar_v, dec_st)
+
+        // 4. Zero false positives on random, telemetry, text!
+        assert !detect_bson_stream(gen_random(16_384, 128))
+        assert !detect_bson_stream(gen_telemetry(16_384, 32))
+        assert !detect_bson_stream(gen_text(16_384))
+        assert !tar_parse_header(gen_random(1_024, 129)).0
+        assert !tar_parse_header(gen_text(1_024)).0
+    }
+}
