@@ -1457,22 +1457,49 @@ test "v19_p9_p10_regression" {
             let rcap = mlen + 256
             let rcb = Vec.filled(rcap, 0u8)
             let rdb = Vec.filled(mlen, 0u8)
-            // Non-dict roundtrip + verify smode == 3 triggered!
+            // Non-dict roundtrip + verify compact smode == 5 triggered!
             let .Ok(rcsz) = s5rp_compress(msg, mut rcb.items.slice_mut(0, rcap), pr, Dict.empty(), mut rctx_e) else { assert false; return }
-            assert rcsz < mlen && rcb[8] == 2 && rcb[14] == 3
+            assert rcsz < mlen && rcb[8] == 2 && rcb[14] == 5
             let .Ok(rdsz) = s5rp_decompress(rcb[0..rcsz], mut rdb.items.slice_mut(0, mlen), Dict.empty(), mut rctx_d) else { assert false; return }
             assert rdsz == mlen && eq_bytes(msg, rdb)
-            // Dict-seeded roundtrip + verify smode == 3 + <256 KiB RAM!
+            // Dict-seeded roundtrip + verify compact smode == 5 + <256 KiB RAM!
             let .Ok(dcsz) = s5rp_compress(msg, mut rcb.items.slice_mut(0, rcap), pr, dict, mut rctx_e) else { assert false; return }
-            assert dcsz < rcsz && rcb[12] == 2 && rcb[18] == 3
+            assert dcsz < rcsz && rcb[12] == 2 && rcb[18] == 5
             let .Ok(ddsz) = s5rp_decompress(rcb[0..dcsz], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d) else { assert false; return }
             assert ddsz == mlen && eq_bytes(msg, rdb)
             assert rctx_e.live_bytes() < 256_000 && rctx_d.live_bytes() < 256_000
-            // Corrupt & truncated smode=3 rejection
+            // Corrupt & truncated smode=5 rejection
             assert match s5rp_decompress(rcb[0..dcsz - 1], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d) { .Err(_) => true, _ => false }
             rcb[dcsz - 1] ^= 0xFF
             let _ = s5rp_decompress(rcb[0..dcsz], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d)
         }
+        // Backward-compatibility verification: real v1.13.0 S5RP (smode == 3) golden vector decodes byte-exact!
+        let sm3_exp_b = std.bytes.Bytes.with_capacity(1_200)
+        for li in 0..18u64 {
+            sm3_exp_b.push_str("{\"id\":")
+            if li < 10 { sm3_exp_b.push_str("00") } else { sm3_exp_b.push_str("0") }
+            sm3_exp_b.push_u64(li)
+            sm3_exp_b.push_str(",\"svc\":\"edge\",\"ok\":true,\"ms\":")
+            sm3_exp_b.push_u64(10 + ((li * 17) % 89))
+            sm3_exp_b.push_str(",\"tag\":\"v113-sm3-")
+            sm3_exp_b.push_u64((li * 7) % 13)
+            sm3_exp_b.push_str("\"}\n")
+        }
+        let sm3_exp = std.bytes.Bytes.into_vec(move sm3_exp_b)
+        let sm3_golden: [u8; 181] = [
+            83, 53, 82, 80, 4, 77, 4, 0, 2, 1, 167, 0, 0, 0, 3, 118, 0, 51, 0, 76, 0,
+            123, 214, 207, 138, 64, 238, 107, 251, 41, 242, 28, 163, 214, 15, 62, 37, 253, 176, 219, 76,
+            172, 52, 238, 18, 150, 156, 61, 165, 94, 172, 60, 195, 248, 162, 112, 231, 86, 202, 82, 13,
+            97, 243, 141, 98, 39, 207, 79, 226, 141, 96, 92, 47, 206, 27, 216, 26, 44, 214, 253, 20,
+            196, 244, 110, 60, 83, 12, 206, 250, 72, 251, 227, 77, 228, 185, 243, 156, 34, 213, 158, 71,
+            175, 59, 85, 110, 139, 161, 165, 216, 63, 197, 191, 51, 198, 171, 233, 106, 170, 165, 131, 201,
+            63, 221, 239, 143, 172, 169, 13, 28, 166, 97, 33, 204, 229, 196, 62, 82, 210, 212, 165, 166,
+            213, 155, 167, 170, 241, 181, 60, 8, 210, 159, 97, 218, 121, 173, 133, 90, 163, 46, 54, 223,
+            186, 82, 58, 45, 12, 104, 6, 129, 67, 175, 188, 123, 120, 43, 194, 93, 111, 62, 53, 104,
+        ]
+        let sm3_dec = Vec.filled(sm3_exp.len(), 0u8)
+        let .Ok(sm3_n) = s5rp_decompress(sm3_golden, mut sm3_dec.items.slice_mut(0, sm3_exp.len()), Dict.empty(), mut rctx_d) else { assert false; return }
+        assert sm3_n == sm3_exp.len() && eq_bytes(sm3_exp, sm3_dec)
     }
 }
 
@@ -2070,5 +2097,103 @@ test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
         let cut = t.pick(csz - 1)
         let dm3 = dbuf.items.slice_mut(0, len)
         let _ = s5rp_decompress(cbuf[0..cut], mut dm3, Dict.empty(), mut rctx)
+    }
+}
+
+test "v114_fast_rpc4k_and_stdio_stream_regression" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Multi-dictionary cache coherence + Sparse3/Mask3/1S-HUF + Predef 0xF0/0xF1 FSE roundtrip!
+        let s1: Vec<Vec<u8>> = []
+        let s2: Vec<Vec<u8>> = []
+        for i in 0..12u64 {
+            let a = gen_text(2_048)
+            let b = gen_text(2_048)
+            for k in 0..2_048u64 { b[k] = (48 + ((b[k].to_u64() + i + k) % 42)).to_u8() }
+            s1.push(move a); s2.push(move b)
+        }
+        let .Some(d1) = Dict.train(s1, 16_384) else { assert false; return }
+        let .Some(d2) = Dict.train(s2, 16_384) else { assert false; return }
+        assert d1.id != d2.id
+        let rctx_e = RpcCtx.new()
+        let rctx_d = RpcCtx.new()
+        let pr = Params.default_for(.RpcRatio); pr.tx_mode = .RpcCompact
+        let m1 = gen_text(4_096)
+        let m2 = Vec.filled(4_096, 0u8)
+        for k in 0..4_096u64 { m2[k] = (48 + ((m1[k].to_u64() + k) % 42)).to_u8() }
+        let cb1 = Vec.filled(4_608, 0u8); let cb2 = Vec.filled(4_608, 0u8)
+        let db = Vec.filled(4_096, 0u8)
+        // Alternate d1 -> d2 -> d1 -> empty on SAME RpcCtx to prove zero stale dict_huf_dt!
+        let .Ok(c1) = s5rp_compress(m1, mut cb1.items.slice_mut(0, 4_608), pr, d1, mut rctx_e) else { assert false; return }
+        let .Ok(c2) = s5rp_compress(m2, mut cb2.items.slice_mut(0, 4_608), pr, d2, mut rctx_e) else { assert false; return }
+        let .Ok(o1) = s5rp_decompress(cb1[0..c1], mut db.items.slice_mut(0, 4_096), d1, mut rctx_d) else { assert false; return }
+        assert o1 == 4_096 && eq_bytes(m1, db)
+        let .Ok(o2) = s5rp_decompress(cb2[0..c2], mut db.items.slice_mut(0, 4_096), d2, mut rctx_d) else { assert false; return }
+        assert o2 == 4_096 && eq_bytes(m2, db)
+        let .Ok(o1b) = s5rp_decompress(cb1[0..c1], mut db.items.slice_mut(0, 4_096), d1, mut rctx_d) else { assert false; return }
+        assert o1b == 4_096 && eq_bytes(m1, db)
+        assert rctx_e.live_bytes() < 256_000 && rctx_d.live_bytes() < 256_000
+
+        // Sparse-alphabet (< 20 symbols -> Sparse3 0xFF 0xFD!) + medium-alphabet (Mask3 0xFF 0xFE!) roundtrip
+        let sp_msg = Vec.filled(1_500, 0u8)
+        for k in 0..1_500u64 { sp_msg[k] = (65 + ((k * 7 + (k >> 3)) % 12)).to_u8() }
+        let scb = Vec.filled(2_048, 0u8); let sdb = Vec.filled(1_500, 0u8)
+        let .Ok(scz) = s5rp_compress(sp_msg, mut scb.items.slice_mut(0, 2_048), pr, Dict.empty(), mut rctx_e) else { assert false; return }
+        let .Ok(sdz) = s5rp_decompress(scb[0..scz], mut sdb.items.slice_mut(0, 1_500), Dict.empty(), mut rctx_d) else { assert false; return }
+        assert sdz == 1_500 && eq_bytes(sp_msg, sdb)
+
+        // 2. Bounded-RAM CLI Stdin/Stdout streaming pipeline via Stdio.Capture!
+        let pipe_in = gen_text(180_000)
+        let profs: [Profile; 3] = [.Fast, .High, .ArchivalFast]
+        for pi in 0..3u64 {
+            let pp = Params.default_for(profs[pi])
+            pp.flags |= FLAG_WRITE_SEEK_TBL
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed(pipe_in)
+                let dummy_f = std.bytes.Bytes.new()
+                let empty_s: [u8] = []
+                let .Ok((tin, tout)) = cli_stream_compress_stdio(true, empty_s, true, mut dummy_f, pp, Dict.empty()) else { assert false; return }
+                assert tin == pipe_in.len() && tout > 32 && tout < pipe_in.len()
+                let comp_stream = std.sys.Stdio.Capture.stdout_bytes()
+                assert comp_stream.len() == tout
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.feed(comp_stream)
+                let dummy_f2 = std.bytes.Bytes.new()
+                let .Ok((din, dout)) = cli_stream_decompress_stdio(true, empty_s, true, mut dummy_f2, Dict.empty()) else { assert false; return }
+                assert din == tout && dout == pipe_in.len()
+                let dec_stream = std.sys.Stdio.Capture.stdout_bytes()
+                assert eq_bytes(pipe_in, dec_stream)
+
+                // Fail-closed truncated stdin stream rejection!
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.feed(comp_stream[0..tout - 5])
+                let dummy_f3 = std.bytes.Bytes.new()
+                assert match cli_stream_decompress_stdio(true, empty_s, true, mut dummy_f3, Dict.empty()) { .Err(_) => true, _ => false }
+            }
+        }
+        // Piped S5RP compact RPC frame through streaming CLI decompress!
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(cb1[0..c1])
+            let dummy_f = std.bytes.Bytes.new()
+            let empty_s: [u8] = []
+            let .Ok((din, dout)) = cli_stream_decompress_stdio(true, empty_s, true, mut dummy_f, d1) else { assert false; return }
+            assert din == c1 && dout == 4_096
+            assert eq_bytes(m1, std.sys.Stdio.Capture.stdout_bytes())
+        }
+        // Piped RS(8,2) FEC stream through CLI stdin/stdout!
+        let pfec = Params.default_for(.Rpc); pfec.tx_mode = .FecGroup; pfec.fec_group_k = 8; pfec.fec_group_m = 2
+        provide { std.sys.Stdio.Capture } {
+            let f_in = gen_text(40_000)
+            std.sys.Stdio.Capture.feed(f_in)
+            let dummy_f = std.bytes.Bytes.new()
+            let empty_s: [u8] = []
+            let .Ok((tin, tout)) = cli_stream_compress_stdio(true, empty_s, true, mut dummy_f, pfec, Dict.empty()) else { assert false; return }
+            assert tin == 40_000 && tout > 0
+            let pkt_s = std.sys.Stdio.Capture.stdout_bytes()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.feed(pkt_s)
+            let dummy_f2 = std.bytes.Bytes.new()
+            let .Ok((_, dout)) = cli_stream_decompress_stdio(true, empty_s, true, mut dummy_f2, Dict.empty()) else { assert false; return }
+            assert dout == 40_000 && eq_bytes(f_in, std.sys.Stdio.Capture.stdout_bytes())
+        }
     }
 }
