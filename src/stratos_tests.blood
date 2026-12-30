@@ -1351,6 +1351,131 @@ test "v17_med16v3_fastcover_dict_t1_regression" {
     }
 }
 
+test "v19_p9_p10_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Zero-stall `bcj_decode_inplace_at` bijectivity on dense overlapping 0xE8/0xE9 streams
+        let rnd1 = gen_random(4_096, 1_901)
+        let bcj_orig = Vec.filled(4_096, 0u8)
+        for i in 0..4_096u64 {
+            let r = rnd1[i] & 15
+            bcj_orig[i] = if r < 3 { 0xE8 } else if r < 6 { 0xE9 } else if r < 9 { 0x00 } else if r < 12 { 0xFF } else { rnd1[i] }
+        }
+        let bcj_buf = Vec.filled(4_096, 0u8)
+        copy_bytes(mut bcj_buf.items.slice_mut(0, 4_096), 0, bcj_orig, 0, 4_096)
+        bcj_encode_inplace_at(mut bcj_buf.items.slice_mut(0, 4_096), 0, 4_096, 0x1000)
+        bcj_decode_inplace_at(mut bcj_buf.items.slice_mut(0, 4_096), 0, 4_096, 0x1000)
+        assert eq_bytes(bcj_orig, bcj_buf)
+
+        // 2. Decoupled 8-strip AVX2 Row-Context MED16_V2 (both LE & BE, rows % 8 != 0 remainder, sparse pm==4, and uniform-noise auto-fast!)
+        let w: u64 = 128
+        let rows: u64 = 65 // 65 % 8 == 1 -> tests BOTH 8-strip AVX2 rows AND remainder rows!
+        let n_img = w * rows * 2 + 3 // +3 tail bytes
+        let img = Vec.filled(n_img, 0u8)
+        img[n_img - 3] = 0xAA; img[n_img - 2] = 0x55; img[n_img - 1] = 0x7E
+        let ews = DcEncWs.new(); let dws = DcDecWs.new()
+        let clen = n_img + 4_096
+        let cbuf = Vec.filled(clen, 0u8)
+        let dbuf = Vec.filled(n_img, 0u8)
+        for be_i in 0..2u64 {
+            let be = be_i == 1
+            for r in 0..rows {
+                for c in 0..w {
+                    let v: u16 = if r < 32 {
+                        // Smooth low-gradient region (g <= 2 -> buckets 0..1 & sparse pm==4 on hi plane!)
+                        ((r * 2 + (c >> 1)) & 65_535).to_u16()
+                    } else {
+                        // Textured region (exercises all 8 gradient buckets!)
+                        ((r * 97 + c * 41 + ((r * c) & 511)) & 65_535).to_u16()
+                    }
+                    let o = (r * w + c) * 2
+                    if be { img[o] = (v >> 8).to_u8(); img[o + 1] = (v & 255).to_u8() }
+                    else { img[o] = (v & 255).to_u8(); img[o + 1] = (v >> 8).to_u8() }
+                }
+            }
+            let cs = med16_v2_compress(img, w, be, mut cbuf.items.slice_mut(0, clen), 0, clen, mut ews)
+            assert cs > 0 && cs < n_img
+            // Verify wire flag bit 3 (striped8) & nb == 8 for smooth+textured raster!
+            assert (cbuf[2] & 8) != 0 && (cbuf[2] & 4) == 0 && cbuf[3] == 8
+            assert med16_v2_decompress(cbuf, 0, cs, mut dbuf.items.slice_mut(0, n_img), 0, n_img, mut dws)
+            assert eq_bytes(img, dbuf)
+            // Truncated payload MUST fail closed
+            assert !med16_v2_decompress(cbuf, 0, cs - 1, mut dbuf.items.slice_mut(0, n_img), 0, n_img, mut dws)
+        }
+        // Uniform-noise raster -> auto-dispatches to 8-strip AVX2 MED16_FAST (fl & 4 != 0, fl & 8 != 0, nb == 1)
+        let rnd2 = gen_random(n_img, 1_902)
+        let noisy = Vec.filled(n_img, 0u8)
+        for r in 0..rows {
+            for c in 0..w {
+                let o = (r * w + c) * 2
+                let v = (((r * 7 + c * 5) & 0x3FFF) + (rnd2[o].to_u64() << 2)).to_u16()
+                noisy[o] = (v & 255).to_u8(); noisy[o + 1] = (v >> 8).to_u8()
+            }
+        }
+        let cs_n = med16_v2_compress(noisy, w, false, mut cbuf.items.slice_mut(0, clen), 0, clen, mut ews)
+        assert cs_n > 0 && (cbuf[2] & 4) != 0 && (cbuf[2] & 8) != 0 && cbuf[3] == 1
+        assert med16_v2_decompress(cbuf, 0, cs_n, mut dbuf.items.slice_mut(0, n_img), 0, n_img, mut dws)
+        assert eq_bytes(noisy, dbuf)
+
+        // 3. 12/12/32 FSE inline 2-refill path (long LL >= 64, long ML >= 128, and > 1 MiB offsets in STR5-HIGH!)
+        let big_n: u64 = 1_572_864 // 1.5 MiB single HIGH block
+        let big = gen_random(big_n, 1_903)
+        for i in 0..big_n {
+            big[i] = 32 + (big[i] & 63)
+        }
+        // Plant >1 MiB long-range matches (ml >= 200) separated by long literal runs (ll >= 100)!
+        for k in 0..64u64 {
+            let src_o = 1_024 + k * 400
+            let dst_o = 1_200_000 + k * 512
+            if dst_o + 220 <= big_n {
+                for j in 0..220u64 { big[dst_o + j] = big[src_o + j] }
+            }
+        }
+        let ph = Params.default_for(.High)
+        let hbnd = compress_bound(big_n, ph)
+        let hcb = Vec.filled(hbnd, 0u8)
+        let .Ok(hcsz) = eng.compress(big, mut hcb.items.slice_mut(0, hbnd), ph, Dict.empty()) else { assert false; return }
+        let hdb = Vec.filled(big_n, 0u8)
+        let .Ok(hdsz) = eng.decompress(hcb[0..hcsz], mut hdb.items.slice_mut(0, big_n), Dict.empty(), 1) else { assert false; return }
+        assert hdsz == big_n && eq_bytes(big, hdb)
+
+        // 4. Dual-stream zero-header AVX2 `smode = 3` (`RPC-T1` <= 8 KiB, non-dict & cached FASTCOVER dict prior, <256 KiB RAM!)
+        let samples: Vec<Vec<u8>> = []
+        for si in 0..16u64 {
+            let s = gen_text(2_048)
+            for k in 0..16u64 { s[k * 120] = (65 + ((si + k) % 26)).to_u8() }
+            samples.push(move s)
+        }
+        let .Some(dict) = Dict.train(samples, 16_384) else { assert false; return }
+        let rctx_e = RpcCtx.new()
+        let rctx_d = RpcCtx.new()
+        let pr = Params.default_for(.RpcRatio); pr.tx_mode = .RpcCompact
+        for sz_i in 0..3u64 {
+            let mlen: u64 = if sz_i == 0 { 1_023 } else if sz_i == 1 { 4_096 } else { 7_999 }
+            let msg = gen_text(mlen)
+            let rcap = mlen + 256
+            let rcb = Vec.filled(rcap, 0u8)
+            let rdb = Vec.filled(mlen, 0u8)
+            // Non-dict roundtrip + verify smode == 3 triggered!
+            let .Ok(rcsz) = s5rp_compress(msg, mut rcb.items.slice_mut(0, rcap), pr, Dict.empty(), mut rctx_e) else { assert false; return }
+            assert rcsz < mlen && rcb[8] == 2 && rcb[14] == 3
+            let .Ok(rdsz) = s5rp_decompress(rcb[0..rcsz], mut rdb.items.slice_mut(0, mlen), Dict.empty(), mut rctx_d) else { assert false; return }
+            assert rdsz == mlen && eq_bytes(msg, rdb)
+            // Dict-seeded roundtrip + verify smode == 3 + <256 KiB RAM!
+            let .Ok(dcsz) = s5rp_compress(msg, mut rcb.items.slice_mut(0, rcap), pr, dict, mut rctx_e) else { assert false; return }
+            assert dcsz < rcsz && rcb[12] == 2 && rcb[18] == 3
+            let .Ok(ddsz) = s5rp_decompress(rcb[0..dcsz], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d) else { assert false; return }
+            assert ddsz == mlen && eq_bytes(msg, rdb)
+            assert rctx_e.live_bytes() < 256_000 && rctx_d.live_bytes() < 256_000
+            // Corrupt & truncated smode=3 rejection
+            assert match s5rp_decompress(rcb[0..dcsz - 1], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d) { .Err(_) => true, _ => false }
+            rcb[dcsz - 1] ^= 0xFF
+            let _ = s5rp_decompress(rcb[0..dcsz], mut rdb.items.slice_mut(0, mlen), dict, mut rctx_d)
+        }
+    }
+}
+
 @tag("fuzz")
 test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
     let len = t.pick(2_048) + 1

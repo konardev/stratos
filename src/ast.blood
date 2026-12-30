@@ -537,13 +537,28 @@ pub fn bcj_decode_inplace_at(mut dst: [u8], at: u64, n: u64, base_ip: u32) {
         let a = std.simd.u8x64.load(dst, at + i)
         let b = std.simd.u8x64.load(dst, at + i + 4)
         let m = (((a == ve8) | (a == ve9)) & ((b == v00) | (b == vff))).bitmask()
-        if m == 0 { i += 64; continue }
-        let pos = i + m.trailing_zeros()
-        let v = std.bytes.load_u32_le(dst, at + pos + 1) & 0x01FF_FFFF
-        let u = (v - (base_ip + pos.to_u32() + 5)) & 0x01FF_FFFF
-        let out = if (u & 0x0100_0000) != 0 { u | 0xFF00_0000 } else { u }
-        std.bytes.store_u32_le_slice(mut dst, at + pos + 1, out)
-        i = pos + 1
+        let next_i = i + 64
+        while m != 0 {
+            let tz = m.trailing_zeros()
+            let pos = i + tz
+            let v = std.bytes.load_u32_le(dst, at + pos + 1) & 0x01FF_FFFF
+            let u = (v - (base_ip + pos.to_u32() + 5)) & 0x01FF_FFFF
+            let out = if (u & 0x0100_0000) != 0 { u | 0xFF00_0000 } else { u }
+            std.bytes.store_u32_le_slice(mut dst, at + pos + 1, out)
+            let xe8 = out ^ 0xE8E8_E8E8
+            let xe9 = out ^ 0xE9E9_E9E9
+            let has_op = (((xe8 - 0x0101_0101) & (xe8 ^ 0xFFFF_FFFF)) | ((xe9 - 0x0101_0101) & (xe9 ^ 0xFFFF_FFFF))) & 0x8080_8080
+            if has_op != 0 {
+                next_i = pos + 1
+                break
+            }
+            if tz + 5 >= 64 {
+                next_i = pos + 5
+                break
+            }
+            m &= ((1u64 << (tz + 5)) - 1) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        }
+        i = next_i
     }
     while i + 5 <= n {
         let op = dst[at + i]
@@ -2966,8 +2981,8 @@ priv fn med_predict(l: i32, u: i32, ul: i32) -> i32 {
     if ul >= mx { mn } else if ul <= mn { mx } else { l + u - ul }
 }
 
-priv fn build_med16_bk_lut() -> [u8; 130] {
-    let t = [0u8; 130]
+priv fn build_med16_bk_lut() -> [u8; 256] {
+    let t = [7u8; 256]
     t[0] = 0
     for i in 0..129u64 {
         let g = i << 3
@@ -2983,7 +2998,7 @@ priv fn build_med16_bk_lut() -> [u8; 130] {
     t
 }
 
-priv const MED16_BK_LUT: [u8; 130] = build_med16_bk_lut()
+priv const MED16_BK_LUT: [u8; 256] = build_med16_bk_lut()
 
 @inline(always)
 @overflow(wrap)
@@ -2993,7 +3008,7 @@ priv fn med16_v2_bucket(l: i32, u: i32, ul: i32) -> u64 {
     let d3 = l - u;  let m3 = d3 >> 31; let a3 = (d3 ^ m3) - m3
     let g = a1 + a2 + a3
     let gi: u64 = if g == 0 { 0 } else if g >= 1024 { 129 } else { (1 + (g >> 3)).to_u64() }
-    MED16_BK_LUT[gi].to_u64()
+    MED16_BK_LUT[gi & 255].to_u64()
 }
 
 @overflow(wrap)
@@ -3387,36 +3402,72 @@ priv fn med16_v2_compress_ext(
         return pos - d_at
     }
 
-    let hdr_bytes: u64 = if striped4 { 132 } else { 36 }
+    let use_row8 = striped8
+    let hdr_bytes: u64 = if use_row8 { 260 } else if striped4 { 132 } else { 36 }
     if rows == 0 || d_end - d_at < hdr_bytes + tail + 16 { return 0 }
 
     let bcnt = [0u32; 8]
-    let sbcnt = [0u32; 32]
+    let sbcnt = [0u32; 64]
     let prev = [0u16; 4096]
-    let rs: u64 = if striped4 { rows >> 2 } else { rows }
-    let nstrips: u64 = if striped4 { 4 } else { 1 }
+    let rs: u64 = if use_row8 { rows >> 3 } else if striped4 { rows >> 2 } else { rows }
+    let nstrips: u64 = if use_row8 { 8 } else if striped4 { 4 } else { 1 }
 
-    for s in 0..nstrips {
-        let r_start = s * rs
-        let r_end = if s + 1 == nstrips { rows } else { (s + 1) * rs }
-        for c in 0..w { prev[c] = 0 }
-        let s_off = s << 3
-        for r in r_start..r_end {
-            let row_src = r * w * 2
-            let l: i32 = 0; let ul: i32 = 0
-            for c in 0..w {
-                let cur: i32 = if be {
-                    (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
-                } else {
-                    std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+    if use_row8 {
+        // Decoupled Row-Context Gradient Bucketing: bucket depends ONLY on prev row (ul_p, u_p, ur_p),
+        // breaking the serial pixel->bucket->stream->pixel dependency cycle for 8-strip AVX2 i32x8 decode!
+        for s in 0..8u64 {
+            let r_start = s * rs
+            let r_end = if s == 7 { rows } else { (s + 1) * rs }
+            for c in 0..w { prev[c] = 0 }
+            let s_off = s << 3
+            for r in r_start..r_end {
+                let row_src = r * w * 2
+                let ul_p: i32 = 0
+                for c in 0..w {
+                    let cur: i32 = if be {
+                        (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
+                    } else {
+                        std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+                    }
+                    let u_p = prev[c].to_i32()
+                    let ur_p = if c + 1 < w { prev[c + 1].to_i32() } else { u_p }
+                    let bk = med16_v2_bucket(ul_p, u_p, ur_p)
+                    sbcnt[s_off + bk] += 1
+                    bcnt[bk] += 1
+                    ul_p = u_p
+                    prev[c] = cur.to_u16()
                 }
-                let u = prev[c].to_i32()
-                let bk = med16_v2_bucket(l, u, ul)
-                sbcnt[s_off + bk] += 1
-                bcnt[bk] += 1
-                prev[c] = cur.to_u16(); ul = u; l = cur
             }
         }
+    } else {
+        for s in 0..nstrips {
+            let r_start = s * rs
+            let r_end = if s + 1 == nstrips { rows } else { (s + 1) * rs }
+            for c in 0..w { prev[c] = 0 }
+            let s_off = s << 3
+            for r in r_start..r_end {
+                let row_src = r * w * 2
+                let l: i32 = 0; let ul: i32 = 0
+                for c in 0..w {
+                    let cur: i32 = if be {
+                        (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
+                    } else {
+                        std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+                    }
+                    let u = prev[c].to_i32()
+                    let bk = med16_v2_bucket(l, u, ul)
+                    sbcnt[s_off + bk] += 1
+                    bcnt[bk] += 1
+                    prev[c] = cur.to_u16(); ul = u; l = cur
+                }
+            }
+        }
+    }
+
+    // Auto-select 8-strip AVX2 MED16_FAST on uniform-noise rasters (e.g., X-Ray) where
+    // low-gradient buckets 0..1 hold < 20% of pixels (8-bucket split yields <0.3% gain at 6x decode cost!)
+    if striped4 && (bcnt[0].to_u64() + bcnt[1].to_u64()) * 100 < total_px * 20 {
+        return med16_v2_compress_ext(src, w, be, mut dst, d_at, d_end, mut ws, true)
     }
 
     ws.ensure_tf(used_b)
@@ -3430,36 +3481,67 @@ priv fn med16_v2_compress_ext(
 
     let bpos = [0u64; 8]
     let tf = ws.tf_buf.items.slice_mut(0, used_b)
-    for s in 0..nstrips {
-        let r_start = s * rs
-        let r_end = if s + 1 == nstrips { rows } else { (s + 1) * rs }
-        for c in 0..w { prev[c] = 0 }
-        for r in r_start..r_end {
-            let row_src = r * w * 2
-            let l: i32 = 0; let ul: i32 = 0
-            for c in 0..w {
-                let cur: i32 = if be {
-                    (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
-                } else {
-                    std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+    if use_row8 {
+        for s in 0..8u64 {
+            let r_start = s * rs
+            let r_end = if s == 7 { rows } else { (s + 1) * rs }
+            for c in 0..w { prev[c] = 0 }
+            for r in r_start..r_end {
+                let row_src = r * w * 2
+                let l: i32 = 0; let ul: i32 = 0
+                for c in 0..w {
+                    let cur: i32 = if be {
+                        (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
+                    } else {
+                        std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+                    }
+                    let u = prev[c].to_i32()
+                    let ur = if c + 1 < w { prev[c + 1].to_i32() } else { u }
+                    let pred = med_predict(l, u, ul)
+                    let bk = med16_v2_bucket(ul, u, ur)
+                    let ud = (cur - pred).to_u16()
+                    let zz = (ud << 1) ^ (0u16 - (ud >> 15))
+                    let idx = bpos[bk]; bpos[bk] = idx + 1
+                    tf[hi_off[bk] + idx] = (zz >> 8).to_u8()
+                    tf[lo_off[bk] + idx] = zz.to_u8()
+                    prev[c] = cur.to_u16(); ul = u; l = cur
                 }
-                let u = prev[c].to_i32()
-                let pred = med_predict(l, u, ul)
-                let bk = med16_v2_bucket(l, u, ul)
-                let ud = (cur - pred).to_u16()
-                let zz = (ud << 1) ^ (0u16 - (ud >> 15))
-                let idx = bpos[bk]; bpos[bk] = idx + 1
-                tf[hi_off[bk] + idx] = (zz >> 8).to_u8()
-                tf[lo_off[bk] + idx] = zz.to_u8()
-                prev[c] = cur.to_u16(); ul = u; l = cur
+            }
+        }
+    } else {
+        for s in 0..nstrips {
+            let r_start = s * rs
+            let r_end = if s + 1 == nstrips { rows } else { (s + 1) * rs }
+            for c in 0..w { prev[c] = 0 }
+            for r in r_start..r_end {
+                let row_src = r * w * 2
+                let l: i32 = 0; let ul: i32 = 0
+                for c in 0..w {
+                    let cur: i32 = if be {
+                        (src[row_src + c * 2].to_i32() << 8) | src[row_src + c * 2 + 1].to_i32()
+                    } else {
+                        std.bytes.load_u16_le(src, row_src + c * 2).to_i32()
+                    }
+                    let u = prev[c].to_i32()
+                    let pred = med_predict(l, u, ul)
+                    let bk = med16_v2_bucket(l, u, ul)
+                    let ud = (cur - pred).to_u16()
+                    let zz = (ud << 1) ^ (0u16 - (ud >> 15))
+                    let idx = bpos[bk]; bpos[bk] = idx + 1
+                    tf[hi_off[bk] + idx] = (zz >> 8).to_u8()
+                    tf[lo_off[bk] + idx] = zz.to_u8()
+                    prev[c] = cur.to_u16(); ul = u; l = cur
+                }
             }
         }
     }
 
     std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
-    dst[d_at + 2] = (if be { 1u8 } else { 0u8 }) | (if striped4 { 2u8 } else { 0u8 })
+    dst[d_at + 2] = (if be { 1u8 } else { 0u8 }) | (if use_row8 { 8u8 } else if striped4 { 2u8 } else { 0u8 })
     dst[d_at + 3] = 8
-    if striped4 {
+    if use_row8 {
+        for i in 0..64u64 { std.bytes.store_u32_le_slice(mut dst, d_at + 4 + i * 4, sbcnt[i]) }
+    } else if striped4 {
         for i in 0..32u64 { std.bytes.store_u32_le_slice(mut dst, d_at + 4 + i * 4, sbcnt[i]) }
     } else {
         for b in 0..8u64 { std.bytes.store_u32_le_slice(mut dst, d_at + 4 + b * 4, bcnt[b]) }
@@ -3485,8 +3567,51 @@ priv fn med16_v2_compress_ext(
             }
             let hq = fast_h0_q8_counts(hist, cnt.to_u32())
             let wrote = false
-            if cnt >= 128 && hq < 1_990 && pos + 5 + cnt + 1 <= d_end {
-                if mc.to_u64() * 2 > cnt || cnt < 2_048 {
+            if cnt >= 256 && mc.to_u64() * 100 >= cnt * 96 && pos + 20 < d_end {
+                let vdv = std.simd.u8x64.splat(dv)
+                let p0 = pos + 5
+                let p = p0
+                let plim = std.num.min(d_end, p0 + cnt)
+                dst[p] = dv; p += 1
+                let nexc_at = p; p += 4
+                let nexc: u32 = 0; let prev_r: u64 = 0
+                let max_exc = (cnt * 5 + 99) / 100
+                let ok = true
+                let r: u64 = 0
+                while r + 64 <= cnt && ok {
+                    let mk = (std.simd.u8x64.load(pl, r) != vdv).bitmask()
+                    while mk != 0 {
+                        let bit = mk.trailing_zeros()
+                        let ri = r + bit
+                        if nexc.to_u64() > max_exc || plim <= p || plim - p <= 8 { ok = false; break }
+                        p = put_varint(mut dst, p, (ri - prev_r).to_u32())
+                        dst[p] = pl[ri]; p += 1
+                        prev_r = ri + 1
+                        nexc += 1
+                        mk &= mk - 1
+                    }
+                    r += 64
+                }
+                while r < cnt && ok {
+                    let b_v = pl[r]
+                    if b_v != dv {
+                        if nexc.to_u64() > max_exc || plim <= p || plim - p <= 8 { ok = false; break }
+                        p = put_varint(mut dst, p, (r - prev_r).to_u32())
+                        dst[p] = b_v; p += 1
+                        prev_r = r + 1
+                        nexc += 1
+                    }
+                    r += 1
+                }
+                if ok && (p - p0) + 4 < cnt {
+                    dst[pos] = 4
+                    std.bytes.store_u32_le_slice(mut dst, nexc_at, nexc)
+                    std.bytes.store_u32_le_slice(mut dst, pos + 1, (p - p0).to_u32())
+                    pos = p; wrote = true
+                }
+            }
+            if !wrote && cnt >= 128 && hq < 1_990 && pos + 5 + cnt + 1 <= d_end {
+                if mc.to_u64() * 4 > cnt * 3 {
                     let csz = fse10_encode_with_counts(pl, hist, mut dst, pos + 5, d_end)
                     if csz > 0 && csz + 4 < cnt {
                         dst[pos] = 2
@@ -3819,18 +3944,212 @@ priv fn med16_fast_reconstruct_4strip_leaf(
     true
 }
 
-/// 4-way lockstep ILP MED16_V2 pixel reconstruction leaf (eliminated `lo_cur[32]` + outer `be` split + 0-trap inner loop!).
+/// Decoupled 8-Strip AVX2 `i32x8` Row-Context `MED16_V2` reconstruction leaf!
+/// Breaks the serial pixel->bucket->stream->pixel dependency cycle completely:
+///   Pass 1 (row): AVX2 `i32x8` gradient on prev row -> completely decoupled 8-strip gather into `zbuf`.
+///   Pass 2 (row): Pure AVX2 `i32x8` MED prediction (`0.625` cycles/px) + 8-row writeout!
+@inline(never)
+@overflow(wrap)
+priv fn med16_v2_reconstruct_8strip_rowctx_leaf(
+    tf_in: [u8], used_b: u64, tf_pow2: u64, rows: u64, w: u64, be: bool,
+    hi_off: [u64; 8], lo_off: [u64; 8], sbcnt: [u64; 64],
+    mut dst_out: [u8],
+) -> bool {
+    if w == 0 || w > 1_024 || rows < 32 || used_b == 0 || tf_pow2 < used_b || (tf_pow2 & (tf_pow2 - 1)) != 0
+        || tf_pow2 > tf_in.len() || used_b != dst_out.len() || rows * w * 2 != used_b
+    {
+        return false
+    }
+    let tf = tf_in[0..tf_pow2]
+    let tf_mask = tf_pow2 - 1
+    let hi_cur = [0u64; 64]
+    let hi_end = [0u64; 64]
+    let lo_delta = [0u64; 64]
+    for b in 0..8u64 {
+        let ch = hi_off[b]
+        let cl = lo_off[b]
+        if cl < ch { return false }
+        let dl = cl - ch
+        for s in 0..8u64 {
+            let si = (s << 3) | b
+            let cnt = sbcnt[si]
+            hi_cur[si] = ch
+            lo_delta[si] = dl
+            ch += cnt
+            if ch > used_b || ch + dl > used_b { return false }
+            hi_end[si] = ch
+        }
+    }
+    let rs = rows >> 3
+    let row_b = w << 1
+    let strip_b = rs * row_b
+    let dlen = dst_out.len()
+    let p = [0i32; 8192]
+    let zbuf = [0i32; 8192]
+    let zero8 = std.simd.i32x8.splat(0)
+    let one8 = std.simd.i32x8.splat(1)
+    let three8 = std.simd.i32x8.splat(3)
+    let c129 = std.simd.i32x8.splat(129)
+    let mask16 = std.simd.i32x8.splat(65_535)
+
+    for r in 0..rs {
+        let rd0 = r * row_b
+        let rd1 = rd0 + strip_b; let rd2 = rd1 + strip_b; let rd3 = rd2 + strip_b
+        let rd4 = rd3 + strip_b; let rd5 = rd4 + strip_b; let rd6 = rd5 + strip_b; let rd7 = rd6 + strip_b
+        if row_b > dlen || rd7 > dlen - row_b || rd0 > rd1 || rd1 > rd2 || rd2 > rd3 || rd3 > rd4 || rd4 > rd5 || rd5 > rd6 || rd6 > rd7 {
+            return false
+        }
+
+        // Pass 1: Decoupled row-context gradient + 8-strip gather (ZERO dependency on current-row pixels!)
+        if r == 0 {
+            for c in 0..w {
+                let off8 = (c & 1023) << 3
+                let hp0 = hi_cur[0];  let hp1 = hi_cur[8];  let hp2 = hi_cur[16]; let hp3 = hi_cur[24]
+                let hp4 = hi_cur[32]; let hp5 = hi_cur[40]; let hp6 = hi_cur[48]; let hp7 = hi_cur[56]
+                if (((hi_end[0] - hp0 - 1) | (hi_end[8] - hp1 - 1) | (hi_end[16] - hp2 - 1) | (hi_end[24] - hp3 - 1)
+                    | (hi_end[32] - hp4 - 1) | (hi_end[40] - hp5 - 1) | (hi_end[48] - hp6 - 1) | (hi_end[56] - hp7 - 1)).to_i64()) < 0
+                {
+                    return false
+                }
+                hi_cur[0] = hp0 + 1;  hi_cur[8] = hp1 + 1;  hi_cur[16] = hp2 + 1; hi_cur[24] = hp3 + 1
+                hi_cur[32] = hp4 + 1; hi_cur[40] = hp5 + 1; hi_cur[48] = hp6 + 1; hi_cur[56] = hp7 + 1
+                zbuf[off8]     = (tf[hp0 & tf_mask].to_i32() << 8) | tf[(hp0 + lo_delta[0]) & tf_mask].to_i32()
+                zbuf[off8 + 1] = (tf[hp1 & tf_mask].to_i32() << 8) | tf[(hp1 + lo_delta[8]) & tf_mask].to_i32()
+                zbuf[off8 + 2] = (tf[hp2 & tf_mask].to_i32() << 8) | tf[(hp2 + lo_delta[16]) & tf_mask].to_i32()
+                zbuf[off8 + 3] = (tf[hp3 & tf_mask].to_i32() << 8) | tf[(hp3 + lo_delta[24]) & tf_mask].to_i32()
+                zbuf[off8 + 4] = (tf[hp4 & tf_mask].to_i32() << 8) | tf[(hp4 + lo_delta[32]) & tf_mask].to_i32()
+                zbuf[off8 + 5] = (tf[hp5 & tf_mask].to_i32() << 8) | tf[(hp5 + lo_delta[40]) & tf_mask].to_i32()
+                zbuf[off8 + 6] = (tf[hp6 & tf_mask].to_i32() << 8) | tf[(hp6 + lo_delta[48]) & tf_mask].to_i32()
+                zbuf[off8 + 7] = (tf[hp7 & tf_mask].to_i32() << 8) | tf[(hp7 + lo_delta[56]) & tf_mask].to_i32()
+            }
+        } else {
+            let ul8 = zero8
+            let u8 = std.simd.i32x8.load_slice(p, 0)
+            for c in 0..w {
+                let off8 = (c & 1023) << 3
+                let ur8 = if c + 1 < w { std.simd.i32x8.load_slice(p, ((c + 1) & 1023) << 3) } else { u8 }
+                let d1 = u8 - ul8;  let a1 = std.simd.i32x8.max(d1, zero8 - d1)
+                let d2 = ur8 - u8;  let a2 = std.simd.i32x8.max(d2, zero8 - d2)
+                let d3 = ur8 - ul8; let a3 = std.simd.i32x8.max(d3, zero8 - d3)
+                let g = a1 + a2 + a3
+                let gi = std.simd.i32x8.select(g == zero8, zero8, std.simd.i32x8.min((g >> three8) + one8, c129))
+                let ga = std.simd.i32x8.to_array(gi)
+                let k0 = MED16_BK_LUT[ga[0].to_u64() & 255].to_u64() & 7
+                let k1 = 8 + (MED16_BK_LUT[ga[1].to_u64() & 255].to_u64() & 7)
+                let k2 = 16 + (MED16_BK_LUT[ga[2].to_u64() & 255].to_u64() & 7)
+                let k3 = 24 + (MED16_BK_LUT[ga[3].to_u64() & 255].to_u64() & 7)
+                let k4 = 32 + (MED16_BK_LUT[ga[4].to_u64() & 255].to_u64() & 7)
+                let k5 = 40 + (MED16_BK_LUT[ga[5].to_u64() & 255].to_u64() & 7)
+                let k6 = 48 + (MED16_BK_LUT[ga[6].to_u64() & 255].to_u64() & 7)
+                let k7 = 56 + (MED16_BK_LUT[ga[7].to_u64() & 255].to_u64() & 7)
+                let hp0 = hi_cur[k0]; let hp1 = hi_cur[k1]; let hp2 = hi_cur[k2]; let hp3 = hi_cur[k3]
+                let hp4 = hi_cur[k4]; let hp5 = hi_cur[k5]; let hp6 = hi_cur[k6]; let hp7 = hi_cur[k7]
+                if (((hi_end[k0] - hp0 - 1) | (hi_end[k1] - hp1 - 1) | (hi_end[k2] - hp2 - 1) | (hi_end[k3] - hp3 - 1)
+                    | (hi_end[k4] - hp4 - 1) | (hi_end[k5] - hp5 - 1) | (hi_end[k6] - hp6 - 1) | (hi_end[k7] - hp7 - 1)).to_i64()) < 0
+                {
+                    return false
+                }
+                hi_cur[k0] = hp0 + 1; hi_cur[k1] = hp1 + 1; hi_cur[k2] = hp2 + 1; hi_cur[k3] = hp3 + 1
+                hi_cur[k4] = hp4 + 1; hi_cur[k5] = hp5 + 1; hi_cur[k6] = hp6 + 1; hi_cur[k7] = hp7 + 1
+                zbuf[off8]     = (tf[hp0 & tf_mask].to_i32() << 8) | tf[(hp0 + lo_delta[k0]) & tf_mask].to_i32()
+                zbuf[off8 + 1] = (tf[hp1 & tf_mask].to_i32() << 8) | tf[(hp1 + lo_delta[k1]) & tf_mask].to_i32()
+                zbuf[off8 + 2] = (tf[hp2 & tf_mask].to_i32() << 8) | tf[(hp2 + lo_delta[k2]) & tf_mask].to_i32()
+                zbuf[off8 + 3] = (tf[hp3 & tf_mask].to_i32() << 8) | tf[(hp3 + lo_delta[k3]) & tf_mask].to_i32()
+                zbuf[off8 + 4] = (tf[hp4 & tf_mask].to_i32() << 8) | tf[(hp4 + lo_delta[k4]) & tf_mask].to_i32()
+                zbuf[off8 + 5] = (tf[hp5 & tf_mask].to_i32() << 8) | tf[(hp5 + lo_delta[k5]) & tf_mask].to_i32()
+                zbuf[off8 + 6] = (tf[hp6 & tf_mask].to_i32() << 8) | tf[(hp6 + lo_delta[k6]) & tf_mask].to_i32()
+                zbuf[off8 + 7] = (tf[hp7 & tf_mask].to_i32() << 8) | tf[(hp7 + lo_delta[k7]) & tf_mask].to_i32()
+                ul8 = u8; u8 = ur8
+            }
+        }
+
+        // Pass 2: Pure AVX2 `i32x8` MED reconstruction (ZERO bucket/stream latency!)
+        let l = zero8
+        let ul = zero8
+        for c in 0..w {
+            let off8 = (c & 1023) << 3
+            let u = std.simd.i32x8.load_slice(p, off8)
+            let mn = std.simd.i32x8.min(l, u)
+            let mx = std.simd.i32x8.max(l, u)
+            let pr = std.simd.i32x8.max(mn, std.simd.i32x8.min(mx, (l + u) - ul))
+            let zv = std.simd.i32x8.load_slice(zbuf, off8)
+            let d = (zv >> one8) ^ (zero8 - (zv & one8))
+            let v = (pr + d) & mask16
+            std.simd.i32x8.store_slice(v, mut p, off8)
+            ul = u; l = v
+        }
+
+        // Pass 3: Write 8 rows to dst_out
+        if be {
+            for c in 0..w {
+                let b = (c & 1023) << 3
+                let o = c << 1
+                std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd2 + o, p[b + 2].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd3 + o, p[b + 3].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd4 + o, p[b + 4].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd5 + o, p[b + 5].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd6 + o, p[b + 6].to_u16().swap_bytes())
+                std.bytes.store_u16_le_slice(mut dst_out, rd7 + o, p[b + 7].to_u16().swap_bytes())
+            }
+        } else {
+            for c in 0..w {
+                let b = (c & 1023) << 3
+                let o = c << 1
+                std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd2 + o, p[b + 2].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd3 + o, p[b + 3].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd4 + o, p[b + 4].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd5 + o, p[b + 5].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd6 + o, p[b + 6].to_u16())
+                std.bytes.store_u16_le_slice(mut dst_out, rd7 + o, p[b + 7].to_u16())
+            }
+        }
+    }
+    if rs * 8 < rows {
+        let p7 = [0u16; 2048]
+        for c in 0..w { p7[c & 2047] = p[((c & 1023) << 3) + 7].to_u16() }
+        for r in (rs * 8)..rows {
+            let rd = r * row_b
+            let l7: i32 = 0; let ul7: i32 = 0
+            for c in 0..w {
+                let cu = c & 2047
+                let u7 = p7[cu].to_i32()
+                let ur7 = if c + 1 < w { p7[(c + 1) & 2047].to_i32() } else { u7 }
+                let pr7 = med_predict(l7, u7, ul7)
+                let k7 = 56 + (med16_v2_bucket(ul7, u7, ur7) & 7)
+                let hp7 = hi_cur[k7]; let lp7 = hp7 + lo_delta[k7]
+                if hp7 >= hi_end[k7] || hp7 >= used_b || lp7 >= used_b { return false }
+                hi_cur[k7] = hp7 + 1
+                let z7 = (tf[hp7 & tf_mask].to_u16() << 8) | tf[lp7 & tf_mask].to_u16()
+                let v7 = (pr7 + ((z7 >> 1) ^ (0u16 - (z7 & 1))).to_i32()).to_u16()
+                p7[cu] = v7; ul7 = u7; l7 = v7.to_i32()
+            }
+            store_u16_row(p7, w, be, mut dst_out, rd)
+        }
+    }
+    for i in 0..64u64 { if hi_cur[i] != hi_end[i] { return false } }
+    true
+}
+
+/// 4-way SIMD `i32x4` lockstep MED16_V2 pixel reconstruction leaf!
+/// Vectorizes MED prediction, gradient bucket classification, and ZigZag unmapping across all 4 strips in 1 XMM register!
 @inline(never)
 @overflow(wrap)
 priv fn med16_v2_reconstruct_4strip_leaf(
-    tf_in: [u8], used_b: u64, rows: u64, w: u64, be: bool,
+    tf_in: [u8], used_b: u64, tf_pow2: u64, rows: u64, w: u64, be: bool,
     hi_off: [u64; 8], lo_off: [u64; 8], sbcnt: [u64; 32],
     mut dst_out: [u8],
 ) -> bool {
-    if w == 0 || w > 2_048 || rows < 16 || used_b > tf_in.len() || used_b != dst_out.len() || rows * w * 2 != used_b {
+    if w == 0 || w > 2_048 || rows < 16 || used_b == 0 || tf_pow2 < used_b || (tf_pow2 & (tf_pow2 - 1)) != 0
+        || tf_pow2 > tf_in.len() || used_b != dst_out.len() || rows * w * 2 != used_b
+    {
         return false
     }
-    let tf = tf_in[0..used_b]
+    let tf = tf_in[0..tf_pow2]
+    let tf_mask = tf_pow2 - 1
     let hi_cur = [0u64; 32]
     let hi_end = [0u64; 32]
     let lo_delta = [0u64; 32]
@@ -3854,159 +4173,83 @@ priv fn med16_v2_reconstruct_4strip_leaf(
     let strip_bytes = rs * row_b
     let sb2 = strip_bytes * 2
     let sb3 = strip_bytes * 3
-    let prev = [0u16; 8192] // 4 x 2048 u16 = 16 KiB L1D-hot!
+    let p = [0i32; 8192] // 4 interleaved strips x 2048 cols (32 KiB L1D-hot!)
+    let zbuf = [0i32; 4]
+    let zero4 = std.simd.i32x4.splat(0)
+    let one4 = std.simd.i32x4.splat(1)
+    let three4 = std.simd.i32x4.splat(3)
+    let c129 = std.simd.i32x4.splat(129)
+    let mask16 = std.simd.i32x4.splat(65_535)
     let out_len = dst_out.len()
 
-    if be {
-        for r in 0..rs {
-            let rd0 = r * row_b
-            let rd1 = rd0 + strip_bytes
-            let rd2 = rd0 + sb2
-            let rd3 = rd0 + sb3
-            if rd0 + row_b > out_len || rd1 + row_b > out_len || rd2 + row_b > out_len || rd3 + row_b > out_len { return false }
-            let l0: i32 = 0; let ul0: i32 = 0
-            let l1: i32 = 0; let ul1: i32 = 0
-            let l2: i32 = 0; let ul2: i32 = 0
-            let l3: i32 = 0; let ul3: i32 = 0
-            for c in 0..w {
-                let cu = c & 2047
-                let u0 = prev[cu].to_i32()
-                let u1 = prev[2048 + cu].to_i32()
-                let u2 = prev[4096 + cu].to_i32()
-                let u3 = prev[6144 + cu].to_i32()
+    for r in 0..rs {
+        let rd0 = r * row_b
+        let rd1 = rd0 + strip_bytes
+        let rd2 = rd0 + sb2
+        let rd3 = rd0 + sb3
+        if rd0 + row_b > out_len || rd1 + row_b > out_len || rd2 + row_b > out_len || rd3 + row_b > out_len { return false }
+        let l = zero4
+        let ul = zero4
+        for c in 0..w {
+            let off4 = (c & 2047) << 2
+            let u = std.simd.i32x4.load_slice(p, off4)
+            let mn = std.simd.i32x4.min(l, u)
+            let mx = std.simd.i32x4.max(l, u)
+            let pr = std.simd.i32x4.max(mn, std.simd.i32x4.min(mx, (l + u) - ul))
 
-                let p0 = med_predict(l0, u0, ul0)
-                let p1 = med_predict(l1, u1, ul1)
-                let p2 = med_predict(l2, u2, ul2)
-                let p3 = med_predict(l3, u3, ul3)
+            let d1 = l - ul; let a1 = std.simd.i32x4.max(d1, zero4 - d1)
+            let d2 = u - ul; let a2 = std.simd.i32x4.max(d2, zero4 - d2)
+            let d3 = l - u;  let a3 = std.simd.i32x4.max(d3, zero4 - d3)
+            let g = a1 + a2 + a3
+            let gi = std.simd.i32x4.select(g == zero4, zero4, std.simd.i32x4.min((g >> three4) + one4, c129))
 
-                let k0 = med16_v2_bucket(l0, u0, ul0) & 7
-                let k1 = 8 + (med16_v2_bucket(l1, u1, ul1) & 7)
-                let k2 = 16 + (med16_v2_bucket(l2, u2, ul2) & 7)
-                let k3 = 24 + (med16_v2_bucket(l3, u3, ul3) & 7)
+            let k0 = MED16_BK_LUT[std.simd.i32x4.lane(gi, 0).to_u64() & 255].to_u64() & 7
+            let k1 = 8 + (MED16_BK_LUT[std.simd.i32x4.lane(gi, 1).to_u64() & 255].to_u64() & 7)
+            let k2 = 16 + (MED16_BK_LUT[std.simd.i32x4.lane(gi, 2).to_u64() & 255].to_u64() & 7)
+            let k3 = 24 + (MED16_BK_LUT[std.simd.i32x4.lane(gi, 3).to_u64() & 255].to_u64() & 7)
 
-                let hp0 = hi_cur[k0]; let lp0 = hp0 + lo_delta[k0]
-                let hp1 = hi_cur[k1]; let lp1 = hp1 + lo_delta[k1]
-                let hp2 = hi_cur[k2]; let lp2 = hp2 + lo_delta[k2]
-                let hp3 = hi_cur[k3]; let lp3 = hp3 + lo_delta[k3]
-                if hp0 >= hi_end[k0] || hp1 >= hi_end[k1] || hp2 >= hi_end[k2] || hp3 >= hi_end[k3]
-                    || hp0 >= used_b || hp1 >= used_b || hp2 >= used_b || hp3 >= used_b
-                    || lp0 >= used_b || lp1 >= used_b || lp2 >= used_b || lp3 >= used_b
-                {
-                    return false
-                }
-                hi_cur[k0] = hp0 + 1
-                hi_cur[k1] = hp1 + 1
-                hi_cur[k2] = hp2 + 1
-                hi_cur[k3] = hp3 + 1
-
-                let z0 = (tf[hp0].to_u16() << 8) | tf[lp0].to_u16()
-                let z1 = (tf[hp1].to_u16() << 8) | tf[lp1].to_u16()
-                let z2 = (tf[hp2].to_u16() << 8) | tf[lp2].to_u16()
-                let z3 = (tf[hp3].to_u16() << 8) | tf[lp3].to_u16()
-
-                let v0 = (p0 + ((z0 >> 1) ^ (0u16 - (z0 & 1))).to_i32()).to_u16()
-                let v1 = (p1 + ((z1 >> 1) ^ (0u16 - (z1 & 1))).to_i32()).to_u16()
-                let v2 = (p2 + ((z2 >> 1) ^ (0u16 - (z2 & 1))).to_i32()).to_u16()
-                let v3 = (p3 + ((z3 >> 1) ^ (0u16 - (z3 & 1))).to_i32()).to_u16()
-
-                prev[cu] = v0; ul0 = u0; l0 = v0.to_i32()
-                prev[2048 + cu] = v1; ul1 = u1; l1 = v1.to_i32()
-                prev[4096 + cu] = v2; ul2 = u2; l2 = v2.to_i32()
-                prev[6144 + cu] = v3; ul3 = u3; l3 = v3.to_i32()
-
-                let c2 = c * 2
-                std.bytes.store_u16_le_slice(mut dst_out, rd0 + c2, v0.swap_bytes())
-                std.bytes.store_u16_le_slice(mut dst_out, rd1 + c2, v1.swap_bytes())
-                std.bytes.store_u16_le_slice(mut dst_out, rd2 + c2, v2.swap_bytes())
-                std.bytes.store_u16_le_slice(mut dst_out, rd3 + c2, v3.swap_bytes())
+            let hp0 = hi_cur[k0]; let lp0 = hp0 + lo_delta[k0]
+            let hp1 = hi_cur[k1]; let lp1 = hp1 + lo_delta[k1]
+            let hp2 = hi_cur[k2]; let lp2 = hp2 + lo_delta[k2]
+            let hp3 = hi_cur[k3]; let lp3 = hp3 + lo_delta[k3]
+            if (((hi_end[k0] - hp0 - 1) | (hi_end[k1] - hp1 - 1) | (hi_end[k2] - hp2 - 1) | (hi_end[k3] - hp3 - 1)).to_i64()) < 0 {
+                return false
             }
+            hi_cur[k0] = hp0 + 1; hi_cur[k1] = hp1 + 1; hi_cur[k2] = hp2 + 1; hi_cur[k3] = hp3 + 1
+
+            zbuf[0] = (tf[hp0 & tf_mask].to_i32() << 8) | tf[lp0 & tf_mask].to_i32()
+            zbuf[1] = (tf[hp1 & tf_mask].to_i32() << 8) | tf[lp1 & tf_mask].to_i32()
+            zbuf[2] = (tf[hp2 & tf_mask].to_i32() << 8) | tf[lp2 & tf_mask].to_i32()
+            zbuf[3] = (tf[hp3 & tf_mask].to_i32() << 8) | tf[lp3 & tf_mask].to_i32()
+
+            let zv = std.simd.i32x4.load_slice(zbuf, 0)
+            let d = (zv >> one4) ^ (zero4 - (zv & one4))
+            let v = (pr + d) & mask16
+            std.simd.i32x4.store_slice(v, mut p, off4)
+            ul = u; l = v
         }
-    } else {
-        for r in 0..rs {
-            let rd0 = r * row_b
-            let rd1 = rd0 + strip_bytes
-            let rd2 = rd0 + sb2
-            let rd3 = rd0 + sb3
-            if rd0 + row_b > out_len || rd1 + row_b > out_len || rd2 + row_b > out_len || rd3 + row_b > out_len { return false }
-            let l0: i32 = 0; let ul0: i32 = 0
-            let l1: i32 = 0; let ul1: i32 = 0
-            let l2: i32 = 0; let ul2: i32 = 0
-            let l3: i32 = 0; let ul3: i32 = 0
-            for c in 0..w {
-                let cu = c & 2047
-                let u0 = prev[cu].to_i32()
-                let u1 = prev[2048 + cu].to_i32()
-                let u2 = prev[4096 + cu].to_i32()
-                let u3 = prev[6144 + cu].to_i32()
-
-                let p0 = med_predict(l0, u0, ul0)
-                let p1 = med_predict(l1, u1, ul1)
-                let p2 = med_predict(l2, u2, ul2)
-                let p3 = med_predict(l3, u3, ul3)
-
-                let k0 = med16_v2_bucket(l0, u0, ul0) & 7
-                let k1 = 8 + (med16_v2_bucket(l1, u1, ul1) & 7)
-                let k2 = 16 + (med16_v2_bucket(l2, u2, ul2) & 7)
-                let k3 = 24 + (med16_v2_bucket(l3, u3, ul3) & 7)
-
-                let hp0 = hi_cur[k0]; let lp0 = hp0 + lo_delta[k0]
-                let hp1 = hi_cur[k1]; let lp1 = hp1 + lo_delta[k1]
-                let hp2 = hi_cur[k2]; let lp2 = hp2 + lo_delta[k2]
-                let hp3 = hi_cur[k3]; let lp3 = hp3 + lo_delta[k3]
-                if hp0 >= hi_end[k0] || hp1 >= hi_end[k1] || hp2 >= hi_end[k2] || hp3 >= hi_end[k3]
-                    || hp0 >= used_b || hp1 >= used_b || hp2 >= used_b || hp3 >= used_b
-                    || lp0 >= used_b || lp1 >= used_b || lp2 >= used_b || lp3 >= used_b
-                {
-                    return false
-                }
-                hi_cur[k0] = hp0 + 1
-                hi_cur[k1] = hp1 + 1
-                hi_cur[k2] = hp2 + 1
-                hi_cur[k3] = hp3 + 1
-
-                let z0 = (tf[hp0].to_u16() << 8) | tf[lp0].to_u16()
-                let z1 = (tf[hp1].to_u16() << 8) | tf[lp1].to_u16()
-                let z2 = (tf[hp2].to_u16() << 8) | tf[lp2].to_u16()
-                let z3 = (tf[hp3].to_u16() << 8) | tf[lp3].to_u16()
-
-                let v0 = (p0 + ((z0 >> 1) ^ (0u16 - (z0 & 1))).to_i32()).to_u16()
-                let v1 = (p1 + ((z1 >> 1) ^ (0u16 - (z1 & 1))).to_i32()).to_u16()
-                let v2 = (p2 + ((z2 >> 1) ^ (0u16 - (z2 & 1))).to_i32()).to_u16()
-                let v3 = (p3 + ((z3 >> 1) ^ (0u16 - (z3 & 1))).to_i32()).to_u16()
-
-                prev[cu] = v0; ul0 = u0; l0 = v0.to_i32()
-                prev[2048 + cu] = v1; ul1 = u1; l1 = v1.to_i32()
-                prev[4096 + cu] = v2; ul2 = u2; l2 = v2.to_i32()
-                prev[6144 + cu] = v3; ul3 = u3; l3 = v3.to_i32()
-
-                let c2 = c * 2
-                std.bytes.store_u16_le_slice(mut dst_out, rd0 + c2, v0)
-                std.bytes.store_u16_le_slice(mut dst_out, rd1 + c2, v1)
-                std.bytes.store_u16_le_slice(mut dst_out, rd2 + c2, v2)
-                std.bytes.store_u16_le_slice(mut dst_out, rd3 + c2, v3)
-            }
-        }
+        store_i32x4_rows(p, w, be, mut dst_out, rd0, rd1, rd2, rd3)
     }
     // Remainder rows (rows % 4 in 0..=3) at the end of strip 3
-    for r in (rs * 4)..rows {
-        let rd = r * w * 2
-        let l3: i32 = 0; let ul3: i32 = 0
-        for c in 0..w {
-            let cu = c & 2047
-            let u3 = prev[6144 + cu].to_i32()
-            let p3 = med_predict(l3, u3, ul3)
-            let k3 = 24 + (med16_v2_bucket(l3, u3, ul3) & 7)
-            let hp3 = hi_cur[k3]; let lp3 = hp3 + lo_delta[k3]
-            if hp3 >= hi_end[k3] || hp3 >= used_b || lp3 >= used_b { return false }
-            hi_cur[k3] = hp3 + 1
-            let z3 = (tf[hp3].to_u16() << 8) | tf[lp3].to_u16()
-            let v3 = (p3 + ((z3 >> 1) ^ (0u16 - (z3 & 1))).to_i32()).to_u16()
-            prev[6144 + cu] = v3; ul3 = u3; l3 = v3.to_i32()
-            let dp = rd + c * 2
-            if dp + 2 <= out_len {
-                std.bytes.store_u16_le_slice(mut dst_out, dp, if be { v3.swap_bytes() } else { v3 })
+    if rs * 4 < rows {
+        let p3 = [0u16; 2048]
+        for c in 0..w { p3[c & 2047] = p[((c & 2047) << 2) + 3].to_u16() }
+        for r in (rs * 4)..rows {
+            let rd = r * w * 2
+            let l3: i32 = 0; let ul3: i32 = 0
+            for c in 0..w {
+                let cu = c & 2047
+                let u3 = p3[cu].to_i32()
+                let pr3 = med_predict(l3, u3, ul3)
+                let k3 = 24 + (med16_v2_bucket(l3, u3, ul3) & 7)
+                let hp3 = hi_cur[k3]; let lp3 = hp3 + lo_delta[k3]
+                if hp3 >= hi_end[k3] || hp3 >= used_b || lp3 >= used_b { return false }
+                hi_cur[k3] = hp3 + 1
+                let z3 = (tf[hp3 & tf_mask].to_u16() << 8) | tf[lp3 & tf_mask].to_u16()
+                let v3 = (pr3 + ((z3 >> 1) ^ (0u16 - (z3 & 1))).to_i32()).to_u16()
+                p3[cu] = v3; ul3 = u3; l3 = v3.to_i32()
             }
+            store_u16_row(p3, w, be, mut dst_out, rd)
         }
     }
     for i in 0..32u64 { if hi_cur[i] != hi_end[i] { return false } }
@@ -4103,7 +4346,7 @@ pub fn med16_v2_decompress(
     let used_b = total_px * 2
     let tail = orig_n - used_b
     if rows == 0 { return false }
-    if striped8 && (!fast0 || rows < 32 || w > 1_024) { return false }
+    if striped8 && (rows < 32 || w > 1_024) { return false }
     if striped4 && (rows < 16 || w > 2_048) { return false }
 
     if fast0 {
@@ -4172,13 +4415,29 @@ pub fn med16_v2_decompress(
     }
 
     if nb != 8 { return false }
-    let hdr_bytes: u64 = if striped4 { 132 } else { 36 }
+    let hdr_bytes: u64 = if striped8 { 260 } else if striped4 { 132 } else { 36 }
     if s_end - s_at < hdr_bytes { return false }
 
     let bcnt = [0u64; 8]
     let sbcnt = [0u64; 32]
+    let sbcnt8 = [0u64; 64]
     let sum_b: u64 = 0
-    if striped4 {
+    if striped8 {
+        let rs = rows >> 3
+        for s in 0..8u64 {
+            let exp_s = (if s == 7 { rows - 7 * rs } else { rs }) * w
+            let got_s: u64 = 0
+            for b in 0..8u64 {
+                let si = (s << 3) | b
+                let v = std.bytes.load_u32_le(src, s_at + 4 + si * 4).to_u64()
+                sbcnt8[si] = v
+                bcnt[b] += v
+                got_s += v
+            }
+            if got_s != exp_s { return false }
+            sum_b += got_s
+        }
+    } else if striped4 {
         let rs = rows >> 2
         for s in 0..4u64 {
             let exp_s = (if s == 3 { rows - 3 * rs } else { rs }) * w
@@ -4201,7 +4460,9 @@ pub fn med16_v2_decompress(
     }
     if sum_b != total_px { return false }
 
-    ws.ensure_tf(used_b)
+    let tf_pow2: u64 = 1
+    while tf_pow2 < used_b { tf_pow2 <<= 1 }
+    ws.ensure_tf(tf_pow2)
     let hi_off = [0u64; 8]
     let lo_off = [0u64; 8]
     let off: u64 = 0
@@ -4240,6 +4501,25 @@ pub fn med16_v2_decompress(
                 let .Some(cons) = huf_decode(src, pos, pos + csz, mut tf, po, cnt, mut ws.hdec) else { return false }
                 if cons != csz { return false }
                 pos += csz
+            } else if pm == 4 {
+                if s_end - pos < 4 { return false }
+                let csz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+                if csz < 5 || csz > s_end - pos { return false }
+                let p = pos; let pend = pos + csz; pos = pend
+                let dv = src[p]; p += 1
+                let nexc = std.bytes.load_u32_le(src, p).to_u64(); p += 4
+                if nexc > cnt { return false }
+                fill_bytes(mut tf, po, cnt, dv)
+                let cur_r: u64 = 0
+                for _ in 0..nexc {
+                    let .Some(gap) = get_varint(src, mut p, pend) else { return false }
+                    let g = gap.to_u64()
+                    if g > cnt - cur_r || p >= pend { return false }
+                    cur_r += g
+                    if cur_r >= cnt { return false }
+                    tf[po + cur_r] = src[p]; p += 1; cur_r += 1
+                }
+                if p != pend { return false }
             } else {
                 return false
             }
@@ -4248,8 +4528,10 @@ pub fn med16_v2_decompress(
     if pos + tail != s_end { return false }
     let dlen = dst.len()
     if d_at > dlen || used_b > dlen - d_at { return false }
-    let ok = if striped4 {
-        med16_v2_reconstruct_4strip_leaf(ws.tf_buf, used_b, rows, w, be, hi_off, lo_off, sbcnt, mut dst[d_at..d_at + used_b])
+    let ok = if striped8 {
+        med16_v2_reconstruct_8strip_rowctx_leaf(ws.tf_buf, used_b, tf_pow2, rows, w, be, hi_off, lo_off, sbcnt8, mut dst[d_at..d_at + used_b])
+    } else if striped4 {
+        med16_v2_reconstruct_4strip_leaf(ws.tf_buf, used_b, tf_pow2, rows, w, be, hi_off, lo_off, sbcnt, mut dst[d_at..d_at + used_b])
     } else {
         med16_v2_reconstruct_leaf(ws.tf_buf, used_b, rows, w, be, hi_off, lo_off, bcnt, mut dst[d_at..d_at + used_b])
     }

@@ -467,29 +467,33 @@ pub fn s5rp_decompress(src: [u8], mut dst: [u8], dict: Dict, mut rctx: RpcCtx) -
         end_pos -= 4
     }
     let dp: [u8] = []
+    let did: u32 = 0
     if has_dict {
         if pos + 4 > end_pos { return .Err(.Truncated) }
-        let did = std.bytes.load_u32_le(src, pos); pos += 4
+        did = std.bytes.load_u32_le(src, pos); pos += 4
         if dict.data.len() == 0 || dict.id == 0 { return .Err(.MissingDict) }
         if dict.id != did { return .Err(.DictMismatch) }
         dp = dict.data.view_of()
     }
+    rctx.dict_id_hint = did
     if orig_len <= RPC_MAX_BLOCK.to_u64() || !has_dict {
-        if !rpc_decompress_auto(src, pos, end_pos, mut dst, 0, orig_len, mut rctx, dp) {
-            return .Err(.CorruptPayload)
-        }
+        let ok = rpc_decompress_auto(src, pos, end_pos, mut dst, 0, orig_len, mut rctx, dp)
+        rctx.dict_id_hint = 0
+        if !ok { return .Err(.CorruptPayload) }
     } else {
         let off: u64 = 0
         while off < orig_len {
             let clen = std.num.min(RPC_MAX_BLOCK.to_u64(), orig_len - off)
-            if pos + 4 > end_pos { return .Err(.Truncated) }
+            if pos + 4 > end_pos { rctx.dict_id_hint = 0; return .Err(.Truncated) }
             let c32 = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
-            if c32 > end_pos - pos { return .Err(.Truncated) }
+            if c32 > end_pos - pos { rctx.dict_id_hint = 0; return .Err(.Truncated) }
             if !rpc_decompress_auto(src, pos, pos + c32, mut dst, off, clen, mut rctx, dp) {
+                rctx.dict_id_hint = 0
                 return .Err(.CorruptPayload)
             }
             pos += c32; off += clen
         }
+        rctx.dict_id_hint = 0
         if pos != end_pos { return .Err(.CorruptPayload) }
     }
     if has_h32 {
