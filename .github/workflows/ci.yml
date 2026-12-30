@@ -72,6 +72,7 @@ jobs:
         run: |
           blood --version
           clang --version
+          node --version
 
       - name: Check & Lint
         shell: bash
@@ -87,7 +88,7 @@ jobs:
         shell: bash
         run: blood test stratos.fuzz_roundtrip_and_corrupt_rejection --fuzz 5s
 
-      - name: Build CLI & C11 shared library + run C11, Python, Rust & Go binding tests
+      - name: Build CLI & C11 shared library + run C11, C++20, Python, Rust, Go & Node.js binding tests
         shell: bash
         run: |
           blood build stratos.main --release --opt 3 --lto thin -o "${{ matrix.bin }}"
@@ -97,26 +98,38 @@ jobs:
             LIB_DIR="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos.so -Wl,-rpath,'$ORIGIN' -o c11_smoke
             ./c11_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos.so -Wl,-rpath,'$ORIGIN' -o cpp20_smoke
+            ./cpp20_smoke
             STRATOS_LIB="${LIB_DIR}/libstratos.so" python3 tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_DIR}" CARGO_TARGET_DIR="${LIB_DIR}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && CGO_LDFLAGS="-L${LIB_DIR} -Wl,-rpath,${LIB_DIR}" go test -v ./...)
+            STRATOS_LIB_DIR="${LIB_DIR}" STRATOS_INCLUDE_DIR="${LIB_DIR}" node bindings/node/build.mjs
+            node --test bindings/node/test/stratos.test.mjs
           elif [ "${{ runner.os }}" = "macOS" ]; then
             LIB_DIR="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos.dylib -Wl,-rpath,@loader_path -o c11_smoke
             ./c11_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos.dylib -Wl,-rpath,@loader_path -o cpp20_smoke
+            ./cpp20_smoke
             STRATOS_LIB="${LIB_DIR}/libstratos.dylib" python3 tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_DIR}" DYLD_LIBRARY_PATH="${LIB_DIR}" CARGO_TARGET_DIR="${LIB_DIR}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && CGO_LDFLAGS="-L${LIB_DIR} -Wl,-rpath,${LIB_DIR}" DYLD_LIBRARY_PATH="${LIB_DIR}" go test -v ./...)
+            STRATOS_LIB_DIR="${LIB_DIR}" STRATOS_INCLUDE_DIR="${LIB_DIR}" node bindings/node/build.mjs
+            DYLD_LIBRARY_PATH="${LIB_DIR}" node --test bindings/node/test/stratos.test.mjs
           else
             LIB_WIN="$(pwd -W)"
             LIB_POSIX="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c stratos.lib -o c11_smoke.exe
             ./c11_smoke.exe
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp stratos.lib -o cpp20_smoke.exe
+            ./cpp20_smoke.exe
             STRATOS_LIB="${LIB_WIN}/stratos.dll" python tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_WIN}" PATH="${LIB_POSIX}:$PATH" CARGO_TARGET_DIR="${LIB_WIN}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && PATH="${LIB_POSIX}:$PATH" CGO_LDFLAGS="-L${LIB_WIN}" go test -v ./...)
+            STRATOS_LIB_DIR="${LIB_WIN}" STRATOS_INCLUDE_DIR="${LIB_WIN}" node bindings/node/build.mjs
+            PATH="${LIB_POSIX}:$PATH" node --test bindings/node/test/stratos.test.mjs
           fi
-          rm -rf c11_smoke c11_smoke.exe stratos_blood.h _cargo_target
+          rm -rf c11_smoke c11_smoke.exe cpp20_smoke cpp20_smoke.exe stratos_blood.h _cargo_target bindings/node/stratos_napi.node
 
       - name: End-to-end CLI smoke test (compress, train-dict, verify, inspect, seek, decompress)
         shell: bash

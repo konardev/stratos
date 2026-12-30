@@ -379,9 +379,28 @@ int64_t fcsz = stratos_compress_file("huge.log", "huge.str5", NULL, 0, 3, 0, 7, 
 int64_t fdsz = stratos_decompress_file("huge.str5", "restored.log", NULL, 0, &peak_ram);
 ```
 
-### 5. Rust, Go, Python 3, CMake (`Stratos::stratos`), and `pkg-config` (Expanded in `v1.27.0`!)
+### 5. C++20, Rust, Go, Python 3, Node.js / TypeScript, CMake (`Stratos::stratos`), and `pkg-config` (Expanded in `v1.33.0`!)
 
-Every release archive bundles **zero-dependency** native bindings for **Rust** ([`bindings/rust/`](bindings/rust/)), **Go** ([`bindings/go/`](bindings/go/)), and **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py)) — all covering the full **20-export zero-`unsafe` C11 ABI v1.2** with trap diagnostics, plus standard `std::io::Read`/`Write` (Rust) and `io.Reader`/`io.WriteCloser` (Go) streaming adapters, a relocatable CMake config ([`packaging/StratosConfig.cmake`](packaging/StratosConfig.cmake)), and `pkg-config` ([`packaging/stratos.pc.in`](packaging/stratos.pc.in)), all verified in 3-OS CI (`Linux`, `macOS arm64`, `Windows`):
+Every release archive bundles **zero-dependency** native bindings for **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp)), **Rust** ([`bindings/rust/`](bindings/rust/)), **Go** ([`bindings/go/`](bindings/go/)), **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py)), and **Node.js / TypeScript** ([`bindings/node/`](bindings/node/) — zero `node-gyp`, zero `npm` deps!) — all covering the full **20-export zero-`unsafe` C11 ABI v1.2** with `blood_last_trap_code()` diagnostics, plus standard streaming adapters (`StreamEncoder`/`StreamDecoder`, `std::io::Read`/`Write`, `io.Reader`/`io.WriteCloser`, and Node.js `stream.Transform`), a relocatable CMake config ([`packaging/StratosConfig.cmake`](packaging/StratosConfig.cmake)), and `pkg-config` ([`packaging/stratos.pc.in`](packaging/stratos.pc.in)), all verified in 3-OS CI (`Linux`, `macOS arm64`, `Windows`):
+
+```cpp
+// C++20 (single header bindings/cpp/stratos.hpp — std::span, RAII StreamEncoder/StreamDecoder)
+#include "stratos.hpp"
+
+auto wire     = stratos::compress(src);                      // O(1) STSK seek + checksums
+auto slice    = stratos::seek_read(wire, 4096, 1024);        // random-access slice
+auto restored = stratos::decompress(wire);                   // multi-core decode
+```
+
+```ts
+// Node.js / TypeScript (bindings/node — zero node-gyp, zero npm deps, native Node-API v8)
+import { Profile, compress, decompress, createCompressStream, createDecompressStream } from "./bindings/node/index.mjs";
+
+const wire     = compress(payload, { profile: Profile.FAST });
+const restored = decompress(wire);
+// Drop-in Node.js stream.Transform pipelines:
+// await pipeline(readable, createCompressStream({ blockSize: 32768 }), createDecompressStream(), writable);
+```
 
 ```rust
 // Rust (bindings/rust — zero crate dependencies; build.rs auto-discovers libstratos)
@@ -523,7 +542,7 @@ Measured on AMD Ryzen 9 9950X3D (`BLOOD_CPU=native`, `--release --opt 3 --lto fu
 </details>
 
 <details>
-<summary><strong>Code Architecture (22 Pure-Blood Modules · 62,961 LOC · 0 <code>unsafe</code> · 40 Tests + Rust / Go / Python / CMake / <code>pkg-config</code>)</strong></summary>
+<summary><strong>Code Architecture (23 Pure-Blood Modules · 63,761 LOC · 0 <code>unsafe</code> · 41 Tests + C11 / C++20 / Rust / Go / Python / Node.js-TS / CMake / <code>pkg-config</code>)</strong></summary>
 
 | Module | What It Does |
 |---|---|
@@ -540,7 +559,8 @@ Measured on AMD Ryzen 9 9950X3D (`BLOOD_CPU=native`, `--release --opt 3 --lto fu
 | [`src/msgpack.blood`](src/msgpack.blood) | Zero-schema `MSGPACK_AST` (`DC_TF_MSGPACK = 22`, `ARCH_TF_MSGPACK = 19`): single-pass MessagePack & RFC 8742/8949 CBOR binary map/array columnarizer w/ `O(1)` positional slot parsing, strict canonical verification, 1-level nested map flattening, raw wire key preservation, `ALP-F64`/`F32`, & 1 MiB fast jump-loop frame planning |
 | [`src/bson.blood`](src/bson.blood) | Zero-schema `BSON_AST` (`DC_TF_BSON = 23`, `ARCH_TF_BSON = 20`) + POSIX `ustar`/GNU/V7 `.tar` header parser: 100% bijective BSON 1.1 columnarizer (all 19 types), 1-level nested embedded doc (`0x03`) flattening w/ zero-recursion in-place `doc_size` patching, 3-part 12B MongoDB `ObjectId` (`0x07`) decomposition, `ALP-F64`, & L1-hot `STR_DICT` |
 | [`src/avropcap.blood`](src/avropcap.blood) | Zero-schema `AVRO_AST` (`DC_TF_AVRO = 24`, `ARCH_TF_AVRO = 21`) & `PCAP_AST` (`DC_TF_PCAP = 25`, `ARCH_TF_PCAP = 22`): embedded-schema Apache Avro 1.11.1 OCF columnarizer (recursive nested `record` flattening, unions, `enum`, `fixed(N)`, `ALP-F64`/`F32`, sync-marker elision) & classic `libpcap`/Wireshark `PCAPNG` flow-dictionary + per-flow TCP/IP delta + deterministic RFC 1071 checksum elision + flow-grouped payload compression |
-| [`src/parqstl.blood`](src/parqstl.blood) | **NEW `v1.30.0`** Zero-schema `PARQUET_AST` (`DC_TF_PARQUET = 26`, `ARCH_TF_PARQUET = 23`) & `STL_AST` (`DC_TF_STL = 27`, `ARCH_TF_STL = 24`): Thrift Compact `PageHeader` parser (`PLAIN` `INT64`/`DOUBLE`/`INT32`/`FLOAT`/`BYTE_ARRAY` + bijective Hybrid RLE/Bit-Packed `RLE_DICTIONARY` unpack/repack w/ reused `DcEncWs`/`DcDecWs`) & Binary 3D STL 4,096-vertex ring cache + 100% pure-integer deterministic geometric face-normal predictor (`stl_predict_normal_int`) + `±127` ULP residuals |
+| [`src/parqstl.blood`](src/parqstl.blood) | Zero-schema `PARQUET_AST` (`DC_TF_PARQUET = 26`, `ARCH_TF_PARQUET = 23`) & `STL_AST` (`DC_TF_STL = 27`, `ARCH_TF_STL = 24`): Thrift Compact `PageHeader` parser (`PLAIN` `INT64`/`DOUBLE`/`INT32`/`FLOAT`/`BYTE_ARRAY` + bijective Hybrid RLE/Bit-Packed `RLE_DICTIONARY` unpack/repack w/ reused `DcEncWs`/`DcDecWs`) & Binary 3D STL 4,096-vertex ring cache + 100% pure-integer deterministic geometric face-normal predictor (`stl_predict_normal_int`) + `±127` ULP residuals |
+| [`src/biotab.blood`](src/biotab.blood) | **NEW `v1.32.0`** Zero-schema `VCF_AST` (`DC_TF_VCF = 28`, `ARCH_TF_VCF = 25`) & `SAM_AST` (`DC_TF_SAM = 29`, `ARCH_TF_SAM = 26`): multi-sample & sites-only VCFv4.x columnarizer (adaptive-slope `GT:AD:DP:GQ:PL` decorrelation + causal VCF-spec `INFO` `AC`/`AN`/`DP`/`AF` prediction) & SAM v1.x codec (causal `(POS, PNEXT)` mate-pair dedup, zero-reference 4 KiB sliding-window consensus `SEQ`, chunked Order-1 `FSE10` Phred `QUAL`, & multi-template `TAGS`) |
 | [`src/archive.blood`](src/archive.blood) | Bounded-RAM 32-core pooled-wave `STPK` v1 modality-aware seekable multi-file directory archiver (`pack`/`list`/`unpack --only`/`verify`, `O(1)` OS `pread` seek + manifest listing, strict path-traversal/symlink/duplicate protection, per-file `FileHints` & streaming Arrow/Protobuf/MsgPack/CBOR/BSON/Avro/PCAP/Parquet/STL/FITS planners) |
 | [`src/bwt.blood`](src/bwt.blood) | In-place O(n) SA-IS BWT up to 8 MiB (`100%` loop-proved) + pre-adjusted LF (`pre_thist` reuse) & zero-trap 64B-buffered 32×8-way anchored InvBWT |
 | [`src/archival.blood`](src/archival.blood) | `MED16_V3` (+ FITS `xor80` & header/tail), `ARCH_TF_FLOAT`/`PCM`/`COLTEXT`/`IMG8`/`DNA`/`SPATIAL`/`SQLITE`/`WASM`/`ARROW`/`PROTO`/`MSGPACK`/`BSON`/`AVRO`/`PCAP`/`PARQUET`/`STL` parallel bypass, `arch-fast` (`FASTDEC_V2` w/ zero-alloc fused `pre_thist`) & `arch-max` (3-stage JS + 2B-aligned Neyman–Pearson ML `ARCH_TF_SPLIT` + 256K LZP + x86 + phase-aware ARM64/Alpha/RISC-V BCJ + 16-tile `QLFC-v9`) |
@@ -548,7 +568,7 @@ Measured on AMD Ryzen 9 9950X3D (`BLOOD_CPU=native`, `--release --opt 3 --lto fu
 | [`src/rs_wide.blood`](src/rs_wide.blood) | Wide-stripe high-rate `RS(K, M)` (`K + M <= 256`): 0-mult 1-drop XOR, adaptive $O(N \log e + e^2)$ Top-$Q$ LCH-FFT Syndrome with fused 1-pass `u8x64` butterflies, and $O(N \log N)$ FWHT (`arXiv:2611.39008`) vanishing polynomial + LCH formal derivative |
 | [`src/cli.blood`](src/cli.blood) | CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `STPK`-aware `verify` & `inspect`, `train-dict`, `seek`, `bench`, `--block-size`, `--fec-k`, `--fec-m`, `--dict`, bounded-RAM `-` stdin/stdout streaming pipes) |
 | [`src/bench.blood`](src/bench.blood) | 18-suite benchmark harness: 4-regime, `STR5-TURBO`, `RS(8,2)` & wide-stripe `RS(K,M)`, 18-domain, Floats & Audio, Columnar Text, 8-Bit Images & Genomics, RISC-V ELFs, 3D LiDAR/PLY & ECG/Seismic, SQLite 3 & WebAssembly, `ALP` `.npy` & Arrow IPC, Integer `.npy` & Protobuf, MessagePack/CBOR & NASA FITS 16-bit, MongoDB BSON & POSIX `.tar`, Apache Avro OCF & PCAP/PCAPNG, **Apache Parquet & Binary 3D STL**, hardware DDR5 roofline & Shannon entropy bounds |
-| [`src/stratos_tests.blood`](src/stratos_tests.blood) | **40 release unit tests**, `@budget(max_heap_allocs: 0)`, adversarial corruption/FEC/RS/C11-ABI/memory regressions & VM-shrinking fuzz suite — plus compiled 20-export C11 test [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c), zero-dep **Rust** ([`bindings/rust/`](bindings/rust/), 9/9 tests), **Go** ([`bindings/go/`](bindings/go/), 8/8 tests), & **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py), 8/8 tests) bindings, and CMake/`pkg-config` in [`packaging/`](packaging/) |
+| [`src/stratos_tests.blood`](src/stratos_tests.blood) | **41 release unit tests**, `@budget(max_heap_allocs: 0)`, adversarial corruption/FEC/RS/C11-ABI/memory regressions & VM-shrinking fuzz suite — plus compiled 20-export C11 test [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c), header-only **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp), 7/7 tests), zero-dep **Rust** ([`bindings/rust/`](bindings/rust/), 9/9 tests), **Go** ([`bindings/go/`](bindings/go/), 8/8 tests), **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py), 8/8 tests), **Node.js / TypeScript** ([`bindings/node/`](bindings/node/), 8/8 tests), and CMake/`pkg-config` in [`packaging/`](packaging/) |
 
 </details>
 

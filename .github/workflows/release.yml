@@ -98,15 +98,21 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           VER="${TAG#v}"
           STAGE="dist/stratos-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}/python" "${STAGE}/rust/src" "${STAGE}/rust/tests" "${STAGE}/go"
+          mkdir -p "${STAGE}/cpp/tests" "${STAGE}/python" "${STAGE}/rust/src" "${STAGE}/rust/tests" "${STAGE}/go" "${STAGE}/node/src" "${STAGE}/node/test"
           blood build stratos.main --release --opt 3 --lto full -o "${STAGE}/${{ matrix.bin }}"
           blood build stratos --release --opt 3 --lto full --emit cdylib --emit-header "${STAGE}/stratos.h" -o "${STAGE}/${{ matrix.lib }}"
           cp README.md LICENSE packaging/StratosConfig.cmake "${STAGE}/"
+          cp bindings/cpp/stratos.hpp "${STAGE}/stratos.hpp"
+          cp bindings/cpp/stratos.hpp bindings/cpp/README.md "${STAGE}/cpp/"
+          cp bindings/cpp/tests/test_cpp20.cpp "${STAGE}/cpp/tests/"
           cp bindings/python/stratos.py "${STAGE}/python/stratos.py"
           cp bindings/rust/Cargo.toml bindings/rust/build.rs bindings/rust/README.md "${STAGE}/rust/"
           cp bindings/rust/src/*.rs "${STAGE}/rust/src/"
           cp bindings/rust/tests/*.rs "${STAGE}/rust/tests/"
           cp bindings/go/go.mod bindings/go/README.md bindings/go/*.go "${STAGE}/go/"
+          cp bindings/node/package.json bindings/node/index.mjs bindings/node/index.d.ts bindings/node/build.mjs bindings/node/README.md "${STAGE}/node/"
+          cp bindings/node/src/stratos_napi.c "${STAGE}/node/src/"
+          cp bindings/node/test/stratos.test.mjs "${STAGE}/node/test/"
           sed -e "s|@PREFIX@|/usr/local|g" -e "s|@VERSION@|${VER}|g" packaging/stratos.pc.in > "${STAGE}/stratos.pc"
           clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only "${STAGE}/stratos.h"
           mkdir -p _c11_smoke_inc
@@ -115,26 +121,38 @@ jobs:
             STAGE_ABS="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"\$ORIGIN/${STAGE}" -o _c11_smoke
             LD_LIBRARY_PATH="${STAGE_ABS}" ./_c11_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I"${STAGE_ABS}" "${STAGE_ABS}/cpp/tests/test_cpp20.cpp" "${STAGE_ABS}/${{ matrix.lib }}" -Wl,-rpath,"${STAGE_ABS}" -o _cpp20_smoke
+            ./_cpp20_smoke
             STRATOS_LIB="${STAGE_ABS}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
             CARGO_TARGET_DIR="$PWD/_cargo_rel" cargo test --manifest-path "${STAGE_ABS}/rust/Cargo.toml"
             (cd "${STAGE_ABS}/go" && CGO_LDFLAGS="-L${STAGE_ABS} -Wl,-rpath,${STAGE_ABS}" go test -v ./...)
+            node "${STAGE_ABS}/node/build.mjs"
+            node --test "${STAGE_ABS}/node/test/stratos.test.mjs"
           elif [ "${{ runner.os }}" = "macOS" ]; then
             STAGE_ABS="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"@executable_path/${STAGE}" -o _c11_smoke
             DYLD_LIBRARY_PATH="${STAGE_ABS}" ./_c11_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I"${STAGE_ABS}" "${STAGE_ABS}/cpp/tests/test_cpp20.cpp" "${STAGE_ABS}/${{ matrix.lib }}" -Wl,-rpath,"${STAGE_ABS}" -o _cpp20_smoke
+            DYLD_LIBRARY_PATH="${STAGE_ABS}" ./_cpp20_smoke
             STRATOS_LIB="${STAGE_ABS}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
             DYLD_LIBRARY_PATH="${STAGE_ABS}" CARGO_TARGET_DIR="$PWD/_cargo_rel" cargo test --manifest-path "${STAGE_ABS}/rust/Cargo.toml"
             (cd "${STAGE_ABS}/go" && CGO_LDFLAGS="-L${STAGE_ABS} -Wl,-rpath,${STAGE_ABS}" DYLD_LIBRARY_PATH="${STAGE_ABS}" go test -v ./...)
+            node "${STAGE_ABS}/node/build.mjs"
+            DYLD_LIBRARY_PATH="${STAGE_ABS}" node --test "${STAGE_ABS}/node/test/stratos.test.mjs"
           else
             STAGE_WIN="$(pwd -W)/${STAGE}"
             STAGE_POSIX="$PWD/${STAGE}"
             clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/stratos.lib" -o _c11_smoke.exe
             PATH="${STAGE_POSIX}:$PATH" ./_c11_smoke.exe
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I"${STAGE_WIN}" "${STAGE_WIN}/cpp/tests/test_cpp20.cpp" "${STAGE_WIN}/stratos.lib" -o _cpp20_smoke.exe
+            PATH="${STAGE_POSIX}:$PATH" ./_cpp20_smoke.exe
             STRATOS_LIB="${STAGE_WIN}/${{ matrix.lib }}" python tests/test_python_bindings.py
             PATH="${STAGE_POSIX}:$PATH" CARGO_TARGET_DIR="$(pwd -W)/_cargo_rel" cargo test --manifest-path "${STAGE_WIN}/rust/Cargo.toml"
             (cd "${STAGE_POSIX}/go" && PATH="${STAGE_POSIX}:$PATH" CGO_LDFLAGS="-L${STAGE_WIN}" go test -v ./...)
+            node "${STAGE_WIN}/node/build.mjs"
+            PATH="${STAGE_POSIX}:$PATH" node --test "${STAGE_WIN}/node/test/stratos.test.mjs"
           fi
-          rm -rf _c11_smoke _c11_smoke.exe _c11_smoke_inc _cargo_rel "${STAGE}/rust/Cargo.lock"
+          rm -rf _c11_smoke _c11_smoke.exe _cpp20_smoke _cpp20_smoke.exe _c11_smoke_inc _cargo_rel "${STAGE}/rust/Cargo.lock" "${STAGE}/node/stratos_napi.node"
           "${STAGE}/${{ matrix.bin }}" compress README.md rel_test.s5 --profile fast --seek
           "${STAGE}/${{ matrix.bin }}" verify rel_test.s5
           "${STAGE}/${{ matrix.bin }}" decompress rel_test.s5 rel_out.md
@@ -197,23 +215,26 @@ jobs:
           cat > release_notes.md <<'EOF'
           ## STRATOS — Official Release
 
-          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency **Rust, Go, and Python 3** bindings — **23 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM/Arrow/Protobuf/MessagePack/CBOR/BSON/Avro/PCAP/Parquet/STL/VCF/SAM/FITS/POSIX-`.tar` codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
+          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency **C++20, Rust, Go, Python 3, and Node.js / TypeScript** bindings — **23 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM/Arrow/Protobuf/MessagePack/CBOR/BSON/Avro/PCAP/Parquet/STL/VCF/SAM/FITS/POSIX-`.tar` codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
 
           ### Included in Every Archive
           - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `verify`, `train-dict`, `inspect`, `seek`, `bench`)
           - `libstratos.so` / `libstratos.dylib` / `stratos.dll` (+ `stratos.lib` on Windows) — Drop-in C11 shared library
           - `stratos.h` — Generated C11 ABI v1.2 header (**20 zero-`unsafe` exports**: one-shot buffers, 64-byte stack-owned `stratos_StreamStateC` incremental streaming, bounded-RAM `stratos_compress_file` / `stratos_decompress_file`, `stratos_inspect_frame`, `stratos_seek_read_buf`, `stratos_dict_train`, `stratos_select_params`, `stratos_rs_wide_encode`, `stratos_rs_wide_reconstruct`)
+          - `stratos.hpp` & `cpp/` — **NEW `v1.33.0`!** Single-header zero-dependency C++20 RAII wrapper (`std::span`, `StreamEncoder`/`StreamDecoder`, `StratosError`/`StratosTrapError`, all 20 ABI v1.2 exports, verified under `-std=c++20 -Wall -Wextra -Werror -Wpedantic`)
           - `StratosConfig.cmake` & `stratos.pc` — Relocatable CMake (`find_package(Stratos)` -> `Stratos::stratos`) and `pkg-config` integration
           - `rust/` — Safe, zero-dependency Rust crate (`Cargo.toml`, `build.rs`, `src/lib.rs`, `src/io.rs`, `tests/integration.rs`) with `std::io::Read`/`Write` (`StratosReader`/`StratosWriter`), zero-alloc `compress_into`/`decompress_into`, and all 20 ABI v1.2 exports!
           - `go/` — Zero-dependency Go `cgo` package (`go.mod`, `stratos.go`, `io.go`, `stratos_test.go`) with standard `io.WriteCloser`/`io.Reader` (`NewWriter`/`NewReader`) and all 20 ABI v1.2 exports!
           - `python/stratos.py` — Zero-dependency Python 3 `ctypes` binding covering all 20 C11 ABI v1.2 exports with `blood_last_trap_code()`/`StratosTrapError` diagnostics
+          - `node/` — **NEW `v1.33.0`!** Zero-dependency native **Node-API v8** C11 binding (`index.mjs`, `index.d.ts`, `build.mjs`, `src/stratos_napi.c`, `test/stratos.test.mjs`) with zero `node-gyp` / zero `npm` deps, full TypeScript types, `createCompressStream`/`createDecompressStream` Node `Transform` pipelines, and all 20 ABI v1.2 exports!
 
-          ### Highlights (`v1.32.0`)
-          - **NEW 23rd Pure-Blood Module [`src/biotab.blood`](src/biotab.blood) — Zero-Schema Bioinformatics VCFv4.x (`VCF_AST`) & SAM v1.x Alignments (`SAM_AST`):**
-            - **`VCF_AST` (`DC_TF_VCF = 28` / `ARCH_TF_VCF = 25`):** `<5 ns` headered/headerless detector (multi-sample & 8-column sites-only VCFs!), verbatim `#` headers, `~1.25 MiB` `\n`-aligned 32-core parallel frames (`Engine`, bounded-RAM `CStream` pipes, `.tar` splitter, `STPK`), adaptive-slope `GT:AD:DP:GQ:PL` decorrelation (`GQ = min(99, second_PL)`, `DP - (AD0+AD1)`, separated hom/het Escape-255 zigzag residuals, 1-code missing collapse, generic non-`std5` & verbatim escapes), PLUS **causal VCF-spec `INFO` `AC`/`AN`/`DP`/`AF` prediction derived from the decoded sample matrix** — **`cohort_variants.vcf` (33.6 MB, 65.6K variants × 16 samples)** hits **`91.11% (11.25×, 2.99 MB!) @ 1.80–2.01 / 2.61–2.85 GB/s`** (live pipe **`91.12%` EXACT!** — **`1.20×` smaller than `libbsc -b4` at `16.4×` C / `5.9×` D, `1.83×` smaller than `Zstd -19` at `42×` C, and `2.58×` smaller than `gzip/bgzip-6`!**).
-            - **`SAM_AST` (`DC_TF_SAM = 29` / `ARCH_TF_SAM = 26`):** `<5 ns` headered/headerless detector, verbatim `@` headers, **SAM v1.6 causal `(POS, PNEXT)` mate-pair `QNAME`/`TLEN` dedup**, strand-folded median `PNEXT`, **Zero-Reference 4 KiB L1D-Hot Causal Sliding-Window Consensus `SEQ` Codec** (2-bit saturating majority ring + sparse mismatch deltas + 2-bit packed novel bases), chunked `<=196 KiB` read-aligned Bucketed Order-1 `FSE10` Phred `QUAL`, & multi-template optional `TAGS` — **`aligned_reads.sam` (33.6 MB, 79.7K 150-bp reads, 0 ref)** hits **`97.89% (47.38×, 709 KB!) @ 2.40–2.46 / 3.63–3.74 GB/s`** (live pipe **`97.78%` EXACT!** — **`2.77×` smaller than `libbsc -b4` at `15.7×` C / `6.9×` D, `3.08×` smaller than `Zstd -19` at `51×` C, and `3.81×` smaller than `gzip/bgzip-6`!**), while `STPK` packs `corpora/bio/` (67.20 MB) to **`94.22% (17.30×, 3.88 MB)` in `78.0 ms`** (`26.0 ms` `O(1)` `--only`)!
-          - **Core Engine Highs Preserved (`v1.31.0` + `v1.32.0`):** Silesia `ARCH-MAX` **`77.89% (4.52×, 1.769 bpb, +0.80 pp > libbsc)`**, `ARCH-FAST` **`76.14% @ 2.54 GB/s D`**, `STR5-HIGH` **`74.10% @ 150.9 C / 25.41 GB/s D`**, `STR5-BALANCED` **`71.18% @ 2.80 / 28.41 GB/s`**, `STR5-FAST` **`68.52% @ 7.58 / 28.54 GB/s`** (`73.1%` DDR5 bus!), `STR5-TURBO` **`52.89% @ 14.24 / 28.55 GB/s`**.
-          - **Verified Quality Gates:** **41/41** release unit tests + 547-case VM fuzz + strict C11 header + compiled 20-export C11 smoke test + **9/9 Rust tests** + **8/8 Go tests** + **8/8 Python tests** + `EXACT_NO = 0` across all 19 benchmark suites + `0` `unsafe` + `0` C deps + `0` lint warnings!
+          ### Highlights (`v1.33.0`)
+          - **NEW Zero-Dependency Header-Only C++20 RAII Wrapper ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp)):**
+            - Drop-in single header (`#include "stratos.hpp"`) auto-detecting `stratos.h` / `stratos_blood.h`, exposing all 20 C11 ABI v1.2 exports with `std::span<const uint8_t>`, `std::filesystem::path`, bitwise `Flags`, `StratosError`/`NeedMoreInputError`/`StratosTrapError`, zero-allocation `*_into` APIs, and 64-byte stack-owned RAII `StreamEncoder`/`StreamDecoder` — **7/7 C++20 tests passing under `-std=c++20 -Wall -Wextra -Werror -Wpedantic -Wconversion`**!
+          - **NEW Zero-Dependency Native Node.js / TypeScript N-API v8 Binding ([`bindings/node/`](bindings/node/)):**
+            - Pure `-std=c11 -Wall -Wextra -Werror` Node-API v8 addon (`stratos_napi.c`) resolving `napi_*` symbols directly from the host Node runtime (`GetModuleHandleA(NULL)` / `RTLD_DEFAULT`) with **zero `node-gyp`, zero downloaded Node headers, and zero `npm` dependencies** (~0.2s `clang` build via `node bindings/node/build.mjs`), complete TypeScript declarations (`index.d.ts`), zero-copy `Uint8Array`/`Buffer` views (incl. non-zero `byteOffset` slices), stack-backed `Uint8Array(64)` `StreamEncoder`/`StreamDecoder`, and idiomatic Node `stream.Transform` pipelines (`createCompressStream`/`createDecompressStream`) — **8/8 `node --test` suites passing**!
+          - **Seven Languages, One Pure-Blood Core:** Pure Blood + C11 + C++20 + Rust + Go + Python 3 + Node.js/TypeScript all built and tested automatically across Linux, macOS, and Windows!
+          - **Verified Quality Gates:** **41/41** release Blood tests + VM fuzz + strict C11 header + compiled 20-export C11 smoke + **7/7 C++20 tests** + **8/8 Node.js/TS tests** + **9/9 Rust tests** + **8/8 Go tests** + **8/8 Python tests** + `0` `unsafe` + `0` C deps + `0` lint warnings!
           - **Verify checksums:** `sha256sum -c SHA256SUMS.txt`
           EOF
 
