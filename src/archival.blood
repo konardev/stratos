@@ -4207,8 +4207,69 @@ priv fn med16_v3_compress(
     p - d_at
 }
 
+/// Header- & `xor80`-aware `MED16_V3` compressor for FITS 16-bit & PGM16 archival frames (`ARCH_TF_MED16_V3 = 8`).
 @overflow(wrap)
-priv fn med16_v3_decompress(
+pub fn med16_v3_compress_hint(
+    src: [u8], h: Med16Hint, blk_off: u64, mut dst: [u8], d_at: u64, d_end: u64, parallel: bool, max_strips: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    let w = h.w.to_u64()
+    if w == 0 || w > 4_096 || n < w * 2 || d_at + 16 >= d_end { return 0 }
+    let fhdr: u64 = if blk_off < h.hdr_len.to_u64() { std.num.min(n, h.hdr_len.to_u64() - blk_off) } else { 0 }
+    let ftail: u64 = if h.data_end > 0 && blk_off + n > h.data_end {
+        std.num.min(n - fhdr, blk_off + n - h.data_end)
+    } else { 0 }
+    let pix_n = n - fhdr - ftail
+    if pix_n < w * 2 { return 0 }
+
+    if fhdr == 0 && ftail == 0 {
+        if !h.xor80 {
+            return med16_v3_compress(src, w, h.be, mut dst, d_at, d_end, parallel, max_strips)
+        }
+        let px = Vec.filled(n, 0u8)
+        let pm = px.items.slice_mut(0, n)
+        copy_bytes(mut pm, 0, src, 0, n)
+        let used_b = ((n >> 1) / w) * w * 2
+        med16_xor80_inplace(mut pm, 0, used_b, h.be)
+        let sz = med16_v3_compress(px, w, h.be, mut dst, d_at, d_end, parallel, max_strips)
+        if sz == 0 { return 0 }
+        dst[d_at + 2] |= 0x10u8
+        return sz
+    }
+
+    if d_end - d_at < 16 { return 0 }
+    std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
+    dst[d_at + 2] = 0x20u8 | (if h.xor80 { 0x10u8 } else { 0u8 }) | (if h.be { 1u8 } else { 0u8 })
+    dst[d_at + 3] = 0u8
+    std.bytes.store_u32_le_slice(mut dst, d_at + 4, fhdr.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 8, ftail.to_u32())
+    let pos = d_at + 12
+    if fhdr > 0 {
+        let hsz = ct_enc_stream_flags(src[0..fhdr], mut dst, pos, d_end, 7u8)
+        if hsz == 0 { return 0 }
+        pos += hsz
+    }
+    if ftail > 0 {
+        let tsz = ct_enc_stream_flags(src[n - ftail..n], mut dst, pos, d_end, 7u8)
+        if tsz == 0 { return 0 }
+        pos += tsz
+    }
+    let isz: u64 = if !h.xor80 {
+        med16_v3_compress(src[fhdr..fhdr + pix_n], w, h.be, mut dst, pos, d_end, parallel, max_strips)
+    } else {
+        let px = Vec.filled(pix_n, 0u8)
+        let pm = px.items.slice_mut(0, pix_n)
+        copy_bytes(mut pm, 0, src, fhdr, pix_n)
+        let used_b = ((pix_n >> 1) / w) * w * 2
+        med16_xor80_inplace(mut pm, 0, used_b, h.be)
+        med16_v3_compress(px, w, h.be, mut dst, pos, d_end, parallel, max_strips)
+    }
+    if isz == 0 { return 0 }
+    (pos + isz) - d_at
+}
+
+@overflow(wrap)
+pub fn med16_v3_decompress(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, parallel: bool,
 ) -> bool needs { std.tasks.Tasks } {
     if s_at >= s_end || s_end > src.len() || s_end - s_at < 10 || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
@@ -4217,9 +4278,34 @@ priv fn med16_v3_decompress(
     let w = std.bytes.load_u16_le(src, s_at).to_u64()
     let flags = src[s_at + 2]
     let nstrips = src[s_at + 3].to_u64()
-    let avg_d = std.bytes.load_u16_le(src, s_at + 4).to_i32()
-    if w == 0 || w > 4_096 || (flags >> 1) != 0 || nstrips == 0 || nstrips > 32 { return false }
+    if w == 0 || w > 4_096 || (flags >> 6) != 0 { return false }
     let be = (flags & 1) != 0
+    let xor80 = (flags & 0x10) != 0
+    if (flags & 0x20) != 0 {
+        if nstrips != 0 || s_end - s_at < 12 { return false }
+        let fhdr = std.bytes.load_u32_le(src, s_at + 4).to_u64()
+        let ftail = std.bytes.load_u32_le(src, s_at + 8).to_u64()
+        if fhdr > orig_n || ftail > orig_n - fhdr { return false }
+        let pix_n = orig_n - fhdr - ftail
+        if pix_n < w * 2 { return false }
+        let pos = s_at + 12
+        let hdec = HufDecTable.new()
+        let f10 = Fse10DecTable.new()
+        if fhdr > 0 {
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at, fhdr, mut hdec, mut f10) { return false }
+        }
+        if ftail > 0 {
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at + orig_n - ftail, ftail, mut hdec, mut f10) { return false }
+        }
+        if !med16_v3_decompress(src, pos, s_end, mut dst, d_at + fhdr, pix_n, parallel) { return false }
+        if xor80 {
+            let used_b = ((pix_n >> 1) / w) * w * 2
+            med16_xor80_inplace(mut dst, d_at + fhdr, used_b, be)
+        }
+        return true
+    }
+    let avg_d = std.bytes.load_u16_le(src, s_at + 4).to_i32()
+    if ((flags & 0x0Eu8) != 0) || nstrips == 0 || nstrips > 32 { return false }
     let rows = (orig_n >> 1) / w
     if rows < nstrips { return false }
     let rs = (rows + nstrips - 1) / nstrips
@@ -4266,6 +4352,7 @@ priv fn med16_v3_decompress(
         })
         if err.load(.Acquire) != 0 { return false }
     }
+    if xor80 { med16_xor80_inplace(mut dst, d_at, used_b, be) }
     if tail > 0 { copy_bytes(mut dst, d_at + used_b, src, cur, tail) }
     true
 }
@@ -4641,6 +4728,25 @@ priv fn arch_compress_block_inner(
             if psz > 0 && 1 + psz < n + 1 {
                 dst[d_at] = ARCH_TF_PROTO
                 return 1 + psz
+            }
+        }
+        let mpm = detect_msgpack_cbor_stream(src)
+        if mpm > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+            let msz = msgpack_compress_par(src, mpm, mut dst, d_at + 1, max_out, p_pf)
+            if msz > 0 && 1 + msz < n + 1 {
+                dst[d_at] = ARCH_TF_MSGPACK
+                return 1 + msz
+            }
+        }
+        let mh = detect_med16_header(src, n)
+        if mh.w > 0 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let msz = med16_v3_compress_hint(src, mh, 0, mut dst, d_at + 1, max_out, inner_par, if mode == .Max { 16 } else { 32 })
+            if msz > 0 && 1 + msz < n + 1 {
+                dst[d_at] = ARCH_TF_MED16_V3
+                return 1 + msz
             }
         }
         let (fb, fch, fpm) = detect_float_tensor(src)
@@ -5189,6 +5295,13 @@ priv fn arch_decode_phase1_pooled(
     }
     if h.tf_id == ARCH_TF_PROTO {
         if !proto_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
+            return .None
+        }
+        h.done = true
+        return .Some(h)
+    }
+    if h.tf_id == ARCH_TF_MSGPACK {
+        if !msgpack_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
             return .None
         }
         h.done = true

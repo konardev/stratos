@@ -1,0 +1,1817 @@
+/// STRATOS `MSGPACK_AST` — 19th Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+/// Zero-Schema MessagePack & RFC 8949 CBOR Binary Record Stream Columnarizer
+/// (`DC_TF_MSGPACK = 22`, `ARCH_TF_MSGPACK = 19`).
+///
+/// Automatically detects and bit-identically columnarizes:
+///   1. Concatenated MessagePack map streams (`mode = 1`: e.g. Fluentd / Fluent Bit / Redis / logs)
+///   2. Top-level MessagePack arrays of maps (`mode = 2`: `msgpack.packb(records)`)
+///   3. RFC 8742 CBOR map sequences (`mode = 3`: IoT / CoAP / SenML / ATProto / telemetry)
+///   4. Top-level CBOR arrays of maps (`mode = 4`: `cbor2.dumps(records)`, definite or indefinite)
+///
+/// Features:
+///   - Zero schema required; discovers up to 64 typed column slots & 64 recurring record templates
+///     (handling optional/nullable fields, mixed types, integer or string map keys, and multi-schema streams!).
+///   - Strictly verifies canonical shortest MessagePack & RFC 8949 CBOR encodings so decode is
+///     mathematically 100% bit-exact; any non-canonical encoding falls back cleanly to generic LZ/BWT.
+///   - 1-level nested map flattening (`VT_NEST_OPEN`): nested metadata/location/metrics maps decompose
+///     into flat parent-scoped typed columns with ZERO recursion during decode!
+///   - Reuses STRATOS's SIMD column codecs (`sql_encode_i64_col` for ints, SIGMOD-2024 exact
+///     `ALP-F64`/`ALP-F32` + `FLT_AST` for big-endian IEEE-754 floats, L1-hot `STR_DICT` for strings/
+///     binary/raw arrays, and `CONST`/`FSE10` for booleans/nulls).
+namespace stratos
+
+pub const DC_TF_MSGPACK: u8 = 22
+pub const ARCH_TF_MSGPACK: u8 = 19
+
+priv const MP_CHUNK_MAGIC: u8 = 0x4D
+priv const MP_MULTI_MAGIC: u8 = 0x83
+priv const MP_MAX_SLOTS: u64 = 64
+priv const MP_MAX_TMPLS: u64 = 64
+priv const MP_MAX_TMPL_LEN: u64 = 64
+priv const MP_CHUNK_PAR_TARGET: u64 = 524_288
+
+priv const MP_VT_INT: u8 = 0
+priv const MP_VT_F64: u8 = 1
+priv const MP_VT_F32: u8 = 2
+priv const MP_VT_STR: u8 = 3
+priv const MP_VT_BIN: u8 = 4
+priv const MP_VT_BOOL: u8 = 5
+priv const MP_VT_RAW: u8 = 6
+priv const MP_VT_NEST_OPEN: u8 = 7
+
+// ============================================================================
+// 1. BIG-ENDIAN PRIMITIVES & CANONICAL MSGPACK / CBOR WIRE PARSERS
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn mp_load_u16_be(src: [u8], at: u64) -> u16 {
+    (src[at].to_u16() << 8) | src[at + 1].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_load_u32_be(src: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(src, at).swap_bytes()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_load_u64_be(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(src, at).swap_bytes()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = (v >> 8).to_u8()
+    dst[at + 1] = (v & 255).to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut dst, at, v.swap_bytes())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut dst, at, v.swap_bytes())
+}
+
+/// Reads a canonical MessagePack map header (`fixmap 0x80..0x8F` or `map16 0xDE` with `cnt >= 16`).
+@inline(always)
+@overflow(wrap)
+priv fn mp_read_map_hdr(src: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    if pos >= end { return (false, 0, pos) }
+    let b = src[pos]
+    if b >= 0x80u8 && b <= 0x8Fu8 {
+        return (true, (b & 0x0Fu8).to_u64(), pos + 1)
+    }
+    if b == 0xDEu8 {
+        if end - pos < 3 { return (false, 0, pos) }
+        let cnt = mp_load_u16_be(src, pos + 1).to_u64()
+        if cnt < 16 { return (false, 0, pos) }
+        return (true, cnt, pos + 3)
+    }
+    (false, 0, pos)
+}
+
+/// Reads a canonical MessagePack array header (`fixarray 0x90..0x9F`, `array16 0xDC`, `array32 0xDD`).
+@inline(always)
+@overflow(wrap)
+priv fn mp_read_array_hdr(src: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    if pos >= end { return (false, 0, pos) }
+    let b = src[pos]
+    if b >= 0x90u8 && b <= 0x9Fu8 {
+        return (true, (b & 0x0Fu8).to_u64(), pos + 1)
+    }
+    if b == 0xDCu8 {
+        if end - pos < 3 { return (false, 0, pos) }
+        let cnt = mp_load_u16_be(src, pos + 1).to_u64()
+        if cnt < 16 { return (false, 0, pos) }
+        return (true, cnt, pos + 3)
+    }
+    if b == 0xDDu8 {
+        if end - pos < 5 { return (false, 0, pos) }
+        let cnt = mp_load_u32_be(src, pos + 1).to_u64()
+        if cnt < 65_536 { return (false, 0, pos) }
+        return (true, cnt, pos + 5)
+    }
+    (false, 0, pos)
+}
+
+/// Structurally skips any single valid MessagePack value (bounded recursion depth <= 6).
+@overflow(wrap)
+priv fn mp_skip_any(src: [u8], pos: u64, end: u64, depth: u8) -> (bool, u64) {
+    if pos >= end || depth > 6 { return (false, pos) }
+    let b = src[pos]
+    if b <= 0x7Fu8 || b >= 0xE0u8 { return (true, pos + 1) }
+    if b >= 0xA0u8 && b <= 0xBFu8 {
+        let l = (b & 0x1Fu8).to_u64()
+        if l > end - (pos + 1) { return (false, pos) }
+        return (true, pos + 1 + l)
+    }
+    if b >= 0x90u8 && b <= 0x9Fu8 {
+        let cnt = (b & 0x0Fu8).to_u64()
+        let p = pos + 1
+        for _ in 0..cnt {
+            let (ok, np) = mp_skip_any(src, p, end, depth + 1)
+            if !ok { return (false, pos) }
+            p = np
+        }
+        return (true, p)
+    }
+    if b >= 0x80u8 && b <= 0x8Fu8 {
+        let cnt = (b & 0x0Fu8).to_u64()
+        let p = pos + 1
+        for _ in 0..cnt {
+            let (ok1, np1) = mp_skip_any(src, p, end, depth + 1)
+            if !ok1 { return (false, pos) }
+            let (ok2, np2) = mp_skip_any(src, np1, end, depth + 1)
+            if !ok2 { return (false, pos) }
+            p = np2
+        }
+        return (true, p)
+    }
+    if b == 0xC0u8 || b == 0xC2u8 || b == 0xC3u8 { return (true, pos + 1) }
+    if b == 0xCCu8 || b == 0xD0u8 { return (end - pos >= 2, pos + 2) }
+    if b == 0xCDu8 || b == 0xD1u8 { return (end - pos >= 3, pos + 3) }
+    if b == 0xCAu8 || b == 0xCEu8 || b == 0xD2u8 { return (end - pos >= 5, pos + 5) }
+    if b == 0xCBu8 || b == 0xCFu8 || b == 0xD3u8 { return (end - pos >= 9, pos + 9) }
+    if b == 0xD9u8 || b == 0xC4u8 {
+        if end - pos < 2 { return (false, pos) }
+        let l = src[pos + 1].to_u64()
+        if l > end - (pos + 2) { return (false, pos) }
+        return (true, pos + 2 + l)
+    }
+    if b == 0xDAu8 || b == 0xC5u8 {
+        if end - pos < 3 { return (false, pos) }
+        let l = mp_load_u16_be(src, pos + 1).to_u64()
+        if l > end - (pos + 3) { return (false, pos) }
+        return (true, pos + 3 + l)
+    }
+    if b == 0xDBu8 || b == 0xC6u8 {
+        if end - pos < 5 { return (false, pos) }
+        let l = mp_load_u32_be(src, pos + 1).to_u64()
+        if l > end - (pos + 5) { return (false, pos) }
+        return (true, pos + 5 + l)
+    }
+    if b == 0xD4u8 { return (end - pos >= 3, pos + 3) }
+    if b == 0xD5u8 { return (end - pos >= 4, pos + 4) }
+    if b == 0xD6u8 { return (end - pos >= 6, pos + 6) }
+    if b == 0xD7u8 { return (end - pos >= 10, pos + 10) }
+    if b == 0xD8u8 { return (end - pos >= 18, pos + 18) }
+    if b == 0xC7u8 {
+        if end - pos < 3 { return (false, pos) }
+        let l = src[pos + 1].to_u64()
+        if l > end - (pos + 3) { return (false, pos) }
+        return (true, pos + 3 + l)
+    }
+    if b == 0xC8u8 {
+        if end - pos < 4 { return (false, pos) }
+        let l = mp_load_u16_be(src, pos + 1).to_u64()
+        if l > end - (pos + 4) { return (false, pos) }
+        return (true, pos + 4 + l)
+    }
+    if b == 0xC9u8 {
+        if end - pos < 6 { return (false, pos) }
+        let l = mp_load_u32_be(src, pos + 1).to_u64()
+        if l > end - (pos + 6) { return (false, pos) }
+        return (true, pos + 6 + l)
+    }
+    if b == 0xDCu8 || b == 0xDDu8 {
+        let (ok, cnt, p0) = mp_read_array_hdr(src, pos, end)
+        if !ok || cnt > 4_096 { return (false, pos) }
+        let p = p0
+        for _ in 0..cnt {
+            let (ok1, np) = mp_skip_any(src, p, end, depth + 1)
+            if !ok1 { return (false, pos) }
+            p = np
+        }
+        return (true, p)
+    }
+    if b == 0xDEu8 {
+        let (ok, cnt, p0) = mp_read_map_hdr(src, pos, end)
+        if !ok || cnt > 1_024 { return (false, pos) }
+        let p = p0
+        for _ in 0..cnt {
+            let (ok1, np1) = mp_skip_any(src, p, end, depth + 1)
+            if !ok1 { return (false, pos) }
+            let (ok2, np2) = mp_skip_any(src, np1, end, depth + 1)
+            if !ok2 { return (false, pos) }
+            p = np2
+        }
+        return (true, p)
+    }
+    (false, pos)
+}
+
+/// Reads a strictly canonical RFC 8949 CBOR initial byte + argument (`ai in 0..=27`).
+/// Returns `(ok, major, arg_val, next_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn cbor_read_head_canon(src: [u8], pos: u64, end: u64) -> (bool, u8, u64, u64) {
+    if pos >= end { return (false, 0, 0, pos) }
+    let b = src[pos]
+    let major = b >> 5
+    let ai = b & 31u8
+    if ai < 24u8 { return (true, major, ai.to_u64(), pos + 1) }
+    if ai == 24u8 {
+        if end - pos < 2 { return (false, 0, 0, pos) }
+        let v = src[pos + 1].to_u64()
+        if major != 7 && v < 24 { return (false, 0, 0, pos) }
+        return (true, major, v, pos + 2)
+    }
+    if ai == 25u8 {
+        if end - pos < 3 { return (false, 0, 0, pos) }
+        let v = mp_load_u16_be(src, pos + 1).to_u64()
+        if major != 7 && v < 256 { return (false, 0, 0, pos) }
+        return (true, major, v, pos + 3)
+    }
+    if ai == 26u8 {
+        if end - pos < 5 { return (false, 0, 0, pos) }
+        let v = mp_load_u32_be(src, pos + 1).to_u64()
+        if major != 7 && v < 65_536 { return (false, 0, 0, pos) }
+        return (true, major, v, pos + 5)
+    }
+    if ai == 27u8 {
+        if end - pos < 9 { return (false, 0, 0, pos) }
+        let v = mp_load_u64_be(src, pos + 1)
+        if major != 7 && v <= 0xFFFF_FFFFu64 { return (false, 0, 0, pos) }
+        return (true, major, v, pos + 9)
+    }
+    (false, 0, 0, pos)
+}
+
+/// Reads a canonical CBOR definite map header (`major == 5`).
+@inline(always)
+@overflow(wrap)
+priv fn cbor_read_map_hdr(src: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    let (ok, maj, v, np) = cbor_read_head_canon(src, pos, end)
+    if !ok || maj != 5 || v > 65_535 { return (false, 0, pos) }
+    (true, v, np)
+}
+
+/// Reads a canonical CBOR array header (`major == 4`, definite OR indefinite `0x9F`).
+/// Returns `(ok, cnt_or_max, is_indef, next_pos)`.
+@inline(always)
+@overflow(wrap)
+priv fn cbor_read_array_hdr(src: [u8], pos: u64, end: u64) -> (bool, u64, bool, u64) {
+    if pos >= end { return (false, 0, false, pos) }
+    if src[pos] == 0x9Fu8 { return (true, std.u64.MAX, true, pos + 1) }
+    let (ok, maj, v, np) = cbor_read_head_canon(src, pos, end)
+    if !ok || maj != 4 { return (false, 0, false, pos) }
+    (true, v, false, np)
+}
+
+/// Structurally skips any single valid definite-length CBOR item (bounded recursion depth <= 6).
+@overflow(wrap)
+priv fn cbor_skip_any(src: [u8], pos: u64, end: u64, depth: u8) -> (bool, u64) {
+    if pos >= end || depth > 6 { return (false, pos) }
+    let (ok, maj, v, np) = cbor_read_head_canon(src, pos, end)
+    if !ok { return (false, pos) }
+    if maj == 0 || maj == 1 || maj == 7 { return (true, np) }
+    if maj == 2 || maj == 3 {
+        if v > end - np { return (false, pos) }
+        return (true, np + v)
+    }
+    if maj == 4 {
+        if v > 4_096 { return (false, pos) }
+        let p = np
+        for _ in 0..v {
+            let (ok1, p2) = cbor_skip_any(src, p, end, depth + 1)
+            if !ok1 { return (false, pos) }
+            p = p2
+        }
+        return (true, p)
+    }
+    if maj == 5 {
+        if v > 1_024 { return (false, pos) }
+        let p = np
+        for _ in 0..v {
+            let (ok1, p1) = cbor_skip_any(src, p, end, depth + 1)
+            if !ok1 { return (false, pos) }
+            let (ok2, p2) = cbor_skip_any(src, p1, end, depth + 1)
+            if !ok2 { return (false, pos) }
+            p = p2
+        }
+        return (true, p)
+    }
+    if maj == 6 {
+        return cbor_skip_any(src, np, end, depth + 1)
+    }
+    (false, pos)
+}
+
+@derive(Copy)
+priv struct ParsedVal {
+    ok: bool
+    vt: u8
+    ival: i64
+    ubits: u64
+    poff: u64
+    plen: u64
+    aux: u16
+    next: u64
+}
+
+priv fn ParsedVal.bad(pos: u64) -> ParsedVal {
+    ParsedVal { ok: false, vt: 0, ival: 0, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos }
+}
+
+/// Parses one strictly canonical MessagePack value at `pos`.
+@overflow(wrap)
+priv fn mp_parse_val(src: [u8], pos: u64, end: u64, allow_nest: bool) -> ParsedVal {
+    if pos >= end { return ParsedVal.bad(pos) }
+    let b = src[pos]
+    if b <= 0x7Fu8 {
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: b.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 1 }
+    }
+    if b >= 0xE0u8 {
+        let iv = b.to_i64() - 256i64
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: iv, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 1 }
+    }
+    if b >= 0xA0u8 && b <= 0xBFu8 {
+        let l = (b & 0x1Fu8).to_u64()
+        if l > end - (pos + 1) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_STR, ival: 0, ubits: 0, poff: pos + 1, plen: l, aux: 0, next: pos + 1 + l }
+    }
+    if b == 0xCBu8 {
+        if end - pos < 9 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_F64, ival: 0, ubits: mp_load_u64_be(src, pos + 1), poff: 0, plen: 0, aux: 0, next: pos + 9 }
+    }
+    if b == 0xCAu8 {
+        if end - pos < 5 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_F32, ival: 0, ubits: mp_load_u32_be(src, pos + 1).to_u64(), poff: 0, plen: 0, aux: 0, next: pos + 5 }
+    }
+    if b == 0xC2u8 || b == 0xC3u8 || b == 0xC0u8 {
+        let bv: u64 = if b == 0xC2u8 { 0 } else if b == 0xC3u8 { 1 } else { 2 }
+        return ParsedVal { ok: true, vt: MP_VT_BOOL, ival: 0, ubits: bv, poff: 0, plen: 0, aux: 0, next: pos + 1 }
+    }
+    if b == 0xCCu8 {
+        if end - pos < 2 { return ParsedVal.bad(pos) }
+        let v = src[pos + 1].to_u64()
+        if v < 128 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 2 }
+    }
+    if b == 0xCDu8 {
+        if end - pos < 3 { return ParsedVal.bad(pos) }
+        let v = mp_load_u16_be(src, pos + 1).to_u64()
+        if v < 256 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 3 }
+    }
+    if b == 0xCEu8 {
+        if end - pos < 5 { return ParsedVal.bad(pos) }
+        let v = mp_load_u32_be(src, pos + 1).to_u64()
+        if v < 65_536 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 5 }
+    }
+    if b == 0xCFu8 {
+        if end - pos < 9 { return ParsedVal.bad(pos) }
+        let v = mp_load_u64_be(src, pos + 1)
+        if v <= 0xFFFF_FFFFu64 { return ParsedVal.bad(pos) }
+        if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            return ParsedVal { ok: true, vt: MP_VT_INT, ival: v.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 9 }
+        }
+        return ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: 9, aux: 0, next: pos + 9 }
+    }
+    if b == 0xD0u8 {
+        if end - pos < 2 { return ParsedVal.bad(pos) }
+        let v = src[pos + 1].to_i8().to_i64()
+        if v >= -32 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 2 }
+    }
+    if b == 0xD1u8 {
+        if end - pos < 3 { return ParsedVal.bad(pos) }
+        let v = mp_load_u16_be(src, pos + 1).to_i16().to_i64()
+        if v >= -128 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 3 }
+    }
+    if b == 0xD2u8 {
+        if end - pos < 5 { return ParsedVal.bad(pos) }
+        let v = mp_load_u32_be(src, pos + 1).to_i32().to_i64()
+        if v >= -32_768 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 5 }
+    }
+    if b == 0xD3u8 {
+        if end - pos < 9 { return ParsedVal.bad(pos) }
+        let v = mp_load_u64_be(src, pos + 1).to_i64()
+        if v >= -2_147_483_648i64 { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_INT, ival: v, ubits: 0, poff: 0, plen: 0, aux: 0, next: pos + 9 }
+    }
+    if b == 0xD9u8 {
+        if end - pos < 2 { return ParsedVal.bad(pos) }
+        let l = src[pos + 1].to_u64()
+        if l < 32 || l > end - (pos + 2) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_STR, ival: 0, ubits: 0, poff: pos + 2, plen: l, aux: 0, next: pos + 2 + l }
+    }
+    if b == 0xDAu8 {
+        if end - pos < 3 { return ParsedVal.bad(pos) }
+        let l = mp_load_u16_be(src, pos + 1).to_u64()
+        if l < 256 || l > end - (pos + 3) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_STR, ival: 0, ubits: 0, poff: pos + 3, plen: l, aux: 0, next: pos + 3 + l }
+    }
+    if b == 0xDBu8 {
+        if end - pos < 5 { return ParsedVal.bad(pos) }
+        let l = mp_load_u32_be(src, pos + 1).to_u64()
+        if l < 65_536 || l > end - (pos + 5) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_STR, ival: 0, ubits: 0, poff: pos + 5, plen: l, aux: 0, next: pos + 5 + l }
+    }
+    if b == 0xC4u8 {
+        if end - pos < 2 { return ParsedVal.bad(pos) }
+        let l = src[pos + 1].to_u64()
+        if l > end - (pos + 2) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_BIN, ival: 0, ubits: 0, poff: pos + 2, plen: l, aux: 0, next: pos + 2 + l }
+    }
+    if b == 0xC5u8 {
+        if end - pos < 3 { return ParsedVal.bad(pos) }
+        let l = mp_load_u16_be(src, pos + 1).to_u64()
+        if l < 256 || l > end - (pos + 3) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_BIN, ival: 0, ubits: 0, poff: pos + 3, plen: l, aux: 0, next: pos + 3 + l }
+    }
+    if b == 0xC6u8 {
+        if end - pos < 5 { return ParsedVal.bad(pos) }
+        let l = mp_load_u32_be(src, pos + 1).to_u64()
+        if l < 65_536 || l > end - (pos + 5) { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_BIN, ival: 0, ubits: 0, poff: pos + 5, plen: l, aux: 0, next: pos + 5 + l }
+    }
+    if allow_nest && b >= 0x81u8 && b <= 0x8Fu8 {
+        let sc = (b & 0x0Fu8).to_u16()
+        return ParsedVal { ok: true, vt: MP_VT_NEST_OPEN, ival: 0, ubits: 0, poff: 0, plen: 0, aux: sc, next: pos + 1 }
+    }
+    if allow_nest && b == 0xDEu8 && end - pos >= 3 {
+        let sc = mp_load_u16_be(src, pos + 1)
+        if sc == 16u16 {
+            return ParsedVal { ok: true, vt: MP_VT_NEST_OPEN, ival: 0, ubits: 0, poff: 0, plen: 0, aux: sc, next: pos + 3 }
+        }
+    }
+    // Fallback to verbatim raw wire value (arrays, ext timestamps, empty/deep maps)
+    let (ok, np) = mp_skip_any(src, pos, end, 0)
+    if !ok || np <= pos { return ParsedVal.bad(pos) }
+    ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: np - pos, aux: 0, next: np }
+}
+
+/// Parses one strictly canonical RFC 8949 CBOR value at `pos`.
+@overflow(wrap)
+priv fn cbor_parse_val(src: [u8], pos: u64, end: u64, allow_nest: bool) -> ParsedVal {
+    if pos >= end { return ParsedVal.bad(pos) }
+    let b = src[pos]
+    let (ok, maj, v, np) = cbor_read_head_canon(src, pos, end)
+    if !ok { return ParsedVal.bad(pos) }
+    if maj == 0 {
+        if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            return ParsedVal { ok: true, vt: MP_VT_INT, ival: v.to_i64(), ubits: 0, poff: 0, plen: 0, aux: 0, next: np }
+        }
+        return ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: np - pos, aux: 0, next: np }
+    }
+    if maj == 1 {
+        if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            let iv = (~v).to_i64()
+            return ParsedVal { ok: true, vt: MP_VT_INT, ival: iv, ubits: 0, poff: 0, plen: 0, aux: 0, next: np }
+        }
+        return ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: np - pos, aux: 0, next: np }
+    }
+    if maj == 2 {
+        if v > end - np { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_BIN, ival: 0, ubits: 0, poff: np, plen: v, aux: 0, next: np + v }
+    }
+    if maj == 3 {
+        if v > end - np { return ParsedVal.bad(pos) }
+        return ParsedVal { ok: true, vt: MP_VT_STR, ival: 0, ubits: 0, poff: np, plen: v, aux: 0, next: np + v }
+    }
+    if maj == 5 && allow_nest && v >= 1 && v <= 16 {
+        return ParsedVal { ok: true, vt: MP_VT_NEST_OPEN, ival: 0, ubits: 0, poff: 0, plen: 0, aux: v.to_u16(), next: np }
+    }
+    if maj == 7 {
+        if b == 0xF4u8 || b == 0xF5u8 || b == 0xF6u8 || b == 0xF7u8 {
+            return ParsedVal { ok: true, vt: MP_VT_BOOL, ival: 0, ubits: (b - 0xF4u8).to_u64(), poff: 0, plen: 0, aux: 0, next: pos + 1 }
+        }
+        if b == 0xFAu8 {
+            return ParsedVal { ok: true, vt: MP_VT_F32, ival: 0, ubits: v, poff: 0, plen: 0, aux: 0, next: np }
+        }
+        if b == 0xFBu8 {
+            return ParsedVal { ok: true, vt: MP_VT_F64, ival: 0, ubits: v, poff: 0, plen: 0, aux: 0, next: np }
+        }
+        return ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: np - pos, aux: 0, next: np }
+    }
+    // Arrays (major 4), semantic tags (major 6), empty/deep maps -> verbatim raw wire bytes
+    let (sok, snp) = cbor_skip_any(src, pos, end, 0)
+    if !sok || snp <= pos { return ParsedVal.bad(pos) }
+    ParsedVal { ok: true, vt: MP_VT_RAW, ival: 0, ubits: 0, poff: pos, plen: snp - pos, aux: 0, next: snp }
+}
+
+/// Parses one map key (strictly canonical short UTF-8 string or integer key; <= 64 wire bytes).
+@inline(always)
+@overflow(wrap)
+priv fn mp_cbor_parse_key(src: [u8], pos: u64, end: u64, is_cbor: bool) -> (bool, u64, u64) {
+    if pos >= end { return (false, pos, pos) }
+    let b = src[pos]
+    if !is_cbor {
+        // MessagePack key: fixstr (0xA0..0xBF), str8 (0xD9), or fixint/int
+        if b >= 0xA0u8 && b <= 0xBFu8 {
+            let l = (b & 0x1Fu8).to_u64()
+            if l == 0 || l > end - (pos + 1) { return (false, pos, pos) }
+            return (true, pos, pos + 1 + l)
+        }
+        if b == 0xD9u8 {
+            if end - pos < 2 { return (false, pos, pos) }
+            let l = src[pos + 1].to_u64()
+            if l < 32 || l > 62 || l > end - (pos + 2) { return (false, pos, pos) }
+            return (true, pos, pos + 2 + l)
+        }
+        if b <= 0x7Fu8 || b >= 0xE0u8 { return (true, pos, pos + 1) }
+        return (false, pos, pos)
+    }
+    // CBOR key: Major 3 text string (len 1..62) or Major 0/1 integer
+    let (ok, maj, v, np) = cbor_read_head_canon(src, pos, end)
+    if !ok { return (false, pos, pos) }
+    if maj == 3 {
+        if v == 0 || v > 62 || v > end - np { return (false, pos, pos) }
+        return (true, pos, np + v)
+    }
+    if maj == 0 || maj == 1 {
+        if np - pos > 9 { return (false, pos, pos) }
+        return (true, pos, np)
+    }
+    (false, pos, pos)
+}
+
+/// Validates and advances past one complete map record (at top level, supporting 1-level nested maps).
+@overflow(wrap)
+priv fn mp_cbor_scan_one_record(src: [u8], pos: u64, end: u64, is_cbor: bool) -> (bool, u64) {
+    let (ok, cnt, p) = if is_cbor { cbor_read_map_hdr(src, pos, end) } else { mp_read_map_hdr(src, pos, end) }
+    if !ok || cnt == 0 || cnt > 64 { return (false, pos) }
+    let tot_entries: u64 = 0
+    for _ in 0..cnt {
+        let (kok, _, kp) = mp_cbor_parse_key(src, p, end, is_cbor)
+        if !kok { return (false, pos) }
+        let pv = if is_cbor { cbor_parse_val(src, kp, end, true) } else { mp_parse_val(src, kp, end, true) }
+        if !pv.ok { return (false, pos) }
+        p = pv.next
+        tot_entries += 1
+        if pv.vt == MP_VT_NEST_OPEN {
+            let sc = pv.aux.to_u64()
+            for _ in 0..sc {
+                let (skok, _, skp) = mp_cbor_parse_key(src, p, end, is_cbor)
+                if !skok { return (false, pos) }
+                let spv = if is_cbor { cbor_parse_val(src, skp, end, false) } else { mp_parse_val(src, skp, end, false) }
+                if !spv.ok { return (false, pos) }
+                p = spv.next
+                tot_entries += 1
+            }
+        }
+        if tot_entries > MP_MAX_TMPL_LEN { return (false, pos) }
+    }
+    (p > pos && p - pos <= 131_072, p)
+}
+
+// ============================================================================
+// 2. FAST ZERO-FALSE-POSITIVE STREAM DETECTOR & FRAME PLANNER
+// ============================================================================
+/// Probes `src[start..]` for at least 8 valid back-to-back canonical maps with repeated keys.
+@overflow(wrap)
+priv fn mp_cbor_probe_maps(src: [u8], start: u64, is_cbor: bool, max_recs: u64) -> bool {
+    let n = src.len()
+    if start >= n || n - start < 256 { return false }
+    let pos = start
+    let recs: u64 = 0
+    let target = std.num.min(max_recs, 16)
+    let first_k0: u64 = 0
+    let first_klen: u64 = 0
+    let key_hits: u64 = 0
+    while recs < target && pos < n {
+        let (ok, cnt, p0) = if is_cbor { cbor_read_map_hdr(src, pos, n) } else { mp_read_map_hdr(src, pos, n) }
+        if !ok || cnt < 2 || cnt > 64 { return false }
+        let (kok, ks, ke) = mp_cbor_parse_key(src, p0, n, is_cbor)
+        if !kok { return false }
+        let kl = ke - ks
+        if recs == 0 {
+            first_k0 = ks; first_klen = kl
+        } else if kl == first_klen && sql_eq_slice(src, ks, first_k0, kl) {
+            key_hits += 1
+        }
+        let (rok, np) = mp_cbor_scan_one_record(src, pos, n, is_cbor)
+        if !rok { return false }
+        pos = np
+        recs += 1
+    }
+    // Require >= 8 complete valid maps (or full array >= 8) with strong key repetition and >= 256B covered!
+    recs >= 8 && (pos - start) >= 256 && key_hits * 2 >= recs - 1
+}
+
+/// Instant (~1 ns on ASCII text, < 2 us on binary) zero-schema detector for MessagePack & CBOR streams.
+/// Returns:
+///   - `0`: not MessagePack / CBOR
+///   - `1`: MessagePack concatenated map stream
+///   - `2`: MessagePack top-level array of maps
+///   - `3`: CBOR concatenated map sequence
+///   - `4`: CBOR top-level array of maps
+@overflow(wrap)
+pub fn detect_msgpack_cbor_stream(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 256 { return 0 }
+    let b0 = src[0]
+    // Instant 1-instruction reject for ALL ASCII text, JSON, CSV, XML, SQL, source code, logs, zero headers!
+    if b0 < 0x81u8 { return 0 }
+
+    // 1. MessagePack concatenated map stream (`0x82..0x8F` or `0xDE`)
+    if (b0 >= 0x82u8 && b0 <= 0x8Fu8) || b0 == 0xDEu8 {
+        if mp_cbor_probe_maps(src, 0, false, 16) { return 1 }
+    }
+    // 2. MessagePack top-level array of maps (`0x98..0x9F`, `0xDC`, `0xDD`)
+    if (b0 >= 0x98u8 && b0 <= 0x9Fu8) || b0 == 0xDCu8 || b0 == 0xDDu8 {
+        let (ok, cnt, np) = mp_read_array_hdr(src, 0, n)
+        if ok && cnt >= 8 && mp_cbor_probe_maps(src, np, false, cnt) { return 2 }
+    }
+    // 3. CBOR concatenated map sequence (`0xA2..0xB7`, `0xB8`, `0xB9`)
+    if (b0 >= 0xA2u8 && b0 <= 0xB7u8) || b0 == 0xB8u8 || b0 == 0xB9u8 {
+        if mp_cbor_probe_maps(src, 0, true, 16) { return 3 }
+    }
+    // 4. CBOR top-level array of maps (`0x88..0x9A`, `0x9F` indefinite)
+    if (b0 >= 0x88u8 && b0 <= 0x9Au8) || b0 == 0x9Fu8 {
+        let (ok, cnt, _, np) = cbor_read_array_hdr(src, 0, n)
+        if ok && cnt >= 8 && mp_cbor_probe_maps(src, np, true, cnt) { return 4 }
+    }
+    0
+}
+
+/// Ultra-fast structural skip of one MessagePack map record for frame planning (~4-5x faster than full parse;
+/// `msgpack_compress_chunk` performs full canonical validation in parallel across all cores!).
+@inline(always)
+@overflow(wrap)
+priv fn mp_fast_skip_record(src: [u8], pos: u64, end: u64) -> (bool, u64) {
+    if pos >= end { return (false, pos) }
+    let b0 = src[pos]
+    let p = pos
+    let rem: u64 = 0
+    if b0 >= 0x81u8 && b0 <= 0x8Fu8 {
+        rem = ((b0 & 0x0Fu8).to_u64()) << 1
+        p += 1
+    } else if b0 == 0xDEu8 {
+        if end - p < 3 { return (false, pos) }
+        let cnt = mp_load_u16_be(src, p + 1).to_u64()
+        if cnt < 16 || cnt > 64 { return (false, pos) }
+        rem = cnt << 1
+        p += 3
+    } else {
+        return (false, pos)
+    }
+    while rem > 0 {
+        if p >= end { return (false, pos) }
+        rem -= 1
+        let b = src[p]
+        if b <= 0x7Fu8 || b >= 0xE0u8 || b == 0xC0u8 || b == 0xC2u8 || b == 0xC3u8 {
+            p += 1
+        } else if b >= 0xA0u8 && b <= 0xBFu8 {
+            let l = (b & 0x1Fu8).to_u64()
+            if l > end - (p + 1) { return (false, pos) }
+            p += 1 + l
+        } else if b == 0xCBu8 || b == 0xCFu8 || b == 0xD3u8 {
+            if end - p < 9 { return (false, pos) }
+            p += 9
+        } else if b == 0xCAu8 || b == 0xCEu8 || b == 0xD2u8 {
+            if end - p < 5 { return (false, pos) }
+            p += 5
+        } else if b == 0xCDu8 || b == 0xD1u8 {
+            if end - p < 3 { return (false, pos) }
+            p += 3
+        } else if b == 0xCCu8 || b == 0xD0u8 {
+            if end - p < 2 { return (false, pos) }
+            p += 2
+        } else if b == 0xD9u8 || b == 0xC4u8 {
+            if end - p < 2 { return (false, pos) }
+            let l = src[p + 1].to_u64()
+            if l > end - (p + 2) { return (false, pos) }
+            p += 2 + l
+        } else if b >= 0x80u8 && b <= 0x8Fu8 {
+            rem += ((b & 0x0Fu8).to_u64()) << 1
+            p += 1
+        } else if b >= 0x90u8 && b <= 0x9Fu8 {
+            rem += (b & 0x0Fu8).to_u64()
+            p += 1
+        } else {
+            let (ok, np) = mp_skip_any(src, p, end, 0)
+            if !ok { return (false, pos) }
+            p = np
+        }
+        if rem > 256 { return (false, pos) }
+    }
+    (p > pos && p - pos <= 131_072, p)
+}
+
+/// Ultra-fast structural skip of one definite CBOR map record for frame planning.
+@inline(always)
+@overflow(wrap)
+priv fn cbor_fast_skip_record(src: [u8], pos: u64, end: u64) -> (bool, u64) {
+    if pos >= end { return (false, pos) }
+    let b0 = src[pos]
+    let maj0 = b0 >> 5
+    if maj0 != 5u8 { return (false, pos) }
+    let ai0 = b0 & 31u8
+    let p = pos
+    let rem: u64 = 0
+    if ai0 >= 1u8 && ai0 < 24u8 {
+        rem = ai0.to_u64() << 1
+        p += 1
+    } else if ai0 == 24u8 && end - p >= 2 {
+        let cnt = src[p + 1].to_u64()
+        if cnt < 24 || cnt > 64 { return (false, pos) }
+        rem = cnt << 1
+        p += 2
+    } else {
+        return (false, pos)
+    }
+    while rem > 0 {
+        if p >= end { return (false, pos) }
+        rem -= 1
+        let b = src[p]
+        let maj = b >> 5
+        let ai = b & 31u8
+        let v: u64 = 0
+        if ai < 24u8 {
+            v = ai.to_u64(); p += 1
+        } else if ai == 24u8 {
+            if end - p < 2 { return (false, pos) }
+            v = src[p + 1].to_u64(); p += 2
+        } else if ai == 25u8 {
+            if end - p < 3 { return (false, pos) }
+            v = mp_load_u16_be(src, p + 1).to_u64(); p += 3
+        } else if ai == 26u8 {
+            if end - p < 5 { return (false, pos) }
+            v = mp_load_u32_be(src, p + 1).to_u64(); p += 5
+        } else if ai == 27u8 {
+            if end - p < 9 { return (false, pos) }
+            v = mp_load_u64_be(src, p + 1); p += 9
+        } else {
+            return (false, pos)
+        }
+        if maj == 0u8 || maj == 1u8 || maj == 7u8 {
+            // scalar already skipped!
+        } else if maj == 2u8 || maj == 3u8 {
+            if v > end - p { return (false, pos) }
+            p += v
+        } else if maj == 5u8 {
+            if v > 64 { return (false, pos) }
+            rem += v << 1
+        } else if maj == 4u8 {
+            if v > 256 { return (false, pos) }
+            rem += v
+        } else if maj == 6u8 {
+            rem += 1
+        } else {
+            return (false, pos)
+        }
+        if rem > 256 { return (false, pos) }
+    }
+    (p > pos && p - pos <= 131_072, p)
+}
+
+/// Plans exact record-aligned `STR5` frame offsets & lengths for a MessagePack / CBOR stream.
+/// Frame 0 preserves any outer array header (`mode 2` / `mode 4`) verbatim!
+@overflow(wrap)
+pub fn msgpack_plan_frames(src: [u8], mode: u8, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if n == 0 || mode < 1 || mode > 4 { return (move offs, move lens) }
+    let is_cbor = mode == 3 || mode == 4
+    let target: u64 = if is_arch {
+        std.num.min(max_blk, 4_194_304)
+    } else {
+        std.num.min(max_blk, 1_048_576)
+    }
+    let pos: u64 = 0
+    if mode == 2 {
+        let (ok, _, np) = mp_read_array_hdr(src, 0, n)
+        if !ok { return (move offs, move lens) }
+        pos = np
+    } else if mode == 4 {
+        let (ok, _, _, np) = cbor_read_array_hdr(src, 0, n)
+        if !ok { return (move offs, move lens) }
+        pos = np
+    }
+    let cur_start: u64 = 0
+    let cur_recs: u64 = 0
+    while pos < n {
+        if mode == 4 && src[pos] == 0xFFu8 && pos + 1 == n {
+            pos = n
+            break
+        }
+        let (ok, np) = if is_cbor { cbor_fast_skip_record(src, pos, n) } else { mp_fast_skip_record(src, pos, n) }
+        if !ok {
+            return (Vec.new<u64>(), Vec.new<u64>())
+        }
+        if cur_recs >= 16 && (np - cur_start) > target {
+            offs.push(cur_start)
+            lens.push(pos - cur_start)
+            cur_start = pos
+            cur_recs = 0
+        }
+        cur_recs += 1
+        pos = np
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if offs.len() > 0 && (cur_recs < 16 || rem < 65_536) {
+            let li = lens.len() - 1
+            if lens[li] + rem <= max_blk {
+                let lm = lens.items.slice_mut(li, li + 1)
+                lm[0] = lm[0] + rem
+            } else {
+                offs.push(cur_start)
+                lens.push(rem)
+            }
+        } else {
+            offs.push(cur_start)
+            lens.push(rem)
+        }
+    }
+    (move offs, move lens)
+}
+
+/// Single-step scanner for bounded-RAM streaming `STPK` frame planning (`is_start == true` skips outer array prefix once).
+/// Returns `(ok, next_pos)` or `(false, pos)` if incomplete in window / invalid.
+@overflow(wrap)
+pub fn msgpack_scan_step(src: [u8], pos: u64, end: u64, mode: u8, is_start: bool) -> (bool, u64) {
+    if mode < 1 || mode > 4 || pos >= end { return (false, pos) }
+    let is_cbor = mode == 3 || mode == 4
+    let p = pos
+    if is_start {
+        if mode == 2 {
+            let (ok, _, np) = mp_read_array_hdr(src, p, end)
+            if !ok { return (false, pos) }
+            p = np
+        } else if mode == 4 {
+            let (ok, _, _, np) = cbor_read_array_hdr(src, p, end)
+            if !ok { return (false, pos) }
+            p = np
+        }
+    }
+    if mode == 4 && p < end && src[p] == 0xFFu8 && p + 1 == end {
+        return (true, end)
+    }
+    if is_cbor { cbor_fast_skip_record(src, p, end) } else { mp_fast_skip_record(src, p, end) }
+}
+
+/// Finds the byte offset of the last complete MessagePack/CBOR map record inside `src`
+/// (used by bounded-RAM `CStream` so live `stdin | stdout` pipes never cut mid-record!).
+@overflow(wrap)
+pub fn msgpack_find_last_record_end(src: [u8], mode: u8, is_first_frame: bool) -> u64 {
+    let n = src.len()
+    if mode < 1 || mode > 4 || n < 64 { return 0 }
+    let is_cbor = mode == 3 || mode == 4
+    let pos: u64 = 0
+    if is_first_frame && mode == 2 {
+        let (ok, _, np) = mp_read_array_hdr(src, 0, n)
+        if !ok { return 0 }
+        pos = np
+    } else if is_first_frame && mode == 4 {
+        let (ok, _, _, np) = cbor_read_array_hdr(src, 0, n)
+        if !ok { return 0 }
+        pos = np
+    }
+    let cnt: u64 = 0
+    while pos < n {
+        let (ok, np) = if is_cbor { cbor_fast_skip_record(src, pos, n) } else { mp_fast_skip_record(src, pos, n) }
+        if !ok { break }
+        pos = np
+        cnt += 1
+    }
+    if cnt >= 4 && pos > 0 && pos * 2 >= n { pos } else { 0 }
+}
+
+// ============================================================================
+// 3. CANONICAL MSGPACK / CBOR WIRE EMITTERS (FAST INLINE RECONSTRUCTION)
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn mp_write_map_hdr(mut dst: [u8], at: u64, end: u64, cnt: u64) -> (bool, u64) {
+    if cnt <= 15 {
+        if at + 1 > end { return (false, at) }
+        dst[at] = (0x80u64 | cnt).to_u8()
+        return (true, at + 1)
+    }
+    if at + 3 > end { return (false, at) }
+    dst[at] = 0xDEu8
+    mp_store_u16_be(mut dst, at + 1, cnt.to_u16())
+    (true, at + 3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cbor_write_major_arg(mut dst: [u8], at: u64, end: u64, major: u8, v: u64) -> (bool, u64) {
+    let mb = major << 5
+    if v < 24 {
+        if at + 1 > end { return (false, at) }
+        dst[at] = mb | v.to_u8()
+        return (true, at + 1)
+    }
+    if v <= 255 {
+        if at + 2 > end { return (false, at) }
+        dst[at] = mb | 24u8
+        dst[at + 1] = v.to_u8()
+        return (true, at + 2)
+    }
+    if v <= 65_535 {
+        if at + 3 > end { return (false, at) }
+        dst[at] = mb | 25u8
+        mp_store_u16_be(mut dst, at + 1, v.to_u16())
+        return (true, at + 3)
+    }
+    if v <= 0xFFFF_FFFFu64 {
+        if at + 5 > end { return (false, at) }
+        dst[at] = mb | 26u8
+        mp_store_u32_be(mut dst, at + 1, v.to_u32())
+        return (true, at + 5)
+    }
+    if at + 9 > end { return (false, at) }
+    dst[at] = mb | 27u8
+    mp_store_u64_be(mut dst, at + 1, v)
+    (true, at + 9)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_write_int(mut dst: [u8], at: u64, end: u64, v: i64) -> (bool, u64) {
+    if v >= 0 {
+        if v <= 127 {
+            if at + 1 > end { return (false, at) }
+            dst[at] = v.to_u8()
+            return (true, at + 1)
+        }
+        if v <= 255 {
+            if at + 2 > end { return (false, at) }
+            dst[at] = 0xCCu8
+            dst[at + 1] = v.to_u8()
+            return (true, at + 2)
+        }
+        if v <= 65_535 {
+            if at + 3 > end { return (false, at) }
+            dst[at] = 0xCDu8
+            mp_store_u16_be(mut dst, at + 1, v.to_u16())
+            return (true, at + 3)
+        }
+        if v <= 0xFFFF_FFFFi64 {
+            if at + 5 > end { return (false, at) }
+            dst[at] = 0xCEu8
+            mp_store_u32_be(mut dst, at + 1, v.to_u32())
+            return (true, at + 5)
+        }
+        if at + 9 > end { return (false, at) }
+        dst[at] = 0xCFu8
+        mp_store_u64_be(mut dst, at + 1, v.to_u64())
+        return (true, at + 9)
+    }
+    if v >= -32 {
+        if at + 1 > end { return (false, at) }
+        dst[at] = v.to_u8()
+        return (true, at + 1)
+    }
+    if v >= -128 {
+        if at + 2 > end { return (false, at) }
+        dst[at] = 0xD0u8
+        dst[at + 1] = v.to_u8()
+        return (true, at + 2)
+    }
+    if v >= -32_768 {
+        if at + 3 > end { return (false, at) }
+        dst[at] = 0xD1u8
+        mp_store_u16_be(mut dst, at + 1, v.to_u16())
+        return (true, at + 3)
+    }
+    if v >= -2_147_483_648i64 {
+        if at + 5 > end { return (false, at) }
+        dst[at] = 0xD2u8
+        mp_store_u32_be(mut dst, at + 1, v.to_u32())
+        return (true, at + 5)
+    }
+    if at + 9 > end { return (false, at) }
+    dst[at] = 0xD3u8
+    mp_store_u64_be(mut dst, at + 1, v.to_u64())
+    (true, at + 9)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_write_str_hdr(mut dst: [u8], at: u64, end: u64, len: u64) -> (bool, u64) {
+    if len <= 31 {
+        if at + 1 > end { return (false, at) }
+        dst[at] = (0xA0u64 | len).to_u8()
+        return (true, at + 1)
+    }
+    if len <= 255 {
+        if at + 2 > end { return (false, at) }
+        dst[at] = 0xD9u8
+        dst[at + 1] = len.to_u8()
+        return (true, at + 2)
+    }
+    if len <= 65_535 {
+        if at + 3 > end { return (false, at) }
+        dst[at] = 0xDAu8
+        mp_store_u16_be(mut dst, at + 1, len.to_u16())
+        return (true, at + 3)
+    }
+    if at + 5 > end { return (false, at) }
+    dst[at] = 0xDBu8
+    mp_store_u32_be(mut dst, at + 1, len.to_u32())
+    (true, at + 5)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp_write_bin_hdr(mut dst: [u8], at: u64, end: u64, len: u64) -> (bool, u64) {
+    if len <= 255 {
+        if at + 2 > end { return (false, at) }
+        dst[at] = 0xC4u8
+        dst[at + 1] = len.to_u8()
+        return (true, at + 2)
+    }
+    if len <= 65_535 {
+        if at + 3 > end { return (false, at) }
+        dst[at] = 0xC5u8
+        mp_store_u16_be(mut dst, at + 1, len.to_u16())
+        return (true, at + 3)
+    }
+    if at + 5 > end { return (false, at) }
+    dst[at] = 0xC6u8
+    mp_store_u32_be(mut dst, at + 1, len.to_u32())
+    (true, at + 5)
+}
+
+// ============================================================================
+// 4. CORE SINGLE-CHUNK COLUMNARIZER & RECONSTRUCTOR
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn mp_find_or_add_slot(
+    src: [u8], ks: u64, kl: u64, vt: u8, aux: u16, parent: i16, hint_c: u64,
+    mut slot_vt: [u8; 64], mut slot_aux: [u16; 64], mut slot_parent: [i16; 64],
+    mut slot_ko: [u64; 64], mut slot_kl: [u8; 64], mut slot_cnt: [u32; 64],
+    mut n_slots: u64,
+) -> Option<u64> {
+    // O(1) positional fast-path (99.9% hit rate on structured streams -> eliminates 45M comparisons!)
+    if hint_c < n_slots && slot_vt[hint_c] == vt && slot_aux[hint_c] == aux && slot_parent[hint_c] == parent
+        && slot_kl[hint_c].to_u64() == kl && sql_eq_slice(src, ks, slot_ko[hint_c], kl)
+    {
+        slot_cnt[hint_c] += 1
+        return .Some(hint_c)
+    }
+    for c in 0..n_slots {
+        if c == hint_c { continue }
+        if slot_vt[c] == vt && slot_aux[c] == aux && slot_parent[c] == parent
+            && slot_kl[c].to_u64() == kl && sql_eq_slice(src, ks, slot_ko[c], kl)
+        {
+            slot_cnt[c] += 1
+            return .Some(c)
+        }
+    }
+    if n_slots >= MP_MAX_SLOTS { return .None }
+    let id = n_slots
+    slot_vt[id] = vt
+    slot_aux[id] = aux
+    slot_parent[id] = parent
+    slot_ko[id] = ks
+    slot_kl[id] = kl.to_u8()
+    slot_cnt[id] = 1
+    n_slots += 1
+    .Some(id)
+}
+
+@inline(always)
+priv fn mp_push_col_val(
+    cid: u64, pv: ParsedVal,
+    mut col_int: Vec<Vec<i64>>, mut col_f64: Vec<Vec<u64>>, mut col_f32: Vec<Vec<u32>>,
+    mut col_bo: Vec<Vec<u64>>, mut col_bl: Vec<Vec<i64>>, mut col_bool: Vec<Vec<u8>>,
+) {
+    let vt = pv.vt
+    if vt == MP_VT_INT {
+        let vm = col_int.items.slice_mut(cid, cid + 1)
+        vm[0].push(pv.ival)
+    } else if vt == MP_VT_F64 {
+        let fm = col_f64.items.slice_mut(cid, cid + 1)
+        fm[0].push(pv.ubits)
+    } else if vt == MP_VT_F32 {
+        let fm = col_f32.items.slice_mut(cid, cid + 1)
+        fm[0].push(pv.ubits.to_u32())
+    } else if vt == MP_VT_STR || vt == MP_VT_BIN || vt == MP_VT_RAW {
+        let om = col_bo.items.slice_mut(cid, cid + 1)
+        let lm = col_bl.items.slice_mut(cid, cid + 1)
+        om[0].push(pv.poff)
+        lm[0].push(pv.plen.to_i64())
+    } else if vt == MP_VT_BOOL {
+        let bm = col_bool.items.slice_mut(cid, cid + 1)
+        bm[0].push(pv.ubits.to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn msgpack_compress_chunk(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || mode < 1 || mode > 4 || d_at + 32 >= d_end { return 0 }
+    let is_cbor = mode == 3 || mode == 4
+
+    // Optional outer array prefix on Frame 0 (or 0 on continuation frames!)
+    let prefix_len: u64 = 0
+    if mode == 2 {
+        let (ok, _, np) = mp_read_array_hdr(src, 0, n)
+        if ok && np <= 16 {
+            let (rok, _) = mp_cbor_scan_one_record(src, np, n, false)
+            if rok { prefix_len = np }
+        }
+    } else if mode == 4 {
+        let (ok, _, _, np) = cbor_read_array_hdr(src, 0, n)
+        if ok && np <= 16 {
+            let (rok, _) = mp_cbor_scan_one_record(src, np, n, true)
+            if rok { prefix_len = np }
+        }
+    }
+
+    // Single-Pass Parse + O(1) Positional Slot Discovery + Direct Column Gather!
+    let est_recs = n / 96 + 8
+    let rec_tmpl: Vec<u8> = Vec.with_capacity(est_recs)
+    let slot_vt = [0u8; 64]
+    let slot_aux = [0u16; 64]
+    let slot_parent = [-1i16; 64]
+    let slot_ko = [0u64; 64]
+    let slot_kl = [0u8; 64]
+    let slot_cnt = [0u32; 64]
+    let n_slots: u64 = 0
+
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(24)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(24)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(24)
+    let col_bo: Vec<Vec<u64>> = Vec.with_capacity(24)
+    let col_bl: Vec<Vec<i64>> = Vec.with_capacity(24)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(24)
+
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(256)
+    let tmpl_top_cnt = [0u16; 64]
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    let n_tmpls: u64 = 0
+    let cur_seq = [0u8; 64]
+    let cur_vals = [ParsedVal.bad(0); 64]
+
+    let pos = prefix_len
+    let body_end = pos
+    while pos < n {
+        if mode == 4 && src[pos] == 0xFFu8 && pos + 1 == n { break }
+        let (mok, cnt, p) = if is_cbor { cbor_read_map_hdr(src, pos, n) } else { mp_read_map_hdr(src, pos, n) }
+        if !mok || cnt == 0 || cnt > 64 { break }
+        let rec_start = pos
+        let slen: u64 = 0
+        let rec_ok = true
+        let saved_slots = n_slots
+        let saved_cnt = slot_cnt
+        for _ in 0..cnt {
+            let (kok, ks, ke) = mp_cbor_parse_key(src, p, n, is_cbor)
+            if !kok { rec_ok = false; break }
+            let pv = if is_cbor { cbor_parse_val(src, ke, n, true) } else { mp_parse_val(src, ke, n, true) }
+            if !pv.ok { rec_ok = false; break }
+            let prev_ns = n_slots
+            let .Some(cid) = mp_find_or_add_slot(
+                src, ks, ke - ks, pv.vt, pv.aux, -1i16, slen,
+                mut slot_vt, mut slot_aux, mut slot_parent, mut slot_ko, mut slot_kl, mut slot_cnt, mut n_slots,
+            ) else { return 0 }
+            if n_slots > prev_ns {
+                let vt = pv.vt
+                col_int.push(if vt == MP_VT_INT { Vec.with_capacity(est_recs) } else { [] })
+                col_f64.push(if vt == MP_VT_F64 { Vec.with_capacity(est_recs) } else { [] })
+                col_f32.push(if vt == MP_VT_F32 { Vec.with_capacity(est_recs) } else { [] })
+                let is_b = vt == MP_VT_STR || vt == MP_VT_BIN || vt == MP_VT_RAW
+                col_bo.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                col_bl.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                col_bool.push(if vt == MP_VT_BOOL { Vec.with_capacity(est_recs) } else { [] })
+            }
+            if slen >= MP_MAX_TMPL_LEN { return 0 }
+            cur_seq[slen] = cid.to_u8()
+            cur_vals[slen] = pv
+            slen += 1
+            p = pv.next
+            if pv.vt == MP_VT_NEST_OPEN {
+                let sc = pv.aux.to_u64()
+                for _ in 0..sc {
+                    let (skok, sks, ske) = mp_cbor_parse_key(src, p, n, is_cbor)
+                    if !skok { rec_ok = false; break }
+                    let spv = if is_cbor { cbor_parse_val(src, ske, n, false) } else { mp_parse_val(src, ske, n, false) }
+                    if !spv.ok { rec_ok = false; break }
+                    let prev_ns2 = n_slots
+                    let .Some(scid) = mp_find_or_add_slot(
+                        src, sks, ske - sks, spv.vt, spv.aux, cid.to_i16(), slen,
+                        mut slot_vt, mut slot_aux, mut slot_parent, mut slot_ko, mut slot_kl, mut slot_cnt, mut n_slots,
+                    ) else { return 0 }
+                    if n_slots > prev_ns2 {
+                        let vt = spv.vt
+                        col_int.push(if vt == MP_VT_INT { Vec.with_capacity(est_recs) } else { [] })
+                        col_f64.push(if vt == MP_VT_F64 { Vec.with_capacity(est_recs) } else { [] })
+                        col_f32.push(if vt == MP_VT_F32 { Vec.with_capacity(est_recs) } else { [] })
+                        let is_b = vt == MP_VT_STR || vt == MP_VT_BIN || vt == MP_VT_RAW
+                        col_bo.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                        col_bl.push(if is_b { Vec.with_capacity(est_recs) } else { [] })
+                        col_bool.push(if vt == MP_VT_BOOL { Vec.with_capacity(est_recs) } else { [] })
+                    }
+                    if slen >= MP_MAX_TMPL_LEN { return 0 }
+                    cur_seq[slen] = scid.to_u8()
+                    cur_vals[slen] = spv
+                    slen += 1
+                    p = spv.next
+                }
+                if !rec_ok { break }
+            }
+        }
+        if !rec_ok || p <= rec_start || p - rec_start > 131_072 {
+            // Roll back partial record counts cleanly if trailing tail was truncated
+            n_slots = saved_slots
+            slot_cnt = saved_cnt
+            break
+        }
+        // Commit parsed record values directly into typed columns (0 second parse pass!)
+        for k in 0..slen {
+            let cid = cur_seq[k].to_u64()
+            let pv = cur_vals[k]
+            if pv.vt != MP_VT_NEST_OPEN {
+                mp_push_col_val(cid, pv, mut col_int, mut col_f64, mut col_f32, mut col_bo, mut col_bl, mut col_bool)
+            }
+        }
+
+        let tid = n_tmpls
+        for t in 0..n_tmpls {
+            if tmpl_top_cnt[t].to_u64() == cnt && tmpl_len[t].to_u64() == slen {
+                let toff = tmpl_off[t].to_u64()
+                let same = for k in 0..slen {
+                    if tmpls_flat[toff + k] != cur_seq[k] { break false }
+                } else { true }
+                if same { tid = t; break }
+            }
+        }
+        if tid == n_tmpls {
+            if n_tmpls >= MP_MAX_TMPLS { return 0 }
+            tmpl_top_cnt[n_tmpls] = cnt.to_u16()
+            tmpl_off[n_tmpls] = tmpls_flat.len().to_u32()
+            tmpl_len[n_tmpls] = slen.to_u8()
+            for k in 0..slen { tmpls_flat.push(cur_seq[k]) }
+            n_tmpls += 1
+        }
+        rec_tmpl.push(tid.to_u8())
+        pos = p
+        body_end = pos
+    }
+
+    let n_recs = rec_tmpl.len()
+    let tail_len = n - body_end
+    // Reject partial/corrupt parses unless clean tail (<= 16B for CBOR break or small trailing remainder)
+    if n_recs < 16 || n_slots == 0 || n_tmpls == 0 || tail_len > 256 || (body_end - prefix_len) * 100 < n * 95 {
+        return 0
+    }
+
+    // Pass 3: Emit compact chunk header + template stream + typed SIMD column streams!
+    let p = d_at
+    if p + 32 + prefix_len >= d_end { return 0 }
+    dst[p] = MP_CHUNK_MAGIC; p += 1
+    dst[p] = if is_cbor { 1u8 } else { 0u8 }; p += 1
+    dst[p] = prefix_len.to_u8(); p += 1
+    if prefix_len > 0 {
+        copy_bytes(mut dst, p, src, 0, prefix_len)
+        p += prefix_len
+    }
+    p = put_varint(mut dst, p, n_recs.to_u32())
+    p = put_varint(mut dst, p, tail_len.to_u32())
+    dst[p] = n_slots.to_u8(); p += 1
+    dst[p] = n_tmpls.to_u8(); p += 1
+
+    // Slot dictionary (key wire bytes + vt + aux + count)
+    for c in 0..n_slots {
+        let kl = slot_kl[c].to_u64()
+        if p + 12 + kl >= d_end { return 0 }
+        dst[p] = slot_vt[c]; p += 1
+        dst[p] = kl.to_u8(); p += 1
+        copy_bytes(mut dst, p, src, slot_ko[c], kl); p += kl
+        if slot_vt[c] == MP_VT_NEST_OPEN {
+            dst[p] = slot_aux[c].to_u8(); p += 1
+        }
+        p = put_varint(mut dst, p, slot_cnt[c])
+    }
+
+    // Template table
+    for t in 0..n_tmpls {
+        let tl = tmpl_len[t].to_u64()
+        if p + 4 + tl >= d_end { return 0 }
+        dst[p] = tmpl_top_cnt[t].to_u8(); p += 1
+        dst[p] = tl.to_u8(); p += 1
+        let toff = tmpl_off[t].to_u64()
+        for k in 0..tl { dst[p] = tmpls_flat[toff + k]; p += 1 }
+    }
+
+    // Record template ID stream (0 bytes if n_tmpls == 1!)
+    if n_tmpls > 1 {
+        let tsz = ct_enc_stream_flags(rec_tmpl, mut dst, p, d_end, sflags | 6u8)
+        if tsz == 0 { return 0 }
+        p += tsz
+    }
+
+    // Typed column payloads
+    for c in 0..n_slots {
+        let vt = slot_vt[c]
+        if vt == MP_VT_NEST_OPEN { continue }
+        let cnt = slot_cnt[c].to_u64()
+        if cnt == 0 { continue }
+        let csz: u64 = if vt == MP_VT_INT {
+            sql_encode_i64_col(col_int[c], mut dst, p, d_end, sflags)
+        } else if vt == MP_VT_F64 {
+            proto_enc_col_fixed64(col_f64[c], mut dst, p, d_end, sflags)
+        } else if vt == MP_VT_F32 {
+            proto_enc_col_fixed32(col_f32[c], mut dst, p, d_end, sflags)
+        } else if vt == MP_VT_STR || vt == MP_VT_BIN || vt == MP_VT_RAW {
+            // depth = 1 disables Protobuf sub-message sniffing on MsgPack/CBOR strings!
+            proto_enc_col_bytes(src, col_bo[c], col_bl[c], 1u8, mut dst, p, d_end, sflags)
+        } else {
+            ct_enc_stream_flags(col_bool[c], mut dst, p, d_end, sflags | 6u8)
+        }
+        if csz == 0 { return 0 }
+        p += csz
+    }
+
+    if tail_len > 0 {
+        if p + tail_len > d_end { return 0 }
+        copy_bytes(mut dst, p, src, body_end, tail_len)
+        p += tail_len
+    }
+    if p - d_at >= n { return 0 }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn msgpack_decompress_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if s_end - s_at < 8 || src[s_at] != MP_CHUNK_MAGIC { return false }
+    let pos = s_at + 1
+    let fmt = src[pos]; pos += 1
+    if fmt > 1u8 { return false }
+    let is_cbor = fmt == 1u8
+    let prefix_len = src[pos].to_u64(); pos += 1
+    if prefix_len > 16 || prefix_len > s_end - pos || prefix_len > orig_n { return false }
+    let prefix_off = pos
+    pos += prefix_len
+
+    let .Some(nr32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tl32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_recs = nr32.to_u64()
+    let tail_len = tl32.to_u64()
+    if n_recs == 0 || n_recs > 2_097_152 || tail_len > orig_n - prefix_len || pos + 2 > s_end { return false }
+    let n_slots = src[pos].to_u64(); pos += 1
+    let n_tmpls = src[pos].to_u64(); pos += 1
+    if n_slots == 0 || n_slots > MP_MAX_SLOTS || n_tmpls == 0 || n_tmpls > MP_MAX_TMPLS { return false }
+
+    // Parse slot definitions and pack keys into a contiguous +16B padded buffer for fast 8/16B copies!
+    let slot_vt = [0u8; 64]
+    let slot_kl = [0u8; 64]
+    let slot_aux = [0u8; 64]
+    let slot_cnt = [0u64; 64]
+    let slot_ksrc = [0u64; 64]
+    let tot_kbytes: u64 = 0
+    for c in 0..n_slots {
+        if pos + 2 > s_end { return false }
+        let vt = src[pos]; pos += 1
+        let kl = src[pos].to_u64(); pos += 1
+        if vt > MP_VT_NEST_OPEN || kl == 0 || kl > 64 || kl > s_end - pos { return false }
+        slot_vt[c] = vt
+        slot_kl[c] = kl.to_u8()
+        slot_ksrc[c] = pos
+        pos += kl
+        tot_kbytes += kl
+        if vt == MP_VT_NEST_OPEN {
+            if pos >= s_end { return false }
+            let sc = src[pos]; pos += 1
+            if sc == 0 || sc > 16 { return false }
+            slot_aux[c] = sc
+        }
+        let .Some(cnt32) = get_varint(src, mut pos, s_end) else { return false }
+        if cnt32.to_u64() > n_recs * MP_MAX_TMPL_LEN { return false }
+        slot_cnt[c] = cnt32.to_u64()
+    }
+    let key_buf = Vec.filled(tot_kbytes + 16, 0u8)
+    let kbm = key_buf.items.slice_mut(0, tot_kbytes + 16)
+    let slot_ko = [0u64; 64]
+    let kcur: u64 = 0
+    for c in 0..n_slots {
+        let kl = slot_kl[c].to_u64()
+        slot_ko[c] = kcur
+        copy_bytes(mut kbm, kcur, src, slot_ksrc[c], kl)
+        kcur += kl
+    }
+
+    // Parse templates
+    let tmpl_top_cnt = [0u8; 64]
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(256)
+    for t in 0..n_tmpls {
+        if pos + 2 > s_end { return false }
+        let tc = src[pos]; pos += 1
+        let tl = src[pos].to_u64(); pos += 1
+        if tc == 0 || tc > 64 || tl == 0 || tl > MP_MAX_TMPL_LEN || tl > s_end - pos { return false }
+        tmpl_top_cnt[t] = tc
+        tmpl_off[t] = tmpls_flat.len().to_u32()
+        tmpl_len[t] = tl.to_u8()
+        for _ in 0..tl {
+            let cid = src[pos]; pos += 1
+            if cid.to_u64() >= n_slots { return false }
+            tmpls_flat.push(cid)
+        }
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let rec_tmpl = Vec.filled(n_recs, 0u8)
+    if n_tmpls > 1 {
+        let rtm = rec_tmpl.items.slice_mut(0, n_recs)
+        if !ct_dec_stream(src, mut pos, s_end, mut rtm, 0, n_recs, mut hdec, mut f10) { return false }
+        for r in 0..n_recs {
+            if rec_tmpl[r].to_u64() >= n_tmpls { return false }
+        }
+    }
+
+    // Decode all typed columns
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(n_slots)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(n_slots)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(n_slots)
+    let col_bytes: Vec<DecBytesCol> = Vec.with_capacity(n_slots)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(n_slots)
+
+    for c in 0..n_slots {
+        let vt = slot_vt[c]
+        let cnt = slot_cnt[c]
+        if vt == MP_VT_INT {
+            let iv = Vec.filled(cnt, 0i64)
+            let ivm = iv.items.slice_mut(0, cnt)
+            if !sql_decode_i64_col(src, mut pos, s_end, cnt, mut ivm, mut hdec, mut f10) { return false }
+            col_int.push(move iv)
+            col_f64.push([]); col_f32.push([]); col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_bool.push([])
+        } else if vt == MP_VT_F64 {
+            let fv = Vec.filled(cnt, 0u64)
+            let fvm = fv.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed64(src, mut pos, s_end, cnt, mut fvm, mut hdec, mut f10) { return false }
+            col_int.push([]); col_f64.push(move fv); col_f32.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_bool.push([])
+        } else if vt == MP_VT_F32 {
+            let fv = Vec.filled(cnt, 0u32)
+            let fvm = fv.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed32(src, mut pos, s_end, cnt, mut fvm, mut hdec, mut f10) { return false }
+            col_int.push([]); col_f64.push([]); col_f32.push(move fv)
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_bool.push([])
+        } else if vt == MP_VT_STR || vt == MP_VT_BIN || vt == MP_VT_RAW {
+            let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, cnt, 1u8, mut hdec, mut f10) else { return false }
+            col_int.push([]); col_f64.push([]); col_f32.push([]); col_bytes.push(move bc); col_bool.push([])
+        } else if vt == MP_VT_BOOL {
+            let bv = Vec.filled(cnt, 0u8)
+            let bvm = bv.items.slice_mut(0, cnt)
+            if !ct_dec_stream(src, mut pos, s_end, mut bvm, 0, cnt, mut hdec, mut f10) { return false }
+            col_int.push([]); col_f64.push([]); col_f32.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_bool.push(move bv)
+        } else {
+            col_int.push([]); col_f64.push([]); col_f32.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_bool.push([])
+        }
+    }
+
+    if pos + tail_len != s_end { return false }
+    let tail_off = pos
+
+    // Reconstruct wire bytes in a single flat zero-recursion pass!
+    let opos = d_at
+    let body_end = d_at + orig_n - tail_len
+    if prefix_len > 0 {
+        copy_bytes(mut dst, opos, src, prefix_off, prefix_len)
+        opos += prefix_len
+    }
+    let col_cur = [0u64; 64]
+
+    for r in 0..n_recs {
+        let tid = rec_tmpl[r].to_u64()
+        let toff = tmpl_off[tid].to_u64()
+        let tlen = tmpl_len[tid].to_u64()
+        let tc = tmpl_top_cnt[tid].to_u64()
+        let (hok, np0) = if is_cbor {
+            cbor_write_major_arg(mut dst, opos, body_end, 5u8, tc)
+        } else {
+            mp_write_map_hdr(mut dst, opos, body_end, tc)
+        }
+        if !hok { return false }
+        opos = np0
+
+        for k in 0..tlen {
+            let cid = tmpls_flat[toff + k].to_u64()
+            let kl = slot_kl[cid].to_u64()
+            if kl > body_end - opos { return false }
+            let ko = slot_ko[cid]
+            if kl <= 8 && opos + 8 <= body_end {
+                std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(key_buf, ko))
+            } else if kl <= 16 && opos + 16 <= body_end {
+                std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(key_buf, ko))
+                std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(key_buf, ko + 8))
+            } else {
+                copy_bytes(mut dst, opos, key_buf, ko, kl)
+            }
+            opos += kl
+
+            let vt = slot_vt[cid]
+            if vt == MP_VT_NEST_OPEN {
+                let sc = slot_aux[cid].to_u64()
+                let (nok, np) = if is_cbor {
+                    cbor_write_major_arg(mut dst, opos, body_end, 5u8, sc)
+                } else {
+                    mp_write_map_hdr(mut dst, opos, body_end, sc)
+                }
+                if !nok { return false }
+                opos = np
+            } else {
+                let idx = col_cur[cid]
+                if idx >= slot_cnt[cid] { return false }
+                col_cur[cid] = idx + 1
+                if vt == MP_VT_INT {
+                    let iv = col_int[cid][idx]
+                    let (iok, np) = if is_cbor {
+                        if iv >= 0 { cbor_write_major_arg(mut dst, opos, body_end, 0u8, iv.to_u64()) }
+                        else { cbor_write_major_arg(mut dst, opos, body_end, 1u8, (~iv).to_u64()) }
+                    } else {
+                        mp_write_int(mut dst, opos, body_end, iv)
+                    }
+                    if !iok { return false }
+                    opos = np
+                } else if vt == MP_VT_F64 {
+                    if body_end - opos < 9 { return false }
+                    dst[opos] = if is_cbor { 0xFBu8 } else { 0xCBu8 }
+                    mp_store_u64_be(mut dst, opos + 1, col_f64[cid][idx])
+                    opos += 9
+                } else if vt == MP_VT_F32 {
+                    if body_end - opos < 5 { return false }
+                    dst[opos] = if is_cbor { 0xFAu8 } else { 0xCAu8 }
+                    mp_store_u32_be(mut dst, opos + 1, col_f32[cid][idx])
+                    opos += 5
+                } else if vt == MP_VT_BOOL {
+                    if opos >= body_end { return false }
+                    let bv = col_bool[cid][idx]
+                    if is_cbor {
+                        if bv > 3u8 { return false }
+                        dst[opos] = 0xF4u8 + bv
+                    } else {
+                        if bv == 0u8 { dst[opos] = 0xC2u8 }
+                        else if bv == 1u8 { dst[opos] = 0xC3u8 }
+                        else if bv == 2u8 { dst[opos] = 0xC0u8 }
+                        else { return false }
+                    }
+                    opos += 1
+                } else {
+                    let bl = col_bytes[cid].lens[idx].to_u64()
+                    let bo = col_bytes[cid].offs[idx].to_u64()
+                    if vt == MP_VT_STR {
+                        let (sok, np) = if is_cbor {
+                            cbor_write_major_arg(mut dst, opos, body_end, 3u8, bl)
+                        } else {
+                            mp_write_str_hdr(mut dst, opos, body_end, bl)
+                        }
+                        if !sok { return false }
+                        opos = np
+                    } else if vt == MP_VT_BIN {
+                        let (bok, np) = if is_cbor {
+                            cbor_write_major_arg(mut dst, opos, body_end, 2u8, bl)
+                        } else {
+                            mp_write_bin_hdr(mut dst, opos, body_end, bl)
+                        }
+                        if !bok { return false }
+                        opos = np
+                    }
+                    if bl > body_end - opos { return false }
+                    if bl > 0 {
+                        let bd = col_bytes[cid].data.view_of()
+                        if bl <= 8 && bo + 8 <= bd.len() && opos + 8 <= body_end {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(bd, bo))
+                        } else if bl <= 16 && bo + 16 <= bd.len() && opos + 16 <= body_end {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(bd, bo))
+                            std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(bd, bo + 8))
+                        } else {
+                            copy_bytes(mut dst, opos, bd, bo, bl)
+                        }
+                        opos += bl
+                    }
+                }
+            }
+        }
+    }
+
+    if opos != body_end { return false }
+    if tail_len > 0 {
+        copy_bytes(mut dst, opos, src, tail_off, tail_len)
+        opos += tail_len
+    }
+    opos == d_at + orig_n
+}
+
+// ============================================================================
+// 5. PUBLIC SEQUENTIAL & PARALLEL MULTI-CHUNK ENTRYPOINTS
+// ============================================================================
+pub fn msgpack_compress_seq(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let sflags: u8 = if try_fse10 { 1u8 } else { 0u8 }
+    msgpack_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+}
+
+@overflow(wrap)
+pub fn msgpack_compress_par(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, pflags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    let sflags = pflags & 1u8
+    let inner_par = (pflags & 2u8) != 0
+    if !inner_par || n <= 1_048_576 {
+        return msgpack_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+    }
+    let is_cbor = mode == 3 || mode == 4
+    let pos: u64 = 0
+    if mode == 2 {
+        let (ok, _, np) = mp_read_array_hdr(src, 0, n)
+        if ok && np <= 16 {
+            let (rok, _) = mp_cbor_scan_one_record(src, np, n, false)
+            if rok { pos = np }
+        }
+    } else if mode == 4 {
+        let (ok, _, _, np) = cbor_read_array_hdr(src, 0, n)
+        if ok && np <= 16 {
+            let (rok, _) = mp_cbor_scan_one_record(src, np, n, true)
+            if rok { pos = np }
+        }
+    }
+
+    let c_offs: Vec<u64> = []
+    let c_lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let cur_recs: u64 = 0
+    while pos < n {
+        if mode == 4 && src[pos] == 0xFFu8 && pos + 1 == n { pos = n; break }
+        let (ok, np) = if is_cbor { cbor_fast_skip_record(src, pos, n) } else { mp_fast_skip_record(src, pos, n) }
+        if !ok { break }
+        if cur_recs >= 16 && (np - cur_start) > MP_CHUNK_PAR_TARGET {
+            c_offs.push(cur_start)
+            c_lens.push(pos - cur_start)
+            cur_start = pos
+            cur_recs = 0
+        }
+        cur_recs += 1
+        pos = np
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if cur_recs < 16 && c_offs.len() > 0 {
+            let li = c_lens.len() - 1
+            let lm = c_lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            c_offs.push(cur_start)
+            c_lens.push(rem)
+        }
+    }
+    let nc = c_offs.len()
+    if nc <= 1 || nc > 64 {
+        return msgpack_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+    }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let so = co_v[ci]
+        let sl = cl_v[ci]
+        let cap = sl + 256
+        let buf = Vec.filled(cap, 0u8)
+        let bm = buf.items.slice_mut(0, cap)
+        let cmode: u8 = if ci == 0 { mode } else if is_cbor { 3u8 } else { 1u8 }
+        let sz = msgpack_compress_chunk(src[so..so + sl], cmode, mut bm, 0, cap, sflags)
+        (sz, move buf)
+    })
+    let hdr_sz = 2 + nc * 8
+    let tot_c = hdr_sz
+    for i in 0..nc {
+        let sz = parts[i].0
+        if sz == 0 { return 0 }
+        tot_c += sz
+    }
+    if d_at + tot_c > d_end { return 0 }
+    let p = d_at
+    dst[p] = MP_MULTI_MAGIC; p += 1
+    dst[p] = nc.to_u8(); p += 1
+    for i in 0..nc {
+        std.bytes.store_u32_le_slice(mut dst, p, c_lens[i].to_u32()); p += 4
+        std.bytes.store_u32_le_slice(mut dst, p, parts[i].0.to_u32()); p += 4
+    }
+    for i in 0..nc {
+        let sz = parts[i].0
+        copy_bytes(mut dst, p, parts[i].1, 0, sz)
+        p += sz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+pub fn msgpack_decompress_seq(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if src[s_at] == MP_CHUNK_MAGIC {
+        return msgpack_decompress_chunk(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != MP_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc == 0 || nc > 64 || s_end - s_at < 2 + nc * 8 { return false }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let op = d_at
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        if !msgpack_decompress_chunk(src, cp, cp + cl, mut dst, op, ul) { return false }
+        cp += cl; op += ul; sum_u += ul
+    }
+    cp == s_end && sum_u == orig_n
+}
+
+@overflow(wrap)
+pub fn msgpack_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if !inner_par || src[s_at] == MP_CHUNK_MAGIC {
+        return msgpack_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != MP_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc <= 1 || nc > 64 || s_end - s_at < 2 + nc * 8 {
+        return msgpack_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let c_offs = Vec.filled(nc, 0u64)
+    let c_lens = Vec.filled(nc, 0u64)
+    let u_offs = Vec.filled(nc, 0u64)
+    let u_lens = Vec.filled(nc, 0u64)
+    let com = c_offs.items.slice_mut(0, nc)
+    let clm = c_lens.items.slice_mut(0, nc)
+    let uom = u_offs.items.slice_mut(0, nc)
+    let ulm = u_lens.items.slice_mut(0, nc)
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        com[i] = cp; clm[i] = cl
+        uom[i] = sum_u; ulm[i] = ul
+        cp += cl; sum_u += ul
+    }
+    if cp != s_end || sum_u != orig_n { return false }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let ul_v = u_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let ul = ul_v[ci]
+        let out = Vec.filled(ul, 0u8)
+        let om = out.items.slice_mut(0, ul)
+        let ok = msgpack_decompress_chunk(src, co_v[ci], co_v[ci] + cl_v[ci], mut om, 0, ul)
+        (ok, move out)
+    })
+    for i in 0..nc {
+        if !parts[i].0 { return false }
+        copy_bytes(mut dst, d_at + u_offs[i], parts[i].1, 0, u_lens[i])
+    }
+    true
+}

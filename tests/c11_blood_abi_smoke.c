@@ -137,6 +137,12 @@ int main(void) {
         CHECK(stratos_rs_wide_reconstruct(all, (size_t)(k + m) * (size_t)sl, mask, k + m, k, m, sl, 0u) == 0
               && blood_last_trap_code() == 0,
               "RS(224,32) 32-drop LCH-FFT reconstruct ok");
+        if (memcmp(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl) != 0) {
+            fprintf(stderr, "RS(224,32) got[0..4]=%02x %02x %02x %02x exp[0..4]=%02x %02x %02x %02x\n",
+                all[(size_t)m * (size_t)sl], all[(size_t)m * (size_t)sl + 1],
+                all[(size_t)m * (size_t)sl + 2], all[(size_t)m * (size_t)sl + 3],
+                data[0], data[1], data[2], data[3]);
+        }
         CHECK(memcmp(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl) == 0,
               "RS(224,32) 32-drop bit-exact");
         free(data);

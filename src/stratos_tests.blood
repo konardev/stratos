@@ -3131,7 +3131,7 @@ test "v120_spatial_lidar_ply_sensor_regression" {
         assert cs.init(pcs, las_n, Dict.empty()) == .Ok
         let scb = Vec.filled(las_n + 8_192, 0u8); let cpos: u64 = 0; let ipos: u64 = 0
         assert cs.step(mut scb.items.slice_mut(0, scb.len()), mut cpos, las, mut ipos, .End) == .StreamEnd
-        assert cs.sp_hint.kind == 1 && cpos * 100 < las_n * 30
+        assert cs.hints.sp.kind == 1 && cpos * 100 < las_n * 30
         let sdb = Vec.filled(las_n, 0u8)
         let .Ok(sdsz) = eng.decompress(scb[0..cpos], mut sdb.items.slice_mut(0, las_n), Dict.empty(), 0) else { assert false; return }
         assert sdsz == las_n && eq_bytes(las, sdb)
@@ -4176,5 +4176,252 @@ test "v125_int_npy_and_proto_ast_regression" {
         assert detect_proto_stream(gen_telemetry(16_384, 32)) == 0
         assert detect_proto_stream(npy_i64) == 0
         assert detect_proto_stream(npy_u2) == 0
+    }
+}
+
+priv fn t126_push_mp_str(mut b: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    if n <= 31 { b.push_byte((0xA0u64 | n).to_u8()) }
+    else { b.push_byte(0xD9u8); b.push_byte(n.to_u8()) }
+    b.push_str(s)
+}
+
+priv fn t126_push_cbor_hdr(mut b: std.bytes.Bytes, maj: u8, v: u64) {
+    let mb = maj << 5
+    if v < 24 { b.push_byte(mb | v.to_u8()) }
+    else if v <= 255 { b.push_byte(mb | 24u8); b.push_byte(v.to_u8()) }
+    else if v <= 65_535 { b.push_byte(mb | 25u8); b.push_u16_be(v.to_u16()) }
+    else if v <= 0xFFFF_FFFFu64 { b.push_byte(mb | 26u8); b.push_u32_be(v.to_u32()) }
+    else { b.push_byte(mb | 27u8); b.push_u64_be(v) }
+}
+
+test "v126_msgpack_cbor_and_fits16_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. MessagePack concatenated map stream (mode=1) w/ nested map, optional err, ALP-F64, ALP-F32, neg int, bin, bool, nil, raw array!
+        let svcs: [str; 4] = ["api-gateway", "auth-svc", "billing", "ml-infer"]
+        let mp_b = std.bytes.Bytes.with_capacity(140_000)
+        let ts: u64 = 1_798_600_000_000_000_000
+        for i in 0..800u64 {
+            ts += 1_500 + (i * 17) % 500
+            let has_err = (i % 13) == 0
+            mp_b.push_byte(if has_err { 0x8Au8 } else { 0x89u8 })
+            t126_push_mp_str(mut mp_b, "ts")
+            mp_b.push_byte(0xCFu8); mp_b.push_u64_be(ts)
+            t126_push_mp_str(mut mp_b, "seq")
+            let seq = 10_000 + i
+            mp_b.push_byte(0xCDu8); mp_b.push_u16_be(seq.to_u16())
+            t126_push_mp_str(mut mp_b, "delta")
+            let dv: i64 = (i % 100).to_i64() - 50
+            if dv >= 0 { mp_b.push_byte(dv.to_u8()) }
+            else if dv >= -32 { mp_b.push_byte(dv.to_u8()) }
+            else { mp_b.push_byte(0xD0u8); mp_b.push_byte(dv.to_u8()) }
+            t126_push_mp_str(mut mp_b, "svc")
+            t126_push_mp_str(mut mp_b, svcs[i & 3])
+            t126_push_mp_str(mut mp_b, "lat")
+            let lat: f64 = 12.25 + (i % 200).to_f64() * 0.125
+            mp_b.push_byte(0xCBu8); mp_b.push_u64_be(lat.to_bits())
+            t126_push_mp_str(mut mp_b, "f32")
+            let fv: f32 = 1.5f32 + (i % 64).to_f32() * 0.25f32
+            mp_b.push_byte(0xCAu8); mp_b.push_u32_be(std.f32.to_bits(fv))
+            t126_push_mp_str(mut mp_b, "ok")
+            mp_b.push_byte(if has_err { 0xC2u8 } else { 0xC3u8 })
+            t126_push_mp_str(mut mp_b, "bin")
+            mp_b.push_byte(0xC4u8); mp_b.push_byte(4u8); mp_b.push_u32_be((i & 15).to_u32())
+            t126_push_mp_str(mut mp_b, "meta")
+            mp_b.push_byte(0x82u8)
+            t126_push_mp_str(mut mp_b, "env"); t126_push_mp_str(mut mp_b, if (i & 1) == 0 { "prod" } else { "stg" })
+            t126_push_mp_str(mut mp_b, "tags"); mp_b.push_byte(0x92u8); mp_b.push_byte(1u8); mp_b.push_byte(2u8)
+            if has_err {
+                t126_push_mp_str(mut mp_b, "err")
+                if (i & 1) == 0 { t126_push_mp_str(mut mp_b, "timeout") } else { mp_b.push_byte(0xC0u8) }
+            }
+        }
+        let mp_v = std.bytes.Bytes.into_vec(move mp_b)
+        assert detect_msgpack_cbor_stream(mp_v) == 1
+
+        let profs_mp: [Profile; 4] = [.Turbo, .Fast, .ArchivalFast, .ArchivalMax]
+        for pi in 0..4u64 {
+            let p = Params.default_for(profs_mp[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(mp_v.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(mp_v, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < mp_v.len() * 14 // >86% reduction!
+            let dec = Vec.filled(mp_v.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == mp_v.len() && eq_bytes(mp_v, dec)
+            // Verify O(1) seek across record boundaries!
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, mp_v.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, mp_v[mp_v.len() / 2..mp_v.len() / 2 + 1_024])
+        }
+
+        // 2. MessagePack top-level array of maps (mode=2, 0xDC array16)!
+        let mpa_b = std.bytes.Bytes.with_capacity(mp_v.len() + 8)
+        mpa_b.push_byte(0xDCu8); mpa_b.push_u16_be(800u16)
+        mpa_b.push_bytes(mp_v)
+        let mpa_v = std.bytes.Bytes.into_vec(move mpa_b)
+        assert detect_msgpack_cbor_stream(mpa_v) == 2
+        let p_fa = Params.default_for(.Fast)
+        let cb_a = Vec.filled(compress_bound(mpa_v.len(), p_fa), 0u8)
+        let .Ok(csz_a) = eng.compress(mpa_v, mut cb_a.items.slice_mut(0, cb_a.len()), p_fa, Dict.empty()) else { assert false; return }
+        assert csz_a * 100 < mpa_v.len() * 14
+        let dec_a = Vec.filled(mpa_v.len(), 0u8)
+        let .Ok(dsz_a) = eng.decompress(cb_a[0..csz_a], mut dec_a.items.slice_mut(0, dec_a.len()), Dict.empty(), 0) else { assert false; return }
+        assert dsz_a == mpa_v.len() && eq_bytes(mpa_v, dec_a)
+
+        // 3. RFC 8742 CBOR map sequence (mode=3) w/ nested map, negative ints (Major 1), float64, bytes, int key!
+        let cb_b = std.bytes.Bytes.with_capacity(140_000)
+        for i in 0..800u64 {
+            t126_push_cbor_hdr(mut cb_b, 5u8, 7u64)
+            // Integer map key 1 -> timestamp
+            t126_push_cbor_hdr(mut cb_b, 0u8, 1u64)
+            t126_push_cbor_hdr(mut cb_b, 0u8, 1_798_600_000u64 + (i >> 2))
+            // String key "dev"
+            t126_push_cbor_hdr(mut cb_b, 3u8, 3u64); cb_b.push_str("dev")
+            t126_push_cbor_hdr(mut cb_b, 3u8, svcs[i & 3].len()); cb_b.push_str(svcs[i & 3])
+            // Negative int key "di" (Major 1)
+            t126_push_cbor_hdr(mut cb_b, 3u8, 2u64); cb_b.push_str("di")
+            let di: i64 = (i % 401).to_i64() - 200
+            if di >= 0 { t126_push_cbor_hdr(mut cb_b, 0u8, di.to_u64()) }
+            else { t126_push_cbor_hdr(mut cb_b, 1u8, (~di).to_u64()) }
+            // Float64 "lat"
+            t126_push_cbor_hdr(mut cb_b, 3u8, 3u64); cb_b.push_str("lat")
+            let lat: f64 = 37.7749 + (i % 128).to_f64() * 0.0001
+            cb_b.push_byte(0xFBu8); cb_b.push_u64_be(lat.to_bits())
+            // Bool / null "on"
+            t126_push_cbor_hdr(mut cb_b, 3u8, 2u64); cb_b.push_str("on")
+            cb_b.push_byte(if (i % 19) == 0 { 0xF6u8 } else if (i & 1) == 0 { 0xF5u8 } else { 0xF4u8 })
+            // Major 2 bytes "raw"
+            t126_push_cbor_hdr(mut cb_b, 3u8, 3u64); cb_b.push_str("raw")
+            t126_push_cbor_hdr(mut cb_b, 2u8, 4u64); cb_b.push_u32_be((i & 7).to_u32())
+            // 1-level nested map "loc"
+            t126_push_cbor_hdr(mut cb_b, 3u8, 3u64); cb_b.push_str("loc")
+            t126_push_cbor_hdr(mut cb_b, 5u8, 2u64)
+            t126_push_cbor_hdr(mut cb_b, 3u8, 1u64); cb_b.push_str("z")
+            t126_push_cbor_hdr(mut cb_b, 3u8, 1u64); cb_b.push_byte(65u8 + (i & 3).to_u8())
+            t126_push_cbor_hdr(mut cb_b, 3u8, 1u64); cb_b.push_str("f")
+            t126_push_cbor_hdr(mut cb_b, 0u8, 1 + (i % 12))
+        }
+        let cbor_v = std.bytes.Bytes.into_vec(move cb_b)
+        assert detect_msgpack_cbor_stream(cbor_v) == 3
+
+        for pi in 0..4u64 {
+            let p = Params.default_for(profs_mp[pi])
+            let cb = Vec.filled(compress_bound(cbor_v.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(cbor_v, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < cbor_v.len() * 14 // >86% reduction!
+            let dec = Vec.filled(cbor_v.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == cbor_v.len() && eq_bytes(cbor_v, dec)
+        }
+
+        // 4. CBOR indefinite-length top-level array (mode=4, 0x9F ... 0xFF)!
+        let cba_b = std.bytes.Bytes.with_capacity(cbor_v.len() + 4)
+        cba_b.push_byte(0x9Fu8)
+        cba_b.push_bytes(cbor_v)
+        cba_b.push_byte(0xFFu8)
+        let cba_v = std.bytes.Bytes.into_vec(move cba_b)
+        assert detect_msgpack_cbor_stream(cba_v) == 4
+        let cb_ca = Vec.filled(compress_bound(cba_v.len(), p_fa), 0u8)
+        let .Ok(csz_ca) = eng.compress(cba_v, mut cb_ca.items.slice_mut(0, cb_ca.len()), p_fa, Dict.empty()) else { assert false; return }
+        assert csz_ca * 100 < cba_v.len() * 14
+        let dec_ca = Vec.filled(cba_v.len(), 0u8)
+        let .Ok(dsz_ca) = eng.decompress(cb_ca[0..csz_ca], mut dec_ca.items.slice_mut(0, dec_ca.len()), Dict.empty(), 0) else { assert false; return }
+        assert dsz_ca == cba_v.len() && eq_bytes(cba_v, dec_ca)
+
+        // 5. Non-canonical MessagePack overlong uint8 (0xCC 0x05) -> rejected cleanly & roundtrips bit-exact!
+        let nc_mp = std.bytes.Bytes.with_capacity(4_096)
+        for i in 0..64u64 {
+            nc_mp.push_byte(0x82u8)
+            t126_push_mp_str(mut nc_mp, "a"); nc_mp.push_byte(0xCCu8); nc_mp.push_byte(5u8)
+            t126_push_mp_str(mut nc_mp, "b"); nc_mp.push_byte((i & 127).to_u8())
+        }
+        let nc_mp_v = std.bytes.Bytes.into_vec(move nc_mp)
+        assert detect_msgpack_cbor_stream(nc_mp_v) == 0
+        let cb_ncm = Vec.filled(compress_bound(nc_mp_v.len(), p_fa), 0u8)
+        let .Ok(sz_ncm) = eng.compress(nc_mp_v, mut cb_ncm.items.slice_mut(0, cb_ncm.len()), p_fa, Dict.empty()) else { assert false; return }
+        let dec_ncm = Vec.filled(nc_mp_v.len(), 0u8)
+        let .Ok(ds_ncm) = eng.decompress(cb_ncm[0..sz_ncm], mut dec_ncm.items.slice_mut(0, dec_ncm.len()), Dict.empty(), 0) else { assert false; return }
+        assert ds_ncm == nc_mp_v.len() && eq_bytes(nc_mp_v, dec_ncm)
+
+        // 6. CStream bounded-RAM pipe alignment on MsgPack (multi-block 32 KiB chunks -> stays >85%!)
+        let cs = CStream.new()
+        let pcs = Params.default_for(.Fast)
+        pcs.block_size = 32_768
+        assert cs.init(pcs, std.u64.MAX, Dict.empty()) == .Ok
+        let s_out = Vec.filled(compress_bound(mp_v.len(), pcs) + 4_096, 0u8)
+        let sm = s_out.items.slice_mut(0, s_out.len())
+        let sop: u64 = 0; let sip: u64 = 0
+        while sip < mp_v.len() {
+            let step_end = std.num.min(mp_v.len(), sip + 8_192)
+            let chunk = mp_v[sip..step_end]
+            let ip_c: u64 = 0
+            assert cs.step(mut sm, mut sop, chunk, mut ip_c, .Continue) == .Ok
+            sip += ip_c
+        }
+        let empty_in: [u8] = []
+        let ip_e: u64 = 0
+        assert cs.step(mut sm, mut sop, empty_in, mut ip_e, .End) == .StreamEnd
+        assert cs.hints.mp_mode == 1 && sop * 100 < mp_v.len() * 16
+        let dec_st = Vec.filled(mp_v.len(), 0u8)
+        let .Ok(ds_st) = eng.decompress(s_out[0..sop], mut dec_st.items.slice_mut(0, dec_st.len()), Dict.empty(), 0) else { assert false; return }
+        assert ds_st == mp_v.len() && eq_bytes(mp_v, dec_st)
+
+        // 7. Standard NASA FITS 4.0 16-bit CCD image (2880B ASCII header + signed BZERO=32768 pixels + zero pad)!
+        let fw: u64 = 256; let fh: u64 = 256
+        let f_b = std.bytes.Bytes.with_capacity(2_880 + fw * fh * 2 + 2_880)
+        let fcards: [str; 7] = [
+            "SIMPLE  =                    T / conforms to FITS standard",
+            "BITPIX  =                   16 / signed 16-bit integers",
+            "NAXIS   =                    2 / 2D image",
+            "NAXIS1  =                  256 / width",
+            "NAXIS2  =                  256 / height",
+            "BZERO   =                32768 / unsigned offset",
+            "END",
+        ]
+        for ci in 0..7u64 {
+            f_b.push_str(fcards[ci])
+            let pad_c = 80 - fcards[ci].len()
+            for _ in 0..pad_c { f_b.push_byte(32u8) }
+        }
+        let rem_h: u64 = 2_880 - 7 * 80
+        for _ in 0..rem_h { f_b.push_byte(32u8) }
+        for r in 0..fh {
+            for c in 0..fw {
+                // Smooth sky + bright star crossing signed 32,768 boundary!
+                let dx = r.to_i64() - 128; let dy = c.to_i64() - 128
+                let star: i64 = if dx * dx + dy * dy < 400 { 36_000 - (dx * dx + dy * dy) * 80 } else { 0 }
+                let phys: i64 = 4_000 + r.to_i64() * 8 + c.to_i64() * 4 + star + ((r * 13 + c * 7) % 9).to_i64()
+                let stored = (phys - 32_768).to_u16()
+                f_b.push_u16_be(stored)
+            }
+        }
+        let f_pix = fw * fh * 2
+        let f_pad = (2_880 - (f_pix % 2_880)) % 2_880
+        for _ in 0..f_pad { f_b.push_byte(0u8) }
+        let fits_v = std.bytes.Bytes.into_vec(move f_b)
+        let mh = detect_med16_header(fits_v, fits_v.len())
+        assert mh.w == 256 && mh.hdr_len == 2_880 && mh.be && mh.xor80 && mh.data_end == 2_880 + f_pix
+
+        let profs_f: [Profile; 3] = [.Fast, .ArchivalFast, .ArchivalMax]
+        for pi in 0..3u64 {
+            let p = Params.default_for(profs_f[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(fits_v.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(fits_v, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < fits_v.len() * 35 // >65% reduction!
+            let dec = Vec.filled(fits_v.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == fits_v.len() && eq_bytes(fits_v, dec)
+        }
+
+        // 8. Zero false positives on random, telemetry, JSON & text!
+        assert detect_msgpack_cbor_stream(gen_random(16_384, 126)) == 0
+        assert detect_msgpack_cbor_stream(gen_telemetry(16_384, 32)) == 0
+        assert detect_msgpack_cbor_stream(gen_text(16_384)) == 0
+        assert detect_med16_header(gen_text(16_384), 16_384).w == 0
     }
 }

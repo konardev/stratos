@@ -278,8 +278,25 @@ pub fn proto_plan_frames(src: [u8], mode: u8, max_blk: u64, is_arch: bool) -> (V
 priv fn proto_pick_alp_f64_slice(vals: [u64]) -> u8 {
     let n = vals.len()
     if n < 16 { return 255 }
-    let ns = std.num.min(n, 64)
-    let step = std.num.max(1, n / ns)
+    // Sample up to 32 windows x 4 CONSECUTIVE values (128 samples):
+    // eliminates periodic mod-2^k/mod-10^k stride aliasing AND measures true adjacent-element deltas!
+    let samp = [0u64; 128]
+    let ns: u64 = 0
+    if n <= 128 {
+        ns = n
+        for i in 0..n { samp[i] = vals[i] }
+    } else {
+        let nw: u64 = 32
+        let span = n - 4
+        for w in 0..nw {
+            let base = (w * span) / (nw - 1)
+            samp[ns]     = vals[base]
+            samp[ns + 1] = vals[base + 1]
+            samp[ns + 2] = vals[base + 2]
+            samp[ns + 3] = vals[base + 3]
+            ns += 4
+        }
+    }
     let best_se: u8 = 255
     let best_bits: u64 = std.u64.MAX
     // Test decimal precisions 0..=10 and round-lot scales 129..=132
@@ -293,7 +310,7 @@ priv fn proto_pick_alp_f64_slice(vals: [u64]) -> u8 {
         let d_sum: u64 = 0
         let prev_v: i64 = 0
         for si in 0..ns {
-            let (ok, iv) = alp_try_round_f64(vals[si * step], se)
+            let (ok, iv) = alp_try_round_f64(samp[si], se)
             if ok {
                 ok_cnt += 1
                 if first_ok {
@@ -323,8 +340,23 @@ priv fn proto_pick_alp_f64_slice(vals: [u64]) -> u8 {
 priv fn proto_pick_alp_f32_slice(vals: [u32]) -> u8 {
     let n = vals.len()
     if n < 16 { return 255 }
-    let ns = std.num.min(n, 64)
-    let step = std.num.max(1, n / ns)
+    let samp = [0u32; 128]
+    let ns: u64 = 0
+    if n <= 128 {
+        ns = n
+        for i in 0..n { samp[i] = vals[i] }
+    } else {
+        let nw: u64 = 32
+        let span = n - 4
+        for w in 0..nw {
+            let base = (w * span) / (nw - 1)
+            samp[ns]     = vals[base]
+            samp[ns + 1] = vals[base + 1]
+            samp[ns + 2] = vals[base + 2]
+            samp[ns + 3] = vals[base + 3]
+            ns += 4
+        }
+    }
     let best_se: u8 = 255
     let best_bits: u64 = std.u64.MAX
     let cands: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 129, 130, 131]
@@ -337,7 +369,7 @@ priv fn proto_pick_alp_f32_slice(vals: [u32]) -> u8 {
         let d_sum: u64 = 0
         let prev_v: i64 = 0
         for si in 0..ns {
-            let (ok, iv) = alp_try_round_f32(vals[si * step], se)
+            let (ok, iv) = alp_try_round_f32(samp[si], se)
             if ok {
                 ok_cnt += 1
                 if first_ok {
@@ -416,7 +448,7 @@ priv fn proto_dec_col_varint(
 
 /// Encodes a `wt == 1` Fixed64 column (`sub=2`: ALP-F64, `sub=1`: INT64 col, `sub=3`: FLT_AST, `sub=0`: raw).
 @overflow(wrap)
-priv fn proto_enc_col_fixed64(vals: [u64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+pub fn proto_enc_col_fixed64(vals: [u64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
     let n = vals.len()
     if n == 0 { return 0 }
     if d_at + 16 >= d_end { return 0 }
@@ -486,7 +518,7 @@ priv fn proto_enc_col_fixed64(vals: [u64], mut dst: [u8], d_at: u64, d_end: u64,
 }
 
 @overflow(wrap)
-priv fn proto_dec_col_fixed64(
+pub fn proto_dec_col_fixed64(
     src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [u64],
     mut hdec: HufDecTable, mut f10: Fse10DecTable,
 ) -> bool {
@@ -554,7 +586,7 @@ priv fn proto_dec_col_fixed64(
 
 /// Encodes a `wt == 5` Fixed32 column (`sub=2`: ALP-F32, `sub=1`: INT32 col, `sub=3`: FLT_AST, `sub=0`: raw).
 @overflow(wrap)
-priv fn proto_enc_col_fixed32(vals: [u32], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+pub fn proto_enc_col_fixed32(vals: [u32], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
     let n = vals.len()
     if n == 0 { return 0 }
     if d_at + 16 >= d_end { return 0 }
@@ -621,7 +653,7 @@ priv fn proto_enc_col_fixed32(vals: [u32], mut dst: [u8], d_at: u64, d_end: u64,
 }
 
 @overflow(wrap)
-priv fn proto_dec_col_fixed32(
+pub fn proto_dec_col_fixed32(
     src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [u32],
     mut hdec: HufDecTable, mut f10: Fse10DecTable,
 ) -> bool {
@@ -724,7 +756,7 @@ priv fn proto_col_looks_nested(src: [u8], offs: [u64], lens: [i64]) -> bool {
 ///   - `sub = 1`: `PROTO_STR_DICT` (<= 255 unique strings, 1B indices -> 20-100x!)
 ///   - `sub = 2`: `sql_encode_i64_col(lens)` + `ct_enc_stream_flags(concat_data)`
 @overflow(wrap)
-priv fn proto_enc_col_bytes(
+pub fn proto_enc_col_bytes(
     src: [u8], offs: [u64], lens: [i64], depth: u8,
     mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
 ) -> u64 {
@@ -824,14 +856,14 @@ priv fn proto_enc_col_bytes(
     p - d_at
 }
 
-priv struct DecBytesCol {
-    data: Vec<u8>
-    offs: Vec<u32>
-    lens: Vec<u32>
+pub struct DecBytesCol {
+    pub data: Vec<u8>
+    pub offs: Vec<u32>
+    pub lens: Vec<u32>
 }
 
 @overflow(wrap)
-priv fn proto_dec_col_bytes(
+pub fn proto_dec_col_bytes(
     src: [u8], mut pos: u64, s_end: u64, n: u64, depth: u8,
     mut hdec: HufDecTable, mut f10: Fse10DecTable,
 ) -> Option<DecBytesCol> {
@@ -1545,6 +1577,23 @@ priv fn proto_decompress_chunk(
         opos += tail_len
     }
     opos == d_at + orig_n
+}
+
+/// Finds the byte offset of the last complete Protobuf message inside `src` (for bounded-RAM `CStream` pipe alignment!).
+/// Returns `0` if fewer than 4 complete messages fit (caller flushes full buffer).
+@overflow(wrap)
+pub fn proto_find_last_record_end(src: [u8], mode: u8) -> u64 {
+    let n = src.len()
+    if mode < 1 || mode > 3 || n < 64 { return 0 }
+    let pos: u64 = 0
+    let cnt: u64 = 0
+    while pos < n {
+        let (ok, bs, be) = proto_read_msg_prefix(src, pos, n, mode)
+        if !ok || be <= bs || be - bs > 262_144 { break }
+        pos = be
+        cnt += 1
+    }
+    if cnt >= 4 && pos > 0 && pos * 2 >= n { pos } else { 0 }
 }
 
 /// Sequential single-chunk `PROTO_AST` compressor (used inside parallel multi-frame `Engine` DC frames!).

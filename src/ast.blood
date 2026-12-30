@@ -3215,6 +3215,290 @@ priv fn lag_sum_both(px_a: [u16], px_b: [u16], w: u64, cnt: u64) -> u64 {
     sad_u16_lag(px_a, 2_600, cnt, w) + sad_u16_lag(px_b, 2_600, cnt, w)
 }
 
+@derive(Copy)
+pub struct Med16Hint {
+    pub w: u32
+    pub hdr_len: u32
+    pub data_end: u64
+    pub be: bool
+    pub xor80: bool
+}
+
+pub fn Med16Hint.none() -> Med16Hint {
+    Med16Hint { w: 0, hdr_len: 0, data_end: 0, be: true, xor80: false }
+}
+
+/// 64-byte SIMD in-place MSB flip (`px ^ 0x8000`) for signed 16-bit / FITS `BITPIX=16` continuous unbiasing.
+@inline(never)
+@overflow(wrap)
+pub fn med16_xor80_inplace(mut buf: [u8], at: u64, len: u64, be: bool) {
+    let pairs = len & 0xFFFF_FFFF_FFFF_FFFE
+    if pairs == 0 || at > buf.len() || pairs > buf.len() - at { return }
+    let mask_arr = [0u8; 64]
+    let k: u64 = 0
+    while k < 64 {
+        if be { mask_arr[k] = 0x80u8 } else { mask_arr[k + 1] = 0x80u8 }
+        k += 2
+    }
+    let vm = std.simd.u8x64.load(mask_arr, 0)
+    let i: u64 = 0
+    while i + 64 <= pairs {
+        let v = std.simd.u8x64.load(buf, at + i) ^ vm
+        std.simd.u8x64.store(v, mut buf, at + i)
+        i += 64
+    }
+    let off = if be { 0u64 } else { 1u64 }
+    while i < pairs {
+        buf[at + i + off] ^= 0x80u8
+        i += 2
+    }
+}
+
+priv fn fits_card_eq(src: [u8], off: u64, pat: [u8]) -> bool {
+    if off + pat.len() > src.len() { return false }
+    for i in 0..pat.len() {
+        if src[off + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn fits_parse_card_i64(src: [u8], card_off: u64) -> Option<i64> {
+    // Card format: "KEYWORD = <value> / comment" (80 bytes, '=' at byte 8)
+    if card_off + 80 > src.len() || src[card_off + 8] != 61u8 { return .None }
+    let p = card_off + 9
+    let lim = card_off + 80
+    while p < lim && src[p] == 32u8 { p += 1 }
+    if p >= lim { return .None }
+    let neg = false
+    if src[p] == 45u8 { neg = true; p += 1 }
+    else if src[p] == 43u8 { p += 1 }
+    if p >= lim || src[p] < 48u8 || src[p] > 57u8 { return .None }
+    let v: i64 = 0
+    let digs: u64 = 0
+    while p < lim && src[p] >= 48u8 && src[p] <= 57u8 {
+        if digs >= 12 { return .None }
+        v = v * 10 + (src[p] - 48u8).to_i64()
+        p += 1; digs += 1
+    }
+    .Some(if neg { -v } else { v })
+}
+
+priv fn pgm16_read_tok(src: [u8], mut pos: u64, lim: u64) -> Option<u64> {
+    while pos < lim {
+        let c = src[pos]
+        if c == 35u8 {
+            while pos < lim && src[pos] != 10u8 { pos += 1 }
+        } else if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos >= lim || src[pos] < 48u8 || src[pos] > 57u8 { return .None }
+    let v: u64 = 0
+    let digs: u64 = 0
+    while pos < lim && src[pos] >= 48u8 && src[pos] <= 57u8 {
+        if digs >= 8 { return .None }
+        v = v * 10 + (src[pos] - 48u8).to_u64()
+        pos += 1; digs += 1
+    }
+    .Some(v)
+}
+
+/// Instant (~20 ns) zero-schema header detector for NASA FITS 4.0 16-bit rasters & PGM P5 16-bit images.
+@overflow(wrap)
+pub fn detect_med16_header(src: [u8], total_size: u64) -> Med16Hint {
+    let n = src.len()
+    if n < 256 { return Med16Hint.none() }
+    let b0 = src[0]
+    let eff_tot = if total_size >= n { total_size } else { n }
+
+    // 1. NASA FITS 4.0 16-bit scientific image ("SIMPLE  = ... T", BITPIX=16, NAXIS in {2,3}, END)
+    if b0 == 83u8 && n >= 2_880 { // 'S'
+        let k_simple: [u8; 9] = [83, 73, 77, 80, 76, 69, 32, 32, 61] // "SIMPLE  ="
+        if fits_card_eq(src, 0, k_simple) {
+            let found_t = false
+            for ci in 9..32u64 {
+                let c = src[ci]
+                if c == 84u8 { found_t = true; break } // 'T'
+                if c != 32u8 { break }
+            }
+            if found_t {
+                let k_bitpix: [u8; 8] = [66, 73, 84, 80, 73, 88, 32, 32] // "BITPIX  "
+                let k_naxis: [u8; 8]  = [78, 65, 88, 73, 83, 32, 32, 32] // "NAXIS   "
+                let k_naxis1: [u8; 8] = [78, 65, 88, 73, 83, 49, 32, 32] // "NAXIS1  "
+                let k_naxis2: [u8; 8] = [78, 65, 88, 73, 83, 50, 32, 32] // "NAXIS2  "
+                let k_naxis3: [u8; 8] = [78, 65, 88, 73, 83, 51, 32, 32] // "NAXIS3  "
+                let k_end: [u8; 8]    = [69, 78, 68, 32, 32, 32, 32, 32] // "END     "
+                let bitpix: i64 = 0
+                let naxis: i64 = 0
+                let nx1: i64 = 0
+                let nx2: i64 = 0
+                let nx3: i64 = 1
+                let hdr_len: u64 = 0
+                let scan_lim = std.num.min(n, 63_360) // up to 22 FITS header blocks
+                let coff: u64 = 80
+                while coff + 80 <= scan_lim {
+                    if fits_card_eq(src, coff, k_end) {
+                        hdr_len = ((coff + 80 + 2_879) / 2_880) * 2_880
+                        break
+                    } else if fits_card_eq(src, coff, k_bitpix) {
+                        if fits_parse_card_i64(src, coff) is .Some(v) { bitpix = v }
+                    } else if fits_card_eq(src, coff, k_naxis) {
+                        if fits_parse_card_i64(src, coff) is .Some(v) { naxis = v }
+                    } else if fits_card_eq(src, coff, k_naxis1) {
+                        if fits_parse_card_i64(src, coff) is .Some(v) { nx1 = v }
+                    } else if fits_card_eq(src, coff, k_naxis2) {
+                        if fits_parse_card_i64(src, coff) is .Some(v) { nx2 = v }
+                    } else if fits_card_eq(src, coff, k_naxis3) {
+                        if fits_parse_card_i64(src, coff) is .Some(v) { nx3 = v }
+                    }
+                    coff += 80
+                }
+                if hdr_len > 0 && hdr_len <= 65_536 && bitpix == 16 && (naxis == 2 || naxis == 3)
+                    && nx1 >= 16 && nx1 <= 4_096 && nx2 >= 4 && nx2 <= 32_768 && nx3 >= 1 && nx3 <= 4_096
+                {
+                    let pix_b = nx1.to_u64() * nx2.to_u64() * nx3.to_u64() * 2
+                    let dend = hdr_len + pix_b
+                    let stream_ok = total_size == std.u64.MAX && hdr_len + nx1.to_u64() * 8 <= n
+                    // Single-HDU FITS (optional 0..2879B zero padding) or unknown-length streaming pipe!
+                    if stream_ok || (dend <= eff_tot && eff_tot - dend <= 2_880) {
+                        return Med16Hint {
+                            w: nx1.to_u32(), hdr_len: hdr_len.to_u32(),
+                            data_end: dend, be: true, xor80: true,
+                        }
+                    }
+                }
+            }
+        }
+        return Med16Hint.none()
+    }
+
+    // 2. PGM P5 16-bit grayscale image ("P5\n<W> <H>\n<256..65535>\n")
+    if b0 == 80u8 && src[1] == 53u8 { // "P5"
+        let c2 = src[2]
+        if c2 == 32u8 || c2 == 10u8 || c2 == 13u8 || c2 == 9u8 {
+            let lim = std.num.min(n, 512)
+            let p: u64 = 2
+            let .Some(w) = pgm16_read_tok(src, mut p, lim) else { return Med16Hint.none() }
+            let .Some(h) = pgm16_read_tok(src, mut p, lim) else { return Med16Hint.none() }
+            let .Some(mv) = pgm16_read_tok(src, mut p, lim) else { return Med16Hint.none() }
+            if mv >= 256 && mv <= 65_535 && w >= 16 && w <= 4_096 && h >= 4 && h <= 32_768 && p < lim {
+                let cs = src[p]
+                if cs == 32u8 || cs == 10u8 || cs == 13u8 || cs == 9u8 {
+                    p += 1
+                    let dend = p + w * h * 2
+                    if dend <= eff_tot && eff_tot - dend <= 4_096 {
+                        return Med16Hint {
+                            w: w.to_u32(), hdr_len: p.to_u32(),
+                            data_end: dend, be: true, xor80: false,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Med16Hint.none()
+}
+
+/// Plans exact row-aligned `STR5` frames for a header-bearing 16-bit raster (FITS / PGM16).
+@overflow(wrap)
+pub fn med16_plan_frames(src: [u8], h: Med16Hint, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if h.w == 0 || n == 0 { return (move offs, move lens) }
+    let row_b = h.w.to_u64() * 2
+    let hdr = h.hdr_len.to_u64()
+    let dend = if h.data_end > hdr && h.data_end <= n { h.data_end } else { n }
+    if row_b == 0 || hdr + row_b * 4 > dend { return (move offs, move lens) }
+    let target = if is_arch { std.num.min(max_blk, 4_194_304) } else { std.num.min(max_blk, 1_048_576) }
+    let rows_per = std.num.max(4, target / row_b)
+    let f0_rows = std.num.max(4, (std.num.min(target, max_blk) - hdr) / row_b)
+    let cur: u64 = 0
+    let first = true
+    while cur < dend {
+        let rem_pix = dend - cur
+        let f_end: u64 = if first {
+            let take_r = std.num.min(f0_rows, (dend - hdr) / row_b)
+            first = false
+            hdr + take_r * row_b
+        } else {
+            let take_r = std.num.min(rows_per, rem_pix / row_b)
+            if take_r == 0 { dend } else { cur + take_r * row_b }
+        }
+        // Absorb trailing FITS padding (<= 2880 B) into final frame!
+        let next_end = if f_end >= dend { n } else if dend - f_end < row_b * 8 && (n - cur) <= max_blk { n } else { f_end }
+        if next_end <= cur || next_end - cur > max_blk { return (Vec.new<u64>(), Vec.new<u64>()) }
+        offs.push(cur)
+        lens.push(next_end - cur)
+        cur = next_end
+    }
+    (move offs, move lens)
+}
+
+/// Header- & `xor80`-aware `MED16_V2` compressor for FITS 16-bit & PGM16 frames (`tf = 7`).
+@overflow(wrap)
+pub fn med16_v2_compress_hint(
+    src: [u8], h: Med16Hint, blk_off: u64, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, fast_mode: bool,
+) -> u64 {
+    let n = src.len()
+    let w = h.w.to_u64()
+    if w == 0 || w > 4_096 || n < w * 2 || d_at + 16 >= d_end { return 0 }
+    let fhdr: u64 = if blk_off < h.hdr_len.to_u64() { std.num.min(n, h.hdr_len.to_u64() - blk_off) } else { 0 }
+    let ftail: u64 = if h.data_end > 0 && blk_off + n > h.data_end {
+        std.num.min(n - fhdr, blk_off + n - h.data_end)
+    } else { 0 }
+    let pix_n = n - fhdr - ftail
+    if pix_n < w * 2 { return 0 }
+
+    if fhdr == 0 && ftail == 0 {
+        if !h.xor80 {
+            return med16_v2_compress_ext(src, w, h.be, mut dst, d_at, d_end, mut ws, fast_mode)
+        }
+        let px = Vec.filled(n, 0u8)
+        let pm = px.items.slice_mut(0, n)
+        copy_bytes(mut pm, 0, src, 0, n)
+        let used_b = ((n >> 1) / w) * w * 2
+        med16_xor80_inplace(mut pm, 0, used_b, h.be)
+        let sz = med16_v2_compress_ext(px, w, h.be, mut dst, d_at, d_end, mut ws, fast_mode)
+        if sz == 0 { return 0 }
+        dst[d_at + 2] |= 0x10u8
+        return sz
+    }
+
+    // Header/tail wrapper (`fl & 0x20`, optional `fl & 0x10` for `xor80`)
+    if d_end - d_at < 16 { return 0 }
+    std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
+    dst[d_at + 2] = 0x20u8 | (if h.xor80 { 0x10u8 } else { 0u8 }) | (if h.be { 1u8 } else { 0u8 })
+    dst[d_at + 3] = 0u8
+    std.bytes.store_u32_le_slice(mut dst, d_at + 4, fhdr.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 8, ftail.to_u32())
+    let pos = d_at + 12
+    if fhdr > 0 {
+        let hsz = ct_enc_stream_flags(src[0..fhdr], mut dst, pos, d_end, 7u8)
+        if hsz == 0 { return 0 }
+        pos += hsz
+    }
+    if ftail > 0 {
+        let tsz = ct_enc_stream_flags(src[n - ftail..n], mut dst, pos, d_end, 7u8)
+        if tsz == 0 { return 0 }
+        pos += tsz
+    }
+    let isz: u64 = if !h.xor80 {
+        med16_v2_compress_ext(src[fhdr..fhdr + pix_n], w, h.be, mut dst, pos, d_end, mut ws, fast_mode)
+    } else {
+        let px = Vec.filled(pix_n, 0u8)
+        let pm = px.items.slice_mut(0, pix_n)
+        copy_bytes(mut pm, 0, src, fhdr, pix_n)
+        let used_b = ((pix_n >> 1) / w) * w * 2
+        med16_xor80_inplace(mut pm, 0, used_b, h.be)
+        med16_v2_compress_ext(px, w, h.be, mut dst, pos, d_end, mut ws, fast_mode)
+    }
+    if isz == 0 { return 0 }
+    (pos + isz) - d_at
+}
+
 /// Dual-slice coarse-to-fine + sub-harmonic 16-bit raster width detector (returns `(width, be)`).
 @overflow(wrap)
 pub fn detect_med16(src: [u8], hint_w: u32, hint_be: bool) -> (u32, bool) {
@@ -4500,8 +4784,30 @@ pub fn med16_v2_decompress(
     let w = std.bytes.load_u16_le(src, s_at).to_u64()
     let fl = src[s_at + 2]
     let nb = src[s_at + 3]
-    if w == 0 || w > 4_096 || (fl >> 4) != 0 { return false }
+    if w == 0 || w > 4_096 || (fl >> 6) != 0 { return false }
     let be = (fl & 1) != 0
+    let xor80 = (fl & 0x10) != 0
+    if (fl & 0x20) != 0 {
+        if nb != 0 || s_end - s_at < 12 || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+        let fhdr = std.bytes.load_u32_le(src, s_at + 4).to_u64()
+        let ftail = std.bytes.load_u32_le(src, s_at + 8).to_u64()
+        if fhdr > orig_n || ftail > orig_n - fhdr { return false }
+        let pix_n = orig_n - fhdr - ftail
+        if pix_n < w * 2 { return false }
+        let pos = s_at + 12
+        if fhdr > 0 {
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at, fhdr, mut ws.hdec, mut ws.fse10) { return false }
+        }
+        if ftail > 0 {
+            if !ct_dec_stream(src, mut pos, s_end, mut dst, d_at + orig_n - ftail, ftail, mut ws.hdec, mut ws.fse10) { return false }
+        }
+        if !med16_v2_decompress(src, pos, s_end, mut dst, d_at + fhdr, pix_n, mut ws) { return false }
+        if xor80 {
+            let used_b = ((pix_n >> 1) / w) * w * 2
+            med16_xor80_inplace(mut dst, d_at + fhdr, used_b, be)
+        }
+        return true
+    }
     let striped4 = (fl & 2) != 0
     let fast0 = (fl & 4) != 0
     let striped8 = (fl & 8) != 0
@@ -4574,6 +4880,7 @@ pub fn med16_v2_decompress(
         } else {
             if !med16_fast_reconstruct_4strip_leaf(ws.tf_buf, used_b, rows, w, be, mut dst[d_at..d_at + used_b]) { return false }
         }
+        if xor80 { med16_xor80_inplace(mut dst, d_at, used_b, be) }
         if tail > 0 { copy_bytes(mut dst, d_at + used_b, src, pos, tail) }
         return true
     }
@@ -4700,6 +5007,7 @@ pub fn med16_v2_decompress(
         med16_v2_reconstruct_leaf(ws.tf_buf, used_b, rows, w, be, hi_off, lo_off, bcnt, mut dst[d_at..d_at + used_b])
     }
     if !ok { return false }
+    if xor80 { med16_xor80_inplace(mut dst, d_at, used_b, be) }
     if tail > 0 { copy_bytes(mut dst, d_at + used_b, src, pos, tail) }
     true
 }
@@ -5103,6 +5411,18 @@ priv fn dc_ast_compress_block_ext(
             let s = proto_compress_seq(src, pm, mut dst, d_at + 1, d_end, lvl != .Turbo)
             if s > 0 && 1 + s < n + 1 { return 1 + s }
         }
+        let mpm = detect_msgpack_cbor_stream(src)
+        if mpm > 0 {
+            dst[d_at] = DC_TF_MSGPACK
+            let s = msgpack_compress_seq(src, mpm, mut dst, d_at + 1, d_end, lvl != .Turbo)
+            if s > 0 && 1 + s < n + 1 { return 1 + s }
+        }
+        let mh = detect_med16_header(src, n)
+        if mh.w > 0 {
+            dst[d_at] = 7
+            let s = med16_v2_compress_hint(src, mh, 0, mut dst, d_at + 1, d_end, mut ws, lvl == .Fast || lvl == .Turbo)
+            if s > 0 && 1 + s < n + 1 { return 1 + s }
+        }
         let (fb, fch, fpm) = detect_float_tensor(src)
         if fb > 0 {
             dst[d_at] = 11
@@ -5319,5 +5639,6 @@ pub fn dc_ast_decompress_block_dict(
     if tf == DC_TF_WASM { return wasm_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
     if tf == DC_TF_ARROW { return arrow_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     if tf == DC_TF_PROTO { return proto_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
+    if tf == DC_TF_MSGPACK { return msgpack_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
     false
 }
