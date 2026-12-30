@@ -1248,7 +1248,7 @@ test "v17_med16v3_fastcover_dict_t1_regression" {
             let cbuf = Vec.filled(ccap, 0u8)
             let dbuf = Vec.filled(n_img, 0u8)
             for par in [false, true] {
-                let csz = med16_v3_compress(img, w, be, mut cbuf.items.slice_mut(0, ccap), 0, ccap, par)
+                let csz = med16_v3_compress(img, w, be, mut cbuf.items.slice_mut(0, ccap), 0, ccap, par, 16)
                 assert csz > 10 && csz < n_img / 3
                 assert med16_v3_decompress(cbuf, 0, csz, mut dbuf.items.slice_mut(0, n_img), 0, n_img, par)
                 assert eq_bytes(img, dbuf)
@@ -3988,5 +3988,193 @@ test "v124_alp_npy_and_arrow_ipc_regression" {
             let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, big1t.len()), Dict.empty(), 1) else { assert false; return }
             assert dsz == big1t.len() && eq_bytes(big1t, dec)
         }
+    }
+}
+
+priv fn v125_push_varint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 0x80u64 {
+        b.push_byte(((v & 0x7Fu64) | 0x80u64).to_u8())
+        v >>= 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+priv fn v125_push_be32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte(((v >> 24) & 255).to_u8())
+    b.push_byte(((v >> 16) & 255).to_u8())
+    b.push_byte(((v >> 8) & 255).to_u8())
+    b.push_byte((v & 255).to_u8())
+}
+
+/// Builds a synthetic Protocol Buffers wire stream in mode 1 (varint32), 2 (gRPC 5B), or 3 (LE32)
+/// with multi-schema templates, nested `Timestamp` sub-messages, `double`/`float` ALP values,
+/// `sint64` zigzag values, `int64` monotonic counters, and repeated categorical strings!
+@overflow(wrap)
+priv fn v125_build_proto_stream(mode: u8, n_msgs: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n_msgs * 96)
+    let svcs = ["checkout-api", "payments-svc", "auth-edge", "inventory-db"]
+    let syms = ["AAPL", "MSFT", "NVDA", "GOOG", "AMZN", "META"]
+    for m in 0..n_msgs {
+        let msg = std.bytes.Bytes.with_capacity(128)
+        // Field 1 (wt=0): monotonic int64 seq
+        v125_push_varint(mut msg, (1u64 << 3) | 0u64)
+        v125_push_varint(mut msg, 1_735_500_000_000u64 + m * 100u64 + (m & 7u64))
+        // Field 2 (wt=2): nested Timestamp sub-message { field 1: seconds (varint), field 2: nanos (varint) }
+        let ts_sub = std.bytes.Bytes.with_capacity(24)
+        v125_push_varint(mut ts_sub, (1u64 << 3) | 0u64)
+        v125_push_varint(mut ts_sub, 1_735_500_000u64 + (m / 1000u64))
+        v125_push_varint(mut ts_sub, (2u64 << 3) | 0u64)
+        v125_push_varint(mut ts_sub, (m % 1000u64) * 1_000_000u64)
+        v125_push_varint(mut msg, (2u64 << 3) | 2u64)
+        v125_push_varint(mut msg, ts_sub.len())
+        msg.push_bytes(ts_sub.view_of())
+        // Field 3 (wt=2): repeated string dict
+        let s = svcs[m & 3u64]
+        v125_push_varint(mut msg, (3u64 << 3) | 2u64)
+        v125_push_varint(mut msg, s.len())
+        msg.push_str(s)
+        // Field 4 (wt=1): double price (ALP-F64 decimal + rare NaN exception!)
+        let px: u64 = if m == 19 { 0x7FF8_0000_0000_0042u64 } else { ((18500 + ((m * 3) & 127)).to_f64() / 100.0).to_bits() }
+        v125_push_varint(mut msg, (4u64 << 3) | 1u64)
+        msg.push_u64_le(px)
+        // Field 5 (wt=5): float score (ALP-F32 decimal)
+        let sc: f32 = (950 + (m & 31)).to_f32() / 10.0
+        v125_push_varint(mut msg, (5u64 << 3) | 5u64)
+        msg.push_u32_le(std.f32.to_bits(sc))
+        // Field 6 (wt=0): ZigZag sint64 delta
+        let signed_v: i64 = (m & 15u64).to_i64() - 8i64
+        v125_push_varint(mut msg, (6u64 << 3) | 0u64)
+        v125_push_varint(mut msg, sql_zz64(signed_v))
+        // Optional Field 7 (wt=2) on every 3rd message -> tests multi-schema template discovery!
+        if (m % 3u64) == 0 {
+            let sym = syms[m % 6u64]
+            v125_push_varint(mut msg, (7u64 << 3) | 2u64)
+            v125_push_varint(mut msg, sym.len())
+            msg.push_str(sym)
+        }
+        let mv = msg.view_of()
+        if mode == 1 {
+            v125_push_varint(mut out, mv.len())
+        } else if mode == 2 {
+            out.push_byte(0u8)
+            v125_push_be32(mut out, mv.len().to_u32())
+        } else {
+            out.push_u32_le(mv.len().to_u32())
+        }
+        out.push_bytes(mv)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v125_int_npy_and_proto_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+
+        // 1. Integer NumPy .npy (`<i8`, `<i4`, `<u2`) via SPATIAL_AST + SP_FT_I64 + non-aligned CStream!
+        let npy_i64_b = std.bytes.Bytes.new()
+        npy_i64_b.push_byte(0x93u8); npy_i64_b.push_str("NUMPY"); npy_i64_b.push_byte(1u8); npy_i64_b.push_byte(0u8)
+        let h64 = "{'descr': '<i8', 'fortran_order': False, 'shape': (2048, 4), }       \n" // 80B total (non-multiple of 32B!)
+        npy_i64_b.push_u16_le(h64.len().to_u16())
+        npy_i64_b.push_str(h64)
+        for r in 0..2048u64 {
+            npy_i64_b.push_u64_le((1_735_500_000_000i64 + r.to_i64() * 1000 + (r & 7).to_i64()).to_u64())
+            npy_i64_b.push_u64_le((100_000i64 + ((r * 7) & 255).to_i64()).to_u64())
+            npy_i64_b.push_u64_le((r.to_i64() * 4 - 5000).to_u64())
+            npy_i64_b.push_u64_le((r & 3) * 100)
+        }
+        let npy_i64 = std.bytes.Bytes.into_vec(move npy_i64_b)
+        let sh64 = detect_spatial_header(npy_i64, npy_i64.len())
+        assert sh64.kind == 6 && sh64.n_fields == 4 && sh64.rec_len == 32 && sh64.hdr_len == 80 && sh64.ftypes[0] == SP_FT_I64
+        for pi in 0..5u64 {
+            let pr = Params.default_for(profs[pi])
+            let cap = compress_bound(npy_i64.len(), pr)
+            let cb = Vec.filled(cap, 0u8)
+            let .Ok(csz) = eng.compress(npy_i64, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+            assert csz * 100 < npy_i64.len() * 15 // > 85% reduction on i64 NumPy tensor!
+            let dec = Vec.filled(npy_i64.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, npy_i64.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == npy_i64.len() && eq_bytes(npy_i64, dec)
+        }
+        // Multi-block CStream alignment test on integer .npy
+        let csp = Params.default_for(.Fast); csp.block_size = 16_384
+        let cstr = CStream.new()
+        assert cstr.init(csp, npy_i64.len(), Dict.empty()) == .Ok
+        let sout = Vec.filled(compress_bound(npy_i64.len(), csp), 0u8)
+        let sop: u64 = 0; let sip: u64 = 0
+        assert cstr.step(mut sout.items.slice_mut(0, sout.len()), mut sop, npy_i64, mut sip, .End) == .StreamEnd
+        let sdec = Vec.filled(npy_i64.len(), 0u8)
+        let .Ok(sdsz) = eng.decompress(sout[0..sop], mut sdec.items.slice_mut(0, npy_i64.len()), Dict.empty(), 0) else { assert false; return }
+        assert sdsz == npy_i64.len() && eq_bytes(npy_i64, sdec)
+
+        // Integer NumPy `<u2` 2D shape + Fortran-order rejection check
+        let npy_u2_b = std.bytes.Bytes.new()
+        npy_u2_b.push_byte(0x93u8); npy_u2_b.push_str("NUMPY"); npy_u2_b.push_byte(1u8); npy_u2_b.push_byte(0u8)
+        let hu2 = "{'descr': '<u2', 'fortran_order': False, 'shape': (2048, 3), }  \n"
+        npy_u2_b.push_u16_le(hu2.len().to_u16()); npy_u2_b.push_str(hu2)
+        for r in 0..2048u64 {
+            npy_u2_b.push_u16_le((1000 + (r & 63)).to_u16())
+            npy_u2_b.push_u16_le((2000 + ((r * 3) & 31)).to_u16())
+            npy_u2_b.push_u16_le((500 + (r & 15)).to_u16())
+        }
+        let npy_u2 = std.bytes.Bytes.into_vec(move npy_u2_b)
+        assert detect_spatial_header(npy_u2, npy_u2.len()).kind == 6
+        let cbu2 = Vec.filled(compress_bound(npy_u2.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szu2) = eng.compress(npy_u2, mut cbu2.items.slice_mut(0, cbu2.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let du2 = Vec.filled(npy_u2.len(), 0u8)
+        let .Ok(dsu2) = eng.decompress(cbu2[0..szu2], mut du2.items.slice_mut(0, npy_u2.len()), Dict.empty(), 0) else { assert false; return }
+        assert dsu2 == npy_u2.len() && eq_bytes(npy_u2, du2)
+
+        // 2. Protocol Buffers (`PROTO_AST`) across ALL 3 wire framings (varint32, gRPC 5B, LE32) + nested Timestamp + multi-schema + STSK seek!
+        for mode in 1..=3u8 {
+            let pb = v125_build_proto_stream(mode, 1_024)
+            assert detect_proto_stream(pb) == mode
+            for pi in 0..5u64 {
+                let pr = Params.default_for(profs[pi])
+                pr.flags |= FLAG_WRITE_SEEK_TBL
+                let cap = compress_bound(pb.len(), pr)
+                let cb = Vec.filled(cap, 0u8)
+                let .Ok(csz) = eng.compress(pb, mut cb.items.slice_mut(0, cap), pr, Dict.empty()) else { assert false; return }
+                assert csz * 100 < pb.len() * 15 // > 85% reduction with nested Timestamp + ALP + STR_DICT!
+                let dec = Vec.filled(pb.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, pb.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == pb.len() && eq_bytes(pb, dec)
+                // O(1) STSK seek read
+                let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+                let sl = Vec.filled(512, 0u8)
+                let .Ok(got) = seek_read_range(cb[0..csz], sidx, pb.len() / 2, 512, mut sl.items.slice_mut(0, 512), Dict.empty()) else { assert false; return }
+                assert got == 512 && eq_bytes(pb[pb.len() / 2..pb.len() / 2 + 512], sl)
+            }
+            // Corrupt payload fail-closed check
+            let pr_c = Params.default_for(.Fast)
+            let cb_c = Vec.filled(compress_bound(pb.len(), pr_c), 0u8)
+            let .Ok(csz_c) = eng.compress(pb, mut cb_c.items.slice_mut(0, cb_c.len()), pr_c, Dict.empty()) else { assert false; return }
+            let bad = cb_c.slice(0, csz_c)
+            bad[STR5_HDR_BYTES + STR5_FRAME_HDR + 4] ^= 0x5Au8
+            let d_bad = Vec.filled(pb.len(), 0u8)
+            assert eng.decompress(bad, mut d_bad.items.slice_mut(0, pb.len()), Dict.empty(), 0).is_err()
+        }
+
+        // 3. Non-canonical varint fallback (must still roundtrip bit-exact via generic LZ/BWT!)
+        let non_canon = v125_build_proto_stream(1, 64)
+        // Replace one message length byte with overlong 2-byte varint `0x80|len, 0x00` -> insert a 0x00 after first message len!
+        let nc2 = std.bytes.Bytes.new()
+        let l0 = non_canon[0]
+        nc2.push_byte(l0 | 0x80u8); nc2.push_byte(0u8)
+        nc2.push_bytes(non_canon[1..non_canon.len()])
+        let nc_v = std.bytes.Bytes.into_vec(move nc2)
+        assert detect_proto_stream(nc_v) == 0 // rejected cleanly!
+        let cb_nc = Vec.filled(compress_bound(nc_v.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(sz_nc) = eng.compress(nc_v, mut cb_nc.items.slice_mut(0, cb_nc.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let d_nc = Vec.filled(nc_v.len(), 0u8)
+        let .Ok(ds_nc) = eng.decompress(cb_nc[0..sz_nc], mut d_nc.items.slice_mut(0, nc_v.len()), Dict.empty(), 0) else { assert false; return }
+        assert ds_nc == nc_v.len() && eq_bytes(nc_v, d_nc)
+
+        // 4. Zero false positives on random, telemetry, JSON & float NumPy!
+        assert detect_proto_stream(gen_random(16_384, 125)) == 0
+        assert detect_proto_stream(gen_telemetry(16_384, 32)) == 0
+        assert detect_proto_stream(npy_i64) == 0
+        assert detect_proto_stream(npy_u2) == 0
     }
 }

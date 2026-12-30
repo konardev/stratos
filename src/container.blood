@@ -949,7 +949,7 @@ priv fn compress_one_frame_payload_img(
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     compress_one_frame_payload_hints(
         src, mut dst, d_at, d_end, prof, params, dict, mut w, inner_par, skip_incomp,
-        img_hint, SpatialHint.none(), SqliteHint.none(), FltHint.none(), ArrowHint.none(), blk_off,
+        img_hint, SpatialHint.none(), SqliteHint.none(), FltHint.none(), ArrowHint.none(), 0u8, blk_off,
     )
 }
 
@@ -957,7 +957,7 @@ priv fn compress_one_frame_payload_img(
 priv fn compress_one_frame_payload_hints(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
-    img_hint: Img8Hint, sp_hint: SpatialHint, sql_hint: SqliteHint, flt_hint: FltHint, arrow_hint: ArrowHint, blk_off: u64,
+    img_hint: Img8Hint, sp_hint: SpatialHint, sql_hint: SqliteHint, flt_hint: FltHint, arrow_hint: ArrowHint, proto_mode: u8, blk_off: u64,
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     let n = src.len()
     if n == 0 { return (0, CODEC_RAW) }
@@ -1019,6 +1019,15 @@ priv fn compress_one_frame_payload_hints(
                 return (1 + asz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
             }
         }
+        if proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 {
+            let max_out = std.num.min(d_end, d_at + n + 1)
+            let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
+            let psz = proto_compress_par(src, proto_mode, mut dst, d_at + 1, max_out, p_pf)
+            if psz > 0 && 1 + psz < n {
+                dst[d_at] = ARCH_TF_PROTO
+                return (1 + psz, if prof == .ArchivalMax { CODEC_ARCH_MAX } else { CODEC_ARCH_FAST })
+            }
+        }
         let aws = match std.mem.take(mut w.arch) { .Some(a) => a, .None => ArchEncWs.new() }
         let am = if prof == .ArchivalMax { ArchMode.Max } else { ArchMode.Fast }
         let cs = arch_compress_block(src, mut dst, d_at, d_end, mut aws, am, inner_par, f_stride)
@@ -1075,6 +1084,15 @@ priv fn compress_one_frame_payload_hints(
             dst[d_at] = DC_TF_ARROW
             w.dc = .Some(move dws)
             return (1 + asz, CODEC_DC_AST)
+        }
+    }
+    if proto_mode > 0 && f_stride == 0 && d_end > d_at + 16 && dict.data.len() == 0 {
+        let max_out = std.num.min(d_end, d_at + n + 1)
+        let psz = proto_compress_seq(src, proto_mode, mut dst, d_at + 1, max_out, prof != .Turbo)
+        if psz > 0 && 1 + psz < n {
+            dst[d_at] = DC_TF_PROTO
+            w.dc = .Some(move dws)
+            return (1 + psz, CODEC_DC_AST)
         }
     }
     if prof == .Turbo {
@@ -1861,6 +1879,109 @@ priv fn decode_s5pk_data_pkt(
 
 /// One-shot compress using reusable `Engine` (zero per-call workspace allocations!).
 @overflow(wrap)
+priv fn flush_arch_wave_out(
+    src: [u8], outs: [EncBlkOut], wcnt: u64, base_b: u64, nt: u64,
+    write_seek: bool, frame_chk: bool, stream_dig: bool,
+    mut seek_entries: Vec<SeekEntry>, mut stream_hash: u64,
+    mut dst: [u8], mut pos: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let t_off: u64 = 0
+    let f_off = [0u64; 64]
+    let f_csz = [0u64; 64]
+    let f_ctf = [0u8; 64]
+    for wi in 0..wcnt {
+        let off = outs[wi].uoff
+        let len = outs[wi].ulen
+        let csz = outs[wi].csz.to_u64()
+        if len > 0 && csz == 0 { return false }
+        let fbytes = STR5_FRAME_HDR + csz
+        f_off[wi & 63] = t_off
+        f_csz[wi & 63] = csz
+        f_ctf[wi & 63] = outs[wi].ctf
+        if write_seek {
+            seek_entries.push(SeekEntry { uncomp_offset: off, comp_offset: pos + t_off, uncomp_size: len.to_u32(), comp_size: fbytes.to_u32(), flags: 1 })
+        }
+        if stream_dig { stream_hash ^= outs[wi].fh64 }
+        t_off += fbytes
+    }
+    if pos + t_off + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
+        return false
+    }
+    let nchunks_a = if nt > 1 && wcnt <= 64 && t_off >= 2_097_152 { std.num.min(nt, std.num.max(1, t_off / 262_144)) } else { 1 }
+    if nchunks_a > 1 {
+        let csz_a = (t_off + nchunks_a - 1) / nchunks_a
+        std.tasks.par_for_chunks_mut(mut dst[pos..pos + t_off], csz_a, |ci, mut dchunk| {
+            let c_lo = ci * csz_a
+            let c_hi = c_lo + dchunk.len()
+            for wi in 0..wcnt {
+                let f_lo = f_off[wi & 63]
+                let f_he = f_lo + STR5_FRAME_HDR
+                let f_hi = f_he + f_csz[wi & 63]
+                if f_hi <= c_lo { continue }
+                if f_lo >= c_hi { break }
+                let b = base_b + wi
+                let off = outs[wi].uoff
+                let len = outs[wi].ulen
+                let h_lo = std.num.max(c_lo, f_lo)
+                let h_hi = std.num.min(c_hi, f_he)
+                if h_lo < h_hi {
+                    let hdr16 = [0u8; 16]
+                    std.bytes.store_u32_le_slice(mut hdr16, 0, outs[wi].csz)
+                    std.bytes.store_u32_le_slice(mut hdr16, 4, len.to_u32())
+                    hdr16[8] = outs[wi].ctf
+                    hdr16[9] = 1 | (if frame_chk { 2 } else { 0 })
+                    std.bytes.store_u16_le_slice(mut hdr16, 10, (b & 0xFFFF).to_u16())
+                    std.bytes.store_u32_le_slice(mut hdr16, 12, if frame_chk { outs[wi].fh32 } else { 0 })
+                    copy_bytes(mut dchunk, h_lo - c_lo, hdr16, h_lo - f_lo, h_hi - h_lo)
+                }
+                let p_lo = std.num.max(c_lo, f_he)
+                let p_hi = std.num.min(c_hi, f_hi)
+                if p_lo < p_hi {
+                    let pl_off = p_lo - f_he
+                    if f_ctf[wi & 63] == CODEC_RAW {
+                        copy_bytes(mut dchunk, p_lo - c_lo, src, off + pl_off, p_hi - p_lo)
+                    } else {
+                        copy_bytes(mut dchunk, p_lo - c_lo, outs[wi].data, pl_off, p_hi - p_lo)
+                    }
+                }
+            }
+        })
+        pos += t_off
+    } else {
+        for wi in 0..wcnt {
+            let b = base_b + wi
+            let off = outs[wi].uoff
+            let len = outs[wi].ulen
+            let csz = outs[wi].csz.to_u64()
+            let fbytes = STR5_FRAME_HDR + csz
+            std.bytes.store_u32_le_slice(mut dst, pos, outs[wi].csz)
+            std.bytes.store_u32_le_slice(mut dst, pos + 4, len.to_u32())
+            dst[pos + 8] = outs[wi].ctf
+            dst[pos + 9] = 1 | (if frame_chk { 2 } else { 0 })
+            std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
+            std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { outs[wi].fh32 } else { 0 })
+            if csz > 0 {
+                if outs[wi].ctf == CODEC_RAW {
+                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, off, csz)
+                } else {
+                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, outs[wi].data, 0, csz)
+                }
+            }
+            pos += fbytes
+        }
+    }
+    true
+}
+
+priv fn plan_var_frames(
+    src: [u8], arrow_hint: ArrowHint, proto_mode: u8, span_max_blk: u64, is_arch: bool,
+) -> (Vec<u64>, Vec<u64>) {
+    if arrow_hint.n_cols > 0 { return arrow_plan_frames(src, arrow_hint, span_max_blk) }
+    if proto_mode > 0 { return proto_plan_frames(src, proto_mode, span_max_blk, is_arch) }
+    (Vec.new<u64>(), Vec.new<u64>())
+}
+
+@overflow(wrap)
 pub fn Engine.compress(
     mut eng: Engine, src: [u8], mut dst: [u8], params: Params, dict: Dict,
 ) -> Result<u64, Status> needs { std.tasks.Tasks } {
@@ -1913,14 +2034,25 @@ pub fn Engine.compress(
     } else {
         ArrowHint.none()
     }
-    let (arr_offs, arr_lens) = if arrow_hint.n_cols > 0 && params.block_size == 0 {
-        arrow_plan_frames(src, arrow_hint, if is_arch_profile(prof) { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() })
-    } else { (Vec.new<u64>(), Vec.new<u64>()) }
+    let proto_mode: u8 = if img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && flt_hint.elem_bytes == 0 && arrow_hint.n_cols == 0
+        && !force_st && !is_rpc_profile(prof) && dict.data.len() == 0 && n >= 256
+    {
+        detect_proto_stream(src)
+    } else {
+        0u8
+    }
+    let span_max_blk = if is_arch_profile(prof) { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() }
+    let (arr_offs, arr_lens) = if params.block_size == 0 && (arrow_hint.n_cols > 0 || proto_mode > 0) {
+        plan_var_frames(src, arrow_hint, proto_mode, span_max_blk, is_arch_profile(prof))
+    } else {
+        (Vec.new<u64>(), Vec.new<u64>())
+    }
     if arrow_hint.n_cols > 0 && arr_offs.len() == 0 { arrow_hint = ArrowHint.none() }
-    let is_wasm_single = img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && flt_hint.elem_bytes == 0 && arrow_hint.n_cols == 0
+    if proto_mode > 0 && params.block_size == 0 && arr_offs.len() == 0 { proto_mode = 0 }
+    let is_wasm_single = img_hint.w == 0 && sp_hint.rec_len == 0 && sql_hint.page_size == 0 && flt_hint.elem_bytes == 0 && arrow_hint.n_cols == 0 && proto_mode == 0
         && !force_st && !is_rpc_profile(prof) && prof != .Turbo && n >= 4_096 && n <= DC_MAX_BLK.to_u64()
         && detect_wasm_module(src).1 > 0
-    if img_hint.w > 0 || sp_hint.rec_len > 0 || sql_hint.page_size > 0 || flt_hint.elem_bytes > 0 || arrow_hint.n_cols > 0 || is_wasm_single {
+    if img_hint.w > 0 || sp_hint.rec_len > 0 || sql_hint.page_size > 0 || flt_hint.elem_bytes > 0 || arrow_hint.n_cols > 0 || proto_mode > 0 || is_wasm_single {
         pre_media = true
     } else if !force_st && !is_rpc_profile(prof) && n >= 65_536 {
         let probe_len = std.num.min(n, 262_144)
@@ -2146,7 +2278,7 @@ pub fn Engine.compress(
                         if d0.hint_stride == 0 { d0.hint_stride = sh }
                         wm[0].dc = .Some(move d0)
                     }
-                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
+                    let (c1, t1) = compress_one_frame_payload_hints(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, proto_mode, off)
                     if wm[0].dc is .Some(_) {
                         let d1 = std.mem.take(mut wm[0].dc)
                         if d1 is .Some(d_val) {
@@ -2284,7 +2416,7 @@ pub fn Engine.compress(
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, proto_mode, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let v = Vec.filled(csz, 0u8)
                         let vm = v.items.slice_mut(0, csz)
@@ -2318,7 +2450,7 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data: [], uoff: off, ulen: len, csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, off)
+                    let (csz, ctf) = compress_one_frame_payload_hints(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof), img_hint, sp_hint, sql_hint, flt_hint, arrow_hint, proto_mode, off)
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let d2 = Vec.filled(csz, 0u8)
                         let vm = d2.items.slice_mut(0, csz)
@@ -2333,93 +2465,8 @@ pub fn Engine.compress(
             v
         }
 
-        let t_off: u64 = 0
-        let f_off = [0u64; 64]
-        let f_csz = [0u64; 64]
-        let f_ctf = [0u8; 64]
-        for wi in 0..wcnt {
-            let o = outs[wi]
-            let off = o.uoff
-            let len = o.ulen
-            let csz = o.csz.to_u64()
-            if len > 0 && csz == 0 { failed = true; break }
-            let fbytes = STR5_FRAME_HDR + csz
-            f_off[wi & 63] = t_off
-            f_csz[wi & 63] = csz
-            f_ctf[wi & 63] = o.ctf
-            if write_seek {
-                seek_entries.push(SeekEntry { uncomp_offset: off, comp_offset: pos + t_off, uncomp_size: len.to_u32(), comp_size: fbytes.to_u32(), flags: 1 })
-            }
-            if stream_dig { stream_hash ^= o.fh64 }
-            t_off += fbytes
-        }
-        if failed || pos + t_off + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
+        if !flush_arch_wave_out(src, outs, wcnt, base_b, nt, write_seek, frame_chk, stream_dig, mut seek_entries, mut stream_hash, mut dst, mut pos) {
             failed = true; break
-        }
-        let nchunks_a = if nt > 1 && wcnt <= 64 && t_off >= 2_097_152 { std.num.min(nt, std.num.max(1, t_off / 262_144)) } else { 1 }
-        if nchunks_a > 1 {
-            let csz_a = (t_off + nchunks_a - 1) / nchunks_a
-            std.tasks.par_for_chunks_mut(mut dst[pos..pos + t_off], csz_a, |ci, mut dchunk| {
-                let c_lo = ci * csz_a
-                let c_hi = c_lo + dchunk.len()
-                for wi in 0..wcnt {
-                    let f_lo = f_off[wi & 63]
-                    let f_he = f_lo + STR5_FRAME_HDR
-                    let f_hi = f_he + f_csz[wi & 63]
-                    if f_hi <= c_lo { continue }
-                    if f_lo >= c_hi { break }
-                    let b = base_b + wi
-                    let o = outs[wi]
-                    let off = o.uoff
-                    let len = o.ulen
-                    let h_lo = std.num.max(c_lo, f_lo)
-                    let h_hi = std.num.min(c_hi, f_he)
-                    if h_lo < h_hi {
-                        let hdr16 = [0u8; 16]
-                        std.bytes.store_u32_le_slice(mut hdr16, 0, o.csz)
-                        std.bytes.store_u32_le_slice(mut hdr16, 4, len.to_u32())
-                        hdr16[8] = o.ctf
-                        hdr16[9] = 1 | (if frame_chk { 2 } else { 0 })
-                        std.bytes.store_u16_le_slice(mut hdr16, 10, (b & 0xFFFF).to_u16())
-                        std.bytes.store_u32_le_slice(mut hdr16, 12, if frame_chk { o.fh32 } else { 0 })
-                        copy_bytes(mut dchunk, h_lo - c_lo, hdr16, h_lo - f_lo, h_hi - h_lo)
-                    }
-                    let p_lo = std.num.max(c_lo, f_he)
-                    let p_hi = std.num.min(c_hi, f_hi)
-                    if p_lo < p_hi {
-                        let pl_off = p_lo - f_he
-                        if f_ctf[wi & 63] == CODEC_RAW {
-                            copy_bytes(mut dchunk, p_lo - c_lo, src, off + pl_off, p_hi - p_lo)
-                        } else {
-                            copy_bytes(mut dchunk, p_lo - c_lo, o.data, pl_off, p_hi - p_lo)
-                        }
-                    }
-                }
-            })
-            pos += t_off
-        } else {
-            for wi in 0..wcnt {
-                let b = base_b + wi
-                let o = outs[wi]
-                let off = o.uoff
-                let len = o.ulen
-                let csz = o.csz.to_u64()
-                let fbytes = STR5_FRAME_HDR + csz
-                std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
-                std.bytes.store_u32_le_slice(mut dst, pos + 4, len.to_u32())
-                dst[pos + 8] = o.ctf
-                dst[pos + 9] = 1 | (if frame_chk { 2 } else { 0 })
-                std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
-                std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { o.fh32 } else { 0 })
-                if csz > 0 {
-                    if o.ctf == CODEC_RAW {
-                        copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, off, csz)
-                    } else {
-                        copy_bytes(mut dst, pos + STR5_FRAME_HDR, o.data, 0, csz)
-                    }
-                }
-                pos += fbytes
-            }
         }
         base_b += wcnt
     }
@@ -2498,6 +2545,8 @@ priv fn decompress_par_sharded(
             sqlite_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_ARROW {
             arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
+        } else if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_PROTO {
+            proto_decompress_seq(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
         } else {
             let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
                 strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
@@ -2568,6 +2617,22 @@ priv fn decompress_par_sharded(
     (err_a.load(.Acquire) != 0, chk_a.load(.Acquire) != 0, h_xor.load(.Acquire))
 }
 
+/// Helper: returns true if a frame in an ARCH wave is BWT-free (needs 0 ArchEntWs / 0 ArchBwtWs!).
+@inline(always)
+priv fn is_arch_bwt_free_frame(fr: FrameRef, src: [u8]) -> bool {
+    if fr.ctf == CODEC_RAW { return true }
+    if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
+        let tf0 = src[fr.pay_at]
+        if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_MED16_V3 || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM
+            || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA
+            || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM || tf0 == ARCH_TF_ARROW || tf0 == ARCH_TF_PROTO
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Zero-allocation bounded-RAM (`<= 64 MiB`) parallel decoder + DDR5 copy blast for variable-size Arrow IPC frames!
 @overflow(wrap)
 priv fn decompress_arrow_var_wave(
@@ -2610,6 +2675,10 @@ priv fn decompress_arrow_var_wave(
             let ok: bool = if fr.ctf == CODEC_RAW {
                 if fr.clen != fr.ulen { false }
                 else { copy_bytes(mut slot, 0, src, fr.pay_at, ulen); true }
+            } else if (fr.ctf == CODEC_DC_AST && src[fr.pay_at] == DC_TF_PROTO)
+                || ((fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && src[fr.pay_at] == ARCH_TF_PROTO)
+            {
+                proto_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen, req_t > 1 && sc <= 8)
             } else {
                 arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut slot, 0, ulen)
             }
@@ -2846,7 +2915,7 @@ pub fn Engine.decompress(
         std.num.min(req_t, std.num.min(32, total_frames * t_per_blk))
     } else { 0 }
     let wave_cap: u64 = if !all_uniform && req_t > 1 && bsz >= 1_048_576 {
-        16
+        64
     } else if any_arch_max && big_arch && max_ent_w > 1 {
         let max_w = std.num.min(64, max_ent_w + (req_t >> 1))
         let nwaves = (total_frames + max_w - 1) / max_w
@@ -2893,12 +2962,7 @@ pub fn Engine.decompress(
             let wave_start_u = wave[0].out_off
             let inner_p = req_t >= 2
             let all_bwt_free = for wi in 0..wcnt {
-                let fr = wave[wi]
-                if fr.ctf == CODEC_RAW { continue }
-                if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen > 0 {
-                    let tf0 = src[fr.pay_at]
-                    if tf0 == ARCH_TF_RAW || tf0 == ARCH_TF_FLOAT || tf0 == ARCH_TF_PCM || tf0 == ARCH_TF_COLTEXT || tf0 == ARCH_TF_IMG8 || tf0 == ARCH_TF_DNA || tf0 == ARCH_TF_SPATIAL || tf0 == ARCH_TF_SQLITE || tf0 == ARCH_TF_WASM || tf0 == ARCH_TF_ARROW { continue }
-                }
+                if is_arch_bwt_free_frame(wave[wi], src) { continue }
                 break false
             } else { true }
             if all_bwt_free {
@@ -2914,6 +2978,8 @@ pub fn Engine.decompress(
                         if tf0 == ARCH_TF_RAW {
                             if fr.clen.to_u64() != 1 + ulen { false }
                             else { copy_bytes(mut out_chunk, 0, src, fr.pay_at + 1, ulen); true }
+                        } else if tf0 == ARCH_TF_MED16_V3 {
+                            med16_v3_decompress(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_FLOAT {
                             flt_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_PCM {
@@ -2930,6 +2996,8 @@ pub fn Engine.decompress(
                             sqlite_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
                         } else if tf0 == ARCH_TF_ARROW {
                             arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_PROTO {
+                            proto_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, col_p)
                         } else {
                             wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         }
@@ -2949,8 +3017,8 @@ pub fn Engine.decompress(
                 })
             } else if !any_arch_max {
                 // Zero-Starvation Super-Chunk Archival Decoder (ARCH-FAST):
-                // Spawns AT MOST `max_ent_w` outer lanes (4 for ARCH-FAST, 0 threads parked on `esem`!),
-                // leaving ALL 28 remaining PoolTasks worker threads 100% awake for inner 32-tile rANS + 32-chunk InvBWT!
+                // Spawns AT MOST `max_ent_w` outer lanes (4 for ARCH-FAST, 0 threads parked on `esem`/`bsem`!),
+                // overlapping MED16_V3 with BWT lanes & leaving 28 PoolTasks threads 100% awake for inner 32T work!
                 let blocks_per_lane = (wcnt + max_ent_w - 1) / max_ent_w
                 let lane_bytes = blocks_per_lane * first_ulen
                 let actual_lanes = (wcnt + blocks_per_lane - 1) / blocks_per_lane
@@ -2992,6 +3060,8 @@ pub fn Engine.decompress(
                                 wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, inner_p)
                             } else if tf0 == ARCH_TF_ARROW {
                                 arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen)
+                            } else if tf0 == ARCH_TF_PROTO {
+                                proto_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut lane_dst, loc_off, ulen, wcnt <= 16 && inner_p)
                             } else {
                                 arch_decode_block_pooled(
                                     src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
@@ -3053,6 +3123,8 @@ pub fn Engine.decompress(
                             wasm_decompress_arch(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, inner_p)
                         } else if tf0 == ARCH_TF_ARROW {
                             arrow_decompress_frame(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen)
+                        } else if tf0 == ARCH_TF_PROTO {
+                            proto_decompress_par(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, ulen, wcnt <= 16 && inner_p)
                         } else {
                             if cap_ent { esem.acquire(1) }
                             let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
@@ -3090,8 +3162,8 @@ pub fn Engine.decompress(
             let all_arr_var = for wi in 0..wcnt {
                 let fr = wave[wi]
                 if fr.ctf == CODEC_RAW { continue }
-                if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && src[fr.pay_at] == DC_TF_ARROW { continue }
-                if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen >= 2 && src[fr.pay_at] == ARCH_TF_ARROW { continue }
+                if fr.ctf == CODEC_DC_AST && fr.clen >= 2 && (src[fr.pay_at] == DC_TF_ARROW || src[fr.pay_at] == DC_TF_PROTO) { continue }
+                if (fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX) && fr.clen >= 2 && (src[fr.pay_at] == ARCH_TF_ARROW || src[fr.pay_at] == ARCH_TF_PROTO) { continue }
                 break false
             } else { true }
             if all_arr_var {
@@ -3580,7 +3652,7 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     let (csz, ctf) = compress_one_frame_payload_hints(
         cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
         cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
-        cs.img_hint, cs.sp_hint, cs.sql_hint, cs.flt_hint, ArrowHint.none(), cs.total_in,
+        cs.img_hint, cs.sp_hint, cs.sql_hint, cs.flt_hint, ArrowHint.none(), 0u8, cs.total_in,
     )
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)

@@ -10,7 +10,10 @@
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));  \
+            int32_t _tc = blood_last_trap_code();                              \
+            const char *_tm = _tc ? blood_last_trap_msg() : NULL;              \
+            fprintf(stderr, "FAIL [%s:%d]: %s (trap=%d msg=%s)\n",             \
+                    __FILE__, __LINE__, (msg), _tc, _tm ? _tm : "");           \
             return 1;                                                          \
         }                                                                      \
     } while (0)
@@ -120,7 +123,8 @@ int main(void) {
         for (size_t i = 0; i < (size_t)k * (size_t)sl; i++) {
             data[i] = (uint8_t)((i * 131u + (i >> 6) * 23u + 0x3Cu) & 0xFFu);
         }
-        CHECK(stratos_rs_wide_encode(data, (size_t)k * (size_t)sl, par, (size_t)m * (size_t)sl, k, m, sl, 0u) == 0,
+        CHECK(stratos_rs_wide_encode(data, (size_t)k * (size_t)sl, par, (size_t)m * (size_t)sl, k, m, sl, 0u) == 0
+              && blood_last_trap_code() == 0,
               "RS(224,32) encode ok");
         memcpy(all, par, (size_t)m * (size_t)sl);
         memcpy(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl);
@@ -130,7 +134,8 @@ int main(void) {
             mask[idx] = 0u;
             memset(all + (size_t)idx * (size_t)sl, 0xAA, (size_t)sl);
         }
-        CHECK(stratos_rs_wide_reconstruct(all, (size_t)(k + m) * (size_t)sl, mask, k + m, k, m, sl, 0u) == 0,
+        CHECK(stratos_rs_wide_reconstruct(all, (size_t)(k + m) * (size_t)sl, mask, k + m, k, m, sl, 0u) == 0
+              && blood_last_trap_code() == 0,
               "RS(224,32) 32-drop LCH-FFT reconstruct ok");
         CHECK(memcmp(all + (size_t)m * (size_t)sl, data, (size_t)k * (size_t)sl) == 0,
               "RS(224,32) 32-drop bit-exact");

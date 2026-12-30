@@ -99,13 +99,22 @@ jobs:
           cp bindings/python/stratos.py "${STAGE}/python/stratos.py"
           sed -e "s|@PREFIX@|/usr/local|g" -e "s|@VERSION@|${VER}|g" packaging/stratos.pc.in > "${STAGE}/stratos.pc"
           clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only "${STAGE}/stratos.h"
+          mkdir -p _c11_smoke_inc
+          cp "${STAGE}/stratos.h" _c11_smoke_inc/stratos_blood.h
           if [ "${{ runner.os }}" = "Linux" ]; then
+            clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"\$ORIGIN/${STAGE}" -o _c11_smoke
+            LD_LIBRARY_PATH="$PWD/${STAGE}" ./_c11_smoke
             STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
           elif [ "${{ runner.os }}" = "macOS" ]; then
+            clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/${{ matrix.lib }}" -Wl,-rpath,"@executable_path/${STAGE}" -o _c11_smoke
+            DYLD_LIBRARY_PATH="$PWD/${STAGE}" ./_c11_smoke
             STRATOS_LIB="$PWD/${STAGE}/${{ matrix.lib }}" python3 tests/test_python_bindings.py
           else
+            clang -std=c11 -Wall -Wextra -Werror -O2 -I_c11_smoke_inc tests/c11_blood_abi_smoke.c "${STAGE}/stratos.lib" -o _c11_smoke.exe
+            PATH="$PWD/${STAGE}:$PATH" ./_c11_smoke.exe
             STRATOS_LIB="$(pwd -W)/${STAGE}/${{ matrix.lib }}" python tests/test_python_bindings.py
           fi
+          rm -rf _c11_smoke _c11_smoke.exe _c11_smoke_inc
           "${STAGE}/${{ matrix.bin }}" compress README.md rel_test.s5 --profile fast --seek
           "${STAGE}/${{ matrix.bin }}" verify rel_test.s5
           "${STAGE}/${{ matrix.bin }}" decompress rel_test.s5 rel_out.md
@@ -168,20 +177,20 @@ jobs:
           cat > release_notes.md <<'EOF'
           ## STRATOS — Official Release
 
-          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency Python 3 bindings — **17 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
+          Pure-[Blood](https://github.com/anomalyco/blood) unified lossless compression CLI, C11 shared library, and zero-dependency Python 3 bindings — **18 pure-Blood modules, zero `unsafe`, zero external C dependencies**, spanning sub-millisecond `<256 KiB` RPC frames, multi-GB/s datacenter & zero-schema structured/media/database/WASM/Arrow/Protobuf codecs, modality-aware seekable multi-file `STPK` directory archives, wide-stripe Reed–Solomon FEC, and `<=105 MiB` bounded-RAM 8 MiB BWT + `QLFC-v9` archival compression.
 
           ### Included in Every Archive
           - `stratos` / `stratos.exe` — Full-LTO optimized CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `verify`, `train-dict`, `inspect`, `seek`, `bench`)
           - `libstratos.so` / `libstratos.dylib` / `stratos.dll` (+ `stratos.lib` on Windows) — Drop-in C11 shared library
           - `stratos.h` — Generated C11 ABI v1.2 header (**20 zero-`unsafe` exports**: one-shot buffers, 64-byte stack-owned `stratos_StreamStateC` incremental streaming, bounded-RAM `stratos_compress_file` / `stratos_decompress_file`, `stratos_inspect_frame`, `stratos_seek_read_buf`, `stratos_dict_train`, `stratos_select_params`, `stratos_rs_wide_encode`, `stratos_rs_wide_reconstruct`)
           - `StratosConfig.cmake` & `stratos.pc` — Relocatable CMake (`find_package(Stratos)` -> `Stratos::stratos`) and `pkg-config` integration
-          - `python/stratos.py` — Zero-dependency Python 3 `ctypes` binding covering all 20 C11 ABI v1.2 exports
+          - `python/stratos.py` — Zero-dependency Python 3 `ctypes` binding covering all 20 C11 ABI v1.2 exports with `blood_last_trap_code()`/`StratosTrapError` diagnostics
 
-          ### Highlights (`v1.24.0`)
-          - **Zero-Schema SIGMOD-2024 Exact `ALP-F64`/`ALP-F32` + NumPy `.npy` v1.0–v3.0 (`src/media.blood`):** Bit-identical IEEE-754 decimal scaling (`10^0..10^14` `f64`, `10^0..10^6` `f32`, `*10^f` round lots, sparse bit-exact exception patching for sub-penny/`-0.0`/`NaN`/`±Inf`, verbatim `.npy` header preservation across `Engine`/`CStream`/`STPK`) + 4-quarter strided `sql_encode_i64_col` — **`market_ticks_f64.npy` `93.41%` (`15.18×`) @ `6.9 / 7.4 GB/s`**, **`gps_tracks_f64.bin` `94.84%` (`19.36×`, `3.7×` smaller than `libbsc -b4`!)**, **`weather_sensors_f32.npy` `90.21%` (`10.21×`, within `0.02 pp` of exact Shannon H0!)**, AND **`sci_f64_traj.bin` leaps `66.72% → 93.27%` (`14.85×`) @ `12.6 / 14.2 GB/s`** with zero regression on continuous/LLM floats!
-          - **Zero-Schema Apache Arrow IPC / Feather v2 (`ARROW_AST`, `src/appfmt.blood` + streaming `STPK` RecordBatch framing + zero-alloc 32T `wave_flat` decode blast):** Strictly bounds-checked FlatBuffer parser preserving all metadata, alignment padding, and footer bytes verbatim while applying typed Int/`ALP`/fused `ARROW_STR_DICT` column codecs — **`analytics_events.arrow` (44.4 MB Official PyArrow 27.0 Feather v2, 524K rows, 9 cols) hits `90.32%` (`10.33×`, `4.30 MB`) @ `7.8 / 8.7 GB/s`** (**`+20.6 pp` / `3.13×` smaller than Official PyArrow Native ZSTD `69.74%`**, `+11.9 pp` / `2.23×` smaller than `Zstd -19`!), and `STPK` packs 108.4 MB `.npy`+`.arrow` dir to **`91.20%` (`11.36×`)**!
-          - **Zero-Trap `u`-Fused Sequence Decode + Drop-In Ecosystem (`v1.23.0`+):** Official zero-dependency Python 3 `ctypes` binding (`bindings/python/stratos.py`, verified across all 20 C11 ABI v1.2 exports in 3-OS CI), relocatable CMake `Stratos::stratos` config (`packaging/StratosConfig.cmake`), `pkg-config` (`packaging/stratos.pc.in`), plus full zero-schema domain suite (`SQLITE_AST`, `WASM_AST`, `STPK` v1, `SPATIAL_AST`, `COL_TEXT_AST` v2, `IMG8_V3`, `DNA_AST`, `FLT_AST`, `PCM_AST`, `MED16_V3`, `RISC-V`/`x86`/`ARM64`/`Alpha` BCJ, and **18/18** `ARCH-MAX` sweep over `libbsc`)!
-          - **Verified Quality Gates:** **34/34** release unit tests + 547-case / 2,943-edge VM fuzz + strict C11 header + compiled 20-export C11 smoke test + 8/8 Python bindings tests + official `numpy.load` & `pyarrow.ipc.open_file` readback + `0` `unsafe` + `0` C deps + `0` lint warnings!
+          ### Highlights (`v1.25.0`)
+          - **NEW 18th Pure-Blood Module — Zero-Schema Protocol Buffers Wire Stream AST (`PROTO_AST`, `src/proto.blood`, `DC_TF_PROTO = 21` / `ARCH_TF_PROTO = 18`):** Auto-detects canonical varint32 (`writeDelimitedTo`), gRPC 5-byte (`0x00+BE32`), and `LE32` Protobuf streams with zero `.proto` schema, discovers up to 64 tags & 64 multi-schema templates, performs **1-level recursive nested sub-message columnarization** (e.g., `Timestamp`), codes varints via `sql_encode_i64_col` + un-zigzag, `double`/`float` via SIGMOD-2024 `ALP-F64`/`F32`, and strings via L1-hot `PROTO_STR_DICT` across message-aligned `STR5`/`STSK`/`STPK` frames — **`otlp_spans.pb` hits `93.71%` (`15.89×`) @ `3.31–3.45 / 4.01–4.12 GB/s`** (`+4.12 pp > libbsc`, `+6.91 pp` / `2.10×` smaller than `Zstd -19` at `65×` C!) and **`grpc_market_feed.pb` hits `89.73%` (`9.74×`) @ `4.31–4.43 / 4.69–4.83 GB/s`** (`turbo` `5.00 GB/s D`, `+3.22 pp > libbsc`, `+5.26 pp > Zstd -19` at `82×` C!).
+          - **Zero-Schema Integer NumPy `.npy` (`src/spatial.blood` `kind = 6` + `SP_FT_I64 = 5`):** Verbatim `.npy` v1.0–v3.0 header preservation across `Engine`/`CStream`/`STPK` for `<i8`/`<u8`/`<i4`/`<u4`/`<i2`/`<u2`/`|u1`/`|b1` — **`events_i64.npy` hits `85.84%` (`7.06×`) @ `5.41 / 5.53 GB/s`** (`+9.83 pp` / `1.69×` smaller than `Zstd -19` at `118×` C!), **`depth_u16.npy` hits `72.21%` (`3.60×`) @ `4.72 / 9.72 GB/s`** (`turbo` `72.01% @ 6.08 / 11.64 GB/s`, `+30.25 pp` / `2.09×` smaller than `Zstd -19`!), and `STPK` packs 131.1 MB `.npy`+`.pb` dir to **`85.49%` (`6.89×`) @ `1.20 GB/s` (`109.6 ms`)** with `29.7 ms` `O(1)` `--only` extraction!
+          - **Archival Decode Speedup & Ecosystem Hardening:** Zero-alloc fused `pre_thist` in `FASTDEC_V2`, zero-trap 64B-buffered 8-way InvBWT, BWT-free multi-frame `MED16_V3`, and 64-frame parallel `wave_flat` decode lift `arch-fast` Silesia to **`2.56 GB/s`** (`+5.2%`), Source to **`2.84 GB/s`**, Telemetry to **`7.27 GB/s`**, and Arrow IPC to **`9.04–9.39 GB/s` D**; monotonic Dict+`COL_TEXT_AST` selection prevents any structured-frame dict regression; and `bindings/python/stratos.py` + 3-OS release CI now verify `blood_last_trap_code()` + compiled `tests/c11_blood_abi_smoke.c`!
+          - **Verified Quality Gates:** **35/35** release unit tests + 544-case / 2,943-edge VM fuzz + strict C11 header + compiled 20-export C11 smoke test + 8/8 Python bindings tests + live CLI pipes + official `numpy.load` readback + `0` `unsafe` + `0` C deps + `0` lint warnings!
           - **Verify checksums:** `sha256sum -c SHA256SUMS.txt`
           EOF
 

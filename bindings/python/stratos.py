@@ -115,6 +115,15 @@ class NeedMoreInputError(StratosError):
     """Raised by StreamDecoder.decompress_frame when more compressed input bytes are required."""
 
 
+class StratosTrapError(RuntimeError):
+    """Raised when the Blood cdylib runtime records a trap (returned 0 sentinel)."""
+
+    def __init__(self, trap_code: int, message: str, operation: str = "stratos"):
+        self.trap_code = int(trap_code)
+        self.message = message
+        super().__init__(f"{operation} trapped in cdylib (code={self.trap_code}): {message}")
+
+
 class _FrameInfoC(ctypes.Structure):
     _fields_ = [
         ("format", ctypes.c_uint8),
@@ -371,6 +380,26 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
     ]
     lib.stratos_decompress_file.restype = ctypes.c_int64
 
+    if hasattr(lib, "blood_last_trap_code"):
+        lib.blood_last_trap_code.argtypes = []
+        lib.blood_last_trap_code.restype = ctypes.c_int32
+    if hasattr(lib, "blood_last_trap_msg"):
+        lib.blood_last_trap_msg.argtypes = []
+        lib.blood_last_trap_msg.restype = ctypes.c_char_p
+
+
+def _check_trap(lib: ctypes.CDLL, operation: str) -> None:
+    """Raises StratosTrapError immediately if the Blood cdylib runtime recorded a trap on this thread."""
+    if hasattr(lib, "blood_last_trap_code"):
+        code = int(lib.blood_last_trap_code())
+        if code != 0:
+            msg = ""
+            if hasattr(lib, "blood_last_trap_msg"):
+                raw = lib.blood_last_trap_msg()
+                if raw:
+                    msg = raw.decode("utf-8", errors="replace")
+            raise StratosTrapError(code, msg, operation)
+
 
 class StratosLibrary:
     """Loaded STRATOS C11 ABI v1.2 shared library wrapper."""
@@ -397,7 +426,19 @@ class StratosLibrary:
 
     def abi_version(self) -> Tuple[int, int]:
         v = int(self._lib.stratos_abi_version())
+        _check_trap(self._lib, "stratos_abi_version")
         return (v >> 16, v & 0xFFFF)
+
+    def last_trap(self) -> Tuple[int, str]:
+        if not hasattr(self._lib, "blood_last_trap_code"):
+            return (0, "")
+        code = int(self._lib.blood_last_trap_code())
+        msg = ""
+        if code != 0 and hasattr(self._lib, "blood_last_trap_msg"):
+            raw = self._lib.blood_last_trap_msg()
+            if raw:
+                msg = raw.decode("utf-8", errors="replace")
+        return (code, msg)
 
     def compress_bound(
         self,
@@ -458,6 +499,7 @@ class StratosLibrary:
                     int(prof), int(tx), int(fl), int(block_size), int(fec_k), int(fec_m), int(num_threads),
                 )
             )
+        _check_trap(self._lib, "stratos_compress")
         if rc < 0:
             raise StratosError(rc, "stratos_compress")
         return out.raw[:rc]
@@ -466,6 +508,7 @@ class StratosLibrary:
         s_ptr, s_len, _keep = _to_c_bytes(data)
         info = _FrameInfoC()
         rc = int(self._lib.stratos_inspect_frame(s_ptr, s_len, ctypes.byref(info)))
+        _check_trap(self._lib, "stratos_inspect_frame")
         if rc < 0:
             raise StratosError(rc, "stratos_inspect_frame")
         csz = None if info.content_size == UNKNOWN_CONTENT_SIZE else int(info.content_size)
@@ -512,6 +555,7 @@ class StratosLibrary:
                         s_ptr, s_len, out, cap, d_ptr, d_len, int(num_threads)
                     )
                 )
+            _check_trap(self._lib, "stratos_decompress")
             if rc >= 0:
                 return out.raw[:rc]
             if rc == Status.DST_TOO_SMALL and output_size is None and cap < (1 << 30):
@@ -535,6 +579,7 @@ class StratosLibrary:
                 a_ptr, a_len, int(offset), out, int(length), d_ptr, d_len
             )
         )
+        _check_trap(self._lib, "stratos_seek_read_buf")
         if rc < 0:
             raise StratosError(rc, "stratos_seek_read_buf")
         return out.raw[:rc]
@@ -557,6 +602,7 @@ class StratosLibrary:
                 len(out),
             )
         )
+        _check_trap(self._lib, "stratos_dict_train")
         if rc < 0:
             raise StratosError(rc, "stratos_dict_train")
         return out.raw[:rc]
@@ -575,6 +621,7 @@ class StratosLibrary:
         s_ptr, s_len, _s_keep = _to_c_bytes(sample)
         out = _SelectedParamsC()
         rc = int(self._lib.stratos_select_params(ctypes.byref(c_hint), s_ptr, s_len, ctypes.byref(out)))
+        _check_trap(self._lib, "stratos_select_params")
         if rc < 0:
             raise StratosError(rc, "stratos_select_params")
         return SelectedParams(
@@ -616,6 +663,7 @@ class StratosLibrary:
                 ctypes.byref(peak),
             )
         )
+        _check_trap(self._lib, "stratos_compress_file")
         if rc < 0:
             raise StratosError(rc, "stratos_compress_file")
         return rc, int(peak.value)
@@ -638,6 +686,7 @@ class StratosLibrary:
                 ctypes.byref(peak),
             )
         )
+        _check_trap(self._lib, "stratos_decompress_file")
         if rc < 0:
             raise StratosError(rc, "stratos_decompress_file")
         return rc, int(peak.value)
@@ -658,6 +707,7 @@ class StratosLibrary:
                 s_ptr, s_len, out, par_len, int(k), int(m), int(shard_len), int(num_threads)
             )
         )
+        _check_trap(self._lib, "stratos_rs_wide_encode")
         if rc < 0:
             raise StratosError(rc, "stratos_rs_wide_encode")
         return out.raw[:par_len]
@@ -680,6 +730,7 @@ class StratosLibrary:
                 buf, len(raw), mask_arr, len(mask_vals), int(k), int(m), int(shard_len), int(num_threads)
             )
         )
+        _check_trap(self._lib, "stratos_rs_wide_reconstruct")
         if rc < 0:
             raise StratosError(rc, "stratos_rs_wide_reconstruct")
         return buf.raw
@@ -753,6 +804,7 @@ class StreamEncoder:
                 self._pledged_size,
             )
         )
+        _check_trap(self._lib, "stratos_stream_enc_init")
         if rc < 0:
             raise StratosError(rc, "stratos_stream_enc_init")
         self._initialized = True
@@ -779,6 +831,7 @@ class StreamEncoder:
                 self._num_threads,
             )
         )
+        _check_trap(self._lib, "stratos_stream_enc_block")
         if rc < 0:
             raise StratosError(rc, "stratos_stream_enc_block")
         return out.raw[:rc]
@@ -786,6 +839,7 @@ class StreamEncoder:
     def finish(self) -> bytes:
         tail = ctypes.create_string_buffer(64)
         rc = int(self._lib.stratos_stream_enc_finish(ctypes.byref(self._state), tail, len(tail)))
+        _check_trap(self._lib, "stratos_stream_enc_finish")
         if rc < 0:
             raise StratosError(rc, "stratos_stream_enc_finish")
         return tail.raw[:rc]
@@ -826,6 +880,7 @@ class StreamDecoder:
                 ctypes.byref(self._state), h_ptr, h_len, d_ptr, d_len
             )
         )
+        _check_trap(self._lib, "stratos_stream_dec_init")
         if rc < 0:
             raise StratosError(rc, "stratos_stream_dec_init")
 
@@ -848,6 +903,7 @@ class StreamDecoder:
                 self._num_threads,
             )
         )
+        _check_trap(self._lib, "stratos_stream_dec_frame")
         if rc == Status.TRUNCATED and consumed.value == 0:
             raise NeedMoreInputError(rc, "stratos_stream_dec_frame")
         if rc < 0:

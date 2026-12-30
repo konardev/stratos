@@ -1235,8 +1235,10 @@ priv fn bwt_row_to_u(row: u32, p0: u32, n32: u32) -> u64 {
     }
 }
 
-/// Call-free, ZERO-TRAP, ZERO-SPILL 8-way interleaved anchored inverse BWT leaf!
-///   - `lf_in` stores pre-adjusted `next_u` -> ZERO `p0` branches/subs per byte, only 13 live GPRs (0 stack spills)!
+/// Call-free, ZERO-TRAP, ZERO-SPILL 64B-buffered 8-way interleaved anchored inverse BWT leaf!
+///   - `lf_in` stores pre-adjusted `next_u` -> ZERO `p0` branches/subs per byte.
+///   - Accumulates 64B per lane in L1-hot `sbuf[512]` and flushes 8x `u8x64` stores -> eliminates
+///     4K L1D cache-set aliasing (since `r` is a power-of-2 multiple of 4 KiB!) & frees GPRs!
 @inline(never)
 @overflow(wrap)
 priv fn inv_bwt_8way_chunk(
@@ -1258,8 +1260,41 @@ priv fn inv_bwt_8way_chunk(
     let u6 = bwt_row_to_u(anchors[a0 + 7], p0, n32)
     let u7 = bwt_row_to_u(if a0 + 8 < n_anc { anchors[a0 + 8] } else { 0u32 }, p0, n32)
     let r2 = r * 2; let r3 = r * 3; let r4 = r * 4; let r5 = r * 5; let r6 = r * 6; let r7 = r * 7
+    let sbuf = [0u8; 512]
 
     let base = r
+    while base >= 64 {
+        let bi: u64 = 64
+        while bi > 0 {
+            bi -= 1
+            let j = bi & 63
+            if u0 >= n || u1 >= n || u2 >= n || u3 >= n || u4 >= n || u5 >= n || u6 >= n || u7 >= n {
+                return false
+            }
+            let e0 = lf[u0]; let e1 = lf[u1]; let e2 = lf[u2]; let e3 = lf[u3]
+            let e4 = lf[u4]; let e5 = lf[u5]; let e6 = lf[u6]; let e7 = lf[u7]
+
+            sbuf[j] = e0.to_u8(); sbuf[64 | j] = e1.to_u8()
+            sbuf[128 | j] = e2.to_u8(); sbuf[192 | j] = e3.to_u8()
+            sbuf[256 | j] = e4.to_u8(); sbuf[320 | j] = e5.to_u8()
+            sbuf[384 | j] = e6.to_u8(); sbuf[448 | j] = e7.to_u8()
+
+            u0 = (e0 >> 8).to_u64(); u1 = (e1 >> 8).to_u64()
+            u2 = (e2 >> 8).to_u64(); u3 = (e3 >> 8).to_u64()
+            u4 = (e4 >> 8).to_u64(); u5 = (e5 >> 8).to_u64()
+            u6 = (e6 >> 8).to_u64(); u7 = (e7 >> 8).to_u64()
+        }
+        base -= 64
+        if base + r7 + 64 > dst_in.len() { return false }
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 0), mut dst_in, base)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 64), mut dst_in, base + r)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 128), mut dst_in, base + r2)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 192), mut dst_in, base + r3)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 256), mut dst_in, base + r4)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 320), mut dst_in, base + r5)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 384), mut dst_in, base + r6)
+        std.simd.u8x64.store(std.simd.u8x64.load(sbuf, 448), mut dst_in, base + r7)
+    }
     while base > 0 {
         base -= 1
         if base >= r { break }
@@ -1476,7 +1511,8 @@ pub fn bwt_decode_anchored_ws_prehist(
     let use_par = parallel && n >= 131_072 && std.tasks.Tasks.width() > 1
 
     // Pass 1-3: Tiled PRE-ADJUSTED LF construction (`u = v > p0 ? v - 1 : v == p0 ? n32 : v`, zero heap allocs!)
-    let use_pre = pre_tile_sz > 0 && pre_thist.len() >= ((n + pre_tile_sz - 1) / pre_tile_sz) * 256
+    let pre_nt: u64 = if pre_tile_sz > 0 { (n + pre_tile_sz - 1) / pre_tile_sz } else { 0 }
+    let use_pre = pre_tile_sz > 0 && pre_thist.len() >= pre_nt * 256 && tbase_in.len() >= pre_nt * 256
     let tile_sz: u64 = if use_pre { pre_tile_sz } else { 65_536 }
     let ntiles = (n + tile_sz - 1) / tile_sz
     if !use_par || (!use_pre && thist_in.len() < ntiles * 256) || tbase_in.len() < ntiles * 256 {
@@ -1531,12 +1567,13 @@ pub fn bwt_decode_anchored_ws_prehist(
                 }
             }
             if !has_p0 {
+                let lim = std.num.min(len_t, std.num.min(lc.len(), lf_tile.len()))
                 let k: u64 = 0
-                while k + 8 <= len_t {
+                while k + 8 <= lim {
                     let w8 = std.bytes.load_u64_le(lc, k)
                     let c0 = w8 & 255
                     if w8 == c0 * 0x0101_0101_0101_0101 {
-                        // BWT run fast-path (50-85% of BWT bytes!): ZERO cur[c] store-forwarding stalls!
+                        // BWT run fast-path (50-85% of BWT bytes!): ZERO store-forwarding stalls, ZERO bounds traps!
                         let u = cur[c0]; cur[c0] = u + 8
                         let base_v = (u << 8) | c0.to_u32()
                         lf_tile[k] = base_v; lf_tile[k + 1] = base_v + 256
@@ -1556,7 +1593,7 @@ pub fn bwt_decode_anchored_ws_prehist(
                         k += 8
                     }
                 }
-                while k < len_t {
+                while k < lim {
                     let c = lc[k].to_u64(); let u = cur[c]; cur[c] = u + 1
                     lf_tile[k] = (u << 8) | c.to_u32()
                     k += 1

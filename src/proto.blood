@@ -1,0 +1,1720 @@
+/// STRATOS `PROTO_AST` — 18th Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+/// Zero-Schema Protocol Buffers Wire Stream Columnarizer (`DC_TF_PROTO = 21`, `ARCH_TF_PROTO = 18`).
+///
+/// Automatically detects and bit-identically columnarizes:
+///   1. Standard Protobuf `writeDelimitedTo` streams (`mode = 1`: canonical LEB128 varint32 prefix)
+///   2. gRPC HTTP/2 uncompressed wire streams (`mode = 2`: `0x00` + 4-byte big-endian length prefix)
+///   3. Little-endian `u32` length-prefixed Protobuf logs (`mode = 3`: 4-byte LE length prefix)
+///
+/// Features:
+///   - Zero `.proto` schema required; discovers up to 64 unique tags & 64 recurring message templates
+///     (handling optional fields, repeated fields, and heterogeneous multi-schema streams!).
+///   - Strictly verifies canonical LEB128 varints so decode is mathematically 100% bit-exact;
+///     any non-canonical varint or unsupported wire type falls back cleanly to generic LZ/BWT.
+///   - 1-level recursive nested sub-message columnarization (e.g. OpenTelemetry `Timestamp` / `Status`
+///     / `Attribute` sub-messages automatically decompose into typed columns!).
+///   - Typed SIMD column codecs: `sql_encode_i64_col` (`CONST`/`FOR`/`D1`/`D2`/`D1-Step` + un-zigzag)
+///     for varints & fixed ints, SIGMOD-2024 exact bit-identical `ALP-F64`/`ALP-F32` (with sparse
+///     exception patching) & `FLT_AST` for `double`/`float`, and L1-hot `PROTO_STR_DICT` for strings/bytes.
+namespace stratos
+
+pub const DC_TF_PROTO: u8 = 21
+pub const ARCH_TF_PROTO: u8 = 18
+
+priv const PROTO_CHUNK_MAGIC: u8 = 0x50
+priv const PROTO_MULTI_MAGIC: u8 = 0x82
+priv const PROTO_MAX_COLS: u64 = 64
+priv const PROTO_MAX_TMPLS: u64 = 64
+priv const PROTO_MAX_TMPL_LEN: u64 = 64
+priv const PROTO_CHUNK_PAR_TARGET: u64 = 524_288
+
+// ============================================================================
+// 1. CANONICAL PROTOBUF LEB128 VARINT & MESSAGE-PREFIX PRIMITIVES
+// ============================================================================
+@inline(always)
+@overflow(wrap)
+priv fn proto_varint64_len(v: u64) -> u64 {
+    if v < (1u64 << 7) { 1 }
+    else if v < (1u64 << 14) { 2 }
+    else if v < (1u64 << 21) { 3 }
+    else if v < (1u64 << 28) { 4 }
+    else if v < (1u64 << 35) { 5 }
+    else if v < (1u64 << 42) { 6 }
+    else if v < (1u64 << 49) { 7 }
+    else if v < (1u64 << 56) { 8 }
+    else if v < (1u64 << 63) { 9 }
+    else { 10 }
+}
+
+/// Reads a strictly canonical little-endian base-128 unsigned 64-bit Protobuf varint.
+/// Returns `.None` on truncation, 64-bit overflow, or non-canonical overlong encoding.
+@inline(always)
+@overflow(wrap)
+priv fn proto_get_varint64_canon(src: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let b0 = src[pos]
+    pos += 1
+    if b0 < 0x80u8 { return .Some(b0.to_u64()) }
+    let v: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7
+    for i in 1..10u64 {
+        if pos >= end { return .None }
+        let b = src[pos]
+        pos += 1
+        if i == 9 {
+            // 10th byte: only bit 0 is valid in u64, and must be nonzero for canonical encoding!
+            if b != 1u8 { return .None }
+            return .Some(v | (1u64 << 63))
+        }
+        if b < 0x80u8 {
+            if b == 0u8 { return .None } // non-canonical trailing 0x00!
+            return .Some(v | (b.to_u64() << shift))
+        }
+        v |= ((b & 0x7Fu8).to_u64()) << shift
+        shift += 7
+    }
+    .None
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn proto_put_varint64(mut dst: [u8], at: u64, v_in: u64) -> u64 {
+    let v = v_in
+    let p = at
+    while v >= 0x80u64 {
+        dst[p] = ((v & 0x7Fu64) | 0x80u64).to_u8()
+        p += 1
+        v >>= 7
+    }
+    dst[p] = v.to_u8()
+    p + 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn proto_load_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24)
+        | (src[at + 1].to_u32() << 16)
+        | (src[at + 2].to_u32() << 8)
+        | src[at + 3].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn proto_store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24) & 255).to_u8()
+    dst[at + 1] = ((v >> 16) & 255).to_u8()
+    dst[at + 2] = ((v >> 8) & 255).to_u8()
+    dst[at + 3] = (v & 255).to_u8()
+}
+
+/// Reads one length-prefixed message header at `pos` for `mode in {1, 2, 3}`.
+/// Returns `(ok, body_start, body_end)`.
+@inline(always)
+@overflow(wrap)
+priv fn proto_read_msg_prefix(src: [u8], pos: u64, end: u64, mode: u8) -> (bool, u64, u64) {
+    if mode == 1 {
+        let p = pos
+        let .Some(ml) = proto_get_varint64_canon(src, mut p, end) else { return (false, pos, pos) }
+        if ml > 0xFFFF_FFFFu64 || ml > end - p { return (false, pos, pos) }
+        return (true, p, p + ml)
+    }
+    if mode == 2 {
+        if end - pos < 5 || src[pos] != 0u8 { return (false, pos, pos) }
+        let ml = proto_load_u32_be(src, pos + 1).to_u64()
+        let bs = pos + 5
+        if ml > end - bs { return (false, pos, pos) }
+        return (true, bs, bs + ml)
+    }
+    if mode == 3 {
+        if end - pos < 4 { return (false, pos, pos) }
+        let ml = std.bytes.load_u32_le(src, pos).to_u64()
+        let bs = pos + 4
+        if ml > end - bs { return (false, pos, pos) }
+        return (true, bs, bs + ml)
+    }
+    (false, pos, pos)
+}
+
+/// Validates a single Protobuf message body `src[start..end]` and records unique tags.
+/// Returns `(ok, field_count)`.
+@overflow(wrap)
+priv fn proto_probe_msg_body(
+    src: [u8], start: u64, end: u64, mut seen_tags: [u32; 64], mut n_seen: u64,
+) -> (bool, u64) {
+    let pos = start
+    let nf: u64 = 0
+    while pos < end {
+        let .Some(tag64) = proto_get_varint64_canon(src, mut pos, end) else { return (false, 0) }
+        let wt = tag64 & 7u64
+        let fnum = tag64 >> 3
+        if fnum == 0 || fnum > 16_384 || tag64 > 0xFFFF_FFFFu64 { return (false, 0) }
+        if wt == 0 {
+            let .Some(_) = proto_get_varint64_canon(src, mut pos, end) else { return (false, 0) }
+        } else if wt == 1 {
+            if end - pos < 8 { return (false, 0) }
+            pos += 8
+        } else if wt == 5 {
+            if end - pos < 4 { return (false, 0) }
+            pos += 4
+        } else if wt == 2 {
+            let .Some(blen) = proto_get_varint64_canon(src, mut pos, end) else { return (false, 0) }
+            if blen > end - pos { return (false, 0) }
+            pos += blen
+        } else {
+            return (false, 0)
+        }
+        let t32 = tag64.to_u32()
+        let found = for i in 0..n_seen {
+            if seen_tags[i] == t32 { break true }
+        } else { false }
+        if !found {
+            if n_seen >= PROTO_MAX_COLS { return (false, 0) }
+            seen_tags[n_seen] = t32
+            n_seen += 1
+        }
+        nf += 1
+        if nf > PROTO_MAX_TMPL_LEN { return (false, 0) }
+    }
+    (pos == end && nf >= 1, nf)
+}
+
+@overflow(wrap)
+priv fn detect_proto_mode_one(src: [u8], mode: u8) -> bool {
+    let n = src.len()
+    let lim = std.num.min(n, 65_536)
+    let seen_tags = [0u32; 64]
+    let n_seen: u64 = 0
+    let pos: u64 = 0
+    let n_msgs: u64 = 0
+    let tot_fields: u64 = 0
+    while pos < lim && n_msgs < 64 {
+        let (ok, bs, be) = proto_read_msg_prefix(src, pos, n, mode)
+        if !ok {
+            // Allow clean stop if we already verified >= 16 messages and hit the 64 KiB probe cutoff
+            if n_msgs >= 16 && pos >= lim - 32_768 && pos < n { break }
+            return false
+        }
+        let mlen = be - bs
+        if mlen < 4 || mlen > 32_768 { return false }
+        let (mok, nf) = proto_probe_msg_body(src, bs, be, mut seen_tags, mut n_seen)
+        if !mok || nf < 2 { return false }
+        n_msgs += 1
+        tot_fields += nf
+        pos = be
+    }
+    if n_msgs < 16 || n_seen < 2 || n_seen > PROTO_MAX_COLS { return false }
+    if tot_fields < n_seen * 4 { return false }
+    pos >= 256 || pos == n
+}
+
+/// Zero-false-positive Protocol Buffers wire stream detector.
+/// Returns `0` (none), `1` (varint32 `writeDelimitedTo`), `2` (gRPC 5B `0x00+be32`), `3` (LE32).
+pub fn detect_proto_stream(src: [u8]) -> u8 {
+    let n = src.len()
+    if n < 256 { return 0 }
+    // Fast-reject well-known file magics (NumPy, Arrow, SQLite, WASM, PNG, ZIP, ELF, RIFF, JSON/ASCII text)
+    let b0 = src[0]
+    if b0 == 0x93u8 || b0 == 0x7Bu8 || b0 == 0x5Bu8 || b0 == 0x89u8 || b0 == 0x7Fu8 { return 0 }
+    if b0 == 0x00u8 && n >= 8 && src[1] == 0x61u8 && src[2] == 0x73u8 && src[3] == 0x6Du8 { return 0 } // WASM
+    if b0 == 0x41u8 && n >= 8 && src[1] == 0x52u8 && src[2] == 0x52u8 && src[3] == 0x4Fu8 { return 0 } // ARROW1
+    if b0 == 0x53u8 && n >= 16 && src[1] == 0x51u8 && src[2] == 0x4Cu8 && src[3] == 0x69u8 { return 0 } // SQLite
+    if b0 == 0xFFu8 && n >= 8 && src[1] == 0xFFu8 && src[2] == 0xFFu8 && src[3] == 0xFFu8 { return 0 } // Arrow stream
+
+    // Check gRPC 5-byte (`0x00 + be32`) first when byte 0 == 0x00!
+    if b0 == 0u8 && detect_proto_mode_one(src, 2) { return 2 }
+    if detect_proto_mode_one(src, 1) { return 1 }
+    if detect_proto_mode_one(src, 3) { return 3 }
+    0
+}
+
+/// Plans exact message-aligned `(offs, lens)` frame spans `<= max_blk` over a complete Protobuf stream.
+/// Targets ~1 MiB frames for DC (`<= 4 MiB` cap) so 32-core machines run all frames concurrently in 1 wave,
+/// and merges any tiny trailing runt (`< 65_536` bytes) into the prior frame whenever `<= max_blk`.
+@overflow(wrap)
+pub fn proto_plan_frames(src: [u8], mode: u8, max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if mode < 1 || mode > 3 || n < 256 || max_blk < 65_536 { return (offs, lens) }
+    let target = std.num.min(max_blk, if is_arch { max_blk } else { 1_048_576 })
+    let cur_start: u64 = 0
+    let cur_msgs: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let (ok, bs, be) = proto_read_msg_prefix(src, pos, n, mode)
+        if !ok || be <= bs || be - bs > 262_144 { return ([], []) }
+        let msg_sz = be - pos
+        if msg_sz > max_blk { return ([], []) }
+        if cur_msgs > 0 && (be - cur_start > target || be - cur_start > max_blk) {
+            offs.push(cur_start)
+            lens.push(pos - cur_start)
+            cur_start = pos
+            cur_msgs = 0
+        }
+        cur_msgs += 1
+        pos = be
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if rem < 65_536 && lens.len() > 0 && lens[lens.len() - 1] + rem <= max_blk {
+            let li = lens.len() - 1
+            let lm = lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            if rem > max_blk { return ([], []) }
+            offs.push(cur_start)
+            lens.push(rem)
+        }
+    }
+    if offs.len() == 0 { return ([], []) }
+    (offs, lens)
+}
+
+// ============================================================================
+// 2. TYPED COLUMN ENCODERS / DECODERS (VARINT64, FIXED64+ALP, FIXED32+ALP, BYTES/DICT/NESTED)
+// ============================================================================
+@overflow(wrap)
+priv fn proto_pick_alp_f64_slice(vals: [u64]) -> u8 {
+    let n = vals.len()
+    if n < 16 { return 255 }
+    let ns = std.num.min(n, 64)
+    let step = std.num.max(1, n / ns)
+    let best_se: u8 = 255
+    let best_bits: u64 = std.u64.MAX
+    // Test decimal precisions 0..=10 and round-lot scales 129..=132
+    let cands: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 129, 130, 131, 132]
+    for ci in 0..15u64 {
+        let se = cands[ci]
+        let ok_cnt: u64 = 0
+        let first_ok = true
+        let min_v: i64 = 0
+        let max_v: i64 = 0
+        let d_sum: u64 = 0
+        let prev_v: i64 = 0
+        for si in 0..ns {
+            let (ok, iv) = alp_try_round_f64(vals[si * step], se)
+            if ok {
+                ok_cnt += 1
+                if first_ok {
+                    min_v = iv; max_v = iv; prev_v = iv; first_ok = false
+                } else {
+                    if iv < min_v { min_v = iv }
+                    if iv > max_v { max_v = iv }
+                    d_sum += sql_bits_u64(sql_zz64(iv - prev_v))
+                    prev_v = iv
+                }
+            }
+        }
+        if ok_cnt * 100 >= ns * 85 {
+            let span_b = sql_bits_u64(max_v.to_u64() - min_v.to_u64()) * ok_cnt
+            let d_b = if ok_cnt > 1 { d_sum } else { 0 }
+            let est = std.num.min(span_b, d_b) + (ns - ok_cnt) * 72
+            if est < best_bits {
+                best_bits = est
+                best_se = se
+            }
+        }
+    }
+    best_se
+}
+
+@overflow(wrap)
+priv fn proto_pick_alp_f32_slice(vals: [u32]) -> u8 {
+    let n = vals.len()
+    if n < 16 { return 255 }
+    let ns = std.num.min(n, 64)
+    let step = std.num.max(1, n / ns)
+    let best_se: u8 = 255
+    let best_bits: u64 = std.u64.MAX
+    let cands: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 129, 130, 131]
+    for ci in 0..10u64 {
+        let se = cands[ci]
+        let ok_cnt: u64 = 0
+        let first_ok = true
+        let min_v: i64 = 0
+        let max_v: i64 = 0
+        let d_sum: u64 = 0
+        let prev_v: i64 = 0
+        for si in 0..ns {
+            let (ok, iv) = alp_try_round_f32(vals[si * step], se)
+            if ok {
+                ok_cnt += 1
+                if first_ok {
+                    min_v = iv; max_v = iv; prev_v = iv; first_ok = false
+                } else {
+                    if iv < min_v { min_v = iv }
+                    if iv > max_v { max_v = iv }
+                    d_sum += sql_bits_u64(sql_zz64(iv - prev_v))
+                    prev_v = iv
+                }
+            }
+        }
+        if ok_cnt * 100 >= ns * 85 {
+            let span_b = sql_bits_u64(max_v.to_u64() - min_v.to_u64()) * ok_cnt
+            let d_b = if ok_cnt > 1 { d_sum } else { 0 }
+            let est = std.num.min(span_b, d_b) + (ns - ok_cnt) * 40
+            if est < best_bits {
+                best_bits = est
+                best_se = se
+            }
+        }
+    }
+    best_se
+}
+
+/// Encodes a `wt == 0` varint64 column (`sub=0`: direct `sql_encode_i64_col`; `sub=1`: un-zigzagged `sql_encode_i64_col`).
+@overflow(wrap)
+priv fn proto_enc_col_varint(vals: [i64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = vals.len()
+    if n == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+    // Encode raw first
+    let sz0 = sql_encode_i64_col(vals, mut dst, d_at + 1, d_end, sflags)
+    if sz0 == 0 { return 0 }
+    dst[d_at] = 0u8
+    // Only test un-zigzag (`sint64`/`sint32`) when raw exceeded ~6 bits/val and both odd & even values exist
+    if n >= 16 && sz0 * 8 > n * 6 {
+        let has_odd = false
+        let has_even = false
+        let lim = std.num.min(n, 32)
+        for i in 0..lim {
+            if (vals[i].to_u64() & 1u64) != 0 { has_odd = true } else { has_even = true }
+        }
+        if has_odd && has_even {
+            let uz = Vec.filled(n, 0i64)
+            let uzm = uz.items.slice_mut(0, n)
+            for i in 0..n { uzm[i] = sql_unzz64(vals[i].to_u64()) }
+            let tmp = Vec.filled(sz0 + 64, 0u8)
+            let tm = tmp.items.slice_mut(0, tmp.len())
+            let sz1 = sql_encode_i64_col(uz, mut tm, 0, sz0, sflags)
+            if sz1 > 0 && sz1 < sz0 {
+                dst[d_at] = 1u8
+                copy_bytes(mut dst, d_at + 1, tmp, 0, sz1)
+                return 1 + sz1
+            }
+        }
+    }
+    1 + sz0
+}
+
+@overflow(wrap)
+priv fn proto_dec_col_varint(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [i64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if n == 0 { return true }
+    if pos >= s_end || out.len() < n { return false }
+    let sub = src[pos]; pos += 1
+    if sub > 1 { return false }
+    if !sql_decode_i64_col(src, mut pos, s_end, n, mut out, mut hdec, mut f10) { return false }
+    if sub == 1 {
+        for i in 0..n { out[i] = sql_zz64(out[i]).to_i64() }
+    }
+    true
+}
+
+/// Encodes a `wt == 1` Fixed64 column (`sub=2`: ALP-F64, `sub=1`: INT64 col, `sub=3`: FLT_AST, `sub=0`: raw).
+@overflow(wrap)
+priv fn proto_enc_col_fixed64(vals: [u64], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = vals.len()
+    if n == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+    // Try SIGMOD-2024 ALP-F64 first!
+    let se = proto_pick_alp_f64_slice(vals)
+    if se != 255 {
+        let p = d_at
+        dst[p] = 2u8; p += 1
+        dst[p] = se; p += 1
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        let exc_idx: Vec<u32> = []
+        let exc_val: Vec<u64> = []
+        for i in 0..n {
+            let u = vals[i]
+            let (ok, v) = alp_try_round_f64(u, se)
+            if ok { ivm[i] = v }
+            else { ivm[i] = if i > 0 { ivm[i - 1] } else { 0 }; exc_idx.push(i.to_u32()); exc_val.push(u) }
+        }
+        let isz = sql_encode_i64_col(iv, mut dst, p, d_end, sflags)
+        if isz > 0 {
+            p += isz
+            let ne = exc_idx.len()
+            if p + 8 + ne * 13 < d_end {
+                p = put_varint(mut dst, p, ne.to_u32())
+                let prev_r: u64 = 0
+                for ei in 0..ne {
+                    let idx = exc_idx[ei].to_u64()
+                    p = put_varint(mut dst, p, (idx - prev_r).to_u32())
+                    prev_r = idx + 1
+                    std.bytes.store_u64_le_slice(mut dst, p, exc_val[ei]); p += 8
+                }
+                if (p - d_at) * 100 < n * 8 * 92 { return p - d_at }
+            }
+        }
+    }
+    // Try INT64 (`sql_encode_i64_col`) vs `FLT_AST` (continuous IEEE-754 double) vs raw!
+    let iv = Vec.filled(n, 0i64)
+    let ivm = iv.items.slice_mut(0, n)
+    for i in 0..n { ivm[i] = vals[i].to_i64() }
+    let sz_i = sql_encode_i64_col(iv, mut dst, d_at + 1, d_end, sflags)
+    if sz_i > 0 {
+        dst[d_at] = 1u8
+        if sz_i * 100 <= n * 8 * 65 || n < 32 { return 1 + sz_i }
+    }
+    // Check FLT_AST if INT64 didn't crush it
+    let raw = Vec.filled(n * 8, 0u8)
+    let rm = raw.items.slice_mut(0, n * 8)
+    for i in 0..n { std.bytes.store_u64_le_slice(mut rm, i * 8, vals[i]) }
+    let best_sz = if sz_i > 0 { 1 + sz_i } else { d_end - d_at }
+    if n >= 32 {
+        let tlen = n * 8 + 128
+        let tmp = Vec.filled(tlen, 0u8)
+        let tm = tmp.items.slice_mut(0, tlen)
+        let fsz = flt_compress(raw, 8, 1, 3, mut tm, 0, tlen, (sflags & 1) != 0)
+        if fsz > 0 && 5 + fsz < best_sz && d_at + 5 + fsz <= d_end {
+            dst[d_at] = 3u8
+            std.bytes.store_u32_le_slice(mut dst, d_at + 1, fsz.to_u32())
+            copy_bytes(mut dst, d_at + 5, tmp, 0, fsz)
+            return 5 + fsz
+        }
+    }
+    if sz_i > 0 { return 1 + sz_i }
+    dst[d_at] = 0u8
+    let rsz = ct_enc_stream_flags(raw, mut dst, d_at + 1, d_end, sflags | 4u8)
+    if rsz == 0 { 0 } else { 1 + rsz }
+}
+
+@overflow(wrap)
+priv fn proto_dec_col_fixed64(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [u64],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if n == 0 { return true }
+    if pos >= s_end || out.len() < n { return false }
+    let sub = src[pos]; pos += 1
+    if sub == 0 {
+        let raw = Vec.filled(n * 8, 0u8)
+        let rm = raw.items.slice_mut(0, n * 8)
+        if !ct_dec_stream(src, mut pos, s_end, mut rm, 0, n * 8, mut hdec, mut f10) { return false }
+        for i in 0..n { out[i] = std.bytes.load_u64_le(raw, i * 8) }
+        return true
+    }
+    if sub == 1 {
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ivm, mut hdec, mut f10) { return false }
+        for i in 0..n { out[i] = iv[i].to_u64() }
+        return true
+    }
+    if sub == 2 {
+        if pos >= s_end { return false }
+        let se = src[pos]; pos += 1
+        if !(se <= 14 || (se >= 129 && se <= 134)) { return false }
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ivm, mut hdec, mut f10) { return false }
+        if se == 0 {
+            for i in 0..n { out[i] = iv[i].to_f64().to_bits() }
+        } else if se <= 14 {
+            let d10 = alp_f64_pow10(se.to_u64())
+            for i in 0..n { out[i] = (iv[i].to_f64() / d10).to_bits() }
+        } else {
+            let m10 = alp_f64_pow10((se - 128).to_u64())
+            for i in 0..n { out[i] = (iv[i].to_f64() * m10).to_bits() }
+        }
+        let .Some(ne32) = get_varint(src, mut pos, s_end) else { return false }
+        let ne = ne32.to_u64()
+        if ne > n { return false }
+        let cur: u64 = 0
+        for _ in 0..ne {
+            let .Some(g32) = get_varint(src, mut pos, s_end) else { return false }
+            let g = g32.to_u64()
+            if g > n - cur { return false }
+            cur += g
+            if cur >= n || s_end - pos < 8 { return false }
+            out[cur] = std.bytes.load_u64_le(src, pos); pos += 8
+            cur += 1
+        }
+        return true
+    }
+    if sub == 3 {
+        if s_end - pos < 4 { return false }
+        let fsz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if fsz == 0 || fsz > s_end - pos { return false }
+        let raw = Vec.filled(n * 8, 0u8)
+        let rm = raw.items.slice_mut(0, n * 8)
+        if !flt_decompress(src, pos, pos + fsz, mut rm, 0, n * 8) { return false }
+        pos += fsz
+        for i in 0..n { out[i] = std.bytes.load_u64_le(raw, i * 8) }
+        return true
+    }
+    false
+}
+
+/// Encodes a `wt == 5` Fixed32 column (`sub=2`: ALP-F32, `sub=1`: INT32 col, `sub=3`: FLT_AST, `sub=0`: raw).
+@overflow(wrap)
+priv fn proto_enc_col_fixed32(vals: [u32], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8) -> u64 {
+    let n = vals.len()
+    if n == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+    let se = proto_pick_alp_f32_slice(vals)
+    if se != 255 {
+        let p = d_at
+        dst[p] = 2u8; p += 1
+        dst[p] = se; p += 1
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        let exc_idx: Vec<u32> = []
+        let exc_val: Vec<u32> = []
+        for i in 0..n {
+            let u = vals[i]
+            let (ok, v) = alp_try_round_f32(u, se)
+            if ok { ivm[i] = v }
+            else { ivm[i] = if i > 0 { ivm[i - 1] } else { 0 }; exc_idx.push(i.to_u32()); exc_val.push(u) }
+        }
+        let isz = sql_encode_i64_col(iv, mut dst, p, d_end, sflags)
+        if isz > 0 {
+            p += isz
+            let ne = exc_idx.len()
+            if p + 8 + ne * 9 < d_end {
+                p = put_varint(mut dst, p, ne.to_u32())
+                let prev_r: u64 = 0
+                for ei in 0..ne {
+                    let idx = exc_idx[ei].to_u64()
+                    p = put_varint(mut dst, p, (idx - prev_r).to_u32())
+                    prev_r = idx + 1
+                    std.bytes.store_u32_le_slice(mut dst, p, exc_val[ei]); p += 4
+                }
+                if (p - d_at) * 100 < n * 4 * 92 { return p - d_at }
+            }
+        }
+    }
+    let iv = Vec.filled(n, 0i64)
+    let ivm = iv.items.slice_mut(0, n)
+    for i in 0..n { ivm[i] = vals[i].to_i32().to_i64() }
+    let sz_i = sql_encode_i64_col(iv, mut dst, d_at + 1, d_end, sflags)
+    if sz_i > 0 {
+        dst[d_at] = 1u8
+        if sz_i * 100 <= n * 4 * 65 || n < 32 { return 1 + sz_i }
+    }
+    let raw = Vec.filled(n * 4, 0u8)
+    let rm = raw.items.slice_mut(0, n * 4)
+    for i in 0..n { std.bytes.store_u32_le_slice(mut rm, i * 4, vals[i]) }
+    let best_sz = if sz_i > 0 { 1 + sz_i } else { d_end - d_at }
+    if n >= 32 {
+        let tlen = n * 4 + 128
+        let tmp = Vec.filled(tlen, 0u8)
+        let tm = tmp.items.slice_mut(0, tlen)
+        let fsz = flt_compress(raw, 4, 1, 3, mut tm, 0, tlen, (sflags & 1) != 0)
+        if fsz > 0 && 5 + fsz < best_sz && d_at + 5 + fsz <= d_end {
+            dst[d_at] = 3u8
+            std.bytes.store_u32_le_slice(mut dst, d_at + 1, fsz.to_u32())
+            copy_bytes(mut dst, d_at + 5, tmp, 0, fsz)
+            return 5 + fsz
+        }
+    }
+    if sz_i > 0 { return 1 + sz_i }
+    dst[d_at] = 0u8
+    let rsz = ct_enc_stream_flags(raw, mut dst, d_at + 1, d_end, sflags | 4u8)
+    if rsz == 0 { 0 } else { 1 + rsz }
+}
+
+@overflow(wrap)
+priv fn proto_dec_col_fixed32(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, mut out: [u32],
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if n == 0 { return true }
+    if pos >= s_end || out.len() < n { return false }
+    let sub = src[pos]; pos += 1
+    if sub == 0 {
+        let raw = Vec.filled(n * 4, 0u8)
+        let rm = raw.items.slice_mut(0, n * 4)
+        if !ct_dec_stream(src, mut pos, s_end, mut rm, 0, n * 4, mut hdec, mut f10) { return false }
+        for i in 0..n { out[i] = std.bytes.load_u32_le(raw, i * 4) }
+        return true
+    }
+    if sub == 1 {
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ivm, mut hdec, mut f10) { return false }
+        for i in 0..n { out[i] = iv[i].to_u32() }
+        return true
+    }
+    if sub == 2 {
+        if pos >= s_end { return false }
+        let se = src[pos]; pos += 1
+        if !(se <= 6 || (se >= 129 && se <= 133)) { return false }
+        let iv = Vec.filled(n, 0i64)
+        let ivm = iv.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ivm, mut hdec, mut f10) { return false }
+        if se == 0 {
+            for i in 0..n { out[i] = std.f32.to_bits(iv[i].to_f32()) }
+        } else if se <= 6 {
+            let d10 = alp_f32_pow10(se.to_u64())
+            for i in 0..n {
+                let fv: f32 = iv[i].to_f32() / d10
+                out[i] = std.f32.to_bits(fv)
+            }
+        } else {
+            let m10 = alp_f32_pow10((se - 128).to_u64())
+            for i in 0..n {
+                let fv: f32 = iv[i].to_f32() * m10
+                out[i] = std.f32.to_bits(fv)
+            }
+        }
+        let .Some(ne32) = get_varint(src, mut pos, s_end) else { return false }
+        let ne = ne32.to_u64()
+        if ne > n { return false }
+        let cur: u64 = 0
+        for _ in 0..ne {
+            let .Some(g32) = get_varint(src, mut pos, s_end) else { return false }
+            let g = g32.to_u64()
+            if g > n - cur { return false }
+            cur += g
+            if cur >= n || s_end - pos < 4 { return false }
+            out[cur] = std.bytes.load_u32_le(src, pos); pos += 4
+            cur += 1
+        }
+        return true
+    }
+    if sub == 3 {
+        if s_end - pos < 4 { return false }
+        let fsz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if fsz == 0 || fsz > s_end - pos { return false }
+        let raw = Vec.filled(n * 4, 0u8)
+        let rm = raw.items.slice_mut(0, n * 4)
+        if !flt_decompress(src, pos, pos + fsz, mut rm, 0, n * 4) { return false }
+        pos += fsz
+        for i in 0..n { out[i] = std.bytes.load_u32_le(raw, i * 4) }
+        return true
+    }
+    false
+}
+
+/// Checks whether a `wt == 2` column consists of structured canonical nested Protobuf sub-messages.
+@overflow(wrap)
+priv fn proto_col_looks_nested(src: [u8], offs: [u64], lens: [i64]) -> bool {
+    let n = offs.len()
+    if n < 16 { return false }
+    let ns = std.num.min(n, 32)
+    let seen = [0u32; 64]
+    let n_seen: u64 = 0
+    let tot_f: u64 = 0
+    let tot_b: u64 = 0
+    let non_ascii_tag = false
+    for i in 0..ns {
+        let l = lens[i]
+        if l < 2 || l > 4_096 { return false }
+        let lu = l.to_u64()
+        let o = offs[i]
+        let (ok, nf) = proto_probe_msg_body(src, o, o + lu, mut seen, mut n_seen)
+        if !ok { return false }
+        // Guard against plain ASCII strings coincidentally parsing as small tags (e.g. "0x08...")
+        if src[o] < 32u8 { non_ascii_tag = true }
+        tot_f += nf
+        tot_b += lu
+    }
+    non_ascii_tag && n_seen >= 1 && n_seen <= 32 && tot_f >= n_seen * 4 && tot_b >= ns * 4
+}
+
+/// Encodes a `wt == 2` bytes/string/nested-message column:
+///   - `sub = 3`: 1-level recursive nested Protobuf sub-message AST (`depth == 0` only!)
+///   - `sub = 1`: `PROTO_STR_DICT` (<= 255 unique strings, 1B indices -> 20-100x!)
+///   - `sub = 2`: `sql_encode_i64_col(lens)` + `ct_enc_stream_flags(concat_data)`
+@overflow(wrap)
+priv fn proto_enc_col_bytes(
+    src: [u8], offs: [u64], lens: [i64], depth: u8,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = offs.len()
+    if n == 0 { return 0 }
+    if d_at + 16 >= d_end { return 0 }
+
+    // 1. Try 1-level recursive nested sub-message columnarization!
+    if depth == 0 && proto_col_looks_nested(src, offs, lens) {
+        let m_lens = Vec.filled(n, 0u32)
+        let mlm = m_lens.items.slice_mut(0, n)
+        let tot_b: u64 = 0
+        for i in 0..n {
+            mlm[i] = lens[i].to_u32()
+            tot_b += lens[i].to_u64()
+        }
+        let nsz = proto_encode_records(src, offs, m_lens, 0u8, 1u8, mut dst, d_at + 5, d_end, sflags)
+        if nsz > 0 && 5 + nsz < tot_b {
+            dst[d_at] = 3u8
+            std.bytes.store_u32_le_slice(mut dst, d_at + 1, nsz.to_u32())
+            return 5 + nsz
+        }
+    }
+
+    // 2. Try `PROTO_STR_DICT` (<= 255 unique values, `nd * 4 <= n`, `dict_bytes <= 32 KiB`)!
+    if n >= 8 {
+        let dict_o: Vec<u64> = []
+        let dict_l: Vec<u32> = []
+        let htab = [0xFFFFu16; 1024]
+        let idxs = Vec.filled(n, 0u8)
+        let im = idxs.items.slice_mut(0, n)
+        let dict_ok = true
+        let dict_bytes: u64 = 0
+        for r in 0..n {
+            let rl = lens[r].to_u64()
+            let ro = offs[r]
+            let h = if rl > 0 { hash64(src[ro..ro + rl], 0x9407u64) } else { 0x9407u64 }
+            let slot = (h ^ (h >> 10)) & 1023u64
+            let found: u64 = 0xFFFF
+            loop {
+                let e = htab[slot].to_u64()
+                if e == 0xFFFF { break }
+                if dict_l[e].to_u64() == rl && (rl == 0 || sql_eq_slice(src, ro, dict_o[e], rl)) {
+                    found = e; break
+                }
+                slot = (slot + 1) & 1023u64
+            }
+            if found == 0xFFFF {
+                if dict_o.len() >= 255 || dict_bytes + rl + 4 > 32_768 { dict_ok = false; break }
+                let nid = dict_o.len()
+                htab[slot] = nid.to_u16()
+                dict_o.push(ro); dict_l.push(rl.to_u32())
+                dict_bytes += rl + 4
+                im[r] = nid.to_u8()
+            } else {
+                im[r] = found.to_u8()
+            }
+        }
+        if dict_ok && dict_o.len() > 0 && dict_o.len() * 4 <= n {
+            let p = d_at
+            dst[p] = 1u8; p += 1
+            dst[p] = dict_o.len().to_u8(); p += 1
+            for di in 0..dict_o.len() {
+                let dl = dict_l[di].to_u64()
+                if p + 8 + dl >= d_end { return 0 }
+                p = put_varint(mut dst, p, dl.to_u32())
+                if dl > 0 { copy_bytes(mut dst, p, src, dict_o[di], dl); p += dl }
+            }
+            let isz = ct_enc_stream_flags(idxs, mut dst, p, d_end, sflags | 6u8)
+            if isz == 0 { return 0 }
+            return (p + isz) - d_at
+        }
+    }
+
+    // 3. Mode 2: `sql_encode_i64_col(lens)` + concatenated payload stream!
+    let p = d_at
+    dst[p] = 2u8; p += 1
+    let lsz = sql_encode_i64_col(lens, mut dst, p, d_end, sflags)
+    if lsz == 0 { return 0 }
+    p += lsz
+    let tot_b: u64 = 0
+    for i in 0..n { tot_b += lens[i].to_u64() }
+    if p + 8 >= d_end { return 0 }
+    p = put_varint(mut dst, p, tot_b.to_u32())
+    if tot_b > 0 {
+        let cat = Vec.filled(tot_b, 0u8)
+        let cm = cat.items.slice_mut(0, tot_b)
+        let cur: u64 = 0
+        for i in 0..n {
+            let l = lens[i].to_u64()
+            if l > 0 { copy_bytes(mut cm, cur, src, offs[i], l); cur += l }
+        }
+        let dsz = ct_enc_stream_flags(cat, mut dst, p, d_end, sflags | 6u8)
+        if dsz == 0 { return 0 }
+        p += dsz
+    }
+    p - d_at
+}
+
+priv struct DecBytesCol {
+    data: Vec<u8>
+    offs: Vec<u32>
+    lens: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn proto_dec_col_bytes(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, depth: u8,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> Option<DecBytesCol> {
+    if n == 0 { return .Some(DecBytesCol { data: [], offs: [], lens: [] }) }
+    if pos >= s_end { return .None }
+    let sub = src[pos]; pos += 1
+
+    if sub == 3 {
+        if depth != 0 || s_end - pos < 4 { return .None }
+        let nsz = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+        if nsz == 0 || nsz > s_end - pos { return .None }
+        let res = proto_decode_records_nested(src, pos, pos + nsz, n, mut hdec, mut f10)
+        pos += nsz
+        return res
+    }
+
+    if sub == 1 {
+        if pos >= s_end { return .None }
+        let nd = src[pos].to_u64(); pos += 1
+        if nd == 0 { return .None }
+        let d_off = [0u64; 256]
+        let d_ln = [0u64; 256]
+        let d_tot: u64 = 0
+        for di in 0..nd {
+            let .Some(l32) = get_varint(src, mut pos, s_end) else { return .None }
+            let l = l32.to_u64()
+            if l > s_end - pos { return .None }
+            d_off[di] = pos; d_ln[di] = l
+            d_tot += l
+            pos += l
+        }
+        let dbuf = Vec.filled(d_tot + 16, 0u8)
+        let dbm = dbuf.items.slice_mut(0, d_tot + 16)
+        let dp_off = [0u64; 256]
+        let dcur: u64 = 0
+        for di in 0..nd {
+            dp_off[di] = dcur
+            let l = d_ln[di]
+            if l > 0 { copy_bytes(mut dbm, dcur, src, d_off[di], l); dcur += l }
+        }
+        let idxs = Vec.filled(n, 0u8)
+        let im = idxs.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut im, 0, n, mut hdec, mut f10) { return .None }
+        // Fast compute total decoded byte size + offsets
+        let offs = Vec.filled(n, 0u32)
+        let lens = Vec.filled(n, 0u32)
+        let om = offs.items.slice_mut(0, n)
+        let lm = lens.items.slice_mut(0, n)
+        let tot: u64 = 0
+        for r in 0..n {
+            let idx = idxs[r].to_u64()
+            if idx >= nd { return .None }
+            let dl = d_ln[idx]
+            om[r] = tot.to_u32()
+            lm[r] = dl.to_u32()
+            tot += dl
+            if tot > 67_108_864 { return .None }
+        }
+        let out_d = Vec.filled(tot + 16, 0u8)
+        let odm = out_d.items.slice_mut(0, tot + 16)
+        for r in 0..n {
+            let idx = idxs[r].to_u64()
+            let dl = d_ln[idx]
+            if dl > 0 {
+                let dst_o = offs[r].to_u64()
+                let so = dp_off[idx]
+                if dl <= 8 {
+                    std.bytes.store_u64_le_slice(mut odm, dst_o, std.bytes.load_u64_le(dbuf, so))
+                } else if dl <= 16 {
+                    std.bytes.store_u64_le_slice(mut odm, dst_o, std.bytes.load_u64_le(dbuf, so))
+                    std.bytes.store_u64_le_slice(mut odm, dst_o + 8, std.bytes.load_u64_le(dbuf, so + 8))
+                } else {
+                    copy_bytes(mut odm, dst_o, dbuf, so, dl)
+                }
+            }
+        }
+        return .Some(DecBytesCol { data: move out_d, offs: move offs, lens: move lens })
+    }
+
+    if sub == 2 {
+        let ilens = Vec.filled(n, 0i64)
+        let ilm = ilens.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut ilm, mut hdec, mut f10) { return .None }
+        let .Some(tb32) = get_varint(src, mut pos, s_end) else { return .None }
+        let tot_b = tb32.to_u64()
+        let offs = Vec.filled(n, 0u32)
+        let lens = Vec.filled(n, 0u32)
+        let om = offs.items.slice_mut(0, n)
+        let lm = lens.items.slice_mut(0, n)
+        let acc: u64 = 0
+        for r in 0..n {
+            let l_i = ilens[r]
+            if l_i < 0 { return .None }
+            let l = l_i.to_u64()
+            if l > tot_b - acc { return .None }
+            om[r] = acc.to_u32()
+            lm[r] = l.to_u32()
+            acc += l
+        }
+        if acc != tot_b { return .None }
+        let out_d = Vec.filled(tot_b, 0u8)
+        if tot_b > 0 {
+            let odm = out_d.items.slice_mut(0, tot_b)
+            if !ct_dec_stream(src, mut pos, s_end, mut odm, 0, tot_b, mut hdec, mut f10) { return .None }
+        }
+        return .Some(DecBytesCol { data: move out_d, offs: move offs, lens: move lens })
+    }
+
+    .None
+}
+
+// ============================================================================
+// 3. CORE ZERO-SCHEMA RECORD COLUMNARIZER (TOP-LEVEL & 1-LEVEL NESTED!)
+// ============================================================================
+/// Encodes a slice of Protobuf message bodies `(msg_offs[i], msg_lens[i])` into `dst[d_at..d_end]`.
+/// `mode == 0` -> nested sub-messages (no length prefix emitted on decode);
+/// `mode in 1..=3` -> top-level messages (varint32 / gRPC 5B / LE32 prefix reconstructed on decode).
+@overflow(wrap)
+priv fn proto_encode_records(
+    src: [u8], msg_offs: [u64], msg_lens: [u32], mode: u8, depth: u8,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n_msgs = msg_offs.len()
+    if n_msgs < 16 || d_at + 32 >= d_end { return 0 }
+
+    // Pass 1: Discover unique tags (<= 64) and recurring message tag-order templates (<= 64)
+    let col_tags = [0u32; 64]
+    let col_counts = [0u32; 64]
+    let n_cols: u64 = 0
+
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(256)
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    let n_tmpls: u64 = 0
+    let msg_tmpl = Vec.filled(n_msgs, 0u8)
+    let mtm = msg_tmpl.items.slice_mut(0, n_msgs)
+    let cur_seq = [0u8; 64]
+
+    for m in 0..n_msgs {
+        let start = msg_offs[m]
+        let end = start + msg_lens[m].to_u64()
+        let pos = start
+        let slen: u64 = 0
+        while pos < end {
+            let .Some(tag64) = proto_get_varint64_canon(src, mut pos, end) else { return 0 }
+            let wt = tag64 & 7u64
+            let fnum = tag64 >> 3
+            if fnum == 0 || tag64 > 0xFFFF_FFFFu64 { return 0 }
+            if wt == 0 {
+                let .Some(_) = proto_get_varint64_canon(src, mut pos, end) else { return 0 }
+            } else if wt == 1 {
+                if end - pos < 8 { return 0 }
+                pos += 8
+            } else if wt == 5 {
+                if end - pos < 4 { return 0 }
+                pos += 4
+            } else if wt == 2 {
+                let .Some(blen) = proto_get_varint64_canon(src, mut pos, end) else { return 0 }
+                if blen > end - pos { return 0 }
+                pos += blen
+            } else {
+                return 0
+            }
+            let t32 = tag64.to_u32()
+            let cid = n_cols
+            for c in 0..n_cols {
+                if col_tags[c] == t32 { cid = c; break }
+            }
+            if cid == n_cols {
+                if n_cols >= PROTO_MAX_COLS { return 0 }
+                col_tags[n_cols] = t32
+                n_cols += 1
+            }
+            col_counts[cid] += 1
+            if slen >= PROTO_MAX_TMPL_LEN { return 0 }
+            cur_seq[slen] = cid.to_u8()
+            slen += 1
+        }
+        if pos != end { return 0 }
+        // Match or register template
+        let tid = n_tmpls
+        for t in 0..n_tmpls {
+            if tmpl_len[t].to_u64() == slen {
+                let toff = tmpl_off[t].to_u64()
+                let same = for k in 0..slen {
+                    if tmpls_flat[toff + k] != cur_seq[k] { break false }
+                } else { true }
+                if same { tid = t; break }
+            }
+        }
+        if tid == n_tmpls {
+            if n_tmpls >= PROTO_MAX_TMPLS { return 0 }
+            tmpl_off[n_tmpls] = tmpls_flat.len().to_u32()
+            tmpl_len[n_tmpls] = slen.to_u8()
+            for k in 0..slen { tmpls_flat.push(cur_seq[k]) }
+            n_tmpls += 1
+        }
+        mtm[m] = tid.to_u8()
+    }
+    if n_cols == 0 || n_tmpls == 0 { return 0 }
+
+    // Pass 2: Pre-allocate typed per-column buffers and gather values in 1 linear scan!
+    let col_vi: Vec<Vec<i64>> = Vec.with_capacity(n_cols)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(n_cols)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(n_cols)
+    let col_bo: Vec<Vec<u64>> = Vec.with_capacity(n_cols)
+    let col_bl: Vec<Vec<i64>> = Vec.with_capacity(n_cols)
+    for c in 0..n_cols {
+        let wt = col_tags[c] & 7u32
+        let cnt = col_counts[c].to_u64()
+        col_vi.push(if wt == 0 { Vec.with_capacity(cnt) } else { [] })
+        col_f64.push(if wt == 1 { Vec.with_capacity(cnt) } else { [] })
+        col_f32.push(if wt == 5 { Vec.with_capacity(cnt) } else { [] })
+        col_bo.push(if wt == 2 { Vec.with_capacity(cnt) } else { [] })
+        col_bl.push(if wt == 2 { Vec.with_capacity(cnt) } else { [] })
+    }
+
+    for m in 0..n_msgs {
+        let tid = msg_tmpl[m].to_u64()
+        let toff = tmpl_off[tid].to_u64()
+        let slen = tmpl_len[tid].to_u64()
+        let pos = msg_offs[m]
+        let end = pos + msg_lens[m].to_u64()
+        for k in 0..slen {
+            let cid = tmpls_flat[toff + k].to_u64()
+            let tag = col_tags[cid]
+            // Skip canonical tag varint (already validated in Pass 1!)
+            pos += proto_varint64_len(tag.to_u64())
+            let wt = tag & 7u32
+            if wt == 0 {
+                let .Some(v) = proto_get_varint64_canon(src, mut pos, end) else { return 0 }
+                col_vi[cid].push(v.to_i64())
+            } else if wt == 1 {
+                col_f64[cid].push(std.bytes.load_u64_le(src, pos))
+                pos += 8
+            } else if wt == 5 {
+                col_f32[cid].push(std.bytes.load_u32_le(src, pos))
+                pos += 4
+            } else {
+                let .Some(blen) = proto_get_varint64_canon(src, mut pos, end) else { return 0 }
+                col_bo[cid].push(pos)
+                col_bl[cid].push(blen.to_i64())
+                pos += blen
+            }
+        }
+    }
+
+    // Pass 3: Emit compact chunk header + template stream + typed compressed columns!
+    let p = d_at
+    dst[p] = PROTO_CHUNK_MAGIC; p += 1
+    dst[p] = mode; p += 1
+    p = put_varint(mut dst, p, n_msgs.to_u32())
+    dst[p] = n_cols.to_u8(); p += 1
+    for c in 0..n_cols {
+        if p + 6 >= d_end { return 0 }
+        p = put_varint(mut dst, p, col_tags[c])
+    }
+    dst[p] = n_tmpls.to_u8(); p += 1
+    for t in 0..n_tmpls {
+        let slen = tmpl_len[t].to_u64()
+        if p + 1 + slen >= d_end { return 0 }
+        dst[p] = slen.to_u8(); p += 1
+        let toff = tmpl_off[t].to_u64()
+        for k in 0..slen { dst[p] = tmpls_flat[toff + k]; p += 1 }
+    }
+    if n_tmpls > 1 {
+        let tsz = ct_enc_stream_flags(msg_tmpl, mut dst, p, d_end, sflags | 6u8)
+        if tsz == 0 { return 0 }
+        p += tsz
+    }
+
+    for c in 0..n_cols {
+        if col_counts[c] == 0 { continue }
+        let wt = col_tags[c] & 7u32
+        let csz: u64 = if wt == 0 {
+            proto_enc_col_varint(col_vi[c], mut dst, p, d_end, sflags)
+        } else if wt == 1 {
+            proto_enc_col_fixed64(col_f64[c], mut dst, p, d_end, sflags)
+        } else if wt == 5 {
+            proto_enc_col_fixed32(col_f32[c], mut dst, p, d_end, sflags)
+        } else {
+            proto_enc_col_bytes(src, col_bo[c], col_bl[c], depth, mut dst, p, d_end, sflags)
+        }
+        if csz == 0 { return 0 }
+        p += csz
+    }
+    p - d_at
+}
+
+/// Decodes a nested (`depth == 1`, `mode == 0`) Protobuf chunk into a `DecBytesCol` (flat bytes + per-record offs/lens).
+@overflow(wrap)
+priv fn proto_decode_records_nested(
+    src: [u8], s_at: u64, s_end: u64, exp_msgs: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> Option<DecBytesCol> {
+    let pos = s_at
+    if s_end - pos < 5 || src[pos] != PROTO_CHUNK_MAGIC || src[pos + 1] != 0u8 { return .None }
+    pos += 2
+    let .Some(nm32) = get_varint(src, mut pos, s_end) else { return .None }
+    let n_msgs = nm32.to_u64()
+    if n_msgs != exp_msgs || n_msgs == 0 || pos >= s_end { return .None }
+    let n_cols = src[pos].to_u64(); pos += 1
+    if n_cols == 0 || n_cols > PROTO_MAX_COLS { return .None }
+
+    let col_tags = [0u32; 64]
+    let tag_b = [0u8; 320] // 64 * 5 bytes pre-encoded canonical tags!
+    let tag_l = [0u8; 64]
+    for c in 0..n_cols {
+        let .Some(t32) = get_varint(src, mut pos, s_end) else { return .None }
+        let wt = t32 & 7u32
+        if (t32 >> 3) == 0 || (wt != 0 && wt != 1 && wt != 2 && wt != 5) { return .None }
+        col_tags[c] = t32
+        let end_p = proto_put_varint64(mut tag_b, c * 5, t32.to_u64())
+        tag_l[c] = (end_p - c * 5).to_u8()
+    }
+    if pos >= s_end { return .None }
+    let n_tmpls = src[pos].to_u64(); pos += 1
+    if n_tmpls == 0 || n_tmpls > PROTO_MAX_TMPLS { return .None }
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(128)
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    for t in 0..n_tmpls {
+        if pos >= s_end { return .None }
+        let slen = src[pos].to_u64(); pos += 1
+        if slen > PROTO_MAX_TMPL_LEN || s_end - pos < slen { return .None }
+        tmpl_off[t] = tmpls_flat.len().to_u32()
+        tmpl_len[t] = slen.to_u8()
+        for _ in 0..slen {
+            let cid = src[pos]; pos += 1
+            if cid.to_u64() >= n_cols { return .None }
+            tmpls_flat.push(cid)
+        }
+    }
+
+    let msg_tmpl = Vec.filled(n_msgs, 0u8)
+    if n_tmpls > 1 {
+        let mtm = msg_tmpl.items.slice_mut(0, n_msgs)
+        if !ct_dec_stream(src, mut pos, s_end, mut mtm, 0, n_msgs, mut hdec, mut f10) { return .None }
+    }
+    let col_counts = [0u64; 64]
+    for m in 0..n_msgs {
+        let tid = msg_tmpl[m].to_u64()
+        if tid >= n_tmpls { return .None }
+        let toff = tmpl_off[tid].to_u64()
+        let slen = tmpl_len[tid].to_u64()
+        for k in 0..slen { col_counts[tmpls_flat[toff + k].to_u64()] += 1 }
+    }
+
+    // Decode all columns
+    let col_vi: Vec<Vec<i64>> = Vec.with_capacity(n_cols)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(n_cols)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(n_cols)
+    let col_b: Vec<DecBytesCol> = Vec.with_capacity(n_cols)
+    let tot_bytes: u64 = 0
+    for c in 0..n_cols {
+        let wt = col_tags[c] & 7u32
+        let cnt = col_counts[c]
+        tot_bytes += cnt * tag_l[c].to_u64()
+        if wt == 0 {
+            let v = Vec.filled(cnt, 0i64)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_varint(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return .None }
+            for i in 0..cnt { tot_bytes += proto_varint64_len(v[i].to_u64()) }
+            col_vi.push(move v); col_f64.push([]); col_f32.push([]); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else if wt == 1 {
+            let v = Vec.filled(cnt, 0u64)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed64(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return .None }
+            tot_bytes += cnt * 8
+            col_vi.push([]); col_f64.push(move v); col_f32.push([]); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else if wt == 5 {
+            let v = Vec.filled(cnt, 0u32)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed32(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return .None }
+            tot_bytes += cnt * 4
+            col_vi.push([]); col_f64.push([]); col_f32.push(move v); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else {
+            let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, cnt, 1u8, mut hdec, mut f10) else { return .None }
+            for i in 0..cnt {
+                let l = bc.lens[i].to_u64()
+                tot_bytes += proto_varint64_len(l) + l
+            }
+            col_vi.push([]); col_f64.push([]); col_f32.push([]); col_b.push(move bc)
+        }
+    }
+    if pos != s_end || tot_bytes > 67_108_864 { return .None }
+
+    // Reconstruct every nested message contiguously into `out_d` + record `(offs, lens)`!
+    let out_d = Vec.filled(tot_bytes, 0u8)
+    let odm = out_d.items.slice_mut(0, tot_bytes)
+    let offs = Vec.filled(n_msgs, 0u32)
+    let lens = Vec.filled(n_msgs, 0u32)
+    let om = offs.items.slice_mut(0, n_msgs)
+    let lm = lens.items.slice_mut(0, n_msgs)
+    let col_cur = [0u64; 64]
+    let opos: u64 = 0
+    for m in 0..n_msgs {
+        let m_start = opos
+        let tid = msg_tmpl[m].to_u64()
+        let toff = tmpl_off[tid].to_u64()
+        let slen = tmpl_len[tid].to_u64()
+        for k in 0..slen {
+            let cid = tmpls_flat[toff + k].to_u64()
+            let idx = col_cur[cid]; col_cur[cid] = idx + 1
+            let tl = tag_l[cid].to_u64()
+            for tb in 0..tl { odm[opos] = tag_b[cid * 5 + tb]; opos += 1 }
+            let wt = col_tags[cid] & 7u32
+            if wt == 0 {
+                opos = proto_put_varint64(mut odm, opos, col_vi[cid][idx].to_u64())
+            } else if wt == 1 {
+                std.bytes.store_u64_le_slice(mut odm, opos, col_f64[cid][idx]); opos += 8
+            } else if wt == 5 {
+                std.bytes.store_u32_le_slice(mut odm, opos, col_f32[cid][idx]); opos += 4
+            } else {
+                let bl = col_b[cid].lens[idx].to_u64()
+                opos = proto_put_varint64(mut odm, opos, bl)
+                if bl > 0 {
+                    copy_bytes(mut odm, opos, col_b[cid].data, col_b[cid].offs[idx].to_u64(), bl)
+                    opos += bl
+                }
+            }
+        }
+        om[m] = m_start.to_u32()
+        lm[m] = (opos - m_start).to_u32()
+    }
+    if opos != tot_bytes { return .None }
+    .Some(DecBytesCol { data: move out_d, offs: move offs, lens: move lens })
+}
+
+// ============================================================================
+// 4. SINGLE-CHUNK & MULTI-CHUNK PARALLEL ENTRY POINTS (DC + ARCH + STPK!)
+// ============================================================================
+@overflow(wrap)
+priv fn proto_compress_chunk(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = src.len()
+    if mode < 1 || mode > 3 || n < 256 || d_at + 32 >= d_end { return 0 }
+    let msg_offs: Vec<u64> = Vec.with_capacity(n / 64 + 16)
+    let msg_lens: Vec<u32> = Vec.with_capacity(n / 64 + 16)
+    let pos: u64 = 0
+    while pos < n {
+        let (ok, bs, be) = proto_read_msg_prefix(src, pos, n, mode)
+        if !ok { break }
+        if be <= bs || be - bs > 262_144 { return 0 }
+        msg_offs.push(bs)
+        msg_lens.push((be - bs).to_u32())
+        pos = be
+    }
+    let tail_len = n - pos
+    // Reject if too few complete messages or unparsed tail is excessive
+    if msg_offs.len() < 16 || tail_len > 32_768 || tail_len * 4 > n { return 0 }
+    let body_sz = proto_encode_records(src, msg_offs, msg_lens, mode, 0u8, mut dst, d_at, d_end, sflags)
+    if body_sz == 0 { return 0 }
+    let p = d_at + body_sz
+    if p + 5 + tail_len > d_end { return 0 }
+    p = put_varint(mut dst, p, tail_len.to_u32())
+    if tail_len > 0 { copy_bytes(mut dst, p, src, pos, tail_len); p += tail_len }
+    p - d_at
+}
+
+@overflow(wrap)
+priv fn proto_decompress_chunk(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    let pos = s_at
+    if s_end - pos < 5 || src[pos] != PROTO_CHUNK_MAGIC { return false }
+    pos += 1
+    let mode = src[pos]; pos += 1
+    if mode < 1 || mode > 3 { return false }
+    let .Some(nm32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_msgs = nm32.to_u64()
+    if n_msgs == 0 || n_msgs > orig_n || pos >= s_end { return false }
+    let n_cols = src[pos].to_u64(); pos += 1
+    if n_cols == 0 || n_cols > PROTO_MAX_COLS { return false }
+
+    let col_tags = [0u32; 64]
+    let tag_b = [0u8; 320]
+    let tag_l = [0u8; 64]
+    for c in 0..n_cols {
+        let .Some(t32) = get_varint(src, mut pos, s_end) else { return false }
+        let wt = t32 & 7u32
+        if (t32 >> 3) == 0 || (wt != 0 && wt != 1 && wt != 2 && wt != 5) { return false }
+        col_tags[c] = t32
+        let end_p = proto_put_varint64(mut tag_b, c * 5, t32.to_u64())
+        tag_l[c] = (end_p - c * 5).to_u8()
+    }
+    if pos >= s_end { return false }
+    let n_tmpls = src[pos].to_u64(); pos += 1
+    if n_tmpls == 0 || n_tmpls > PROTO_MAX_TMPLS { return false }
+    let tmpls_flat: Vec<u8> = Vec.with_capacity(128)
+    let tmpl_off = [0u32; 64]
+    let tmpl_len = [0u8; 64]
+    for t in 0..n_tmpls {
+        if pos >= s_end { return false }
+        let slen = src[pos].to_u64(); pos += 1
+        if slen > PROTO_MAX_TMPL_LEN || s_end - pos < slen { return false }
+        tmpl_off[t] = tmpls_flat.len().to_u32()
+        tmpl_len[t] = slen.to_u8()
+        for _ in 0..slen {
+            let cid = src[pos]; pos += 1
+            if cid.to_u64() >= n_cols { return false }
+            tmpls_flat.push(cid)
+        }
+    }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let msg_tmpl = Vec.filled(n_msgs, 0u8)
+    if n_tmpls > 1 {
+        let mtm = msg_tmpl.items.slice_mut(0, n_msgs)
+        if !ct_dec_stream(src, mut pos, s_end, mut mtm, 0, n_msgs, mut hdec, mut f10) { return false }
+    }
+    let col_counts = [0u64; 64]
+    for m in 0..n_msgs {
+        let tid = msg_tmpl[m].to_u64()
+        if tid >= n_tmpls { return false }
+        let toff = tmpl_off[tid].to_u64()
+        let slen = tmpl_len[tid].to_u64()
+        for k in 0..slen { col_counts[tmpls_flat[toff + k].to_u64()] += 1 }
+    }
+
+    // Decode all typed columns!
+    let col_vi: Vec<Vec<i64>> = Vec.with_capacity(n_cols)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(n_cols)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(n_cols)
+    let col_b: Vec<DecBytesCol> = Vec.with_capacity(n_cols)
+    for c in 0..n_cols {
+        let wt = col_tags[c] & 7u32
+        let cnt = col_counts[c]
+        if wt == 0 {
+            let v = Vec.filled(cnt, 0i64)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_varint(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return false }
+            col_vi.push(move v); col_f64.push([]); col_f32.push([]); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else if wt == 1 {
+            let v = Vec.filled(cnt, 0u64)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed64(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return false }
+            col_vi.push([]); col_f64.push(move v); col_f32.push([]); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else if wt == 5 {
+            let v = Vec.filled(cnt, 0u32)
+            let vm = v.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed32(src, mut pos, s_end, cnt, mut vm, mut hdec, mut f10) { return false }
+            col_vi.push([]); col_f64.push([]); col_f32.push(move v); col_b.push(DecBytesCol { data: [], offs: [], lens: [] })
+        } else {
+            let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, cnt, 0u8, mut hdec, mut f10) else { return false }
+            col_vi.push([]); col_f64.push([]); col_f32.push([]); col_b.push(move bc)
+        }
+    }
+
+    let .Some(tl32) = get_varint(src, mut pos, s_end) else { return false }
+    let tail_len = tl32.to_u64()
+    if tail_len > s_end - pos || pos + tail_len != s_end || tail_len > orig_n { return false }
+    let tail_off = pos
+
+    // Precompute per-template duplicate-column flag so mode==1 never zeroes a 512B array per message!
+    let tmpl_dup = [false; 64]
+    for t in 0..n_tmpls {
+        let toff = tmpl_off[t].to_u64()
+        let slen = tmpl_len[t].to_u64()
+        let seen_mask: u64 = 0
+        let dup = for k in 0..slen {
+            let bit = 1u64 << tmpls_flat[toff + k].to_u64()
+            if (seen_mask & bit) != 0 { break true }
+            seen_mask |= bit
+        } else { false }
+        tmpl_dup[t] = dup
+    }
+    let tmp_cur = [0u64; 64]
+
+    // Reconstruct every message directly into `dst[d_at..d_at + orig_n]`!
+    let col_cur = [0u64; 64]
+    let opos = d_at
+    let body_end = d_at + orig_n - tail_len
+    for m in 0..n_msgs {
+        let tid = msg_tmpl[m].to_u64()
+        let toff = tmpl_off[tid].to_u64()
+        let slen = tmpl_len[tid].to_u64()
+
+        if mode == 1 {
+            // Compute exact body length in registers (zero stack zeroing in the common non-dup case!)
+            let mlen: u64 = 0
+            if !tmpl_dup[tid] {
+                for k in 0..slen {
+                    let cid = tmpls_flat[toff + k].to_u64()
+                    let idx = col_cur[cid]
+                    mlen += tag_l[cid].to_u64()
+                    let wt = col_tags[cid] & 7u32
+                    if wt == 0 {
+                        mlen += proto_varint64_len(col_vi[cid][idx].to_u64())
+                    } else if wt == 1 {
+                        mlen += 8
+                    } else if wt == 5 {
+                        mlen += 4
+                    } else {
+                        let bl = col_b[cid].lens[idx].to_u64()
+                        mlen += proto_varint64_len(bl) + bl
+                    }
+                }
+            } else {
+                for k in 0..slen {
+                    let cid = tmpls_flat[toff + k].to_u64()
+                    let idx = col_cur[cid] + tmp_cur[cid]
+                    tmp_cur[cid] += 1
+                    mlen += tag_l[cid].to_u64()
+                    let wt = col_tags[cid] & 7u32
+                    if wt == 0 {
+                        mlen += proto_varint64_len(col_vi[cid][idx].to_u64())
+                    } else if wt == 1 {
+                        mlen += 8
+                    } else if wt == 5 {
+                        mlen += 4
+                    } else {
+                        let bl = col_b[cid].lens[idx].to_u64()
+                        mlen += proto_varint64_len(bl) + bl
+                    }
+                }
+                for k in 0..slen { tmp_cur[tmpls_flat[toff + k].to_u64()] = 0 }
+            }
+            let plen = proto_varint64_len(mlen)
+            if plen + mlen > body_end - opos { return false }
+            opos = proto_put_varint64(mut dst, opos, mlen)
+            for k in 0..slen {
+                let cid = tmpls_flat[toff + k].to_u64()
+                let idx = col_cur[cid]; col_cur[cid] = idx + 1
+                let tl = tag_l[cid].to_u64()
+                for tb in 0..tl { dst[opos] = tag_b[cid * 5 + tb]; opos += 1 }
+                let wt = col_tags[cid] & 7u32
+                if wt == 0 {
+                    opos = proto_put_varint64(mut dst, opos, col_vi[cid][idx].to_u64())
+                } else if wt == 1 {
+                    std.bytes.store_u64_le_slice(mut dst, opos, col_f64[cid][idx]); opos += 8
+                } else if wt == 5 {
+                    std.bytes.store_u32_le_slice(mut dst, opos, col_f32[cid][idx]); opos += 4
+                } else {
+                    let bl = col_b[cid].lens[idx].to_u64()
+                    opos = proto_put_varint64(mut dst, opos, bl)
+                    if bl > 0 {
+                        let so = col_b[cid].offs[idx].to_u64()
+                        if bl <= 8 && so + 8 <= col_b[cid].data.len() && opos + 8 <= dst.len() {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(col_b[cid].data, so))
+                        } else if bl <= 16 && so + 16 <= col_b[cid].data.len() && opos + 16 <= dst.len() {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(col_b[cid].data, so))
+                            std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(col_b[cid].data, so + 8))
+                        } else {
+                            copy_bytes(mut dst, opos, col_b[cid].data, so, bl)
+                        }
+                        opos += bl
+                    }
+                }
+            }
+        } else {
+            // Mode 2 (gRPC 5B) or Mode 3 (LE32): reserve fixed header, emit fields, backpatch length!
+            let hdr_sz: u64 = if mode == 2 { 5 } else { 4 }
+            if hdr_sz > body_end - opos { return false }
+            let hdr_at = opos
+            opos += hdr_sz
+            let body_at = opos
+            for k in 0..slen {
+                let cid = tmpls_flat[toff + k].to_u64()
+                let idx = col_cur[cid]; col_cur[cid] = idx + 1
+                let tl = tag_l[cid].to_u64()
+                if tl > body_end - opos { return false }
+                for tb in 0..tl { dst[opos] = tag_b[cid * 5 + tb]; opos += 1 }
+                let wt = col_tags[cid] & 7u32
+                if wt == 0 {
+                    let v = col_vi[cid][idx].to_u64()
+                    let vl = proto_varint64_len(v)
+                    if vl > body_end - opos { return false }
+                    opos = proto_put_varint64(mut dst, opos, v)
+                } else if wt == 1 {
+                    if 8 > body_end - opos { return false }
+                    std.bytes.store_u64_le_slice(mut dst, opos, col_f64[cid][idx]); opos += 8
+                } else if wt == 5 {
+                    if 4 > body_end - opos { return false }
+                    std.bytes.store_u32_le_slice(mut dst, opos, col_f32[cid][idx]); opos += 4
+                } else {
+                    let bl = col_b[cid].lens[idx].to_u64()
+                    let bll = proto_varint64_len(bl)
+                    if bll + bl > body_end - opos { return false }
+                    opos = proto_put_varint64(mut dst, opos, bl)
+                    if bl > 0 {
+                        let so = col_b[cid].offs[idx].to_u64()
+                        if bl <= 8 && so + 8 <= col_b[cid].data.len() && opos + 8 <= dst.len() {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(col_b[cid].data, so))
+                        } else if bl <= 16 && so + 16 <= col_b[cid].data.len() && opos + 16 <= dst.len() {
+                            std.bytes.store_u64_le_slice(mut dst, opos, std.bytes.load_u64_le(col_b[cid].data, so))
+                            std.bytes.store_u64_le_slice(mut dst, opos + 8, std.bytes.load_u64_le(col_b[cid].data, so + 8))
+                        } else {
+                            copy_bytes(mut dst, opos, col_b[cid].data, so, bl)
+                        }
+                        opos += bl
+                    }
+                }
+            }
+            let mlen = opos - body_at
+            if mode == 2 {
+                dst[hdr_at] = 0u8
+                proto_store_u32_be(mut dst, hdr_at + 1, mlen.to_u32())
+            } else {
+                std.bytes.store_u32_le_slice(mut dst, hdr_at, mlen.to_u32())
+            }
+        }
+    }
+
+    if opos != body_end { return false }
+    if tail_len > 0 {
+        copy_bytes(mut dst, opos, src, tail_off, tail_len)
+        opos += tail_len
+    }
+    opos == d_at + orig_n
+}
+
+/// Sequential single-chunk `PROTO_AST` compressor (used inside parallel multi-frame `Engine` DC frames!).
+pub fn proto_compress_seq(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, try_fse10: bool,
+) -> u64 {
+    let sflags: u8 = if try_fse10 { 1u8 } else { 0u8 }
+    proto_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+}
+
+/// Parallel multi-chunk `PROTO_AST` compressor (`0x82` message-aligned chunks for large 4-8 MiB archival frames!).
+/// `pflags`: bit 0 = `try_fse10`, bit 1 = `inner_par`.
+@overflow(wrap)
+pub fn proto_compress_par(
+    src: [u8], mode: u8, mut dst: [u8], d_at: u64, d_end: u64, pflags: u8,
+) -> u64 needs { std.tasks.Tasks } {
+    let n = src.len()
+    let sflags = pflags & 1u8
+    let inner_par = (pflags & 2u8) != 0
+    if !inner_par || n <= 1_048_576 {
+        return proto_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+    }
+
+    // Split on exact message boundaries into ~512 KiB chunks!
+    let c_offs: Vec<u64> = []
+    let c_lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let cur_msgs: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let (ok, bs, be) = proto_read_msg_prefix(src, pos, n, mode)
+        if !ok { break }
+        if be <= bs || be - bs > 262_144 { return 0 }
+        if cur_msgs >= 16 && (be - cur_start) > PROTO_CHUNK_PAR_TARGET {
+            c_offs.push(cur_start)
+            c_lens.push(pos - cur_start)
+            cur_start = pos
+            cur_msgs = 0
+        }
+        cur_msgs += 1
+        pos = be
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if cur_msgs < 16 && c_offs.len() > 0 {
+            let li = c_lens.len() - 1
+            let lm = c_lens.items.slice_mut(li, li + 1)
+            lm[0] = lm[0] + rem
+        } else {
+            c_offs.push(cur_start)
+            c_lens.push(rem)
+        }
+    }
+    let nc = c_offs.len()
+    if nc <= 1 || nc > 64 {
+        return proto_compress_chunk(src, mode, mut dst, d_at, d_end, sflags)
+    }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let so = co_v[ci]
+        let sl = cl_v[ci]
+        let cap = sl + 256
+        let buf = Vec.filled(cap, 0u8)
+        let bm = buf.items.slice_mut(0, cap)
+        let sz = proto_compress_chunk(src[so..so + sl], mode, mut bm, 0, cap, sflags)
+        (sz, move buf)
+    })
+    let hdr_sz = 2 + nc * 8
+    let tot_c = hdr_sz
+    for i in 0..nc {
+        let sz = parts[i].0
+        if sz == 0 { return 0 }
+        tot_c += sz
+    }
+    if d_at + tot_c > d_end { return 0 }
+    let p = d_at
+    dst[p] = PROTO_MULTI_MAGIC; p += 1
+    dst[p] = nc.to_u8(); p += 1
+    for i in 0..nc {
+        std.bytes.store_u32_le_slice(mut dst, p, c_lens[i].to_u32()); p += 4
+        std.bytes.store_u32_le_slice(mut dst, p, parts[i].0.to_u32()); p += 4
+    }
+    for i in 0..nc {
+        let sz = parts[i].0
+        copy_bytes(mut dst, p, parts[i].1, 0, sz)
+        p += sz
+    }
+    p - d_at
+}
+
+/// Sequential `PROTO_AST` decompressor (handles both single-chunk `0x50` and multi-chunk `0x82`!).
+@overflow(wrap)
+pub fn proto_decompress_seq(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if src[s_at] == PROTO_CHUNK_MAGIC {
+        return proto_decompress_chunk(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != PROTO_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc == 0 || nc > 64 || s_end - s_at < 2 + nc * 8 { return false }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let op = d_at
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        if !proto_decompress_chunk(src, cp, cp + cl, mut dst, op, ul) { return false }
+        cp += cl; op += ul; sum_u += ul
+    }
+    cp == s_end && sum_u == orig_n
+}
+
+/// Parallel `PROTO_AST` decompressor (dispatches multi-chunk `0x82` chunks concurrently!).
+@overflow(wrap)
+pub fn proto_decompress_par(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, inner_par: bool,
+) -> bool needs { std.tasks.Tasks } {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if !inner_par || src[s_at] == PROTO_CHUNK_MAGIC {
+        return proto_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    if src[s_at] != PROTO_MULTI_MAGIC || s_end - s_at < 2 { return false }
+    let nc = src[s_at + 1].to_u64()
+    if nc <= 1 || nc > 64 || s_end - s_at < 2 + nc * 8 {
+        return proto_decompress_seq(src, s_at, s_end, mut dst, d_at, orig_n)
+    }
+    let hp = s_at + 2
+    let cp = hp + nc * 8
+    let c_offs = Vec.filled(nc, 0u64)
+    let c_lens = Vec.filled(nc, 0u64)
+    let u_offs = Vec.filled(nc, 0u64)
+    let u_lens = Vec.filled(nc, 0u64)
+    let com = c_offs.items.slice_mut(0, nc)
+    let clm = c_lens.items.slice_mut(0, nc)
+    let uom = u_offs.items.slice_mut(0, nc)
+    let ulm = u_lens.items.slice_mut(0, nc)
+    let sum_u: u64 = 0
+    for i in 0..nc {
+        let ul = std.bytes.load_u32_le(src, hp + i * 8).to_u64()
+        let cl = std.bytes.load_u32_le(src, hp + i * 8 + 4).to_u64()
+        if ul == 0 || cl == 0 || ul > orig_n - sum_u || cl > s_end - cp { return false }
+        com[i] = cp; clm[i] = cl
+        uom[i] = sum_u; ulm[i] = ul
+        cp += cl; sum_u += ul
+    }
+    if cp != s_end || sum_u != orig_n { return false }
+
+    let ids: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ids.push(i) }
+    let co_v = c_offs.view_of()
+    let cl_v = c_lens.view_of()
+    let ul_v = u_lens.view_of()
+    let parts = std.tasks.par_map(ids, |ci| {
+        let ul = ul_v[ci]
+        let out = Vec.filled(ul, 0u8)
+        let om = out.items.slice_mut(0, ul)
+        let ok = proto_decompress_chunk(src, co_v[ci], co_v[ci] + cl_v[ci], mut om, 0, ul)
+        (ok, move out)
+    })
+    for i in 0..nc {
+        if !parts[i].0 { return false }
+        copy_bytes(mut dst, d_at + u_offs[i], parts[i].1, 0, u_lens[i])
+    }
+    true
+}
