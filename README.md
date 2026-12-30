@@ -120,12 +120,28 @@ Uncompressed 8-bit RGB/RGBA images (PPM/BMP/TGA/raw rasters) and sequencing bioi
   <img src="assets/charts/spatial_and_sensors.png" alt="Zero-Schema 3D LiDAR/PLY Point Clouds and Multi-Channel Clinical ECG/Seismic AST (SPATIAL_AST): STRATOS v1.20.0 vs libbsc -b4, Zstd -19, Zstd -3, and LZ4" width="100%" />
 </p>
 
+### 9. Modality-Aware Seekable Multi-File Directory Archive (`stratos pack` / `list` / `unpack` — `STPK` v1, NEW in `v1.21.0`!)
+
+Traditional `tar | zstd` / `tar | libbsc` pipelines destroy file boundaries, mix unrelated data modalities inside every block (preventing specialized transforms from firing), and force you to decompress gigabytes just to extract a single file. STRATOS `v1.21.0` introduces its **16th pure-Blood module** ([`src/archive.blood`](src/archive.blood), `0` `unsafe`, `0` warnings, `0` advice): **`STPK` v1**, a bounded-RAM, 32-core pooled-wave, path-traversal-hardened multi-file directory archiver built directly on `STR5` + `STSK`! Small code/config files (`< 32 KiB`) are solid-grouped by extension for cross-file LZ/BWT context, while large/structured/media/binary/pre-compressed files start cleanly on dedicated `STR5` frame boundaries with per-file `Img8Hint`/`SpatialHint` propagation — giving **100% AST activation AND `O(1)` single-file random extraction (`--only`) via OS `pread`**!
+
+On a **249.77 MB, 28-file real-world mixed engineering directory** spanning 9 modalities (16 Pure-Blood source files, Markdown docs, 33.5 MB CRLF CSV, 33.6 MB 4-schema K8s JSON, 27.6 MB 4K RGB photo, 33.6 MB 16-bit WAV audio, 34.0 MB ASPRS LAS LiDAR, 33.6 MB 12-lead ECG, 33.6 MB LLM `BF16` weights, 7.8 MB Clang `RV64GC` ELF, and 10.5 MB pre-compressed ZIP):
+
+- **`STPK-arch-max`:** **`67.30% (3.06×, 81.69 MB)` @ `570 MB/s` Pack (`438 ms`) / `1.47 GB/s` Verify** — **`+17.47 pp` (`43.6 MB`!) SMALLER than `tar | Zstd -19` (`49.83%`, `125.3 MB`, `2,016 ms`) at `4.6×` faster packing**, and **`+12.98 pp` (`32.4 MB`!) SMALLER than `tar | libbsc -b4` (`54.32%`, `114.1 MB`, `811 ms`) at `1.85×` faster packing & `2.61×` faster verify!**
+- **`STPK-fast`:** **`66.37% (2.97×, 83.99 MB)` @ `1,093 MB/s` Pack (`229 ms`!) / `2.28 GB/s` Verify (`109 ms`) / `1.59 GB/s` Disk Unpack** — **`8.8×` faster packing & `41.3 MB` smaller than `tar | Zstd -19`**!
+- **`STPK-turbo`:** **`58.59% (2.41×, 103.4 MB)` @ `1,378 MB/s` Pack (`181 ms`!) / `2.17 GB/s` Verify** — even `turbo` beats BOTH `tar | libbsc -b4` (`+4.27 pp`) AND `tar | Zstd -19` (`+8.76 pp`)!
+- **Instant `O(1)` Random Access (`pread`):** `stratos list` reads only the 48B trailer + manifest in **`0.31 ms`**; `stratos unpack --only mixed_project_bench/src/core.blood` decodes **`1/492` frames in `1.20 ms`** (vs scanning 250 MB in `tar | zstd`!); extracting the 33.5 MB CSV takes **`16.95–18.53 ms`** (`4/51` or `64/492` frames) with full per-file `hash64` verification!
+
+<p align="center">
+  <img src="assets/charts/multifile_archive.png" alt="STRATOS v1.21.0 STPK Modality-Aware Seekable Multi-File Directory Archive vs tar+LZ4, tar+Zstd, and tar+libbsc" width="100%" />
+</p>
+
 ---
 
 ## The 10-Second Scorecard
 
 | Use Case | STRATOS Mode | STRATOS Result | Native C Competitor | Plain-English Takeaway |
 |---|---|---:|---:|---|
+| **Multi-File Seekable Directory Archives** (`pack`/`list`/`unpack --only` — NEW `v1.21.0`!) | `STPK` `fast` / `arch-max` / `turbo` | 250 MB 28-file 9-modality project: `arch-max` **67.30%** (`3.06×`, `81.7 MB` @ `438 ms`) · `fast` **66.37%** (`84.0 MB` @ **`1.09 GB/s` pack / `2.28 GB/s` verify**) · `list` **`0.31 ms`** · `--only` **`1.20 ms` (`1/492` frames!)** | `tar \| libbsc -b4`: 54.32% (`114.1 MB`, no seek) · `tar \| Zstd -19`: 49.83% (`125.3 MB`, `2,016 ms`, no seek) · `tar \| Zstd -3`: 44.42% (`138.8 MB`) | **`+17.5 pp` (`43.6 MB`) smaller than `tar \| Zstd -19` at `4.6–8.8×` faster packing, `+13.0 pp` smaller than `tar \| libbsc`, PLUS `0.31 ms` list & `1.20 ms` `O(1)` single-file extraction!** |
 | **3D LiDAR / PLY Point Clouds & Clinical / Seismic Sensors** (zero schema! — NEW `v1.20.0`!) | `fast` / `turbo` / `high` / `arch-max` | LAS **79.12%** (`4.79×` @ **13.0–31.3 GB/s D**) · KITTI `XYZI` **43.05%** (`20.2–27.6 D`) · PLY **62.77%** (`15.7–26.2 D`) · 12-Lead ECG **66.40%** (`17.6–21.8 D`) · Seismic **75.35%** (`16.2–25.0 D`) | `libbsc -b4`: 41.7% / 9.4% / 30.7% / 58.0% / 47.4% (`110–418 MB/s` D) · `Zstd -19`: 53.2% / 7.4% / 35.6% / 41.8% / 46.5% · `LZ4`: `<24%` | **Crushes `libbsc -b4` & `Zstd -19` by `+8.4 to +37.4 pp` across ALL 5 formats at `13–31 GB/s` D (`40–183× libbsc`!)** with ZERO schema! |
 | **Lossless 8-Bit RGB/RGBA Images** (PPM/BMP/TGA/Raw, zero schema! — NEW `v1.17.0`!) | `arch-max` / `arch-fast` / `fast` / `turbo` | 4K Photo **81.89%** (`5.52×` @ **0.90 / 0.92 GB/s**; `arch-f` **81.64% @ 1.07 / 1.21 GB/s**; `fast` **78.13% @ 3.89 / 6.16 GB/s**) · 32b UI RGBA **90.90%** (`10.99×` @ **1.69 / 1.45 GB/s**; `arch-f` **90.72% @ 1.77 / 1.88 GB/s**) | Dedicated `WebP-LL`: 79.95% (`11.2 / 99.9 MB/s`) · 90.62% (`16.1 / 152.6 MB/s`) · `PNG -9`: 70.6% / 87.8% · `QOI`: 61.8% / 82.3% | **Crushes dedicated `WebP-LL` (`+1.94 / +0.28 pp` at `80–110×` C & `9.2–12.3×` D!), `PNG -9`, `JPEG-LS`, `QOI`, `Zstd -19`, & `libbsc`** with ZERO schema! |
 | **Genomic Sequencing FASTQ & Reference FASTA** (zero schema! — NEW `v1.17.0`!) | `fast` / `arch-max` | Illumina FASTQ **88.42%** (`8.63×` @ **3.26 / 8.07 GB/s** `fast`) · Human-Chr FASTA **76.05%** (`4.18×` @ **2.41 / 11.33 GB/s** `fast`) | `libbsc -b4`: 87.76% (`411 / 629 MB/s`) · 74.85% (`200 / 322 MB/s`) · `Zstd -19`: 85.24% / 72.45% (`33–45 MB/s` C) | **Beats `libbsc -b4` (`+0.66 / +1.20 pp` at `8–12×` C & `13–35×` D!) & `Zstd -19` (`+3.18 / +3.60 pp` at `73–74×` C!)** with ZERO schema! |
@@ -166,7 +182,13 @@ Grab ready-to-run binaries (CLI + shared library + `stratos.h`) for **Linux (`x8
 ### 2. CLI in 15 Seconds
 
 ```sh
-# Compress a file with a random-access seek index
+# Pack an entire directory into a modality-aware O(1) seekable archive (NEW in v1.21.0!)
+stratos pack project.stpk ./src ./data README.md --profile fast
+stratos list project.stpk                                       # Instant 0.3 ms manifest listing!
+stratos unpack project.stpk ./out --only data/orders.csv        # O(1) single-file random extraction!
+stratos verify project.stpk                                     # Full bounded-RAM hash64 + CRC check!
+
+# Compress a single file with a random-access seek index
 stratos compress input.bin archive.str5 --profile fast --seek
 
 # Train a FASTCOVER dictionary from samples & compress with it (NEW in v1.18.0!)

@@ -1,0 +1,1571 @@
+/// STRATOS `STPK` v1 — Pure-Blood Bounded-RAM Modality-Aware Seekable Multi-File Archive.
+/// Zero `unsafe`, zero C dependencies, `O(1)` manifest listing & single-file random extraction
+/// via `std.sys.Fs.read_exact_at` + `STR5` + `STSK`, 32-core parallel bounded-RAM waves, and
+/// strict fail-closed path-traversal / per-file `hash64` / per-frame `CRC` / stream-digest checks.
+namespace stratos
+
+pub const STPK_VERSION: u8 = 1
+pub const STPK_TRAILER_BYTES: u64 = 48
+pub const STPK_MAX_PATH_LEN: u64 = 4_096
+pub const STPK_MAX_ENTRIES: u64 = 2_000_000
+pub const STPK_MAX_MANIFEST_BYTES: u64 = 134_217_728
+pub const STPK_FILE_HASH_SEED: u64 = 0x5354_504B_4649_4C45u64
+pub const STPK_TRAILER_SEED: u32 = 0x5354_504Bu32
+pub const STPK_MANIFEST_SEED: u32 = 0x5354_504Du32
+
+pub struct StpkEntry {
+    pub path: str
+    pub file_size: u64
+    pub logical_offset: u64
+    pub file_hash64: u64
+    pub is_dir: bool
+}
+
+@derive(Copy)
+pub struct StpkTrailer {
+    pub str5_len: u64
+    pub manifest_clen: u64
+    pub manifest_ulen: u64
+    pub entry_count: u64
+    pub manifest_hash32: u32
+    pub version: u8
+    pub flags: u8
+}
+
+@derive(Copy)
+pub struct StpkPackStats {
+    pub n_files: u64
+    pub n_dirs: u64
+    pub n_skipped_special: u64
+    pub n_frames: u64
+    pub total_raw_bytes: u64
+    pub archive_bytes: u64
+}
+
+@derive(Copy)
+pub struct StpkUnpackStats {
+    pub n_files: u64
+    pub n_dirs: u64
+    pub bytes_written: u64
+    pub frames_decoded: u64
+    pub frames_total: u64
+}
+
+priv struct PackInputItem {
+    host_path: str
+    rel_path: str
+    ext: str
+    file_size: u64
+    modality: u8
+    isolated: bool
+    is_dir: bool
+}
+
+priv struct PackBlock {
+    data: Vec<u8>
+    img_hint: Img8Hint
+    sp_hint: SpatialHint
+    blk_off: u64
+    seq: u64
+    uncomp_off: u64
+}
+
+priv struct PackWaveOut {
+    data: Vec<u8>
+    csz: u32
+    ulen: u32
+    ctf: u8
+    fh32: u32
+    fh64: u64
+}
+
+priv struct UnpackWaveOut {
+    data: Vec<u8>
+    fh64: u64
+    ok: bool
+    chk_fail: bool
+}
+
+// ============================================================================
+// 1. STRICT PATH VALIDATION, NORMALIZATION & MODALITY CLASSIFICATION
+// ============================================================================
+priv fn stpk_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Validates a canonical POSIX archive-relative path (fail-closed against traversal, absolute paths,
+/// backslashes, Windows drive letters, control bytes, empty components, and `.` / `..`).
+pub fn stpk_validate_rel_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || n > STPK_MAX_PATH_LEN { return false }
+    if path.byte(0) == 47 || path.byte(n - 1) == 47 { return false } // leading/trailing '/'
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let is_end = i == n || path.byte(i) == 47
+        if !is_end {
+            let b = path.byte(i)
+            if b == 92 || b < 32 || b == 127 { return false } // '\\' or control byte
+        } else {
+            let slen = i - seg_start
+            if slen == 0 { return false } // "//"
+            if slen == 1 && path.byte(seg_start) == 46 { return false } // "."
+            if slen == 2 && path.byte(seg_start) == 46 && path.byte(seg_start + 1) == 46 { return false } // ".."
+            if slen >= 2 && path.byte(seg_start + 1) == 58 { return false } // Windows drive "C:"
+            if path.byte(seg_start) == 58 { return false }
+            seg_start = i + 1
+        }
+    }
+    true
+}
+
+/// Extracts clean leaf basename from a host path (strips trailing `/` and `\`).
+priv fn stpk_host_leaf(host_path: str) -> str {
+    let end = host_path.len()
+    while end > 0 && (host_path.byte(end - 1) == 47 || host_path.byte(end - 1) == 92) {
+        end -= 1
+    }
+    if end == 0 { return "" }
+    let start = end
+    while start > 0 && host_path.byte(start - 1) != 47 && host_path.byte(start - 1) != 92 {
+        start -= 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { out.push_byte(host_path.byte(i)) }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn stpk_join_rel(prefix: str, leaf: str) -> str {
+    if prefix.is_empty() { return leaf.clone() }
+    if leaf.is_empty() { return prefix.clone() }
+    "${prefix}/${leaf}"
+}
+
+priv fn stpk_join_host(base: str, rel: str) -> str {
+    if base.is_empty() { return rel.clone() }
+    if rel.is_empty() { return base.clone() }
+    let lb = base.byte(base.len() - 1)
+    if lb == 47 || lb == 92 { "${base}${rel}" } else { "${base}/${rel}" }
+}
+
+priv fn stpk_parent_rel(rel: str) -> str {
+    let n = rel.len()
+    if n == 0 { return "" }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if rel.byte(i) == 47 {
+            let b = std.bytes.Bytes.with_capacity(i)
+            for k in 0..i { b.push_byte(rel.byte(k)) }
+            return (try b.to_str()).ok() ?? ""
+        }
+    }
+    ""
+}
+
+priv fn stpk_ext_lower(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let dot = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 47 || b == 92 { break }
+        if b == 46 { dot = i; break }
+    }
+    if dot >= n || dot + 1 >= n { return "" }
+    let elen = n - (dot + 1)
+    if elen > 16 { return "" }
+    let out = std.bytes.Bytes.with_capacity(elen)
+    for k in (dot + 1)..n { out.push_byte(stpk_ascii_lower_byte(path.byte(k))) }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn stpk_cmp_str(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let m = std.num.min(na, nb)
+    for i in 0..m {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+/// Classifies a file into `(modality_group, is_isolated)`:
+/// - Large/structured/media/binary/pre-compressed files get their OWN clean `STR5` frame boundary
+///   so every zero-schema AST fires at 100% strength AND single-file `--only` extraction is `O(1)`!
+/// - Small text/code/config files (`< 32 KiB`) are grouped by `(modality, ext)` into solid `STR5`
+///   frames so sibling files share LZ/BWT context across files!
+priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8, bool) {
+    if !isolate_large {
+        // Pure solid mode still sorts by extension modality so similar files stay adjacent!
+        if ext == "zip" || ext == "gz" || ext == "zst" || ext == "xz" || ext == "7z" || ext == "bz2"
+            || ext == "lz4" || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+            || ext == "avif" || ext == "mp4" || ext == "mkv" || ext == "mp3" || ext == "ogg"
+            || ext == "flac" || ext == "pdf" || ext == "woff2" || ext == "jar" || ext == "whl"
+        {
+            return (6, false)
+        }
+        if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" { return (1, false) }
+        if ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "bmp" || ext == "tga" || ext == "raw" || ext == "dcm" { return (2, false) }
+        if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" { return (3, false) }
+        if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" { return (4, false) }
+        if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
+            || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
+            || ext == "dylib" || ext == "o" || ext == "a" || ext == "wasm"
+        {
+            return (5, false)
+        }
+        return (0, false)
+    }
+
+    // Group 6: Already-compressed / media (>= 4 KiB isolated so 45 GB/s raw bypass never pollutes text!)
+    if ext == "zip" || ext == "gz" || ext == "zst" || ext == "xz" || ext == "7z" || ext == "bz2"
+        || ext == "lz4" || ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+        || ext == "avif" || ext == "mp4" || ext == "mkv" || ext == "mp3" || ext == "ogg"
+        || ext == "flac" || ext == "pdf" || ext == "woff2" || ext == "jar" || ext == "whl"
+    {
+        return (6, fsize >= 4_096)
+    }
+    // Group 1: Columnar text (CSV/TSV/NDJSON >= 8 KiB, JSON >= 32 KiB -> isolated for COL_TEXT_AST v2!)
+    if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" {
+        return (1, fsize >= 8_192)
+    }
+    if ext == "json" && fsize >= 32_768 {
+        return (1, true)
+    }
+    // Group 2: Lossless 8/16-bit images (>= 8 KiB -> isolated for IMG8_V3 / MED16_V3 + Img8Hint!)
+    if ext == "ppm" || ext == "pgm" || ext == "pbm" || ext == "bmp" || ext == "tga" || ext == "raw" || ext == "dcm" {
+        return (2, fsize >= 8_192)
+    }
+    // Group 3: Lossless PCM audio & Genomics FASTQ/FASTA (>= 8 KiB -> isolated for PCM_AST / DNA_AST!)
+    if ext == "wav" || ext == "pcm" || ext == "fastq" || ext == "fq" || ext == "fasta" || ext == "fa" || ext == "fna" {
+        return (3, fsize >= 8_192)
+    }
+    // Group 4: 3D LiDAR / PLY point clouds (>= 8 KiB -> isolated for SPATIAL_AST + SpatialHint!)
+    if ext == "las" || ext == "ply" || ext == "pcd" || ext == "xyz" {
+        return (4, fsize >= 8_192)
+    }
+    // Group 5: Scientific/ML float tensors, clinical/seismic binary, telemetry & executables (>= 16 KiB)
+    if ext == "bin" || ext == "npy" || ext == "safetensors" || ext == "pt" || ext == "gguf"
+        || ext == "dat" || ext == "elf" || ext == "dll" || ext == "exe" || ext == "so"
+        || ext == "dylib" || ext == "o" || ext == "a" || ext == "wasm"
+    {
+        return (5, fsize >= 16_384)
+    }
+    // Group 0: Small code/text/config (< 32 KiB solid-grouped by ext!) vs Group 7 (>= 32 KiB isolated!)
+    if fsize >= 32_768 {
+        return (7, true)
+    }
+    if ext == "blood" || ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp"
+        || ext == "rs" || ext == "go" || ext == "py" || ext == "js" || ext == "ts" || ext == "java"
+        || ext == "sh" || ext == "ps1" || ext == "md" || ext == "txt" || ext == "rst" || ext == "toml"
+        || ext == "yaml" || ext == "yml" || ext == "ini" || ext == "cfg" || ext == "xml"
+        || ext == "html" || ext == "css" || ext == "sql" || ext == "json"
+    {
+        return (0, false)
+    }
+    (8, false)
+}
+
+// ============================================================================
+// 2. DIRECTORY WALKER (NO SYMLINK FOLLOWING, DETERMINISTIC, CYCLE-SAFE)
+// ============================================================================
+priv fn stpk_collect_dir(
+    host_dir: str, rel_prefix: str, isolate_large: bool,
+    mut items: Vec<PackInputItem>, mut seen: Set<str>, mut skipped: u64,
+) -> Result<(), Status> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(host_dir) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    entries.sort_by(|a, b| stpk_cmp_str(a.name, b.name))
+    let has_child = false
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let kind = entries[i].kind
+        if kind == .Symlink || kind == .Other {
+            skipped += 1
+            continue
+        }
+        let child_host = stpk_join_host(host_dir, name)
+        let child_rel = stpk_join_rel(rel_prefix, name)
+        if !stpk_validate_rel_path(child_rel) { return .Err(.InvalidArg) }
+        has_child = true
+        if kind == .Dir {
+            match stpk_collect_dir(child_host, child_rel, isolate_large, mut items, mut seen, mut skipped) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+        } else if kind == .File {
+            if seen.contains(child_rel) { return .Err(.InvalidArg) }
+            let st = match try std.sys.Fs.lstat(child_host) {
+                .Ok(s) => s
+                .Err(_) => return .Err(.IoError)
+            }
+            if st.kind != .File {
+                skipped += 1
+                continue
+            }
+            seen.insert(child_rel.clone())
+            let ext = stpk_ext_lower(child_rel)
+            let (mod_g, iso) = stpk_classify_modality(ext, st.len, isolate_large)
+            items.push(PackInputItem {
+                host_path: move child_host,
+                rel_path: move child_rel,
+                ext: move ext,
+                file_size: st.len,
+                modality: mod_g,
+                isolated: iso,
+                is_dir: false,
+            })
+        }
+    }
+    // Preserve empty directories explicitly!
+    if !has_child && !rel_prefix.is_empty() {
+        if !seen.contains(rel_prefix) {
+            seen.insert(rel_prefix.clone())
+            items.push(PackInputItem {
+                host_path: "",
+                rel_path: rel_prefix.clone(),
+                ext: "",
+                file_size: 0,
+                modality: 0,
+                isolated: false,
+                is_dir: true,
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn stpk_collect_inputs(
+    inputs: [str], isolate_large: bool,
+) -> Result<(Vec<PackInputItem>, u64), Status> needs { std.sys.Fs } {
+    if inputs.len() == 0 { return .Err(.InvalidArg) }
+    let items: Vec<PackInputItem> = []
+    let seen: Set<str> = Set.new()
+    let skipped: u64 = 0
+    for i in 0..inputs.len() {
+        let p = inputs[i]
+        let st = match try std.sys.Fs.lstat(p) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.IoError)
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            skipped += 1
+            continue
+        }
+        let leaf = stpk_host_leaf(p)
+        if st.kind == .Dir {
+            let rel_root = if leaf == "." || leaf == ".." || leaf.is_empty() || !stpk_validate_rel_path(leaf) { "" } else { leaf }
+            match stpk_collect_dir(p, rel_root, isolate_large, mut items, mut seen, mut skipped) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+        } else if st.kind == .File {
+            if !stpk_validate_rel_path(leaf) { return .Err(.InvalidArg) }
+            if seen.contains(leaf) { return .Err(.InvalidArg) }
+            seen.insert(leaf.clone())
+            let ext = stpk_ext_lower(leaf)
+            let (mod_g, iso) = stpk_classify_modality(ext, st.len, isolate_large)
+            items.push(PackInputItem {
+                host_path: p.clone(),
+                rel_path: move leaf,
+                ext: move ext,
+                file_size: st.len,
+                modality: mod_g,
+                isolated: iso,
+                is_dir: false,
+            })
+        }
+    }
+    if items.len() > STPK_MAX_ENTRIES { return .Err(.FrameTooLarge) }
+
+    // Sort deterministically: dirs first, then by (modality, isolated, ext, rel_path)
+    items.sort_by(|a, b| {
+        if a.is_dir != b.is_dir {
+            return if a.is_dir { .Less } else { .Greater }
+        }
+        if a.modality < b.modality { return .Less }
+        if a.modality > b.modality { return .Greater }
+        if a.isolated != b.isolated {
+            return if !a.isolated { .Less } else { .Greater }
+        }
+        let ce = stpk_cmp_str(a.ext, b.ext)
+        if ce != .Equal { return ce }
+        stpk_cmp_str(a.rel_path, b.rel_path)
+    })
+    .Ok((items, skipped))
+}
+
+// ============================================================================
+// 3. MANIFEST & 48-BYTE TRAILER SERIALIZATION / VALIDATION
+// ============================================================================
+@overflow(wrap)
+priv fn stpk_encode_manifest(entries: [StpkEntry]) -> Vec<u8> {
+    let est: u64 = 16
+    for i in 0..entries.len() { est += 28 + entries[i].path.len() }
+    let b = std.bytes.Bytes.with_capacity(est)
+    b.push_byte(0x53); b.push_byte(0x54); b.push_byte(0x50); b.push_byte(0x4D) // "STPM"
+    b.push_byte(STPK_VERSION)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b.push_u64_le(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        b.push_u16_le(e.path.len().to_u16())
+        b.push_byte(if e.is_dir { 1u8 } else { 0u8 })
+        b.push_byte(0u8)
+        b.push_u64_le(e.file_size)
+        b.push_u64_le(e.logical_offset)
+        b.push_u64_le(e.file_hash64)
+        b.push_str(e.path)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@overflow(wrap)
+priv fn stpk_decode_manifest(raw: [u8], exp_entries: u64) -> Result<Vec<StpkEntry>, Status> {
+    let n = raw.len()
+    if n < 16 || !is_magic4(raw, 0, 0x53, 0x54, 0x50, 0x4D) { return .Err(.CorruptHeader) }
+    if raw[4] != STPK_VERSION || raw[5] != 0 || std.bytes.load_u16_le(raw, 6) != 0 { return .Err(.CorruptHeader) }
+    let cnt = std.bytes.load_u64_le(raw, 8)
+    if cnt != exp_entries || cnt > STPK_MAX_ENTRIES { return .Err(.CorruptHeader) }
+    let pos: u64 = 16
+    let out: Vec<StpkEntry> = Vec.with_capacity(cnt)
+    let seen: Set<str> = Set.new()
+    for _ in 0..cnt {
+        if pos + 28 > n { return .Err(.Truncated) }
+        let plen = std.bytes.load_u16_le(raw, pos).to_u64()
+        let efl = raw[pos + 2]
+        let rsv = raw[pos + 3]
+        if (efl >> 1) != 0 || rsv != 0 || plen == 0 || plen > STPK_MAX_PATH_LEN { return .Err(.CorruptHeader) }
+        let fsize = std.bytes.load_u64_le(raw, pos + 4)
+        let loff = std.bytes.load_u64_le(raw, pos + 12)
+        let fh64 = std.bytes.load_u64_le(raw, pos + 20)
+        pos += 28
+        if pos + plen > n { return .Err(.Truncated) }
+        let pstr = match try std.text.from_utf8_slice(raw[pos..pos + plen]) {
+            .Ok(s) => s
+            .Err(_) => return .Err(.CorruptHeader)
+        }
+        pos += plen
+        if !stpk_validate_rel_path(pstr) || seen.contains(pstr) { return .Err(.CorruptHeader) }
+        let is_dir = (efl & 1) != 0
+        if is_dir && (fsize != 0 || loff != 0 || fh64 != 0) { return .Err(.CorruptHeader) }
+        if !is_dir && fsize == 0 && fh64 != 0 { return .Err(.CorruptHeader) }
+        if fsize > STR5_MAX_OUT || loff > STR5_MAX_OUT - fsize { return .Err(.CorruptHeader) }
+        seen.insert(pstr.clone())
+        out.push(StpkEntry {
+            path: move pstr,
+            file_size: fsize,
+            logical_offset: loff,
+            file_hash64: fh64,
+            is_dir,
+        })
+    }
+    if pos != n { return .Err(.CorruptHeader) }
+    .Ok(out)
+}
+
+@overflow(wrap)
+priv fn stpk_encode_trailer(t: StpkTrailer) -> [u8; 48] {
+    let buf = [0u8; 48]
+    buf[0] = 0x53; buf[1] = 0x54; buf[2] = 0x50; buf[3] = 0x4B // "STPK"
+    buf[4] = t.version
+    buf[5] = t.flags
+    buf[6] = 0; buf[7] = 0
+    std.bytes.store_u64_le_slice(mut buf, 8, t.str5_len)
+    std.bytes.store_u64_le_slice(mut buf, 16, t.manifest_clen)
+    std.bytes.store_u64_le_slice(mut buf, 24, t.manifest_ulen)
+    std.bytes.store_u64_le_slice(mut buf, 32, t.entry_count)
+    std.bytes.store_u32_le_slice(mut buf, 40, t.manifest_hash32)
+    let th = frame_hash32(buf[0..44], STPK_TRAILER_SEED)
+    std.bytes.store_u32_le_slice(mut buf, 44, th)
+    buf
+}
+
+@overflow(wrap)
+pub fn stpk_parse_trailer(buf: [u8], file_len: u64) -> Result<StpkTrailer, Status> {
+    if buf.len() != STPK_TRAILER_BYTES || file_len < STR5_HDR_BYTES + STPK_TRAILER_BYTES {
+        return .Err(.CorruptHeader)
+    }
+    if !is_magic4(buf, 0, 0x53, 0x54, 0x50, 0x4B) { return .Err(.CorruptHeader) }
+    if buf[4] != STPK_VERSION || buf[5] != 0 || buf[6] != 0 || buf[7] != 0 { return .Err(.CorruptHeader) }
+    let exp_th = std.bytes.load_u32_le(buf, 44)
+    let got_th = frame_hash32(buf[0..44], STPK_TRAILER_SEED)
+    if got_th != exp_th { return .Err(.ChecksumMismatch) }
+    let str5_len = std.bytes.load_u64_le(buf, 8)
+    let m_clen = std.bytes.load_u64_le(buf, 16)
+    let m_ulen = std.bytes.load_u64_le(buf, 24)
+    let ecnt = std.bytes.load_u64_le(buf, 32)
+    let mh32 = std.bytes.load_u32_le(buf, 40)
+    if str5_len < STR5_HDR_BYTES + STSK_LOCATOR_BYTES || m_clen == 0 || m_clen > STPK_MAX_MANIFEST_BYTES
+        || m_ulen < 16 || m_ulen > STPK_MAX_MANIFEST_BYTES || ecnt > STPK_MAX_ENTRIES
+    {
+        return .Err(.CorruptHeader)
+    }
+    if str5_len > file_len - STPK_TRAILER_BYTES || m_clen != (file_len - STPK_TRAILER_BYTES) - str5_len {
+        return .Err(.CorruptHeader)
+    }
+    .Ok(StpkTrailer {
+        str5_len,
+        manifest_clen: m_clen,
+        manifest_ulen: m_ulen,
+        entry_count: ecnt,
+        manifest_hash32: mh32,
+        version: buf[4],
+        flags: buf[5],
+    })
+}
+
+/// Fast `O(1)` probe: checks if an open archive file has a valid `STPK` multi-file trailer.
+pub fn stpk_probe_file(path: str) -> Option<StpkTrailer> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => f
+        .Err(_) => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = (try std.sys.Fs.size(fd)).ok() ?? 0
+    if fsize < STR5_HDR_BYTES + STPK_TRAILER_BYTES { return .None }
+    let tr_raw = match try std.sys.Fs.read_exact_at(fd, fsize - STPK_TRAILER_BYTES, STPK_TRAILER_BYTES) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    match stpk_parse_trailer(tr_raw, fsize) {
+        .Ok(tr) => .Some(tr)
+        .Err(_) => .None
+    }
+}
+
+// ============================================================================
+// 4. O(1) DISK-LEVEL `STSK` LOADER & MANIFEST READER (`read_exact_at` ONLY!)
+// ============================================================================
+@overflow(wrap)
+priv fn stpk_read_manifest_fd(fd: std.os.Fd, fsize: u64) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    if fsize < STR5_HDR_BYTES + STPK_TRAILER_BYTES { return .Err(.Truncated) }
+    let tr_raw = match try std.sys.Fs.read_exact_at(fd, fsize - STPK_TRAILER_BYTES, STPK_TRAILER_BYTES) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    let tr = match stpk_parse_trailer(tr_raw, fsize) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let m_comp = match try std.sys.Fs.read_exact_at(fd, tr.str5_len, tr.manifest_clen) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    if frame_hash32(m_comp, STPK_MANIFEST_SEED) != tr.manifest_hash32 {
+        return .Err(.ChecksumMismatch)
+    }
+    let m_raw = Vec.filled(tr.manifest_ulen, 0u8)
+    let mm = m_raw.items.slice_mut(0, tr.manifest_ulen)
+    let dsz = match decompress(m_comp, mut mm, Dict.empty(), 1) {
+        .Ok(z) => z
+        .Err(e) => return .Err(e)
+    }
+    if dsz != tr.manifest_ulen { return .Err(.CorruptPayload) }
+    let entries = match stpk_decode_manifest(m_raw, tr.entry_count) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    .Ok((tr, entries))
+}
+
+@overflow(wrap)
+priv fn stpk_load_seek_index_fd(
+    fd: std.os.Fd, str5_len: u64,
+) -> Result<(SeekIndex, u64, bool), Status> needs { std.sys.Fs } {
+    if str5_len < STR5_HDR_BYTES + STR5_FRAME_HDR + STSK_LOCATOR_BYTES { return .Err(.CorruptHeader) }
+    let hdr = match try std.sys.Fs.read_exact_at(fd, 0, STR5_HDR_BYTES) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    let info = match inspect_frame(hdr) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    if info.format != .Str5 { return .Err(.CorruptHeader) }
+
+    let loc_buf = match try std.sys.Fs.read_exact_at(fd, str5_len - STSK_LOCATOR_BYTES, STSK_LOCATOR_BYTES) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    if !is_magic4(loc_buf, 0, 0x53, 0x35, 0x53, 0x4B) { return .Err(.NoSeekTable) }
+    let stsk_tot = std.bytes.load_u32_le(loc_buf, 4).to_u64()
+    let tot_u = std.bytes.load_u64_le(loc_buf, 8)
+    let nf = std.bytes.load_u32_le(loc_buf, 16).to_u64()
+    let ublk = std.bytes.load_u32_le(loc_buf, 20)
+    let first_off = std.bytes.load_u32_le(loc_buf, 24).to_u64()
+    let exp_th = std.bytes.load_u32_le(loc_buf, 28)
+
+    if stsk_tot < 8 + STSK_LOCATOR_BYTES || stsk_tot > str5_len - STR5_HDR_BYTES { return .Err(.CorruptHeader) }
+    if nf > 4_000_000 || 8 + nf * 12 + STSK_LOCATOR_BYTES != stsk_tot { return .Err(.CorruptHeader) }
+    if first_off != STR5_HDR_BYTES || tot_u > STR5_MAX_OUT { return .Err(.CorruptHeader) }
+
+    let stsk_start = str5_len - stsk_tot
+    let has_dig = (info.flags & 4) != 0
+    let trailer_b = STR5_FRAME_HDR + (if has_dig { 8 } else { 0 })
+    if stsk_start < STR5_HDR_BYTES + trailer_b { return .Err(.CorruptHeader) }
+    let frames_end = stsk_start - trailer_b
+
+    // Read EOS + optional stream digest + full STSK table in ONE contiguous read_exact_at!
+    let tail = match try std.sys.Fs.read_exact_at(fd, frames_end, trailer_b + stsk_tot) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    // Verify EOS header at tail[0..16]
+    if std.bytes.load_u32_le(tail, 0) != 0 || std.bytes.load_u32_le(tail, 4) != 0
+        || tail[8] != CODEC_EOS || tail[9] != 0 || std.bytes.load_u16_le(tail, 10) != (nf & 0xFFFF).to_u16()
+    {
+        return .Err(.CorruptHeader)
+    }
+    let exp_dig: u64 = if has_dig { std.bytes.load_u64_le(tail, STR5_FRAME_HDR) } else { 0 }
+    let stsk = tail[trailer_b..trailer_b + stsk_tot]
+    if !is_magic4(stsk, 0, 0x53, 0x54, 0x53, 0x4B) || std.bytes.load_u32_le(stsk, 4).to_u64() != nf {
+        return .Err(.CorruptHeader)
+    }
+    let got_th = hash64(stsk[0..stsk_tot - 4], STSK_FOOT_SEED).to_u32()
+    if got_th != exp_th { return .Err(.ChecksumMismatch) }
+
+    let entries: Vec<SeekEntry> = Vec.with_capacity(nf)
+    let uoff: u64 = 0
+    let coff = first_off
+    let p: u64 = 8
+    for i in 0..nf {
+        let csz = std.bytes.load_u32_le(stsk, p)
+        let usz = std.bytes.load_u32_le(stsk, p + 4)
+        let fl = std.bytes.load_u32_le(stsk, p + 8)
+        p += 12
+        if csz.to_u64() < STR5_FRAME_HDR || usz > STR5_MAX_BLK || (nf > 1 && usz == 0) || coff + csz.to_u64() > frames_end {
+            return .Err(.CorruptHeader)
+        }
+        if ublk != 0 {
+            if i + 1 < nf && usz != ublk { return .Err(.CorruptHeader) }
+            if i + 1 == nf && usz > ublk { return .Err(.CorruptHeader) }
+        }
+        entries.push(SeekEntry {
+            uncomp_offset: uoff,
+            comp_offset: coff,
+            uncomp_size: usz,
+            comp_size: csz,
+            flags: fl,
+        })
+        uoff += usz.to_u64()
+        coff += csz.to_u64()
+    }
+    if uoff != tot_u || coff != frames_end { return .Err(.CorruptHeader) }
+    .Ok((
+        SeekIndex {
+            entries,
+            total_uncomp_size: tot_u,
+            uniform_blk_size: ublk,
+            dict_id: info.dict_id,
+            hdr_flags: info.flags,
+            profile: info.profile,
+        },
+        exp_dig,
+        has_dig,
+    ))
+}
+
+// ============================================================================
+// 5. BOUNDED-RAM 32-CORE PARALLEL WAVE PACKER (`stpk_pack`)
+// ============================================================================
+priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile, force_st: bool) -> (Img8Hint, SpatialHint) {
+    if force_st || is_rpc_profile(prof) || file_size < 16_384 || first_blk.len() < 16_384 {
+        return (Img8Hint.none(), SpatialHint.none())
+    }
+    let img_h = detect_img8_header(first_blk)
+    if img_h.w > 0 { return (img_h, SpatialHint.none()) }
+    let sp_h = detect_spatial_header(first_blk, file_size)
+    if sp_h.rec_len > 0 { return (Img8Hint.none(), sp_h) }
+    if file_size >= 65_536 && first_blk.len() >= 65_536 {
+        let plen = std.num.min(first_blk.len(), 262_144)
+        let b0 = first_blk[0..plen]
+        if !is_block_incompressible(b0) {
+            let spf = detect_spatial_raw_f32(b0)
+            if spf.rec_len > 0 {
+                spf.data_end = file_size
+                return (Img8Hint.none(), spf)
+            }
+            let (fb, _, _) = detect_float_tensor(b0)
+            let (pb, _, _) = if fb == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
+            if fb == 0 && pb == 0 {
+                let spi = detect_spatial_raw_int(b0)
+                if spi.rec_len > 0 {
+                    spi.data_end = file_size
+                    return (Img8Hint.none(), spi)
+                }
+            }
+        }
+    }
+    (Img8Hint.none(), SpatialHint.none())
+}
+
+@overflow(wrap)
+priv fn stpk_flush_pack_wave(
+    mut pending: Vec<PackBlock>, out_fd: std.os.Fd, mut out_pos: u64,
+    prof: Profile, params: Params, dict: Dict, nt: u64, is_arch: bool,
+    mut seek_entries: Vec<SeekEntry>, mut stream_hash: u64,
+    enc_pool: std.sync.Mutex<Vec<Box<WorkerEnc>>>, mut wave_out: std.bytes.Bytes,
+) -> Result<(), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let cnt = pending.len()
+    if cnt == 0 { return .Ok(()) }
+    let force_st = (params.flags & FLAG_FORCE_STRIDE) != 0
+    let inner_par = is_arch && cnt < nt && nt > 1
+    let outs: Vec<PackWaveOut> = if cnt > 1 && nt > 1 {
+        std.tasks.for_n_bounded(cnt, std.num.min(cnt, nt), |wi| {
+            let blk = pending[wi].data.view_of()
+            let ulen = blk.len()
+            let seq = pending[wi].seq
+            let h64 = frame_hash64(blk, seq.to_u32())
+            if !force_st && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
+                PackWaveOut { data: [], csz: ulen.to_u32(), ulen: ulen.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 }
+            } else {
+                let wb = enc_pool.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+                let wm = wb.view_of_mut()
+                let scratch = std.mem.take(mut wm[0].scratch)
+                let cap = ulen + 65_536
+                if scratch.len() < cap { scratch = Vec.filled(cap, 0u8) }
+                let slen = scratch.len()
+                let sm = scratch.items.slice_mut(0, slen)
+                let (csz, ctf) = compress_one_frame_payload_hints(
+                    blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st,
+                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].blk_off,
+                )
+                let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
+                    scratch.slice(0, csz)
+                } else { [] }
+                wm[0].scratch = move scratch
+                enc_pool.with(|mut p| { p.push(move wb) })
+                PackWaveOut { data: move cdata, csz: csz.to_u32(), ulen: ulen.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 }
+            }
+        })
+    } else {
+        let v: Vec<PackWaveOut> = Vec.with_capacity(cnt)
+        let wb = enc_pool.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+        let wm = wb.view_of_mut()
+        for wi in 0..cnt {
+            let blk = pending[wi].data.view_of()
+            let ulen = blk.len()
+            let seq = pending[wi].seq
+            let h64 = frame_hash64(blk, seq.to_u32())
+            if !force_st && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
+                v.push(PackWaveOut { data: [], csz: ulen.to_u32(), ulen: ulen.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
+            } else {
+                let scratch = std.mem.take(mut wm[0].scratch)
+                let cap = ulen + 65_536
+                if scratch.len() < cap { scratch = Vec.filled(cap, 0u8) }
+                let slen = scratch.len()
+                let sm = scratch.items.slice_mut(0, slen)
+                let (csz, ctf) = compress_one_frame_payload_hints(
+                    blk, mut sm, 0, slen, prof, params, dict, mut wm[0], is_arch && nt > 1, !force_st,
+                    pending[wi].img_hint, pending[wi].sp_hint, pending[wi].blk_off,
+                )
+                let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
+                    scratch.slice(0, csz)
+                } else { [] }
+                wm[0].scratch = move scratch
+                v.push(PackWaveOut { data: move cdata, csz: csz.to_u32(), ulen: ulen.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 })
+            }
+        }
+        enc_pool.with(|mut p| { p.push(move wb) })
+        v
+    }
+
+    wave_out.clear()
+    let hdr16 = [0u8; 16]
+    for wi in 0..cnt {
+        let o = outs[wi]
+        let csz = o.csz.to_u64()
+        let ulen = o.ulen.to_u64()
+        if ulen > 0 && csz == 0 { return .Err(.Internal) }
+        std.bytes.store_u32_le_slice(mut hdr16, 0, o.csz)
+        std.bytes.store_u32_le_slice(mut hdr16, 4, o.ulen)
+        hdr16[8] = o.ctf
+        hdr16[9] = 3u8 // valid frame + frame_hash32
+        std.bytes.store_u16_le_slice(mut hdr16, 10, (pending[wi].seq & 0xFFFF).to_u16())
+        std.bytes.store_u32_le_slice(mut hdr16, 12, o.fh32)
+        wave_out.push_bytes(hdr16)
+        if csz > 0 {
+            let pay: [u8] = if o.ctf == CODEC_RAW { pending[wi].data.view_of() } else { o.data.view_of() }
+            wave_out.push_bytes(pay[0..csz])
+        }
+        let fbytes = STR5_FRAME_HDR + csz
+        seek_entries.push(SeekEntry {
+            uncomp_offset: pending[wi].uncomp_off,
+            comp_offset: out_pos,
+            uncomp_size: o.ulen,
+            comp_size: fbytes.to_u32(),
+            flags: 1,
+        })
+        out_pos += fbytes
+        stream_hash ^= o.fh64
+    }
+    if wave_out.len() > 0 {
+        match try std.sys.Fs.write_all(out_fd, wave_out.view_of()) {
+            .Ok(_) => ()
+            .Err(_) => return .Err(.IoError)
+        }
+    }
+    pending.clear()
+    .Ok(())
+}
+
+/// Reads up to `want` bytes directly from `fd` into a fresh `Vec<u8>` (zero intermediate copy!).
+priv fn stpk_read_chunk_fd(fd: std.os.Fd, want: u64) -> Result<Vec<u8>, Status> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    while out.len() < want {
+        let rem = want - out.len()
+        let got = match try std.sys.Fs.read_some_max(fd, mut out, rem) {
+            .Ok(k) => k
+            .Err(_) => {
+                // Fallback for virtual layers without read_some_max
+                let tmp = std.bytes.Bytes.with_capacity(std.num.min(rem, 65_536))
+                let k2 = match try std.sys.Fs.read_some(fd, mut tmp) {
+                    .Ok(z) => z
+                    .Err(_) => return .Err(.IoError)
+                }
+                if k2 > 0 {
+                    let tv = tmp.view_of()
+                    out.push_bytes(tv[0..std.num.min(k2, rem)])
+                }
+                std.num.min(k2, rem)
+            }
+        }
+        if got == 0 { break }
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Packs one or more files/directories into a seekable modality-aware `STPK` archive in bounded RAM.
+@overflow(wrap)
+pub fn stpk_pack(
+    out_archive: str, inputs: [str], params_in: Params, dict: Dict, isolate_large: bool,
+) -> Result<StpkPackStats, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (items, skipped) = match stpk_collect_inputs(inputs, isolate_large) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+
+    let prof = if params_in.profile == .Auto { Profile.Fast } else { params_in.profile }
+    if is_rpc_profile(prof) { return .Err(.InvalidArg) }
+    let p = params_in
+    p.profile = prof
+    p.tx_mode = .Storage
+    p.flags = (p.flags | FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST) & 0x0Fu32
+
+    let total_raw: u64 = 0
+    let n_files: u64 = 0
+    let n_dirs: u64 = 0
+    for i in 0..items.len() {
+        if items[i].is_dir { n_dirs += 1 }
+        else {
+            n_files += 1
+            if items[i].file_size > STR5_MAX_OUT - total_raw { return .Err(.FrameTooLarge) }
+            total_raw += items[i].file_size
+        }
+    }
+
+    let bsz = effective_block_size(prof, .Storage, p.block_size, std.num.max(total_raw, 524_288), false).to_u64()
+    let b_log: u64 = 12
+    while (1u64 << b_log) < bsz && b_log < 23 { b_log += 1 }
+    let hw = std.tasks.Tasks.width()
+    let nt: u64 = if p.num_threads > 0 { std.num.min(p.num_threads.to_u64(), 64) } else { std.num.min(hw, 32) }
+    let nt = if nt < 1 { 1 } else { nt }
+    let is_arch = is_arch_profile(prof)
+    let wave_cap: u64 = if is_arch { std.num.min(nt, 8) } else { std.num.min(nt, 32) }
+
+    let out_fd = match try std.sys.Fs.open(out_archive, .Truncate) {
+        .Ok(fd) => fd
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+
+    // Write 32B STR5 Header (exact content_size = total_raw!)
+    let hdr32 = [0u8; 32]
+    hdr32[0] = 0x53; hdr32[1] = 0x54; hdr32[2] = 0x52; hdr32[3] = 0x35
+    hdr32[4] = STR5_VERSION
+    hdr32[5] = profile_to_u8(prof)
+    hdr32[6] = tx_mode_to_u8(.Storage)
+    hdr32[7] = b_log.to_u8()
+    let has_dict = dict.data.len() > 0 && dict.id != 0
+    let hfl: u16 = 1u16 | 2u16 | 4u16 | (if has_dict { 8u16 } else { 0u16 })
+    std.bytes.store_u16_le_slice(mut hdr32, 8, hfl)
+    std.bytes.store_u32_le_slice(mut hdr32, 12, if has_dict { dict.id } else { 0 })
+    std.bytes.store_u64_le_slice(mut hdr32, 16, total_raw)
+    std.bytes.store_u64_le_slice(mut hdr32, 24, p.stream_id)
+    let hh16 = str5_hdr_hash16(hdr32, 0)
+    std.bytes.store_u16_le_slice(mut hdr32, 10, hh16)
+    match try std.sys.Fs.write_all(out_fd, hdr32) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.IoError)
+    }
+
+    let out_pos: u64 = STR5_HDR_BYTES
+    let stream_hash: u64 = 0
+    let seek_entries: Vec<SeekEntry> = []
+    let manifest_entries: Vec<StpkEntry> = Vec.with_capacity(items.len())
+    let pending: Vec<PackBlock> = Vec.with_capacity(wave_cap)
+    let enc_pool = std.sync.Mutex.new(Vec.new<Box<WorkerEnc>>())
+    defer { let _ = std.sync.Mutex.into_inner(move enc_pool) }
+    let wave_out = std.bytes.Bytes.with_capacity(4_194_304)
+
+    let logical_off: u64 = 0
+    let frame_seq: u64 = 0
+    let solid_buf = std.bytes.Bytes.with_capacity(bsz)
+    let solid_start_off: u64 = 0
+    let cur_solid_mod: u8 = 255
+    let force_st = (p.flags & FLAG_FORCE_STRIDE) != 0
+
+    for idx in 0..items.len() {
+        let it = items[idx]
+        if it.is_dir {
+            manifest_entries.push(StpkEntry {
+                path: it.rel_path.clone(),
+                file_size: 0,
+                logical_offset: 0,
+                file_hash64: 0,
+                is_dir: true,
+            })
+            continue
+        }
+        if it.file_size == 0 {
+            manifest_entries.push(StpkEntry {
+                path: it.rel_path.clone(),
+                file_size: 0,
+                logical_offset: 0,
+                file_hash64: 0,
+                is_dir: false,
+            })
+            continue
+        }
+
+        // Flush solid accumulator whenever switching modality group or entering an isolated file!
+        if solid_buf.len() > 0 && (it.isolated || it.modality != cur_solid_mod) {
+            let svec = std.bytes.Bytes.into_vec(move solid_buf)
+            solid_buf = std.bytes.Bytes.with_capacity(bsz)
+            pending.push(PackBlock {
+                data: move svec,
+                img_hint: Img8Hint.none(),
+                sp_hint: SpatialHint.none(),
+                blk_off: 0,
+                seq: frame_seq,
+                uncomp_off: solid_start_off,
+            })
+            frame_seq += 1
+            if pending.len() >= wave_cap {
+                match stpk_flush_pack_wave(mut pending, out_fd, mut out_pos, prof, p, dict, nt, is_arch, mut seek_entries, mut stream_hash, enc_pool, mut wave_out) {
+                    .Ok(_) => ()
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+
+        let file_start_off = logical_off
+        let fhash = Hash64Stream.new(STPK_FILE_HASH_SEED)
+        let in_fd = match try std.sys.Fs.open(it.host_path, .Read) {
+            .Ok(f) => f
+            .Err(_) => return .Err(.IoError)
+        }
+        defer std.sys.Fs.close_quiet(move in_fd)
+
+        if it.isolated {
+            // Isolated large/structured/media file: dedicated clean STR5 frame sequence w/ Img8Hint & SpatialHint!
+            let img_h = Img8Hint.none()
+            let sp_h = SpatialHint.none()
+            let rem = it.file_size
+            let f_off: u64 = 0
+            while rem > 0 {
+                let want = std.num.min(rem, bsz)
+                let blk = match stpk_read_chunk_fd(in_fd, want) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if blk.len() != want { return .Err(.IoError) } // file truncated while reading!
+                fhash.update(blk)
+                if f_off == 0 {
+                    let (ih, sh) = stpk_probe_isolated_hints(blk, it.file_size, prof, force_st)
+                    img_h = ih
+                    sp_h = sh
+                }
+                pending.push(PackBlock {
+                    data: move blk,
+                    img_hint: img_h,
+                    sp_hint: sp_h,
+                    blk_off: f_off,
+                    seq: frame_seq,
+                    uncomp_off: logical_off,
+                })
+                frame_seq += 1
+                logical_off += want
+                f_off += want
+                rem -= want
+                if pending.len() >= wave_cap {
+                    match stpk_flush_pack_wave(mut pending, out_fd, mut out_pos, prof, p, dict, nt, is_arch, mut seek_entries, mut stream_hash, enc_pool, mut wave_out) {
+                        .Ok(_) => ()
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        } else {
+            // Solid-grouped small file: append to modality-grouped solid buffer!
+            cur_solid_mod = it.modality
+            let rem = it.file_size
+            while rem > 0 {
+                if solid_buf.len() == 0 { solid_start_off = logical_off }
+                let space = bsz - solid_buf.len()
+                let want = std.num.min(rem, space)
+                let chunk = match stpk_read_chunk_fd(in_fd, want) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                if chunk.len() != want { return .Err(.IoError) }
+                fhash.update(chunk)
+                solid_buf.push_bytes(chunk)
+                logical_off += want
+                rem -= want
+                if solid_buf.len() >= bsz {
+                    let svec = std.bytes.Bytes.into_vec(move solid_buf)
+                    solid_buf = std.bytes.Bytes.with_capacity(bsz)
+                    pending.push(PackBlock {
+                        data: move svec,
+                        img_hint: Img8Hint.none(),
+                        sp_hint: SpatialHint.none(),
+                        blk_off: 0,
+                        seq: frame_seq,
+                        uncomp_off: solid_start_off,
+                    })
+                    frame_seq += 1
+                    if pending.len() >= wave_cap {
+                        match stpk_flush_pack_wave(mut pending, out_fd, mut out_pos, prof, p, dict, nt, is_arch, mut seek_entries, mut stream_hash, enc_pool, mut wave_out) {
+                            .Ok(_) => ()
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                }
+            }
+        }
+
+        manifest_entries.push(StpkEntry {
+            path: it.rel_path.clone(),
+            file_size: it.file_size,
+            logical_offset: file_start_off,
+            file_hash64: fhash.finish(),
+            is_dir: false,
+        })
+    }
+
+    // Flush trailing solid buffer & final wave
+    if solid_buf.len() > 0 {
+        let svec = std.bytes.Bytes.into_vec(move solid_buf)
+        pending.push(PackBlock {
+            data: move svec,
+            img_hint: Img8Hint.none(),
+            sp_hint: SpatialHint.none(),
+            blk_off: 0,
+            seq: frame_seq,
+            uncomp_off: solid_start_off,
+        })
+        frame_seq += 1
+    }
+    if pending.len() > 0 {
+        match stpk_flush_pack_wave(mut pending, out_fd, mut out_pos, prof, p, dict, nt, is_arch, mut seek_entries, mut stream_hash, enc_pool, mut wave_out) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+    }
+    if logical_off != total_raw { return .Err(.Internal) }
+
+    // Write 16B EOS + 8B stream_digest + STSK seek table
+    let eos_dig = [0u8; 24]
+    eos_dig[8] = CODEC_EOS
+    std.bytes.store_u16_le_slice(mut eos_dig, 10, (frame_seq & 0xFFFF).to_u16())
+    std.bytes.store_u64_le_slice(mut eos_dig, 16, stream_hash)
+    match try std.sys.Fs.write_all(out_fd, eos_dig) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.IoError)
+    }
+    out_pos += 24
+
+    let stsk_sz = 8 + seek_entries.len() * 12 + STSK_LOCATOR_BYTES
+    let stsk_buf = Vec.filled(stsk_sz, 0u8)
+    let sm = stsk_buf.items.slice_mut(0, stsk_sz)
+    let w_stsk = write_stsk_footer(seek_entries, total_raw, mut sm, 0)
+    if w_stsk != stsk_sz { return .Err(.Internal) }
+    match try std.sys.Fs.write_all(out_fd, stsk_buf) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.IoError)
+    }
+    out_pos += stsk_sz
+    let str5_len = out_pos
+
+    // Compress binary STPM manifest & append 48B STPK Trailer!
+    let m_raw = stpk_encode_manifest(manifest_entries)
+    let mp = Params.default_for(.Fast)
+    mp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+    mp.num_threads = 1
+    let m_cap = compress_bound(m_raw.len(), mp)
+    let m_comp = Vec.filled(m_cap, 0u8)
+    let m_csz = match compress(m_raw, mut m_comp.items.slice_mut(0, m_cap), mp, Dict.empty()) {
+        .Ok(z) => z
+        .Err(e) => return .Err(e)
+    }
+    let m_slice = m_comp[0..m_csz]
+    let mh32 = frame_hash32(m_slice, STPK_MANIFEST_SEED)
+    match try std.sys.Fs.write_all(out_fd, m_slice) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.IoError)
+    }
+    out_pos += m_csz
+
+    let trailer = StpkTrailer {
+        str5_len,
+        manifest_clen: m_csz,
+        manifest_ulen: m_raw.len(),
+        entry_count: manifest_entries.len(),
+        manifest_hash32: mh32,
+        version: STPK_VERSION,
+        flags: 0,
+    }
+    let tbuf = stpk_encode_trailer(trailer)
+    match try std.sys.Fs.write_all(out_fd, tbuf) {
+        .Ok(_) => ()
+        .Err(_) => return .Err(.IoError)
+    }
+    out_pos += STPK_TRAILER_BYTES
+
+    .Ok(StpkPackStats {
+        n_files,
+        n_dirs,
+        n_skipped_special: skipped,
+        n_frames: frame_seq,
+        total_raw_bytes: total_raw,
+        archive_bytes: out_pos,
+    })
+}
+
+// ============================================================================
+// 6. INSTANT O(1) LISTING (`stpk_list`) & PARALLEL BOUNDED-RAM UNPACK / VERIFY
+// ============================================================================
+/// Lists all archive entries by reading ONLY the 48B trailer + compressed manifest (`O(1)` I/O!).
+pub fn stpk_list(archive_path: str) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let fd = match try std.sys.Fs.open(archive_path, .Read) {
+        .Ok(f) => f
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = (try std.sys.Fs.size(fd)).ok() ?? 0
+    stpk_read_manifest_fd(fd, fsize)
+}
+
+@overflow(wrap)
+priv fn stpk_decode_frame_wave(
+    fd: std.os.Fd, idx: SeekIndex, f0: u64, f1: u64, dict: Dict, nt: u64, is_arch: bool,
+    dec_pool: std.sync.Mutex<Vec<Box<WorkerDec>>>,
+) -> Result<Vec<UnpackWaveOut>, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let cnt = f1 - f0
+    if cnt == 0 { return .Ok([]) }
+    let base_off = idx.entries[f0].comp_offset
+    let last_e = idx.entries[f1 - 1]
+    let total_c = (last_e.comp_offset + last_e.comp_size.to_u64()) - base_off
+    let wire = match try std.sys.Fs.read_exact_at(fd, base_off, total_c) {
+        .Ok(v) => v
+        .Err(_) => return .Err(.IoError)
+    }
+    let inner_par = is_arch && cnt < nt && nt > 1
+    let outs: Vec<UnpackWaveOut> = if cnt > 1 && nt > 1 {
+        std.tasks.for_n_bounded(cnt, std.num.min(cnt, nt), |wi| {
+            let fi = f0 + wi
+            let e = idx.entries[fi]
+            let lo = e.comp_offset - base_off
+            let ctot = e.comp_size.to_u64()
+            let clen = std.bytes.load_u32_le(wire, lo).to_u64()
+            let ulen = std.bytes.load_u32_le(wire, lo + 4).to_u64()
+            let ctf = wire[lo + 8]
+            let ffl = wire[lo + 9]
+            let fseq = std.bytes.load_u16_le(wire, lo + 10)
+            let fh32 = std.bytes.load_u32_le(wire, lo + 12)
+            if (ffl >> 2) != 0 || STR5_FRAME_HDR + clen != ctot || ulen != e.uncomp_size.to_u64()
+                || fseq != (fi & 0xFFFF).to_u16()
+            {
+                return UnpackWaveOut { data: [], fh64: 0, ok: false, chk_fail: false }
+            }
+            let buf = Vec.filled(ulen, 0u8)
+            let bm = buf.items.slice_mut(0, ulen)
+            let ok = if ctf == CODEC_RAW {
+                if ctot - STR5_FRAME_HDR == ulen {
+                    copy_bytes(mut bm, 0, wire, lo + STR5_FRAME_HDR, ulen)
+                    true
+                } else { false }
+            } else if ctf == CODEC_TURBO {
+                turbo_lz_decompress(wire, lo + STR5_FRAME_HDR, lo + ctot, mut bm, 0, ulen)
+            } else {
+                let wb = dec_pool.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) } })
+                let wm = wb.view_of_mut()
+                let r = decompress_one_frame_payload(ctf, wire, lo + STR5_FRAME_HDR, lo + ctot, mut bm, 0, ulen, dict, mut wm[0], inner_par)
+                dec_pool.with(|mut p| { p.push(move wb) })
+                r
+            }
+            if !ok {
+                return UnpackWaveOut { data: [], fh64: 0, ok: false, chk_fail: false }
+            }
+            let h64 = frame_hash64(buf, fi.to_u32())
+            if (ffl & 2) != 0 && h64.to_u32() != fh32 {
+                return UnpackWaveOut { data: [], fh64: 0, ok: false, chk_fail: true }
+            }
+            UnpackWaveOut { data: move buf, fh64: h64, ok: true, chk_fail: false }
+        })
+    } else {
+        let v: Vec<UnpackWaveOut> = Vec.with_capacity(cnt)
+        let wb = dec_pool.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) } })
+        let wm = wb.view_of_mut()
+        for wi in 0..cnt {
+            let fi = f0 + wi
+            let e = idx.entries[fi]
+            let lo = e.comp_offset - base_off
+            let ctot = e.comp_size.to_u64()
+            let clen = std.bytes.load_u32_le(wire, lo).to_u64()
+            let ulen = std.bytes.load_u32_le(wire, lo + 4).to_u64()
+            let ctf = wire[lo + 8]
+            let ffl = wire[lo + 9]
+            let fseq = std.bytes.load_u16_le(wire, lo + 10)
+            let fh32 = std.bytes.load_u32_le(wire, lo + 12)
+            if (ffl >> 2) != 0 || STR5_FRAME_HDR + clen != ctot || ulen != e.uncomp_size.to_u64()
+                || fseq != (fi & 0xFFFF).to_u16()
+            {
+                dec_pool.with(|mut p| { p.push(move wb) })
+                return .Err(.CorruptHeader)
+            }
+            let buf = Vec.filled(ulen, 0u8)
+            let bm = buf.items.slice_mut(0, ulen)
+            if !decompress_one_frame_payload(ctf, wire, lo + STR5_FRAME_HDR, lo + ctot, mut bm, 0, ulen, dict, mut wm[0], is_arch && nt > 1) {
+                dec_pool.with(|mut p| { p.push(move wb) })
+                return .Err(.CorruptPayload)
+            }
+            let h64 = frame_hash64(buf, fi.to_u32())
+            if (ffl & 2) != 0 && h64.to_u32() != fh32 {
+                dec_pool.with(|mut p| { p.push(move wb) })
+                return .Err(.ChecksumMismatch)
+            }
+            v.push(UnpackWaveOut { data: move buf, fh64: h64, ok: true, chk_fail: false })
+        }
+        dec_pool.with(|mut p| { p.push(move wb) })
+        v
+    }
+    for wi in 0..cnt {
+        if !outs[wi].ok {
+            return if outs[wi].chk_fail { .Err(.ChecksumMismatch) } else { .Err(.CorruptPayload) }
+        }
+    }
+    .Ok(outs)
+}
+
+priv fn stpk_ensure_dir(dir_path: str, mut made_dirs: Set<str>) -> Result<(), Status> needs { std.sys.Fs } {
+    if dir_path.is_empty() || made_dirs.contains(dir_path) { return .Ok(()) }
+    match try std.sys.Fs.make_dir_all(dir_path) {
+        .Ok(_) => { made_dirs.insert(dir_path.clone()); .Ok(()) }
+        .Err(_) => .Err(.IoError)
+    }
+}
+
+priv fn stpk_matches_filter(path: str, filter: str) -> bool {
+    if filter.is_empty() { return true }
+    if path == filter { return true }
+    let flen = filter.len()
+    if filter.byte(flen - 1) == 47 {
+        return path.starts_with(filter)
+    }
+    path.len() > flen && path.starts_with(filter) && path.byte(flen) == 47
+}
+
+/// Extracts all files (or only files matching `only_filter` via `O(1)` `STSK` seek!) from an `STPK` archive,
+/// or verifies every frame + stream digest + every single file's `hash64` when `write_out == false`.
+@overflow(wrap)
+pub fn stpk_unpack_or_verify(
+    archive_path: str, out_dir: str, only_filter: str, write_out: bool, dict: Dict, num_threads: u32,
+) -> Result<StpkUnpackStats, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+    let fd = match try std.sys.Fs.open(archive_path, .Read) {
+        .Ok(f) => f
+        .Err(_) => return .Err(.IoError)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fsize = (try std.sys.Fs.size(fd)).ok() ?? 0
+
+    let (tr, entries) = match stpk_read_manifest_fd(fd, fsize) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let (idx, exp_dig, has_dig) = match stpk_load_seek_index_fd(fd, tr.str5_len) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if idx.dict_id != 0 {
+        if dict.data.len() == 0 || dict.id == 0 { return .Err(.MissingDict) }
+        if dict.id != idx.dict_id { return .Err(.DictMismatch) }
+    }
+
+    // Validate all non-empty file ranges fit within total_uncomp_size and don't overlap!
+    let data_files: Vec<u64> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.is_dir && e.file_size > 0 {
+            if e.logical_offset > idx.total_uncomp_size || e.file_size > idx.total_uncomp_size - e.logical_offset {
+                return .Err(.CorruptHeader)
+            }
+            data_files.push(i)
+        }
+    }
+    data_files.sort_by(|a, b| {
+        let la = entries[a].logical_offset
+        let lb = entries[b].logical_offset
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+    })
+    let prev_end: u64 = 0
+    for k in 0..data_files.len() {
+        let e = entries[data_files[k]]
+        if e.logical_offset < prev_end { return .Err(.CorruptHeader) }
+        prev_end = e.logical_offset + e.file_size
+    }
+
+    let hw = std.tasks.Tasks.width()
+    let nt: u64 = if num_threads > 0 { std.num.min(num_threads.to_u64(), 64) } else { std.num.min(hw, 32) }
+    let nt = if nt < 1 { 1 } else { nt }
+    let is_arch = is_arch_profile(idx.profile)
+    let wave_cap: u64 = if is_arch { std.num.min(nt, 8) } else { std.num.min(nt, 32) }
+    let made_dirs: Set<str> = Set.new()
+    if write_out {
+        match stpk_ensure_dir(out_dir, mut made_dirs) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let nf_tot = idx.entries.len()
+    let dec_pool = std.sync.Mutex.new(Vec.new<Box<WorkerDec>>())
+    defer { let _ = std.sync.Mutex.into_inner(move dec_pool) }
+
+    // PATH A: Selective `O(1)` random-access extraction (`--only <filter>`) — reads ONLY overlapping frames!
+    if !only_filter.is_empty() {
+        let n_dirs: u64 = 0
+        let n_files: u64 = 0
+        let bytes_written: u64 = 0
+        let frames_dec: u64 = 0
+        let matched_any = false
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if !stpk_matches_filter(e.path, only_filter) { continue }
+            matched_any = true
+            if e.is_dir {
+                if write_out {
+                    let full_d = stpk_join_host(out_dir, e.path)
+                    match stpk_ensure_dir(full_d, mut made_dirs) { .Ok(_) => (), .Err(er) => return .Err(er) }
+                }
+                n_dirs += 1
+                continue
+            }
+            if write_out {
+                let par = stpk_parent_rel(e.path)
+                if !par.is_empty() {
+                    match stpk_ensure_dir(stpk_join_host(out_dir, par), mut made_dirs) { .Ok(_) => (), .Err(er) => return .Err(er) }
+                }
+            }
+            if e.file_size == 0 {
+                if write_out {
+                    let f_out = match try std.sys.Fs.open(stpk_join_host(out_dir, e.path), .Truncate) {
+                        .Ok(f) => f
+                        .Err(_) => return .Err(.IoError)
+                    }
+                    std.sys.Fs.close_quiet(move f_out)
+                }
+                n_files += 1
+                continue
+            }
+            let (_, fi0_u32) = match seek_index_lookup(idx, e.logical_offset) {
+                .Ok(r) => r
+                .Err(er) => return .Err(er)
+            }
+            let fi0 = fi0_u32.to_u64()
+            let f_end_off = e.logical_offset + e.file_size
+            let fi1 = fi0
+            while fi1 < nf_tot && idx.entries[fi1].uncomp_offset < f_end_off { fi1 += 1 }
+            let out_fd_opt: Option<std.os.Fd> = if write_out {
+                match try std.sys.Fs.open(stpk_join_host(out_dir, e.path), .Truncate) {
+                    .Ok(f) => .Some(move f)
+                    .Err(_) => return .Err(.IoError)
+                }
+            } else { .None }
+            defer {
+                match out_fd_opt {
+                    .Some(f) => std.sys.Fs.close_quiet(move f)
+                    .None => ()
+                }
+            }
+            let fhash = Hash64Stream.new(STPK_FILE_HASH_SEED)
+            let cur_f = fi0
+            let done_b: u64 = 0
+            while cur_f < fi1 {
+                let wf1 = std.num.min(fi1, cur_f + wave_cap)
+                let wouts = match stpk_decode_frame_wave(fd, idx, cur_f, wf1, dict, nt, is_arch, dec_pool) {
+                    .Ok(v) => v
+                    .Err(er) => return .Err(er)
+                }
+                frames_dec += wf1 - cur_f
+                for wi in 0..wouts.len() {
+                    let fe = idx.entries[cur_f + wi]
+                    let b_lo = fe.uncomp_offset
+                    let b_hi = b_lo + fe.uncomp_size.to_u64()
+                    let s_lo = std.num.max(b_lo, e.logical_offset)
+                    let s_hi = std.num.min(b_hi, f_end_off)
+                    if s_lo < s_hi {
+                        let sl = wouts[wi].data[s_lo - b_lo..s_hi - b_lo]
+                        fhash.update(sl)
+                        if out_fd_opt is .Some(of) {
+                            match try std.sys.Fs.write_all(of, sl) {
+                                .Ok(_) => ()
+                                .Err(_) => return .Err(.IoError)
+                            }
+                        }
+                        done_b += s_hi - s_lo
+                    }
+                }
+                cur_f = wf1
+            }
+            if done_b != e.file_size { return .Err(.Truncated) }
+            if fhash.finish() != e.file_hash64 { return .Err(.ChecksumMismatch) }
+            n_files += 1
+            bytes_written += done_b
+        }
+        if !matched_any { return .Err(.InvalidArg) }
+        return .Ok(StpkUnpackStats {
+            n_files,
+            n_dirs,
+            bytes_written,
+            frames_decoded: frames_dec,
+            frames_total: nf_tot,
+        })
+    }
+
+    // PATH B: Full bounded-RAM 32-core parallel wave extraction (or full verification!)
+    let n_dirs: u64 = 0
+    let n_files: u64 = 0
+    let bytes_written: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.is_dir {
+            if write_out {
+                match stpk_ensure_dir(stpk_join_host(out_dir, e.path), mut made_dirs) { .Ok(_) => (), .Err(er) => return .Err(er) }
+            }
+            n_dirs += 1
+        } else if e.file_size == 0 {
+            if write_out {
+                let par = stpk_parent_rel(e.path)
+                if !par.is_empty() {
+                    match stpk_ensure_dir(stpk_join_host(out_dir, par), mut made_dirs) { .Ok(_) => (), .Err(er) => return .Err(er) }
+                }
+                let f_out = match try std.sys.Fs.open(stpk_join_host(out_dir, e.path), .Truncate) {
+                    .Ok(f) => f
+                    .Err(_) => return .Err(.IoError)
+                }
+                std.sys.Fs.close_quiet(move f_out)
+            }
+            n_files += 1
+        }
+    }
+
+    let got_dig: u64 = 0
+    let df_idx: u64 = 0
+    let cur_fd: Option<std.os.Fd> = .None
+    defer {
+        match cur_fd {
+            .Some(f) => std.sys.Fs.close_quiet(move f)
+            .None => ()
+        }
+    }
+    let cur_hash = Hash64Stream.new(STPK_FILE_HASH_SEED)
+    let cur_done: u64 = 0
+
+    let cur_f: u64 = 0
+    while cur_f < nf_tot {
+        let wf1 = std.num.min(nf_tot, cur_f + wave_cap)
+        let wouts = match stpk_decode_frame_wave(fd, idx, cur_f, wf1, dict, nt, is_arch, dec_pool) {
+            .Ok(v) => v
+            .Err(er) => return .Err(er)
+        }
+        for wi in 0..wouts.len() {
+            let fe = idx.entries[cur_f + wi]
+            got_dig ^= wouts[wi].fh64
+            let b_lo = fe.uncomp_offset
+            let b_hi = b_lo + fe.uncomp_size.to_u64()
+            let bdata = wouts[wi].data.view_of()
+
+            while df_idx < data_files.len() {
+                let fe_ent = entries[data_files[df_idx]]
+                let f_lo = fe_ent.logical_offset
+                let f_hi = f_lo + fe_ent.file_size
+                if f_lo >= b_hi { break }
+                if f_hi <= b_lo { return .Err(.CorruptHeader) }
+                // Open output file lazily when its first byte arrives (at most 1 Fd open!)
+                if cur_done == 0 {
+                    cur_hash = Hash64Stream.new(STPK_FILE_HASH_SEED)
+                    if write_out {
+                        let par = stpk_parent_rel(fe_ent.path)
+                        if !par.is_empty() {
+                            match stpk_ensure_dir(stpk_join_host(out_dir, par), mut made_dirs) { .Ok(_) => (), .Err(er) => return .Err(er) }
+                        }
+                        let of = match try std.sys.Fs.open(stpk_join_host(out_dir, fe_ent.path), .Truncate) {
+                            .Ok(f) => f
+                            .Err(_) => return .Err(.IoError)
+                        }
+                        if std.mem.replace(mut cur_fd, .Some(move of)) is .Some(prev_f) {
+                            std.sys.Fs.close_quiet(move prev_f)
+                        }
+                    }
+                }
+                let s_lo = std.num.max(b_lo, f_lo)
+                let s_hi = std.num.min(b_hi, f_hi)
+                let sl = bdata[s_lo - b_lo..s_hi - b_lo]
+                cur_hash.update(sl)
+                if cur_fd is .Some(of) {
+                    match try std.sys.Fs.write_all(of, sl) {
+                        .Ok(_) => ()
+                        .Err(_) => return .Err(.IoError)
+                    }
+                }
+                let wrote = s_hi - s_lo
+                cur_done += wrote
+                bytes_written += wrote
+                if cur_done == fe_ent.file_size {
+                    if cur_hash.finish() != fe_ent.file_hash64 { return .Err(.ChecksumMismatch) }
+                    if std.mem.take(mut cur_fd) is .Some(of) {
+                        std.sys.Fs.close_quiet(move of)
+                    }
+                    cur_done = 0
+                    n_files += 1
+                    df_idx += 1
+                } else {
+                    break
+                }
+            }
+        }
+        cur_f = wf1
+    }
+
+    if df_idx != data_files.len() || cur_done != 0 { return .Err(.Truncated) }
+    if has_dig && got_dig != exp_dig { return .Err(.ChecksumMismatch) }
+
+    .Ok(StpkUnpackStats {
+        n_files,
+        n_dirs,
+        bytes_written,
+        frames_decoded: nf_tot,
+        frames_total: nf_tot,
+    })
+}

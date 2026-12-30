@@ -30,11 +30,15 @@ priv fn print_usage() needs { std.sys.Stdio } {
     emit_line("  stratos compress <in|-> <out|-> [--profile turbo|fast|balanced|high|structured|rpc|rpc-ratio|arch-fast|arch-max]")
     emit_line("                                  [--tx storage|stream|rpc|packet|fec] [--block-size N] [--fec-k K] [--fec-m M] [--seek] [--threads N] [--dict <file>]")
     emit_line("  stratos decompress <in|-> <out|-> [--threads N] [--dict <file>]")
+    emit_line("  stratos pack <out.stpk> <file_or_dir> [more ...] [--profile turbo|fast|balanced|high|arch-fast|arch-max]")
+    emit_line("                                                   [--block-size N] [--threads N] [--dict <file>] [--no-isolate]")
+    emit_line("  stratos list <archive.stpk>")
+    emit_line("  stratos unpack <archive.stpk> <out_dir> [--only <rel_path_or_dir>] [--threads N] [--dict <file>]")
     emit_line("  stratos verify <in|-> [--dict <file>]")
     emit_line("  stratos train-dict <out.dict> <sample1> [sample2 ...] [--max-bytes N]")
     emit_line("  stratos inspect <in>")
     emit_line("  stratos seek <in> <offset> <len> <out> [--dict <file>]")
-    emit_line("  stratos bench [all|quick|rpc|dc|arch|domains|media|coltext|mediabio|roofline]")
+    emit_line("  stratos bench [all|quick|rpc|dc|arch|domains|media|coltext|mediabio|riscv|spatial|roofline]")
 }
 
 priv fn cli_emit_stream_out(buf: [u8], n: u64, to_stdout: bool, mut fbuf: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
@@ -243,6 +247,15 @@ pub fn cli_stream_decompress_stdio(
     .Ok((tot_in, tot_out))
 }
 
+priv fn pad_left_u64(v: u64, w: u64) -> str {
+    let s = "${v}"
+    if s.len() >= w { return s }
+    let b = std.bytes.Bytes.with_capacity(w)
+    for _ in 0..(w - s.len()) { b.push_byte(32u8) }
+    b.push_str(s)
+    (try b.to_str()).ok() ?? s
+}
+
 priv fn load_opt_dict(path: str) -> Dict needs { std.sys.Fs } {
     if path.is_empty() { return Dict.empty() }
     match try std.sys.Fs.read(path) {
@@ -262,8 +275,123 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         return 0
     }
 
+    if cmd == "pack" {
+        if args.len() < 3 { print_usage(); return 2 }
+        let out_path = args[1]
+        let prof = Profile.Fast
+        let blk_sz: u32 = 0
+        let nt: u32 = 0
+        let dict_path = ""
+        let isolate_large = true
+        let inputs: Vec<str> = []
+        let i: u64 = 2
+        while i < args.len() {
+            let a = args[i]
+            if a == "--profile" && i + 1 < args.len() {
+                if parse_profile(args[i + 1]) is .Some(p) { prof = p }
+                i += 2
+            } else if a == "--block-size" && i + 1 < args.len() {
+                blk_sz = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u32()
+                i += 2
+            } else if a == "--threads" && i + 1 < args.len() {
+                nt = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u32()
+                i += 2
+            } else if a == "--dict" && i + 1 < args.len() {
+                dict_path = args[i + 1]; i += 2
+            } else if a == "--no-isolate" || a == "--solid" {
+                isolate_large = false; i += 1
+            } else {
+                inputs.push(a.clone()); i += 1
+            }
+        }
+        if inputs.len() == 0 { print_usage(); return 2 }
+        let p = Params.default_for(prof)
+        if blk_sz > 0 { p.block_size = blk_sz }
+        p.num_threads = nt
+        let dict = load_opt_dict(dict_path)
+        let t0 = std.perf.now_ns()
+        let st = match stpk_pack(out_path, inputs, p, dict, isolate_large) {
+            .Ok(s) => s
+            .Err(e) => { std.sys.Stdio.eprintln("pack failed: status=${status_code(e)}"); return 1 }
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        let red = if st.total_raw_bytes > 0 { (1.0 - st.archive_bytes.to_f64() / st.total_raw_bytes.to_f64()) * 100.0 } else { 0.0 }
+        let skip_s = if st.n_skipped_special > 0 { ", skipped_special=${st.n_skipped_special}" } else { "" }
+        emit_line("packed ${st.n_files} files (${st.n_dirs} empty dirs${skip_s}, ${st.n_frames} frames): ${st.total_raw_bytes} -> ${st.archive_bytes} bytes (Red=${fmt_fixed2(red)}%, ${fmt_fixed2(ms)} ms)")
+        return 0
+    }
+
+    if cmd == "list" {
+        if args.len() < 2 { print_usage(); return 2 }
+        let t0 = std.perf.now_ns()
+        let (tr, entries) = match stpk_list(args[1]) {
+            .Ok(r) => r
+            .Err(e) => { std.sys.Stdio.eprintln("list failed (${args[1]}): status=${status_code(e)}"); return 1 }
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        let tot_raw: u64 = 0
+        for i in 0..entries.len() {
+            let e = entries[i]
+            tot_raw += e.file_size
+            let kind_s = if e.is_dir { "DIR " } else { "FILE" }
+            emit_line("${kind_s}  ${pad_left_u64(e.file_size, 12)}  ${e.path}")
+        }
+        emit_line("--- ${tr.entry_count} entries, ${tot_raw} raw bytes, manifest=${tr.manifest_clen}B (${fmt_fixed2(ms)} ms) ---")
+        return 0
+    }
+
+    if cmd == "unpack" {
+        if args.len() < 3 { print_usage(); return 2 }
+        let arch_path = args[1]
+        let out_dir = args[2]
+        let only_filter = ""
+        let nt: u32 = 0
+        let dict_path = ""
+        let i: u64 = 3
+        while i < args.len() {
+            let a = args[i]
+            if a == "--only" && i + 1 < args.len() { only_filter = args[i + 1]; i += 2 }
+            else if a == "--threads" && i + 1 < args.len() {
+                nt = ((try std.num.parse_u64(args[i + 1])).ok() ?? 0).to_u32(); i += 2
+            } else if a == "--dict" && i + 1 < args.len() {
+                dict_path = args[i + 1]; i += 2
+            } else { i += 1 }
+        }
+        let dict = load_opt_dict(dict_path)
+        let t0 = std.perf.now_ns()
+        let st = match stpk_unpack_or_verify(arch_path, out_dir, only_filter, true, dict, nt) {
+            .Ok(s) => s
+            .Err(e) => { std.sys.Stdio.eprintln("unpack failed (${arch_path}): status=${status_code(e)}"); return 1 }
+        }
+        let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        let seek_tag = if !only_filter.is_empty() { " [O(1) seek]" } else { "" }
+        emit_line("unpacked ${st.n_files} files (${st.n_dirs} empty dirs, ${st.bytes_written} bytes, ${st.frames_decoded}/${st.frames_total} frames${seek_tag}, ${fmt_fixed2(ms)} ms)")
+        return 0
+    }
+
     if cmd == "inspect" {
         if args.len() < 2 { print_usage(); return 2 }
+        if stpk_probe_file(args[1]) is .Some(tr) {
+            let fd = match try std.sys.Fs.open(args[1], .Read) {
+                .Ok(f) => f
+                .Err(_) => { std.sys.Stdio.eprintln("error: cannot read ${args[1]}"); return 1 }
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            let hdr = match try std.sys.Fs.read_exact_at(fd, 0, STR5_HDR_BYTES) {
+                .Ok(v) => v
+                .Err(_) => { std.sys.Stdio.eprintln("error: cannot read ${args[1]}"); return 1 }
+            }
+            match inspect_frame(hdr) {
+                .Ok(info) => {
+                    emit_line("format=STPK(STR5) version=${tr.version} entries=${tr.entry_count} str5_bytes=${tr.str5_len} manifest_bytes=${tr.manifest_clen} block_size=${info.block_size} dict_id=${info.dict_id} content_size=${info.content_size} flags=${info.flags}")
+                    return 0
+                }
+                .Err(st) => {
+                    std.sys.Stdio.eprintln("inspect failed: status=${status_code(st)}")
+                    return 1
+                }
+            }
+        }
         let data = match try std.sys.Fs.read(args[1]) {
             .Ok(v) => v
             .Err(_) => { std.sys.Stdio.eprintln("error: cannot read ${args[1]}"); return 1 }
@@ -300,6 +428,15 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
             }
             let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
             emit_line("verify OK: ${tin} -> ${tout} bytes verified (${fmt_fixed2(ms)} ms)")
+            return 0
+        }
+        if stpk_probe_file(args[1]) is .Some(_) {
+            let st = match stpk_unpack_or_verify(args[1], "", "", false, dict, 0) {
+                .Ok(s) => s
+                .Err(e) => { std.sys.Stdio.eprintln("verify FAILED (${args[1]}): status=${status_code(e)}"); return 1 }
+            }
+            let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+            emit_line("verify OK (STPK): ${args[1]} (${st.n_files} files, ${st.n_dirs} empty dirs, ${st.bytes_written} bytes, ${st.frames_decoded}/${st.frames_total} frames, ${fmt_fixed2(ms)} ms)")
             return 0
         }
         let (tin, tout, peak) = match stream_decompress_or_verify_file(args[1], "", false, dict) {

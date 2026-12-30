@@ -3267,3 +3267,144 @@ test "v120_spatial_lidar_ply_sensor_regression" {
         assert detect_spatial_raw_f32(f1d).rec_len == 0 && detect_spatial_raw_int(f1d).rec_len == 0
     }
 }
+
+test "v121_stpk_multifile_seekable_archive_regression" {
+    // 1. Strict path-traversal & malformed path rejection
+    assert stpk_validate_rel_path("a.txt")
+    assert stpk_validate_rel_path("dir/sub/file.csv")
+    assert !stpk_validate_rel_path("")
+    assert !stpk_validate_rel_path("/")
+    assert !stpk_validate_rel_path("/etc/passwd")
+    assert !stpk_validate_rel_path("dir/")
+    assert !stpk_validate_rel_path("a//b")
+    assert !stpk_validate_rel_path(".")
+    assert !stpk_validate_rel_path("..")
+    assert !stpk_validate_rel_path("../secret")
+    assert !stpk_validate_rel_path("a/../b")
+    assert !stpk_validate_rel_path("a/./b")
+    assert !stpk_validate_rel_path("a\\b")
+    assert !stpk_validate_rel_path("C:evil.txt")
+    assert !stpk_validate_rel_path("sub/D:evil.txt")
+
+    // 2. Full end-to-end bounded-RAM multi-file pack / list / O(1) --only unpack / verify / tamper-reject
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = match try std.r#test.TempDir.with_prefix("stratos_stpk_") {
+            .Ok(t) => t
+            .Err(_) => { assert false; return }
+        }
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let src_dir = "${root}/proj"
+        let code_dir = "${src_dir}/src"
+        let data_dir = "${src_dir}/data"
+        let empty_dir = "${src_dir}/empty_sub"
+        assert (try std.sys.Fs.make_dir_all(code_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(data_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(empty_dir)).is_ok()
+
+        // Create small solid-grouped source files + empty file + isolated large CSV + isolated telemetry + isolated random
+        let s1 = gen_text(8_192)
+        let s2 = gen_text(12_288)
+        let empty_v: Vec<u8> = []
+        let csv_b = std.bytes.Bytes.with_capacity(65_536)
+        csv_b.push_str("id,ts,price,ip\n")
+        for r in 0..1_200u64 {
+            csv_b.push_str("ORD-${10000 + r},2026-12-30T03:${10 + (r % 50)}:${10 + (r % 50)}.000Z,${19 + (r % 80)}.99,10.0.${(r >> 8) & 255}.${r & 255}\n")
+        }
+        let csv_v = std.bytes.Bytes.into_vec(move csv_b)
+        let tel_v = gen_telemetry(65_536, 32)
+        let rnd_v = gen_random(32_768, 99)
+
+        assert (try std.sys.Fs.write("${code_dir}/a.blood", s1)).is_ok()
+        assert (try std.sys.Fs.write("${code_dir}/b.blood", s2)).is_ok()
+        assert (try std.sys.Fs.write("${code_dir}/empty.txt", empty_v)).is_ok()
+        assert (try std.sys.Fs.write("${data_dir}/orders.csv", csv_v)).is_ok()
+        assert (try std.sys.Fs.write("${data_dir}/sensors.bin", tel_v)).is_ok()
+        assert (try std.sys.Fs.write("${data_dir}/blob.zip", rnd_v)).is_ok()
+
+        let arch_fast = "${root}/proj_fast.stpk"
+        let inputs: Vec<str> = [src_dir.clone()]
+        let p_fast = Params.default_for(.Fast)
+        let ps = match stpk_pack(arch_fast, inputs, p_fast, Dict.empty(), true) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert ps.n_files == 6 && ps.n_dirs == 1 && ps.n_frames >= 4
+        assert ps.total_raw_bytes == s1.len() + s2.len() + csv_v.len() + tel_v.len() + rnd_v.len()
+        assert ps.archive_bytes < ps.total_raw_bytes
+
+        // O(1) probe + list without reading payload
+        assert stpk_probe_file(arch_fast).is_some()
+        let (tr, entries) = match stpk_list(arch_fast) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert tr.entry_count == 7 && entries.len() == 7
+
+        // Full zero-disk-write verify
+        let vs = match stpk_unpack_or_verify(arch_fast, "", "", false, Dict.empty(), 0) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert vs.n_files == 6 && vs.n_dirs == 1 && vs.bytes_written == ps.total_raw_bytes
+
+        // O(1) selective single-file extraction (`--only proj/data/orders.csv`) — decodes ONLY 1 frame out of >=4!
+        let only_dir = "${root}/only_out"
+        let os = match stpk_unpack_or_verify(arch_fast, only_dir, "proj/data/orders.csv", true, Dict.empty(), 0) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert os.n_files == 1 && os.bytes_written == csv_v.len() && os.frames_decoded < os.frames_total
+        let got_csv = match try std.sys.Fs.read("${only_dir}/proj/data/orders.csv") {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert eq_bytes(csv_v, got_csv)
+        assert !((try std.sys.Fs.exists("${only_dir}/proj/data/sensors.bin")).ok() ?? true)
+
+        // Non-matching filter fails cleanly
+        assert stpk_unpack_or_verify(arch_fast, only_dir, "proj/does_not_exist.txt", true, Dict.empty(), 0).is_err()
+
+        // Full unpack + byte-exact verification of all 6 files + empty dir
+        let full_dir = "${root}/full_out"
+        let us = match stpk_unpack_or_verify(arch_fast, full_dir, "", true, Dict.empty(), 0) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert us.n_files == 6 && us.n_dirs == 1 && us.bytes_written == ps.total_raw_bytes
+        assert (try std.sys.Fs.exists("${full_dir}/proj/empty_sub")).ok() ?? false
+        assert eq_bytes(s1, (try std.sys.Fs.read("${full_dir}/proj/src/a.blood")).ok() ?? [])
+        assert eq_bytes(s2, (try std.sys.Fs.read("${full_dir}/proj/src/b.blood")).ok() ?? [])
+        assert ((try std.sys.Fs.read("${full_dir}/proj/src/empty.txt")).ok() ?? [1u8]).len() == 0
+        assert eq_bytes(csv_v, (try std.sys.Fs.read("${full_dir}/proj/data/orders.csv")).ok() ?? [])
+        assert eq_bytes(tel_v, (try std.sys.Fs.read("${full_dir}/proj/data/sensors.bin")).ok() ?? [])
+        assert eq_bytes(rnd_v, (try std.sys.Fs.read("${full_dir}/proj/data/blob.zip")).ok() ?? [])
+
+        // Archival + Pure Solid (`isolate_large = false`) roundtrip
+        let arch_max = "${root}/proj_arch.stpk"
+        let pm = Params.default_for(.ArchivalMax)
+        assert stpk_pack(arch_max, inputs, pm, Dict.empty(), false).is_ok()
+        assert stpk_unpack_or_verify(arch_max, "", "", false, Dict.empty(), 0).is_ok()
+
+        // Adversarial tamper rejection: flip 1 byte in trailer, manifest, and frame payload!
+        let raw_a = match try std.sys.Fs.read(arch_fast) { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let bad_tr = raw_a.clone()
+        let blen = bad_tr.len()
+        bad_tr[blen - 10] ^= 0xFF
+        let bad_tr_p = "${root}/bad_tr.stpk"
+        assert (try std.sys.Fs.write(bad_tr_p, bad_tr)).is_ok()
+        assert stpk_list(bad_tr_p).is_err()
+
+        let bad_man = raw_a.clone()
+        bad_man[tr.str5_len + 2] ^= 0x55
+        let bad_man_p = "${root}/bad_man.stpk"
+        assert (try std.sys.Fs.write(bad_man_p, bad_man)).is_ok()
+        assert stpk_list(bad_man_p).is_err()
+
+        let bad_pay = raw_a.clone()
+        bad_pay[STR5_HDR_BYTES + STR5_FRAME_HDR + 2] ^= 0xA5
+        let bad_pay_p = "${root}/bad_pay.stpk"
+        assert (try std.sys.Fs.write(bad_pay_p, bad_pay)).is_ok()
+        assert stpk_unpack_or_verify(bad_pay_p, "", "", false, Dict.empty(), 0).is_err()
+    }
+}
