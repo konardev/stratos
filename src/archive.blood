@@ -67,6 +67,7 @@ priv struct PackBlock {
     blk_off: u64
     seq: u64
     uncomp_off: u64
+    avro_hdr: Vec<u8>
 }
 
 priv struct PackWaveOut {
@@ -754,9 +755,9 @@ priv fn stpk_flush_pack_wave(
                 if scratch.len() < cap { scratch = Vec.filled(cap, 0u8) }
                 let slen = scratch.len()
                 let sm = scratch.items.slice_mut(0, slen)
-                let (csz, ctf) = compress_one_frame_payload_hints(
+                let (csz, ctf) = compress_one_frame_payload_ex(
                     blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st,
-                    pending[wi].hints, pending[wi].blk_off,
+                    pending[wi].hints, pending[wi].blk_off, pending[wi].avro_hdr.view_of(),
                 )
                 let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                     scratch.slice(0, csz)
@@ -783,9 +784,9 @@ priv fn stpk_flush_pack_wave(
                 if scratch.len() < cap { scratch = Vec.filled(cap, 0u8) }
                 let slen = scratch.len()
                 let sm = scratch.items.slice_mut(0, slen)
-                let (csz, ctf) = compress_one_frame_payload_hints(
+                let (csz, ctf) = compress_one_frame_payload_ex(
                     blk, mut sm, 0, slen, prof, params, dict, mut wm[0], is_arch && nt > 1, !force_st,
-                    pending[wi].hints, pending[wi].blk_off,
+                    pending[wi].hints, pending[wi].blk_off, pending[wi].avro_hdr.view_of(),
                 )
                 let cdata: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                     scratch.slice(0, csz)
@@ -1128,6 +1129,113 @@ priv fn stpk_plan_bson_fd(
     (1u8, lens)
 }
 
+/// Streams Apache Avro OCF data-block boundaries from an open file in bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_avro_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u32, Vec<u8>, Vec<u64>) needs { std.sys.Fs } {
+    let empty_h: Vec<u8> = []
+    let empty_l: Vec<u64> = []
+    if file_size < 64 || max_blk < 65_536 { return (0u32, empty_h, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u32, empty_h, empty_l)
+    }
+    let avs = avro_parse_ocf_header(head)
+    if !avs.ok { return (0u32, empty_h, empty_l) }
+    let hdr_bytes = head.slice(0, avs.hdr_end)
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let pos = avs.hdr_end
+    while pos < file_size {
+        let want = std.num.min(32, file_size - pos)
+        let hb = match try std.sys.Fs.read_exact_at(fd, pos, want) {
+            .Ok(v) => v
+            .Err(_) => return (0u32, Vec.new<u8>(), Vec.new<u64>())
+        }
+        let (oko, oc, p1) = avro_read_zz_i64(hb, 0, want)
+        if !oko || oc <= 0 || oc > 10_000_000 { return (0u32, Vec.new<u8>(), Vec.new<u64>()) }
+        let (okb, bl, p2) = avro_read_zz_i64(hb, p1, want)
+        if !okb || bl < 0 || bl.to_u64() + 16 > file_size - (pos + p2) { return (0u32, Vec.new<u8>(), Vec.new<u64>()) }
+        let b_end = pos + p2 + bl.to_u64() + 16
+        if b_end - cur_start > max_blk && pos > cur_start {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+        pos = b_end
+        if pos - cur_start >= target && file_size - pos >= 65_536 {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+    }
+    if cur_start < file_size {
+        let rem = file_size - cur_start
+        if rem > max_blk { return (0u32, Vec.new<u8>(), Vec.new<u64>()) }
+        lens.push(rem)
+    }
+    if lens.len() == 0 { return (0u32, Vec.new<u8>(), Vec.new<u64>()) }
+    (avs.hdr_end.to_u32(), move hdr_bytes, move lens)
+}
+
+/// Streams `.pcap` / `.pcapng` packet boundaries from an open file in bounded RAM (`256 KiB` window)!
+@overflow(wrap)
+priv fn stpk_plan_pcap_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u8, u32, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 64 || max_blk < 65_536 { return (0u8, 0u32, empty_l) }
+    let head_len = std.num.min(file_size, 65_536)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, 0u32, empty_l)
+    }
+    let (pcm, pclt) = detect_pcap_stream(head)
+    if pcm == 0 { return (0u8, 0u32, empty_l) }
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let be = pcm == 2u8 || pcm == 4u8
+    let lens: Vec<u64> = []
+    let cur_start: u64 = 0
+    let pos: u64 = if pcm <= 4u8 { 24 } else { 0 }
+    let win_off: u64 = 0
+    let win = move head
+    let win_len = head_len
+    while pos < file_size {
+        if pos < win_off || pos + 16 > win_off + win_len {
+            let want = std.num.min(262_144, file_size - pos)
+            win = match try std.sys.Fs.read_exact_at(fd, pos, want) {
+                .Ok(v) => v
+                .Err(_) => return (0u8, 0u32, Vec.new<u64>())
+            }
+            win_off = pos; win_len = want
+        }
+        let rel = pos - win_off
+        let step_len: u64 = if pcm <= 4u8 {
+            let ilen = pcap_ld32(win, rel + 8, be).to_u64()
+            if ilen > 262_144 || 16 + ilen > file_size - pos { return (0u8, 0u32, Vec.new<u64>()) }
+            16 + ilen
+        } else {
+            let bl = std.bytes.load_u32_le(win, rel + 4).to_u64()
+            if bl < 12 || (bl & 3) != 0 || bl > file_size - pos { return (0u8, 0u32, Vec.new<u64>()) }
+            bl
+        }
+        let next = pos + step_len
+        if next - cur_start > max_blk && pos > cur_start {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+        pos = next
+        if pos - cur_start >= target && file_size - pos >= 65_536 {
+            lens.push(pos - cur_start); cur_start = pos
+        }
+    }
+    if cur_start < file_size {
+        let rem = file_size - cur_start
+        if rem > max_blk { return (0u8, 0u32, Vec.new<u64>()) }
+        lens.push(rem)
+    }
+    if lens.len() == 0 { return (0u8, 0u32, Vec.new<u64>()) }
+    (pcm, pclt, move lens)
+}
+
 /// Plans exact row-aligned frames for a FITS 16-bit / PGM16 file from its first 64 KiB header!
 @overflow(wrap)
 priv fn stpk_plan_med16_fd(
@@ -1289,6 +1397,7 @@ pub fn stpk_pack(
                 blk_off: 0,
                 seq: frame_seq,
                 uncomp_off: solid_start_off,
+                avro_hdr: [],
             })
             frame_seq += 1
             if pending.len() >= wave_cap {
@@ -1308,14 +1417,21 @@ pub fn stpk_pack(
         defer std.sys.Fs.close_quiet(move in_fd)
 
         if it.isolated {
-            // Check for variable-frame alignment planners (Arrow IPC, FITS/PGM16, MsgPack/CBOR, Protobuf)!
+            // Check for variable-frame alignment planners (Arrow IPC, Avro OCF, PCAP/PCAPNG, FITS/PGM16, MsgPack/CBOR, BSON, Protobuf)!
             let plan_h = FileHints.none()
+            let plan_avro_hdr: Vec<u8> = []
             let plan_lens: Vec<u64> = []
             if !force_st && !has_dict && p.block_size == 0 {
                 let lim_blk = std.num.min(1u64 << b_log, if is_arch { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() })
                 if it.ext == "arrow" || it.ext == "arrows" || it.ext == "feather" {
                     let (ah, al) = stpk_plan_arrow_fd(in_fd, it.file_size, std.num.min(lim_blk, DC_MAX_BLK.to_u64()))
                     if ah.n_cols > 0 && al.len() > 0 { plan_h.arrow = ah; plan_lens = move al }
+                } else if it.ext == "avro" {
+                    let (ahe, ahdr, al) = stpk_plan_avro_fd(in_fd, it.file_size, lim_blk)
+                    if ahe > 0 && al.len() > 0 { plan_h.avro_hdr_end = ahe; plan_avro_hdr = move ahdr; plan_lens = move al }
+                } else if it.ext == "pcap" || it.ext == "pcapng" || it.ext == "cap" {
+                    let (pcm, pclt, pl) = stpk_plan_pcap_fd(in_fd, it.file_size, lim_blk)
+                    if pcm > 0 && pl.len() > 0 { plan_h.pcap_mode = pcm; plan_h.pcap_linktype = pclt; plan_lens = move pl }
                 } else if it.ext == "fits" || it.ext == "fit" || it.ext == "fts" || it.ext == "pgm" {
                     let (mh, ml) = stpk_plan_med16_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mh.w > 0 && ml.len() > 0 { plan_h.med16 = mh; plan_lens = move ml }
@@ -1346,6 +1462,7 @@ pub fn stpk_pack(
                         blk_off: f_off,
                         seq: frame_seq,
                         uncomp_off: logical_off,
+                        avro_hdr: plan_avro_hdr.clone(),
                     })
                     frame_seq += 1
                     logical_off += want
@@ -1379,6 +1496,7 @@ pub fn stpk_pack(
                         blk_off: f_off,
                         seq: frame_seq,
                         uncomp_off: logical_off,
+                        avro_hdr: [],
                     })
                     frame_seq += 1
                     logical_off += want
@@ -1418,6 +1536,7 @@ pub fn stpk_pack(
                         blk_off: 0,
                         seq: frame_seq,
                         uncomp_off: solid_start_off,
+                        avro_hdr: [],
                     })
                     frame_seq += 1
                     if pending.len() >= wave_cap {
@@ -1448,6 +1567,7 @@ pub fn stpk_pack(
             blk_off: 0,
             seq: frame_seq,
             uncomp_off: solid_start_off,
+            avro_hdr: [],
         })
         frame_seq += 1
     }

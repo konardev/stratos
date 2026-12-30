@@ -4642,3 +4642,306 @@ test "v128_tar_modality_and_bson_ast_regression" {
         assert !tar_parse_header(gen_text(1_024)).0
     }
 }
+
+@overflow(wrap)
+priv fn t129_push_zz(mut out: std.bytes.Bytes, v: i64) {
+    let tmp = [0u8; 10]
+    let n = avro_write_zz_i64(mut tmp, 0, v)
+    out.push_bytes(tmp[0..n])
+}
+
+@overflow(wrap)
+priv fn t129_build_avro_ocf(n_blks: u64, per_blk: u64, codec: str) -> Vec<u8> {
+    let schema = "{\"type\":\"record\",\"name\":\"Ev\",\"fields\":[{\"name\":\"id\",\"type\":\"long\"},{\"name\":\"svc\",\"type\":\"string\"},{\"name\":\"reg\",\"type\":{\"type\":\"enum\",\"name\":\"R\",\"symbols\":[\"A\",\"B\"]}},{\"name\":\"ok\",\"type\":\"boolean\"},{\"name\":\"ms\",\"type\":\"double\"},{\"name\":\"tid\",\"type\":{\"type\":\"fixed\",\"name\":\"T16\",\"size\":16}},{\"name\":\"err\",\"type\":[\"null\",\"string\"]},{\"name\":\"geo\",\"type\":{\"type\":\"record\",\"name\":\"G\",\"fields\":[{\"name\":\"lat\",\"type\":\"double\"},{\"name\":\"cc\",\"type\":[\"string\",\"null\"]}]}}]}"
+    let out = std.bytes.Bytes.with_capacity(n_blks * per_blk * 64 + 1024)
+    out.push_bytes([0x4Fu8, 0x62u8, 0x6Au8, 0x01u8]) // "Obj\x01"
+    t129_push_zz(mut out, 2) // 2 map entries
+    let k1 = "avro.schema"
+    t129_push_zz(mut out, k1.len().to_i64()); out.push_str(k1)
+    t129_push_zz(mut out, schema.len().to_i64()); out.push_str(schema)
+    let k2 = "avro.codec"
+    t129_push_zz(mut out, k2.len().to_i64()); out.push_str(k2)
+    t129_push_zz(mut out, codec.len().to_i64()); out.push_str(codec)
+    t129_push_zz(mut out, 0) // end of map
+    let sync: [u8; 16] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01]
+    out.push_bytes(sync)
+    let svcs: [str; 4] = ["api", "db", "auth", "pay"]
+    let gid: i64 = 10_000
+    for _ in 0..n_blks {
+        let body = std.bytes.Bytes.with_capacity(per_blk * 64)
+        for _ in 0..per_blk {
+            gid += 1
+            let gi = gid.to_u64()
+            t129_push_zz(mut body, gid)
+            let sv = svcs[gi & 3]
+            t129_push_zz(mut body, sv.len().to_i64()); body.push_str(sv)
+            t129_push_zz(mut body, (gi & 1).to_i64())
+            body.push_byte(if (gi % 13) == 0 { 0u8 } else { 1u8 })
+            let ms_f = 1.25 + (gi % 100).to_f64() * 0.25
+            body.push_u64_le(ms_f.to_bits())
+            body.push_u64_be(0x4A9F_2026_0000_0000u64 | (gi >> 8))
+            body.push_u64_be(0x0010_0000u64 + gi)
+            if (gi % 9) == 0 {
+                t129_push_zz(mut body, 1) // ["null", "string"] -> non-null branch 1
+                let em = "timeout"
+                t129_push_zz(mut body, em.len().to_i64()); body.push_str(em)
+            } else {
+                t129_push_zz(mut body, 0) // null branch 0
+            }
+            let lat_f = 37.75 + (gi % 50).to_f64() * 0.001
+            body.push_u64_le(lat_f.to_bits())
+            if (gi % 7) == 0 {
+                t129_push_zz(mut body, 1) // ["string", "null"] -> null branch 1!
+            } else {
+                t129_push_zz(mut body, 0) // non-null branch 0
+                let cc = "US"
+                t129_push_zz(mut body, cc.len().to_i64()); body.push_str(cc)
+            }
+        }
+        t129_push_zz(mut out, per_blk.to_i64())
+        t129_push_zz(mut out, body.len().to_i64())
+        out.push_bytes(body.view_of())
+        out.push_bytes(sync)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t129_make_v4_pkt(fi: u64, is_udp: bool, ip_id: u16, seq: u32, ack: u32, tsval: u32, bad_ck: bool, pay: [u8]) -> Vec<u8> {
+    let tcp_hl: u64 = if is_udp { 8 } else { 32 }
+    let tot = 14 + 20 + tcp_hl + pay.len()
+    let pkt = Vec.filled(tot, 0u8)
+    let pm = pkt.items.slice_mut(0, tot)
+    // Eth
+    pm[0] = 0x00; pm[5] = fi.to_u8(); pm[6] = 0x02; pm[11] = (fi + 1).to_u8()
+    pm[12] = 0x08; pm[13] = 0x00
+    // IPv4
+    let proto: u8 = if is_udp { 17u8 } else { 6u8 }
+    pm[14] = 0x45; pm[15] = 0x00
+    std.bytes.store_u16_be_slice(mut pm, 16, (tot - 14).to_u16())
+    std.bytes.store_u16_be_slice(mut pm, 18, ip_id)
+    std.bytes.store_u16_be_slice(mut pm, 20, 0x4000u16)
+    pm[22] = 64u8; pm[23] = proto
+    pm[26] = 10; pm[27] = 0; pm[28] = 1; pm[29] = (10 + fi).to_u8()
+    pm[30] = 10; pm[31] = 0; pm[32] = 2; pm[33] = (20 + (fi & 3)).to_u8()
+    let ipck = pcap_ipv4_cksum(pm, 14) ^ (if bad_ck { 0x1234u16 } else { 0u16 })
+    std.bytes.store_u16_be_slice(mut pm, 24, ipck)
+    // L4
+    std.bytes.store_u16_be_slice(mut pm, 34, (30000 + fi * 11).to_u16())
+    std.bytes.store_u16_be_slice(mut pm, 36, if is_udp { 5300u16 } else { 8080u16 })
+    if !is_udp {
+        std.bytes.store_u32_be_slice(mut pm, 38, seq)
+        std.bytes.store_u32_be_slice(mut pm, 42, ack)
+        pm[46] = 0x80u8; pm[47] = 0x18u8
+        std.bytes.store_u16_be_slice(mut pm, 48, 65535u16)
+        pm[54] = 1u8; pm[55] = 1u8; pm[56] = 8u8; pm[57] = 10u8
+        std.bytes.store_u32_be_slice(mut pm, 58, tsval)
+        std.bytes.store_u32_be_slice(mut pm, 62, tsval - 10)
+    } else {
+        std.bytes.store_u16_be_slice(mut pm, 38, (8 + pay.len()).to_u16())
+    }
+    copy_bytes(mut pm, 34 + tcp_hl, pay, 0, pay.len())
+    let ck_rel: u64 = if is_udp { 6 } else { 16 }
+    let l4ck = pcap_v4_l4_cksum(pm, 14, 34, tcp_hl + pay.len(), proto) ^ (if bad_ck { 0x55AAu16 } else { 0u16 })
+    std.bytes.store_u16_be_slice(mut pm, 34 + ck_rel, l4ck)
+    pkt
+}
+
+@overflow(wrap)
+priv fn t129_make_v6_tcp_pkt(fi: u64, seq: u32, ack: u32, pay: [u8]) -> Vec<u8> {
+    let tot = 14 + 40 + 20 + pay.len()
+    let pkt = Vec.filled(tot, 0u8)
+    let pm = pkt.items.slice_mut(0, tot)
+    pm[0] = 0x33; pm[5] = fi.to_u8(); pm[6] = 0x02; pm[11] = (fi + 2).to_u8()
+    pm[12] = 0x86; pm[13] = 0xDD
+    pm[14] = 0x60; std.bytes.store_u16_be_slice(mut pm, 18, (20 + pay.len()).to_u16())
+    pm[20] = 6u8; pm[21] = 64u8
+    pm[22] = 0x20; pm[23] = 0x01; pm[37] = (fi + 1).to_u8()
+    pm[38] = 0x20; pm[39] = 0x01; pm[53] = (fi + 100).to_u8()
+    std.bytes.store_u16_be_slice(mut pm, 54, (40000 + fi).to_u16())
+    std.bytes.store_u16_be_slice(mut pm, 56, 443u16)
+    std.bytes.store_u32_be_slice(mut pm, 58, seq)
+    std.bytes.store_u32_be_slice(mut pm, 62, ack)
+    pm[66] = 0x50u8; pm[67] = 0x18u8
+    std.bytes.store_u16_be_slice(mut pm, 68, 64240u16)
+    copy_bytes(mut pm, 74, pay, 0, pay.len())
+    let l4ck = pcap_v6_l4_cksum(pm, 14, 54, 20 + pay.len(), 6u8)
+    std.bytes.store_u16_be_slice(mut pm, 70, l4ck)
+    pkt
+}
+
+@overflow(wrap)
+priv fn t129_build_pcap(n_pkts: u64, be: bool, ns: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n_pkts * 128 + 64)
+    let hdr = [0u8; 24]
+    let magic: u32 = if ns { 0xA1B2_3C4Du32 } else { 0xA1B2_C3D4u32 }
+    pcap_st32(mut hdr, 0, magic, be)
+    if be { std.bytes.store_u16_be_slice(mut hdr, 4, 2u16); std.bytes.store_u16_be_slice(mut hdr, 6, 4u16) }
+    else { std.bytes.store_u16_le_slice(mut hdr, 4, 2u16); std.bytes.store_u16_le_slice(mut hdr, 6, 4u16) }
+    pcap_st32(mut hdr, 16, 65535u32, be)
+    pcap_st32(mut hdr, 20, 1u32, be)
+    out.push_bytes(hdr)
+    let ipids = [100u16; 8]
+    let seqs = [0x1000_0000u32; 8]
+    let pay_s = std.bytes.of_str("{\"svc\":\"order\",\"ok\":true,\"ms\":1.4}")
+    let rec = [0u8; 16]
+    for i in 0..n_pkts {
+        let fi = i & 7
+        let pkt: Vec<u8> = if (i % 53) == 0 {
+            // Non-IP ARP raw packet
+            let a = Vec.filled(42, 0xFFu8)
+            a[12] = 0x08u8; a[13] = 0x06u8; a
+        } else {
+            let is_udp = (fi & 3) == 3
+            let p = t129_make_v4_pkt(fi, is_udp, ipids[fi], seqs[fi], 0x8000_0000u32 + (i.to_u32() << 4), 1000u32 + i.to_u32() * 3, (i % 41) == 0, pay_s)
+            ipids[fi] += 1u16
+            if !is_udp { seqs[fi] += pay_s.len().to_u32() }
+            p
+        }
+        pcap_st32(mut rec, 0, 1_735_550_000u32 + (i / 1000).to_u32(), be)
+        pcap_st32(mut rec, 4, ((i % 1000) * (if ns { 500_000 } else { 500 })).to_u32(), be)
+        pcap_st32(mut rec, 8, pkt.len().to_u32(), be)
+        pcap_st32(mut rec, 12, pkt.len().to_u32(), be)
+        out.push_bytes(rec)
+        out.push_bytes(pkt)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn t129_build_pcapng(n_pkts: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n_pkts * 160 + 128)
+    // SHB (28B)
+    out.push_u32_le(0x0A0D_0D0Au32); out.push_u32_le(28u32); out.push_u32_le(0x1A2B_3C4Du32)
+    out.push_u16_le(1u16); out.push_u16_le(0u16); out.push_u64_le(0xFFFF_FFFF_FFFF_FFFFu64); out.push_u32_le(28u32)
+    // IDB (20B, linktype=1)
+    out.push_u32_le(1u32); out.push_u32_le(20u32); out.push_u16_le(1u16); out.push_u16_le(0u16)
+    out.push_u32_le(65535u32); out.push_u32_le(20u32)
+    let pay_s = std.bytes.of_str("POST /api HTTP/1.1\r\nHost: s\r\n\r\n{\"k\":1}")
+    let seq4 = [0x1000u32; 4]
+    let seq6 = [0x2000u32; 4]
+    for i in 0..n_pkts {
+        let fi = i & 3
+        let pkt = if (i & 1) == 0 {
+            let p = t129_make_v4_pkt(fi, false, (100 + i).to_u16(), seq4[fi], 0x5000u32, 5000u32 + i.to_u32(), false, pay_s)
+            seq4[fi] += pay_s.len().to_u32(); p
+        } else {
+            let p = t129_make_v6_tcp_pkt(fi, seq6[fi], 0x6000u32, pay_s)
+            seq6[fi] += pay_s.len().to_u32(); p
+        }
+        let pad = (4 - (pkt.len() & 3)) & 3
+        let bl = (32 + pkt.len() + pad).to_u32()
+        let ts = 1_735_550_000_000_000u64 + i * 100
+        out.push_u32_le(6u32); out.push_u32_le(bl); out.push_u32_le(0u32)
+        out.push_u32_le((ts >> 32).to_u32()); out.push_u32_le((ts & 0xFFFF_FFFFu64).to_u32())
+        out.push_u32_le(pkt.len().to_u32()); out.push_u32_le(pkt.len().to_u32())
+        out.push_bytes(pkt)
+        for _ in 0..pad { out.push_byte(if i == 7 { 0xABu8 } else { 0u8 }) } // non-zero pad escape test at i==7!
+        out.push_u32_le(bl)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "v129_avro_ocf_and_pcap_pcapng_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Apache Avro OCF (all types + nested record + both nullable union orders + fixed(16) + enum)
+        let avro = t129_build_avro_ocf(12, 120, "null")
+        let sch = avro_parse_ocf_header(avro)
+        assert sch.ok && sch.n_fields == 9
+        // Compressed Avro ("deflate" / "zstandard") MUST cleanly skip AVRO_AST!
+        assert !avro_parse_ocf_header(t129_build_avro_ocf(2, 20, "deflate")).ok
+        assert !avro_parse_ocf_header(t129_build_avro_ocf(2, 20, "zstandard")).ok
+
+        let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
+        for pi in 0..5u64 {
+            let p = Params.default_for(profs[pi])
+            p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(avro.len(), p), 0u8)
+            let .Ok(csz) = eng.compress(avro, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert csz * 100 < avro.len() * 12 // >88% reduction!
+            let dec = Vec.filled(avro.len(), 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsz == avro.len() && eq_bytes(avro, dec)
+            let .Ok(sidx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            let sk = Vec.filled(1_024, 0u8)
+            let .Ok(skn) = seek_read_range(cb[0..csz], sidx, avro.len() / 2, 1_024, mut sk.items.slice_mut(0, 1_024), Dict.empty()) else { assert false; return }
+            assert skn == 1_024 && eq_bytes(sk, avro[avro.len() / 2..avro.len() / 2 + 1_024])
+        }
+
+        // 2. Classic PCAP (LE µs + BE ns, IPv4 TCP/UDP + bad checksums + ARP) & Wireshark PCAPNG (IPv4 + IPv6 + non-zero pad escape!)
+        let pcap_le = t129_build_pcap(600, false, false)
+        let pcap_be_ns = t129_build_pcap(400, true, true)
+        let pcapng = t129_build_pcapng(500)
+        assert detect_pcap_stream(pcap_le).0 == 1u8
+        assert detect_pcap_stream(pcap_be_ns).0 == 4u8
+        assert detect_pcap_stream(pcapng).0 == 5u8
+
+        let caps = [pcap_le, pcap_be_ns, pcapng.clone()]
+        for ci in 0..3u64 {
+            let cap = caps[ci].view_of()
+            for pi in 0..5u64 {
+                let p = Params.default_for(profs[pi])
+                p.flags |= FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+                let cb = Vec.filled(compress_bound(cap.len(), p), 0u8)
+                let .Ok(csz) = eng.compress(cap, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+                assert csz * 100 < cap.len() * 15 // >85% reduction!
+                let dec = Vec.filled(cap.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == cap.len() && eq_bytes(cap, dec)
+            }
+        }
+
+        // 3. Corrupt Avro & PCAP fail-closed rejection
+        let cba = Vec.filled(compress_bound(avro.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(sza) = eng.compress(avro, mut cba.items.slice_mut(0, cba.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let bada = cba.slice(0, sza)
+        bada[STR5_HDR_BYTES + STR5_FRAME_HDR + 4] ^= 0x5Au8
+        let da = Vec.filled(avro.len(), 0u8)
+        assert eng.decompress(bada, mut da.items.slice_mut(0, da.len()), Dict.empty(), 0).is_err()
+
+        let cbp = Vec.filled(compress_bound(pcapng.len(), Params.default_for(.Fast)), 0u8)
+        let .Ok(szp) = eng.compress(pcapng, mut cbp.items.slice_mut(0, cbp.len()), Params.default_for(.Fast), Dict.empty()) else { assert false; return }
+        let badp = cbp.slice(0, szp)
+        badp[STR5_HDR_BYTES + STR5_FRAME_HDR + 4] ^= 0x5Au8
+        let dp = Vec.filled(pcapng.len(), 0u8)
+        assert eng.decompress(badp, mut dp.items.slice_mut(0, dp.len()), Dict.empty(), 0).is_err()
+
+        // 4. Bounded-RAM live CStream pipes on BOTH Avro OCF and PCAPNG!
+        let pipes = [avro, pcapng]
+        for pi in 0..2u64 {
+            let src_p = pipes[pi].view_of()
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 65_536
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_331)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            assert sop * 100 < src_p.len() * 15
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 5. Zero false positives on random, telemetry, text!
+        assert !avro_parse_ocf_header(gen_random(16_384, 130)).ok
+        assert !avro_parse_ocf_header(gen_text(16_384)).ok
+        assert detect_pcap_stream(gen_random(16_384, 131)).0 == 0u8
+        assert detect_pcap_stream(gen_telemetry(16_384, 32)).0 == 0u8
+        assert detect_pcap_stream(gen_text(16_384)).0 == 0u8
+    }
+}

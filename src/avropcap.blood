@@ -1,0 +1,2366 @@
+/// STRATOS `AVRO_AST` & `PCAP_AST` — 21st Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+///   1. Zero-Schema Apache Avro 1.11.1 Object Container File (`.avro`, `"Obj\x01"`) Columnarizer
+///      (`DC_TF_AVRO = 24`, `ARCH_TF_AVRO = 21`) — parses the embedded `"avro.schema"` JSON directly
+///      from the OCF header (primitives, enums, fixed(N), nested records, nullable unions, logicalTypes),
+///      elides repeated 16-byte sync markers, and routes columns through `sql_encode_i64_col`,
+///      SIGMOD-2024 `ALP-F64`/`ALP-F32`, `STR_DICT`, and `2×u64 BE` `fixed(16)` decomposition!
+///   2. Zero-Schema Network Packet Capture (`.pcap` LE/BE µs/ns & Wireshark `.pcapng`) AST
+///      (`DC_TF_PCAP = 25`, `ARCH_TF_PCAP = 22`) — L1-hot 256-flow Eth+IPv4/IPv6+TCP/UDP dictionary,
+///      per-flow predictive delta coding (`ip_id`, `tcp_seq`, `tcp_ack`, `tcp_win`, TCP Timestamps),
+///      deterministic RFC 1071 IPv4/TCP/UDP checksum elision (w/ exact exception overrides),
+///      and flow-grouped contiguous payload compression!
+namespace stratos
+
+pub const DC_TF_AVRO: u8 = 24
+pub const ARCH_TF_AVRO: u8 = 21
+pub const DC_TF_PCAP: u8 = 25
+pub const ARCH_TF_PCAP: u8 = 22
+
+priv const AVRO_FRAME_MAGIC: u8 = 0x41
+priv const PCAP_FRAME_MAGIC: u8 = 0x50
+
+priv const AVRO_MAX_FIELDS: u64 = 64
+priv const AVRO_FT_NULL: u8 = 0
+priv const AVRO_FT_BOOL: u8 = 1
+priv const AVRO_FT_INT: u8 = 2
+priv const AVRO_FT_LONG: u8 = 3
+priv const AVRO_FT_FLOAT: u8 = 4
+priv const AVRO_FT_DOUBLE: u8 = 5
+priv const AVRO_FT_BYTES: u8 = 6
+priv const AVRO_FT_STRING: u8 = 7
+priv const AVRO_FT_ENUM: u8 = 8
+priv const AVRO_FT_FIXED: u8 = 9
+priv const AVRO_FT_NULLABLE: u8 = 10
+
+// ============================================================================
+// PART A: ZERO-SCHEMA APACHE AVRO 1.11.1 OCF AST (`AVRO_AST`)
+// ============================================================================
+pub struct AvroSchema {
+    pub ok: bool
+    pub hdr_end: u64
+    pub n_fields: u64
+    pub sync: [u8; 16]
+    pub ft: [u8; 64]
+    pub fsub: [u8; 64]
+    pub faux: [u16; 64]
+}
+
+pub fn AvroSchema.none() -> AvroSchema {
+    AvroSchema {
+        ok: false, hdr_end: 0, n_fields: 0,
+        sync: [0u8; 16], ft: [0u8; 64], fsub: [0u8; 64], faux: [0u16; 64],
+    }
+}
+
+/// Canonical shortest zigzag LEB128 varint reader (rejects non-canonical overlong varints -> 100% bijective!).
+@inline(always)
+@overflow(wrap)
+priv fn avro_read_zz_i64(src: [u8], pos: u64, end: u64) -> (bool, i64, u64) {
+    if pos >= end { return (false, 0, pos) }
+    let b0 = src[pos]
+    if b0 < 0x80u8 {
+        let u = b0.to_u64()
+        let v = ((u >> 1) ^ (0u64 - (u & 1u64))).to_i64()
+        return (true, v, pos + 1)
+    }
+    let u: u64 = (b0 & 0x7Fu8).to_u64()
+    let sh: u64 = 7
+    let p = pos + 1
+    while p < end && sh < 64 {
+        let b = src[p]
+        p += 1
+        if sh == 63 && b > 1u8 { return (false, 0, pos) }
+        u |= ((b & 0x7Fu8).to_u64()) << sh
+        if b < 0x80u8 {
+            // Canonical shortest check: last byte of multi-byte varint MUST be non-zero!
+            if b == 0u8 { return (false, 0, pos) }
+            let v = ((u >> 1) ^ (0u64 - (u & 1u64))).to_i64()
+            return (true, v, p)
+        }
+        sh += 7
+    }
+    (false, 0, pos)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn avro_write_zz_i64(mut dst: [u8], pos: u64, val: i64) -> u64 {
+    let u = ((val << 1) ^ (val >> 63)).to_u64()
+    let p = pos
+    if u < 0x80u64 {
+        dst[p] = u.to_u8()
+        return p + 1
+    }
+    while u >= 0x80u64 {
+        dst[p] = ((u & 0x7Fu64) | 0x80u64).to_u8()
+        u >>= 7
+        p += 1
+    }
+    dst[p] = u.to_u8()
+    p + 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn avro_zz_len(val: i64) -> u64 {
+    let u = ((val << 1) ^ (val >> 63)).to_u64()
+    let n: u64 = 1
+    while u >= 0x80u64 { u >>= 7; n += 1 }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn avro_bytes_eq(a: [u8], a_off: u64, a_len: u64, b: [u8]) -> bool {
+    if a_len != b.len() { return false }
+    for i in 0..a_len {
+        if a[a_off + i] != b[i] { return false }
+    }
+    true
+}
+
+// --- Minimal Strict JSON Schema Parser for Embedded Avro OCF `"avro.schema"` ---
+
+@overflow(wrap)
+priv fn avj_skip_ws(s: [u8], pos: u64, end: u64) -> u64 {
+    let p = pos
+    while p < end {
+        let c = s[p]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p += 1 } else { break }
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn avj_read_str(s: [u8], pos: u64, end: u64) -> (bool, u64, u64, u64) {
+    let p = avj_skip_ws(s, pos, end)
+    if p >= end || s[p] != 34u8 { return (false, 0, 0, pos) }
+    p += 1
+    let st = p
+    while p < end {
+        let c = s[p]
+        if c == 34u8 { return (true, st, p - st, p + 1) }
+        if c == 92u8 {
+            p += 2
+            if p > end { return (false, 0, 0, pos) }
+        } else {
+            p += 1
+        }
+    }
+    (false, 0, 0, pos)
+}
+
+@overflow(wrap)
+priv fn avj_read_u64(s: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    let p = avj_skip_ws(s, pos, end)
+    if p >= end || s[p] < 48u8 || s[p] > 57u8 { return (false, 0, pos) }
+    let v: u64 = 0
+    while p < end && s[p] >= 48u8 && s[p] <= 57u8 {
+        if v > 1_000_000_000 { return (false, 0, pos) }
+        v = v * 10 + (s[p] - 48u8).to_u64()
+        p += 1
+    }
+    (true, v, p)
+}
+
+@overflow(wrap)
+priv fn avj_skip_val(s: [u8], pos: u64, end: u64) -> (bool, u64) {
+    let p = avj_skip_ws(s, pos, end)
+    if p >= end { return (false, pos) }
+    let c = s[p]
+    if c == 34u8 {
+        let (ok, _, _, np) = avj_read_str(s, p, end)
+        return (ok, np)
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1
+        p += 1
+        while p < end && depth > 0 {
+            let b = s[p]
+            if b == 34u8 {
+                let (ok, _, _, np) = avj_read_str(s, p, end)
+                if !ok { return (false, pos) }
+                p = np
+            } else {
+                if b == 123u8 || b == 91u8 { depth += 1 }
+                else if b == 125u8 || b == 93u8 { depth -= 1 }
+                p += 1
+            }
+        }
+        return (depth == 0, p)
+    }
+    while p < end {
+        let b = s[p]
+        if b == 44u8 || b == 125u8 || b == 93u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+        p += 1
+    }
+    (true, p)
+}
+
+@overflow(wrap)
+priv fn avro_prim_from_name(s: [u8], off: u64, len: u64) -> (bool, u8) {
+    if len == 3 && s[off] == 105u8 && s[off + 1] == 110u8 && s[off + 2] == 116u8 { return (true, AVRO_FT_INT) } // "int"
+    if len == 4 {
+        if s[off] == 108u8 && s[off + 1] == 111u8 && s[off + 2] == 110u8 && s[off + 3] == 103u8 { return (true, AVRO_FT_LONG) } // "long"
+        if s[off] == 110u8 && s[off + 1] == 117u8 && s[off + 2] == 108u8 && s[off + 3] == 108u8 { return (true, AVRO_FT_NULL) } // "null"
+    }
+    if len == 5 {
+        if s[off] == 102u8 && s[off + 1] == 108u8 && s[off + 2] == 111u8 && s[off + 3] == 97u8 && s[off + 4] == 116u8 { return (true, AVRO_FT_FLOAT) } // "float"
+        if s[off] == 98u8 && s[off + 1] == 121u8 && s[off + 2] == 116u8 && s[off + 3] == 101u8 && s[off + 4] == 115u8 { return (true, AVRO_FT_BYTES) } // "bytes"
+    }
+    if len == 6 {
+        if s[off] == 115u8 && s[off + 1] == 116u8 && s[off + 2] == 114u8 && s[off + 3] == 105u8 && s[off + 4] == 110u8 && s[off + 5] == 103u8 { return (true, AVRO_FT_STRING) } // "string"
+        if s[off] == 100u8 && s[off + 1] == 111u8 && s[off + 2] == 117u8 && s[off + 3] == 98u8 && s[off + 4] == 108u8 && s[off + 5] == 101u8 { return (true, AVRO_FT_DOUBLE) } // "double"
+    }
+    if len == 7 && s[off] == 98u8 && s[off + 1] == 111u8 && s[off + 2] == 111u8 && s[off + 3] == 108u8 && s[off + 4] == 101u8 && s[off + 5] == 97u8 && s[off + 6] == 110u8 {
+        return (true, AVRO_FT_BOOL) // "boolean"
+    }
+    (false, 0)
+}
+
+priv struct AvroNamedDefs {
+    cnt: u64
+    noff: [u64; 16]
+    nlen: [u64; 16]
+    ft: [u8; 16]
+    faux: [u16; 16]
+}
+
+@overflow(wrap)
+priv fn avro_find_named(s: [u8], defs: AvroNamedDefs, qoff: u64, qlen: u64) -> (bool, u8, u16) {
+    // Match exact name OR suffix after last '.' (namespace-qualified lookup!)
+    let short_off = qoff
+    let short_len = qlen
+    for i in 0..qlen {
+        if s[qoff + i] == 46u8 {
+            short_off = qoff + i + 1
+            short_len = qlen - i - 1
+        }
+    }
+    for d in 0..defs.cnt {
+        let doff = defs.noff[d]
+        let dlen = defs.nlen[d]
+        if dlen == qlen {
+            let eq = for k in 0..qlen { if s[doff + k] != s[qoff + k] { break false } } else { true }
+            if eq { return (true, defs.ft[d], defs.faux[d]) }
+        }
+        if dlen == short_len && short_len > 0 {
+            let eq = for k in 0..short_len { if s[doff + k] != s[short_off + k] { break false } } else { true }
+            if eq { return (true, defs.ft[d], defs.faux[d]) }
+        }
+    }
+    (false, 0, 0)
+}
+
+@overflow(wrap)
+priv fn avro_add_named(mut defs: AvroNamedDefs, noff: u64, nlen: u64, ft: u8, faux: u16) {
+    if nlen == 0 || defs.cnt >= 16 { return }
+    let i = defs.cnt
+    defs.noff[i] = noff; defs.nlen[i] = nlen; defs.ft[i] = ft; defs.faux[i] = faux
+    defs.cnt = i + 1
+}
+
+/// Parses a single non-record Avro JSON type (primitive, logicalType object, enum, fixed, named ref).
+/// Returns `(ok, ft, faux, next_pos)`.
+@overflow(wrap)
+priv fn avro_parse_leaf_type(
+    s: [u8], pos: u64, end: u64, mut defs: AvroNamedDefs,
+) -> (bool, u8, u16, u64) {
+    let p = avj_skip_ws(s, pos, end)
+    if p >= end { return (false, 0, 0, pos) }
+    if s[p] == 34u8 {
+        let (ok, so, sl, np) = avj_read_str(s, p, end)
+        if !ok { return (false, 0, 0, pos) }
+        let (isp, pt) = avro_prim_from_name(s, so, sl)
+        if isp { return (true, pt, 0, np) }
+        let (isn, nt, naux) = avro_find_named(s, defs, so, sl)
+        if isn { return (true, nt, naux, np) }
+        return (false, 0, 0, pos)
+    }
+    if s[p] != 123u8 { return (false, 0, 0, pos) }
+    p += 1
+    let ty_off: u64 = 0; let ty_len: u64 = 0
+    let nm_off: u64 = 0; let nm_len: u64 = 0
+    let fx_sz: u64 = 0
+    let first = true
+    while p < end {
+        p = avj_skip_ws(s, p, end)
+        if p >= end { return (false, 0, 0, pos) }
+        if s[p] == 125u8 { p += 1; break }
+        if !first {
+            if s[p] != 44u8 { return (false, 0, 0, pos) }
+            p = avj_skip_ws(s, p + 1, end)
+        }
+        first = false
+        let (kok, ko, kl, kp) = avj_read_str(s, p, end)
+        if !kok { return (false, 0, 0, pos) }
+        p = avj_skip_ws(s, kp, end)
+        if p >= end || s[p] != 58u8 { return (false, 0, 0, pos) }
+        p = avj_skip_ws(s, p + 1, end)
+        if kl == 4 && s[ko] == 116u8 && s[ko + 1] == 121u8 && s[ko + 2] == 112u8 && s[ko + 3] == 101u8 {
+            // "type"
+            let (vok, vo, vl, vp) = avj_read_str(s, p, end)
+            if !vok { return (false, 0, 0, pos) }
+            ty_off = vo; ty_len = vl; p = vp
+        } else if kl == 4 && s[ko] == 110u8 && s[ko + 1] == 97u8 && s[ko + 2] == 109u8 && s[ko + 3] == 101u8 {
+            // "name"
+            let (vok, vo, vl, vp) = avj_read_str(s, p, end)
+            if !vok { return (false, 0, 0, pos) }
+            nm_off = vo; nm_len = vl; p = vp
+        } else if kl == 4 && s[ko] == 115u8 && s[ko + 1] == 105u8 && s[ko + 2] == 122u8 && s[ko + 3] == 101u8 {
+            // "size"
+            let (vok, vv, vp) = avj_read_u64(s, p, end)
+            if !vok { return (false, 0, 0, pos) }
+            fx_sz = vv; p = vp
+        } else {
+            let (sok, sp) = avj_skip_val(s, p, end)
+            if !sok { return (false, 0, 0, pos) }
+            p = sp
+        }
+    }
+    if ty_len == 0 { return (false, 0, 0, pos) }
+    let (isp, pt) = avro_prim_from_name(s, ty_off, ty_len)
+    if isp { return (true, pt, 0, p) }
+    if ty_len == 4 && s[ty_off] == 101u8 && s[ty_off + 1] == 110u8 && s[ty_off + 2] == 117u8 && s[ty_off + 3] == 109u8 {
+        // "enum"
+        avro_add_named(mut defs, nm_off, nm_len, AVRO_FT_ENUM, 0)
+        return (true, AVRO_FT_ENUM, 0, p)
+    }
+    if ty_len == 5 && s[ty_off] == 102u8 && s[ty_off + 1] == 105u8 && s[ty_off + 2] == 120u8 && s[ty_off + 3] == 101u8 && s[ty_off + 4] == 100u8 {
+        // "fixed"
+        if fx_sz == 0 || fx_sz > 4096 { return (false, 0, 0, pos) }
+        avro_add_named(mut defs, nm_off, nm_len, AVRO_FT_FIXED, fx_sz.to_u16())
+        return (true, AVRO_FT_FIXED, fx_sz.to_u16(), p)
+    }
+    (false, 0, 0, pos)
+}
+
+/// Recursively flattens an Avro JSON `"record"` object into `sch` (inline nested records up to depth 4!).
+@overflow(wrap)
+priv fn avro_parse_record_json(
+    s: [u8], pos: u64, end: u64, depth: u64,
+    mut sch: AvroSchema, mut defs: AvroNamedDefs,
+) -> (bool, u64) {
+    if depth > 4 { return (false, pos) }
+    let p = avj_skip_ws(s, pos, end)
+    if p >= end || s[p] != 123u8 { return (false, pos) }
+    p += 1
+    let is_rec = false
+    let f_arr_pos: u64 = 0
+    let first = true
+    while p < end {
+        p = avj_skip_ws(s, p, end)
+        if p >= end { return (false, pos) }
+        if s[p] == 125u8 { p += 1; break }
+        if !first {
+            if s[p] != 44u8 { return (false, pos) }
+            p = avj_skip_ws(s, p + 1, end)
+        }
+        first = false
+        let (kok, ko, kl, kp) = avj_read_str(s, p, end)
+        if !kok { return (false, pos) }
+        p = avj_skip_ws(s, kp, end)
+        if p >= end || s[p] != 58u8 { return (false, pos) }
+        p = avj_skip_ws(s, p + 1, end)
+        if kl == 4 && s[ko] == 116u8 && s[ko + 1] == 121u8 && s[ko + 2] == 112u8 && s[ko + 3] == 101u8 {
+            let (vok, vo, vl, vp) = avj_read_str(s, p, end)
+            if !vok { return (false, pos) }
+            if vl == 6 && s[vo] == 114u8 && s[vo + 1] == 101u8 && s[vo + 2] == 99u8 && s[vo + 3] == 111u8 && s[vo + 4] == 114u8 && s[vo + 5] == 100u8 {
+                is_rec = true
+            }
+            p = vp
+        } else if kl == 6 && s[ko] == 102u8 && s[ko + 1] == 105u8 && s[ko + 2] == 101u8 && s[ko + 3] == 108u8 && s[ko + 4] == 100u8 && s[ko + 5] == 115u8 {
+            f_arr_pos = p
+            let (sok, sp) = avj_skip_val(s, p, end)
+            if !sok { return (false, pos) }
+            p = sp
+        } else {
+            let (sok, sp) = avj_skip_val(s, p, end)
+            if !sok { return (false, pos) }
+            p = sp
+        }
+    }
+    let rec_end = p
+    if !is_rec || f_arr_pos == 0 { return (false, pos) }
+
+    // Walk `"fields": [ { "name": ..., "type": ... }, ... ]`
+    let fp = avj_skip_ws(s, f_arr_pos, end)
+    if fp >= end || s[fp] != 91u8 { return (false, pos) }
+    fp += 1
+    let ffirst = true
+    while fp < end {
+        fp = avj_skip_ws(s, fp, end)
+        if fp >= end { return (false, pos) }
+        if s[fp] == 93u8 { return (true, rec_end) }
+        if !ffirst {
+            if s[fp] != 44u8 { return (false, pos) }
+            fp = avj_skip_ws(s, fp + 1, end)
+        }
+        ffirst = false
+        if fp >= end || s[fp] != 123u8 { return (false, pos) }
+        fp += 1
+        let ftype_pos: u64 = 0
+        let ofirst = true
+        while fp < end {
+            fp = avj_skip_ws(s, fp, end)
+            if fp >= end { return (false, pos) }
+            if s[fp] == 125u8 { fp += 1; break }
+            if !ofirst {
+                if s[fp] != 44u8 { return (false, pos) }
+                fp = avj_skip_ws(s, fp + 1, end)
+            }
+            ofirst = false
+            let (kok, ko, kl, kp) = avj_read_str(s, fp, end)
+            if !kok { return (false, pos) }
+            fp = avj_skip_ws(s, kp, end)
+            if fp >= end || s[fp] != 58u8 { return (false, pos) }
+            fp = avj_skip_ws(s, fp + 1, end)
+            if kl == 4 && s[ko] == 116u8 && s[ko + 1] == 121u8 && s[ko + 2] == 112u8 && s[ko + 3] == 101u8 {
+                ftype_pos = fp
+            }
+            let (sok, sp) = avj_skip_val(s, fp, end)
+            if !sok { return (false, pos) }
+            fp = sp
+        }
+        if ftype_pos == 0 { return (false, pos) }
+        let tp = avj_skip_ws(s, ftype_pos, end)
+        if tp >= end { return (false, pos) }
+        if s[tp] == 91u8 {
+            // Union: support nullable `["null", T]` or `[T, "null"]`!
+            let up = avj_skip_ws(s, tp + 1, end)
+            let (ok0, ft0, ax0, up1) = avro_parse_leaf_type(s, up, end, mut defs)
+            if !ok0 { return (false, pos) }
+            up1 = avj_skip_ws(s, up1, end)
+            if up1 >= end || s[up1] != 44u8 { return (false, pos) }
+            let (ok1, ft1, ax1, up2) = avro_parse_leaf_type(s, up1 + 1, end, mut defs)
+            if !ok1 { return (false, pos) }
+            up2 = avj_skip_ws(s, up2, end)
+            if up2 >= end || s[up2] != 93u8 { return (false, pos) }
+            if sch.n_fields >= AVRO_MAX_FIELDS { return (false, pos) }
+            let idx = sch.n_fields
+            if ft0 == AVRO_FT_NULL && ft1 != AVRO_FT_NULL {
+                sch.ft[idx] = AVRO_FT_NULLABLE
+                sch.fsub[idx] = ft1
+                sch.faux[idx] = ax1 & 0x7FFFu16 // bit 15 = 0 -> null is branch 0!
+                sch.n_fields = idx + 1
+            } else if ft1 == AVRO_FT_NULL && ft0 != AVRO_FT_NULL {
+                sch.ft[idx] = AVRO_FT_NULLABLE
+                sch.fsub[idx] = ft0
+                sch.faux[idx] = (ax0 & 0x7FFFu16) | 0x8000u16 // bit 15 = 1 -> null is branch 1!
+                sch.n_fields = idx + 1
+            } else {
+                return (false, pos)
+            }
+        } else {
+            // Try leaf type first; if `{ "type": "record", ... }`, inline-flatten recursively!
+            let (lok, lft, laux, _) = avro_parse_leaf_type(s, tp, end, mut defs)
+            if lok {
+                if sch.n_fields >= AVRO_MAX_FIELDS { return (false, pos) }
+                let idx = sch.n_fields
+                sch.ft[idx] = lft; sch.fsub[idx] = 0; sch.faux[idx] = laux
+                sch.n_fields = idx + 1
+            } else if s[tp] == 123u8 {
+                let (rok, _) = avro_parse_record_json(s, tp, end, depth + 1, mut sch, mut defs)
+                if !rok { return (false, pos) }
+            } else {
+                return (false, pos)
+            }
+        }
+    }
+    (false, pos)
+}
+
+/// Parses an Apache Avro OCF (`"Obj\x01"`) header and returns `AvroSchema` (`ok == true` iff
+/// uncompressed `"null"` codec, valid JSON record schema, and >= 1 valid data block).
+@overflow(wrap)
+pub fn avro_parse_ocf_header(src: [u8]) -> AvroSchema {
+    let n = src.len()
+    if n < 32 || src[0] != 0x4Fu8 || src[1] != 0x62u8 || src[2] != 0x6Au8 || src[3] != 0x01u8 {
+        return AvroSchema.none()
+    }
+    let pos: u64 = 4
+    let sch_off: u64 = 0
+    let sch_len: u64 = 0
+    let codec_ok = true
+    let k_schema: [u8; 11] = [97, 118, 114, 111, 46, 115, 99, 104, 101, 109, 97] // "avro.schema"
+    let k_codec: [u8; 10] = [97, 118, 114, 111, 46, 99, 111, 100, 101, 99]        // "avro.codec"
+    let v_null: [u8; 4] = [110, 117, 108, 108]                                    // "null"
+
+    // Read Avro metadata map
+    while pos < n {
+        let (okc, cnt0, p1) = avro_read_zz_i64(src, pos, n)
+        if !okc { return AvroSchema.none() }
+        pos = p1
+        if cnt0 == 0 { break }
+        let cnt: u64 = if cnt0 < 0 {
+            let (okb, _, p2) = avro_read_zz_i64(src, pos, n)
+            if !okb { return AvroSchema.none() }
+            pos = p2
+            (0i64 - cnt0).to_u64()
+        } else {
+            cnt0.to_u64()
+        }
+        if cnt > 256 { return AvroSchema.none() }
+        for _ in 0..cnt {
+            let (okk, kl0, pk) = avro_read_zz_i64(src, pos, n)
+            if !okk || kl0 < 0 || kl0.to_u64() > n - pk { return AvroSchema.none() }
+            let ko = pk; let kl = kl0.to_u64(); pos = pk + kl
+            let (okv, vl0, pv) = avro_read_zz_i64(src, pos, n)
+            if !okv || vl0 < 0 || vl0.to_u64() > n - pv { return AvroSchema.none() }
+            let vo = pv; let vl = vl0.to_u64(); pos = pv + vl
+            if avro_bytes_eq(src, ko, kl, k_schema) {
+                sch_off = vo; sch_len = vl
+            } else if avro_bytes_eq(src, ko, kl, k_codec) {
+                if !avro_bytes_eq(src, vo, vl, v_null) { codec_ok = false }
+            }
+        }
+    }
+    if !codec_ok || sch_len < 16 || pos + 16 > n { return AvroSchema.none() }
+    let sch = AvroSchema.none()
+    for i in 0..16u64 { sch.sync[i] = src[pos + i] }
+    sch.hdr_end = pos + 16
+    if sch.hdr_end > 65_536 { return AvroSchema.none() }
+
+    let defs = AvroNamedDefs { cnt: 0, noff: [0u64; 16], nlen: [0u64; 16], ft: [0u8; 16], faux: [0u16; 16] }
+    let (pok, _) = avro_parse_record_json(src[sch_off..sch_off + sch_len], 0, sch_len, 0, mut sch, mut defs)
+    if !pok || sch.n_fields == 0 || sch.n_fields > AVRO_MAX_FIELDS { return AvroSchema.none() }
+
+    // Validate first data block header + sync marker when present
+    if sch.hdr_end < n {
+        let (oko, oc, p1) = avro_read_zz_i64(src, sch.hdr_end, n)
+        if !oko || oc <= 0 || oc > 10_000_000 { return AvroSchema.none() }
+        let (okb, bl, p2) = avro_read_zz_i64(src, p1, n)
+        if !okb || bl < 0 || bl.to_u64() > 67_108_864 { return AvroSchema.none() }
+        if p2 + bl.to_u64() + 16 <= n {
+            let so = p2 + bl.to_u64()
+            for i in 0..16u64 {
+                if src[so + i] != sch.sync[i] { return AvroSchema.none() }
+            }
+        }
+    }
+    sch.ok = true
+    sch
+}
+
+/// Fast jump-loop Avro OCF frame planner snapping `STR5` frames cleanly to data-block boundaries (~1 MiB).
+@overflow(wrap)
+pub fn avro_plan_frames(src: [u8], hdr_end: u64, sync: [u8; 16], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if hdr_end == 0 || hdr_end >= n { return (offs, lens) }
+    let target = std.num.min(max_blk, if is_arch { 1_048_576u64 } else { 1_048_576u64 })
+    let cur_start: u64 = 0
+    let pos = hdr_end
+    while pos < n {
+        let (oko, oc, p1) = avro_read_zz_i64(src, pos, n)
+        if !oko || oc <= 0 || oc > 10_000_000 { break }
+        let (okb, bl, p2) = avro_read_zz_i64(src, p1, n)
+        if !okb || bl < 0 { break }
+        let bl_u = bl.to_u64()
+        if bl_u + 16 > n - p2 { break }
+        let b_end = p2 + bl_u + 16
+        let sym_ok = for i in 0..16u64 {
+            if src[p2 + bl_u + i] != sync[i] { break false }
+        } else { true }
+        if !sym_ok { break }
+        if b_end - cur_start > max_blk && pos > cur_start {
+            offs.push(cur_start); lens.push(pos - cur_start)
+            cur_start = pos
+        }
+        pos = b_end
+        if pos - cur_start >= target && n - pos >= 65_536 {
+            offs.push(cur_start); lens.push(pos - cur_start)
+            cur_start = pos
+        }
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if rem > max_blk {
+            let sub = cur_start
+            while sub < n {
+                let take = std.num.min(max_blk, n - sub)
+                offs.push(sub); lens.push(take); sub += take
+            }
+        } else {
+            offs.push(cur_start); lens.push(rem)
+        }
+    }
+    (offs, lens)
+}
+
+/// Bounded-RAM live pipe helper: returns last complete Avro data-block end inside `buf`.
+@overflow(wrap)
+pub fn avro_find_last_block_end(buf: [u8], hdr_end: u64, sync: [u8; 16], is_first: bool) -> u64 {
+    let n = buf.len()
+    let pos: u64 = if is_first { hdr_end } else { 0 }
+    if pos >= n { return 0 }
+    let last_ok: u64 = 0
+    while pos < n {
+        let (oko, oc, p1) = avro_read_zz_i64(buf, pos, n)
+        if !oko || oc <= 0 || oc > 10_000_000 { break }
+        let (okb, bl, p2) = avro_read_zz_i64(buf, p1, n)
+        if !okb || bl < 0 || bl.to_u64() + 16 > n - p2 { break }
+        let bl_u = bl.to_u64()
+        let sym_ok = for i in 0..16u64 { if buf[p2 + bl_u + i] != sync[i] { break false } } else { true }
+        if !sym_ok { break }
+        pos = p2 + bl_u + 16
+        last_ok = pos
+    }
+    last_ok
+}
+
+/// Monotonic `fixed(N)` column encoder: for `N == 16`, races `2×u64 BE` (`sql_encode_i64_col`)
+/// against `proto_enc_col_bytes` (so TraceId/UUID counters hit `D1-Step` 0B while arbitrary blobs stay optimal!).
+@overflow(wrap)
+priv fn avro_enc_col_fixed(
+    src: [u8], offs: [u64], fx_sz: u64,
+    mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = offs.len()
+    if n == 0 || d_at + 16 >= d_end { return 0 }
+    if fx_sz == 16 {
+        let hi: Vec<i64> = Vec.with_capacity(n)
+        let lo: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let o = offs[i]
+            hi.push(std.bytes.load_u64_be(src, o).to_i64())
+            lo.push(std.bytes.load_u64_be(src, o + 8).to_i64())
+        }
+        let p = d_at + 1
+        let c1 = sql_encode_i64_col(hi, mut dst, p, d_end, sflags)
+        if c1 > 0 {
+            let c2 = sql_encode_i64_col(lo, mut dst, p + c1, d_end, sflags)
+            if c2 > 0 && 1 + c1 + c2 < n * 14 {
+                dst[d_at] = 1u8
+                return 1 + c1 + c2
+            }
+        }
+    } else if fx_sz == 8 {
+        let v64: Vec<i64> = Vec.with_capacity(n)
+        for i in 0..n { v64.push(std.bytes.load_u64_be(src, offs[i]).to_i64()) }
+        let c1 = sql_encode_i64_col(v64, mut dst, d_at + 1, d_end, sflags)
+        if c1 > 0 && 1 + c1 < n * 7 {
+            dst[d_at] = 2u8
+            return 1 + c1
+        }
+    }
+    // Fallback: `proto_enc_col_bytes` (L1-hot STR_DICT / raw!)
+    let lens = Vec.filled(n, fx_sz.to_i64())
+    let cb = proto_enc_col_bytes(src, offs, lens, 1u8, mut dst, d_at + 1, d_end, sflags)
+    if cb == 0 { return 0 }
+    dst[d_at] = 0u8
+    1 + cb
+}
+
+@overflow(wrap)
+priv fn avro_dec_col_fixed(
+    src: [u8], mut pos: u64, s_end: u64, n: u64, fx_sz: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> Option<Vec<u8>> {
+    if pos >= s_end || n == 0 { return .None }
+    let mode = src[pos]; pos += 1
+    let tot = n * fx_sz
+    if tot > 67_108_864 { return .None }
+    if mode == 1u8 && fx_sz == 16 {
+        let hi = Vec.filled(n, 0i64)
+        let him = hi.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut him, mut hdec, mut f10) { return .None }
+        let lo = Vec.filled(n, 0i64)
+        let lom = lo.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut lom, mut hdec, mut f10) { return .None }
+        let out = Vec.filled(tot, 0u8)
+        let om = out.items.slice_mut(0, tot)
+        for i in 0..n {
+            std.bytes.store_u64_be_slice(mut om, i * 16, hi[i].to_u64())
+            std.bytes.store_u64_be_slice(mut om, i * 16 + 8, lo[i].to_u64())
+        }
+        return .Some(move out)
+    }
+    if mode == 2u8 && fx_sz == 8 {
+        let v64 = Vec.filled(n, 0i64)
+        let vm = v64.items.slice_mut(0, n)
+        if !sql_decode_i64_col(src, mut pos, s_end, n, mut vm, mut hdec, mut f10) { return .None }
+        let out = Vec.filled(tot, 0u8)
+        let om = out.items.slice_mut(0, tot)
+        for i in 0..n {
+            std.bytes.store_u64_be_slice(mut om, i * 8, v64[i].to_u64())
+        }
+        return .Some(move out)
+    }
+    if mode == 0u8 {
+        let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, n, 1u8, mut hdec, mut f10) else { return .None }
+        let out = Vec.filled(tot, 0u8)
+        let om = out.items.slice_mut(0, tot)
+        for i in 0..n {
+            if bc.lens[i].to_u64() != fx_sz { return .None }
+            copy_bytes(mut om, i * fx_sz, bc.data, bc.offs[i].to_u64(), fx_sz)
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Self-contained Avro OCF frame compressor (works identically across Engine, CStream, `.tar`, STPK!).
+@overflow(wrap)
+priv fn avro_compress_frame(
+    src: [u8], sch: AvroSchema, is_first: bool,
+    mut dst: [u8], d_at: u64, d_end: u64, use_fse: bool,
+) -> u64 {
+    let n = src.len()
+    if !sch.ok || n < 32 || d_at + 64 >= d_end { return 0 }
+    let nf = sch.n_fields
+    let hdr_len: u64 = if is_first { sch.hdr_end } else { 0 }
+    if hdr_len >= n { return 0 }
+    let sflags: u8 = if use_fse { 1u8 } else { 0u8 }
+
+    // Pre-allocate per-field column buffers
+    let col_null: Vec<Vec<u8>> = Vec.with_capacity(nf)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(nf)
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(nf)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(nf)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    let col_bo: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    let col_bl: Vec<Vec<i64>> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        col_null.push([]); col_bool.push([]); col_int.push([])
+        col_f32.push([]); col_f64.push([]); col_bo.push([]); col_bl.push([])
+    }
+
+    let blk_oc: Vec<i64> = []
+    let blk_bl: Vec<i64> = []
+    let total_recs: u64 = 0
+    let pos = hdr_len
+
+    while pos < n {
+        let (oko, oc0, p1) = avro_read_zz_i64(src, pos, n)
+        if !oko || oc0 <= 0 || oc0 > 2_097_152 { return 0 }
+        let (okb, bl0, p2) = avro_read_zz_i64(src, p1, n)
+        if !okb || bl0 < 0 { return 0 }
+        let bl = bl0.to_u64()
+        if bl + 16 > n - p2 { return 0 }
+        let body_end = p2 + bl
+        for i in 0..16u64 {
+            if src[body_end + i] != sch.sync[i] { return 0 }
+        }
+        let oc = oc0.to_u64()
+        if total_recs + oc > 2_097_152 { return 0 }
+        let rp = p2
+        for _ in 0..oc {
+            for f in 0..nf {
+                let ft = sch.ft[f]
+                let eff_ft = ft
+                let eff_aux = sch.faux[f].to_u64()
+                if ft == AVRO_FT_NULLABLE {
+                    let (oku, br, np) = avro_read_zz_i64(src, rp, body_end)
+                    if !oku || (br != 0 && br != 1) { return 0 }
+                    rp = np
+                    let null_br: i64 = if (eff_aux & 0x8000u64) != 0 { 1 } else { 0 }
+                    if br == null_br {
+                        col_null[f].push(0u8)
+                        continue
+                    }
+                    col_null[f].push(1u8)
+                    eff_ft = sch.fsub[f]
+                    eff_aux &= 0x7FFFu64
+                }
+                if eff_ft == AVRO_FT_NULL {
+                    continue
+                } else if eff_ft == AVRO_FT_BOOL {
+                    if rp >= body_end { return 0 }
+                    let bv = src[rp]; rp += 1
+                    if bv > 1u8 { return 0 }
+                    col_bool[f].push(bv)
+                } else if eff_ft == AVRO_FT_INT || eff_ft == AVRO_FT_LONG || eff_ft == AVRO_FT_ENUM {
+                    let (okv, iv, np) = avro_read_zz_i64(src, rp, body_end)
+                    if !okv { return 0 }
+                    rp = np
+                    col_int[f].push(iv)
+                } else if eff_ft == AVRO_FT_FLOAT {
+                    if rp + 4 > body_end { return 0 }
+                    col_f32[f].push(std.bytes.load_u32_le(src, rp))
+                    rp += 4
+                } else if eff_ft == AVRO_FT_DOUBLE {
+                    if rp + 8 > body_end { return 0 }
+                    col_f64[f].push(std.bytes.load_u64_le(src, rp))
+                    rp += 8
+                } else if eff_ft == AVRO_FT_STRING || eff_ft == AVRO_FT_BYTES {
+                    let (okl, sl0, np) = avro_read_zz_i64(src, rp, body_end)
+                    if !okl || sl0 < 0 || sl0.to_u64() > body_end - np { return 0 }
+                    let sl = sl0.to_u64()
+                    col_bo[f].push(np)
+                    col_bl[f].push(sl0)
+                    rp = np + sl
+                } else if eff_ft == AVRO_FT_FIXED {
+                    if eff_aux == 0 || eff_aux > body_end - rp { return 0 }
+                    col_bo[f].push(rp)
+                    rp += eff_aux
+                } else {
+                    return 0
+                }
+            }
+        }
+        if rp != body_end { return 0 }
+        blk_oc.push(oc0)
+        blk_bl.push(bl0)
+        total_recs += oc
+        pos = body_end + 16
+    }
+
+    let n_blks = blk_oc.len()
+    if n_blks == 0 || total_recs < 8 { return 0 }
+
+    let p = d_at
+    dst[p] = AVRO_FRAME_MAGIC; p += 1
+    dst[p] = if hdr_len > 0 { 1u8 } else { 0u8 }; p += 1
+    if hdr_len > 0 {
+        p = put_varint(mut dst, p, hdr_len.to_u32())
+        let h_cm = turbo_lz_compress_stack(src[0..hdr_len], mut dst, p + 4, d_end)
+        if h_cm > 0 && h_cm < hdr_len {
+            std.bytes.store_u32_le_slice(mut dst, p, h_cm.to_u32() | 0x8000_0000u32)
+            p += 4 + h_cm
+        } else {
+            if p + 4 + hdr_len >= d_end { return 0 }
+            std.bytes.store_u32_le_slice(mut dst, p, hdr_len.to_u32())
+            copy_bytes(mut dst, p + 4, src, 0, hdr_len)
+            p += 4 + hdr_len
+        }
+    }
+    if p + 24 + nf * 4 >= d_end { return 0 }
+    for i in 0..16u64 { dst[p + i] = sch.sync[i] }
+    p += 16
+    dst[p] = nf.to_u8(); p += 1
+    for f in 0..nf {
+        dst[p] = sch.ft[f]; dst[p + 1] = sch.fsub[f]
+        std.bytes.store_u16_le_slice(mut dst, p + 2, sch.faux[f])
+        p += 4
+    }
+    p = put_varint(mut dst, p, n_blks.to_u32())
+    p = put_varint(mut dst, p, total_recs.to_u32())
+
+    let c_oc = sql_encode_i64_col(blk_oc, mut dst, p, d_end, sflags)
+    if c_oc == 0 { return 0 }
+    p += c_oc
+    let c_bl = sql_encode_i64_col(blk_bl, mut dst, p, d_end, sflags)
+    if c_bl == 0 { return 0 }
+    p += c_bl
+
+    for f in 0..nf {
+        let ft = sch.ft[f]
+        let eff_ft = ft
+        let eff_aux = sch.faux[f].to_u64()
+        let cnt = total_recs
+        if ft == AVRO_FT_NULLABLE {
+            let cm = ct_enc_stream_flags(col_null[f], mut dst, p, d_end, sflags | 6u8)
+            if cm == 0 { return 0 }
+            p += cm
+            eff_ft = sch.fsub[f]
+            eff_aux &= 0x7FFFu64
+            cnt = if eff_ft == AVRO_FT_BOOL { col_bool[f].len() }
+                else if eff_ft == AVRO_FT_INT || eff_ft == AVRO_FT_LONG || eff_ft == AVRO_FT_ENUM { col_int[f].len() }
+                else if eff_ft == AVRO_FT_FLOAT { col_f32[f].len() }
+                else if eff_ft == AVRO_FT_DOUBLE { col_f64[f].len() }
+                else { col_bo[f].len() }
+        }
+        if eff_ft == AVRO_FT_NULL || cnt == 0 { continue }
+        let csz: u64 = if eff_ft == AVRO_FT_BOOL {
+            ct_enc_stream_flags(col_bool[f], mut dst, p, d_end, sflags | 6u8)
+        } else if eff_ft == AVRO_FT_INT || eff_ft == AVRO_FT_LONG || eff_ft == AVRO_FT_ENUM {
+            sql_encode_i64_col(col_int[f], mut dst, p, d_end, sflags)
+        } else if eff_ft == AVRO_FT_FLOAT {
+            proto_enc_col_fixed32(col_f32[f], mut dst, p, d_end, sflags)
+        } else if eff_ft == AVRO_FT_DOUBLE {
+            proto_enc_col_fixed64(col_f64[f], mut dst, p, d_end, sflags)
+        } else if eff_ft == AVRO_FT_STRING || eff_ft == AVRO_FT_BYTES {
+            proto_enc_col_bytes(src, col_bo[f], col_bl[f], 1u8, mut dst, p, d_end, sflags)
+        } else if eff_ft == AVRO_FT_FIXED {
+            avro_enc_col_fixed(src, col_bo[f], eff_aux, mut dst, p, d_end, sflags)
+        } else { 0 }
+        if csz == 0 { return 0 }
+        p += csz
+    }
+    p - d_at
+}
+
+/// Self-contained Avro OCF frame decompressor (100% bit-exact!).
+@overflow(wrap)
+pub fn avro_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if s_end - s_at < 24 || src[s_at] != AVRO_FRAME_MAGIC { return false }
+    let pos = s_at + 1
+    let flags = src[pos]; pos += 1
+    let out_p = d_at
+    let out_end = d_at + orig_n
+
+    if (flags & 1u8) != 0 {
+        let .Some(hl32) = get_varint(src, mut pos, s_end) else { return false }
+        let hl = hl32.to_u64()
+        if hl == 0 || hl > orig_n || pos + 4 > s_end { return false }
+        let raw_c = std.bytes.load_u32_le(src, pos); pos += 4
+        let is_lz = (raw_c & 0x8000_0000u32) != 0
+        let cl = (raw_c & 0x7FFF_FFFFu32).to_u64()
+        if cl > s_end - pos { return false }
+        if is_lz {
+            if !turbo_lz_decompress(src, pos, pos + cl, mut dst, out_p, hl) { return false }
+        } else {
+            if cl != hl { return false }
+            copy_bytes(mut dst, out_p, src, pos, hl)
+        }
+        pos += cl
+        out_p += hl
+    }
+    if pos + 17 > s_end { return false }
+    let sync = [0u8; 16]
+    for i in 0..16u64 { sync[i] = src[pos + i] }
+    pos += 16
+    let nf = src[pos].to_u64(); pos += 1
+    if nf == 0 || nf > AVRO_MAX_FIELDS || pos + nf * 4 > s_end { return false }
+    let ft = [0u8; 64]
+    let fsub = [0u8; 64]
+    let faux = [0u16; 64]
+    for f in 0..nf {
+        ft[f] = src[pos]; fsub[f] = src[pos + 1]
+        faux[f] = std.bytes.load_u16_le(src, pos + 2)
+        pos += 4
+    }
+    let .Some(nb32) = get_varint(src, mut pos, s_end) else { return false }
+    let .Some(tr32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_blks = nb32.to_u64()
+    let total_recs = tr32.to_u64()
+    if n_blks == 0 || n_blks > 262_144 || total_recs == 0 || total_recs > 2_097_152 { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let blk_oc = Vec.filled(n_blks, 0i64)
+    let b_ocm = blk_oc.items.slice_mut(0, n_blks)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_blks, mut b_ocm, mut hdec, mut f10) { return false }
+    let blk_bl = Vec.filled(n_blks, 0i64)
+    let b_blm = blk_bl.items.slice_mut(0, n_blks)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_blks, mut b_blm, mut hdec, mut f10) { return false }
+
+    let col_null: Vec<Vec<u8>> = Vec.with_capacity(nf)
+    let col_bool: Vec<Vec<u8>> = Vec.with_capacity(nf)
+    let col_int: Vec<Vec<i64>> = Vec.with_capacity(nf)
+    let col_f32: Vec<Vec<u32>> = Vec.with_capacity(nf)
+    let col_f64: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    let col_bytes: Vec<DecBytesCol> = Vec.with_capacity(nf)
+    let col_fx: Vec<Vec<u8>> = Vec.with_capacity(nf)
+
+    for f in 0..nf {
+        let eff_ft = ft[f]
+        let eff_aux = faux[f].to_u64()
+        let cnt = total_recs
+        if eff_ft == AVRO_FT_NULLABLE {
+            let nm = Vec.filled(total_recs, 0u8)
+            let nmm = nm.items.slice_mut(0, total_recs)
+            if !ct_dec_stream(src, mut pos, s_end, mut nmm, 0, total_recs, mut hdec, mut f10) { return false }
+            let nn: u64 = 0
+            for r in 0..total_recs { if nm[r] != 0u8 { nn += 1 } }
+            col_null.push(move nm)
+            eff_ft = fsub[f]
+            eff_aux &= 0x7FFFu64
+            cnt = nn
+        } else {
+            col_null.push([])
+        }
+        if eff_ft == AVRO_FT_NULL || cnt == 0 {
+            col_bool.push([]); col_int.push([]); col_f32.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push([])
+        } else if eff_ft == AVRO_FT_BOOL {
+            let bv = Vec.filled(cnt, 0u8)
+            let bvm = bv.items.slice_mut(0, cnt)
+            if !ct_dec_stream(src, mut pos, s_end, mut bvm, 0, cnt, mut hdec, mut f10) { return false }
+            col_bool.push(move bv); col_int.push([]); col_f32.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push([])
+        } else if eff_ft == AVRO_FT_INT || eff_ft == AVRO_FT_LONG || eff_ft == AVRO_FT_ENUM {
+            let iv = Vec.filled(cnt, 0i64)
+            let ivm = iv.items.slice_mut(0, cnt)
+            if !sql_decode_i64_col(src, mut pos, s_end, cnt, mut ivm, mut hdec, mut f10) { return false }
+            col_bool.push([]); col_int.push(move iv); col_f32.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push([])
+        } else if eff_ft == AVRO_FT_FLOAT {
+            let fv = Vec.filled(cnt, 0u32)
+            let fvm = fv.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed32(src, mut pos, s_end, cnt, mut fvm, mut hdec, mut f10) { return false }
+            col_bool.push([]); col_int.push([]); col_f32.push(move fv); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push([])
+        } else if eff_ft == AVRO_FT_DOUBLE {
+            let dv = Vec.filled(cnt, 0u64)
+            let dvm = dv.items.slice_mut(0, cnt)
+            if !proto_dec_col_fixed64(src, mut pos, s_end, cnt, mut dvm, mut hdec, mut f10) { return false }
+            col_bool.push([]); col_int.push([]); col_f32.push([]); col_f64.push(move dv)
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push([])
+        } else if eff_ft == AVRO_FT_STRING || eff_ft == AVRO_FT_BYTES {
+            let .Some(bc) = proto_dec_col_bytes(src, mut pos, s_end, cnt, 1u8, mut hdec, mut f10) else { return false }
+            col_bool.push([]); col_int.push([]); col_f32.push([]); col_f64.push([])
+            col_bytes.push(move bc); col_fx.push([])
+        } else if eff_ft == AVRO_FT_FIXED {
+            if eff_aux == 0 || eff_aux > 4096 { return false }
+            let .Some(fxv) = avro_dec_col_fixed(src, mut pos, s_end, cnt, eff_aux, mut hdec, mut f10) else { return false }
+            col_bool.push([]); col_int.push([]); col_f32.push([]); col_f64.push([])
+            col_bytes.push(DecBytesCol { data: [], offs: [], lens: [] }); col_fx.push(move fxv)
+        } else {
+            return false
+        }
+    }
+    if pos != s_end { return false }
+
+    // Reconstruct exact Avro OCF Data Blocks
+    let cur = [0u64; 64]
+    let rec_i: u64 = 0
+    for bi in 0..n_blks {
+        let oc = blk_oc[bi]
+        let bl = blk_bl[bi]
+        if oc <= 0 || bl < 0 { return false }
+        let hdr_need = avro_zz_len(oc) + avro_zz_len(bl)
+        if out_p + hdr_need + bl.to_u64() + 16 > out_end { return false }
+        out_p = avro_write_zz_i64(mut dst, out_p, oc)
+        out_p = avro_write_zz_i64(mut dst, out_p, bl)
+        let body_start = out_p
+        let body_end = body_start + bl.to_u64()
+        for _ in 0..oc.to_u64() {
+            if rec_i >= total_recs { return false }
+            for f in 0..nf {
+                let eff_ft = ft[f]
+                let eff_aux = faux[f].to_u64()
+                if eff_ft == AVRO_FT_NULLABLE {
+                    let is_pres = col_null[f][rec_i] != 0u8
+                    let null_br: i64 = if (eff_aux & 0x8000u64) != 0 { 1 } else { 0 }
+                    let br: i64 = if is_pres { 1 - null_br } else { null_br }
+                    if out_p >= body_end { return false }
+                    dst[out_p] = (br << 1).to_u8(); out_p += 1
+                    if !is_pres { continue }
+                    eff_ft = fsub[f]
+                    eff_aux &= 0x7FFFu64
+                }
+                let idx = cur[f]
+                cur[f] = idx + 1
+                if eff_ft == AVRO_FT_NULL {
+                    continue
+                } else if eff_ft == AVRO_FT_BOOL {
+                    if idx >= col_bool[f].len() || out_p >= body_end { return false }
+                    dst[out_p] = col_bool[f][idx]; out_p += 1
+                } else if eff_ft == AVRO_FT_INT || eff_ft == AVRO_FT_LONG || eff_ft == AVRO_FT_ENUM {
+                    if idx >= col_int[f].len() { return false }
+                    let iv = col_int[f][idx]
+                    if out_p + avro_zz_len(iv) > body_end { return false }
+                    out_p = avro_write_zz_i64(mut dst, out_p, iv)
+                } else if eff_ft == AVRO_FT_FLOAT {
+                    if idx >= col_f32[f].len() || out_p + 4 > body_end { return false }
+                    std.bytes.store_u32_le_slice(mut dst, out_p, col_f32[f][idx]); out_p += 4
+                } else if eff_ft == AVRO_FT_DOUBLE {
+                    if idx >= col_f64[f].len() || out_p + 8 > body_end { return false }
+                    std.bytes.store_u64_le_slice(mut dst, out_p, col_f64[f][idx]); out_p += 8
+                } else if eff_ft == AVRO_FT_STRING || eff_ft == AVRO_FT_BYTES {
+                    if idx >= col_bytes[f].lens.len() { return false }
+                    let sl = col_bytes[f].lens[idx].to_u64()
+                    let so = col_bytes[f].offs[idx].to_u64()
+                    let need = avro_zz_len(sl.to_i64()) + sl
+                    if out_p + need > body_end { return false }
+                    out_p = avro_write_zz_i64(mut dst, out_p, sl.to_i64())
+                    if sl > 0 { copy_bytes(mut dst, out_p, col_bytes[f].data, so, sl); out_p += sl }
+                } else if eff_ft == AVRO_FT_FIXED {
+                    let fxo = idx * eff_aux
+                    if fxo + eff_aux > col_fx[f].len() || out_p + eff_aux > body_end { return false }
+                    copy_bytes(mut dst, out_p, col_fx[f], fxo, eff_aux); out_p += eff_aux
+                } else {
+                    return false
+                }
+            }
+            rec_i += 1
+        }
+        if out_p != body_end { return false }
+        for i in 0..16u64 { dst[out_p + i] = sync[i] }
+        out_p += 16
+    }
+    rec_i == total_recs && out_p == out_end
+}
+
+// ============================================================================
+// PART B: ZERO-SCHEMA PCAP & PCAPNG NETWORK PACKET CAPTURE AST (`PCAP_AST`)
+// ============================================================================
+priv const PCAP_KIND_RAW: u8 = 0
+priv const PCAP_KIND_V4_TCP: u8 = 1
+priv const PCAP_KIND_V4_UDP: u8 = 2
+priv const PCAP_KIND_V6_TCP: u8 = 3
+priv const PCAP_KIND_V6_UDP: u8 = 4
+priv const PCAP_KIND_NG_RAW_BLK: u8 = 5
+
+priv const PCAP_MAX_FLOWS: u64 = 255
+priv const PCAP_FLOW_TUPLE_BYTES: u64 = 56
+
+@inline(always)
+@overflow(wrap)
+priv fn pcap_ld32(src: [u8], at: u64, be: bool) -> u32 {
+    if be { std.bytes.load_u32_be(src, at) } else { std.bytes.load_u32_le(src, at) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pcap_st32(mut dst: [u8], at: u64, v: u32, be: bool) {
+    if be { std.bytes.store_u32_be_slice(mut dst, at, v) } else { std.bytes.store_u32_le_slice(mut dst, at, v) }
+}
+
+/// Fast RFC 1071 1's-complement checksum accumulator (u64-batched, 0 unsafe!).
+@inline(always)
+@overflow(wrap)
+priv fn inet_sum_be(buf: [u8], off: u64, len: u64) -> u64 {
+    let s: u64 = 0
+    let p = off
+    let end = off + len
+    while p + 8 <= end {
+        s += std.bytes.load_u16_be(buf, p).to_u64()
+            + std.bytes.load_u16_be(buf, p + 2).to_u64()
+            + std.bytes.load_u16_be(buf, p + 4).to_u64()
+            + std.bytes.load_u16_be(buf, p + 6).to_u64()
+        p += 8
+    }
+    while p + 2 <= end {
+        s += std.bytes.load_u16_be(buf, p).to_u64()
+        p += 2
+    }
+    if p < end {
+        s += (buf[p].to_u64()) << 8
+    }
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn inet_fold16(sum_in: u64) -> u16 {
+    let s = (sum_in & 0xFFFFu64) + (sum_in >> 16)
+    s = (s & 0xFFFFu64) + (s >> 16)
+    s = (s & 0xFFFFu64) + (s >> 16)
+    ((~s) & 0xFFFFu64).to_u16()
+}
+
+/// Computes exact 20-byte IPv4 header checksum (ignoring bytes 10..12).
+@inline(always)
+@overflow(wrap)
+priv fn pcap_ipv4_cksum(buf: [u8], ip_off: u64) -> u16 {
+    let s = std.bytes.load_u16_be(buf, ip_off).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 2).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 4).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 6).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 8).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 12).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 14).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 16).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 18).to_u64()
+    inet_fold16(s)
+}
+
+/// Computes exact IPv4 TCP (`proto=6`, `ck_off=16`) or UDP (`proto=17`, `ck_off=6`) checksum.
+@inline(always)
+@overflow(wrap)
+priv fn pcap_v4_l4_cksum(buf: [u8], ip_off: u64, l4_off: u64, l4_len: u64, proto: u8) -> u16 {
+    let s = std.bytes.load_u16_be(buf, ip_off + 12).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 14).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 16).to_u64()
+        + std.bytes.load_u16_be(buf, ip_off + 18).to_u64()
+        + proto.to_u64() + l4_len
+    let ck_rel: u64 = if proto == 6u8 { 16 } else { 6 }
+    let full = inet_sum_be(buf, l4_off, l4_len)
+    let got_ck = std.bytes.load_u16_be(buf, l4_off + ck_rel).to_u64()
+    let ck = inet_fold16(s + full - got_ck)
+    if proto == 17u8 && ck == 0u16 { 0xFFFFu16 } else { ck }
+}
+
+/// Computes exact IPv6 TCP (`proto=6`) or UDP (`proto=17`) checksum.
+@inline(always)
+@overflow(wrap)
+priv fn pcap_v6_l4_cksum(buf: [u8], ip6_off: u64, l4_off: u64, l4_len: u64, proto: u8) -> u16 {
+    let s = inet_sum_be(buf, ip6_off + 8, 32) + l4_len + proto.to_u64()
+    let ck_rel: u64 = if proto == 6u8 { 16 } else { 6 }
+    let full = inet_sum_be(buf, l4_off, l4_len)
+    let got_ck = std.bytes.load_u16_be(buf, l4_off + ck_rel).to_u64()
+    let ck = inet_fold16(s + full - got_ck)
+    if proto == 17u8 && ck == 0u16 { 0xFFFFu16 } else { ck }
+}
+
+/// Fast-reject (~2 ns) detector for classic `.pcap` (modes 1..4) and Wireshark `.pcapng` (mode 5).
+/// Returns `(pcap_mode, linktype)`.
+@overflow(wrap)
+pub fn detect_pcap_stream(src: [u8]) -> (u8, u32) {
+    let n = src.len()
+    if n < 64 { return (0u8, 0u32) }
+    let m = std.bytes.load_u32_le(src, 0)
+    // Classic libpcap: LE/BE microsecond or nanosecond
+    if m == 0xA1B2_C3D4u32 || m == 0xD4C3_B2A1u32 || m == 0xA1B2_3C4Du32 || m == 0x4D3C_B2A1u32 {
+        let be = m == 0xD4C3_B2A1u32 || m == 0x4D3C_B2A1u32
+        let mode: u8 = if m == 0xA1B2_C3D4u32 { 1u8 } else if m == 0xD4C3_B2A1u32 { 2u8 } else if m == 0xA1B2_3C4Du32 { 3u8 } else { 4u8 }
+        let vmaj = if be { std.bytes.load_u16_be(src, 4) } else { std.bytes.load_u16_le(src, 4) }
+        let vmin = if be { std.bytes.load_u16_be(src, 6) } else { std.bytes.load_u16_le(src, 6) }
+        let snap = pcap_ld32(src, 16, be)
+        let ltype = pcap_ld32(src, 20, be)
+        if vmaj != 2u16 || vmin != 4u16 || snap < 64u32 || snap > 67_108_864u32 { return (0u8, 0u32) }
+        // Verify first 4 packets walk cleanly
+        let pos: u64 = 24
+        let ok_cnt: u64 = 0
+        while pos + 16 <= n && ok_cnt < 4 {
+            let ilen = pcap_ld32(src, pos + 8, be).to_u64()
+            let olen = pcap_ld32(src, pos + 12, be).to_u64()
+            if ilen > snap.to_u64() || ilen > 262_144 || olen < ilen || pos + 16 + ilen > n { return (0u8, 0u32) }
+            pos += 16 + ilen
+            ok_cnt += 1
+        }
+        if ok_cnt >= 2 { return (mode, ltype) }
+        return (0u8, 0u32)
+    }
+    // Wireshark PCAPNG (Little-Endian SHB: type=0x0A0D0D0A, byte_order=0x1A2B3C4D)
+    if m == 0x0A0D_0D0Au32 {
+        let blen = std.bytes.load_u32_le(src, 4).to_u64()
+        let bom = std.bytes.load_u32_le(src, 8)
+        if blen < 28 || (blen & 3) != 0 || blen > n || bom != 0x1A2B_3C4Du32 { return (0u8, 0u32) }
+        if std.bytes.load_u32_le(src, blen - 4).to_u64() != blen { return (0u8, 0u32) }
+        let pos = blen
+        let ltype: u32 = 1
+        let saw_idb = false
+        let epb_cnt: u64 = 0
+        let blks: u64 = 0
+        while pos + 12 <= n && blks < 16 {
+            let bt = std.bytes.load_u32_le(src, pos)
+            let bl = std.bytes.load_u32_le(src, pos + 4).to_u64()
+            if bl < 12 || (bl & 3) != 0 || bl > n - pos { return (0u8, 0u32) }
+            if std.bytes.load_u32_le(src, pos + bl - 4).to_u64() != bl { return (0u8, 0u32) }
+            if bt == 1u32 && !saw_idb && bl >= 20 {
+                ltype = std.bytes.load_u16_le(src, pos + 8).to_u32()
+                saw_idb = true
+            } else if bt == 6u32 {
+                epb_cnt += 1
+            }
+            pos += bl
+            blks += 1
+        }
+        if saw_idb && epb_cnt >= 2 { return (5u8, ltype) }
+    }
+    (0u8, 0u32)
+}
+
+/// Snaps `STR5` frames to exact packet / PCAPNG block boundaries (~1 MiB target).
+@overflow(wrap)
+pub fn pcap_plan_frames(src: [u8], mode: u8, max_blk: u64) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let offs: Vec<u64> = []
+    let lens: Vec<u64> = []
+    if mode == 0 || n < 64 { return (offs, lens) }
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let cur_start: u64 = 0
+    if mode <= 4u8 {
+        let be = mode == 2u8 || mode == 4u8
+        let pos: u64 = 24
+        while pos + 16 <= n {
+            let ilen = pcap_ld32(src, pos + 8, be).to_u64()
+            if ilen > 262_144 || pos + 16 + ilen > n { break }
+            let next = pos + 16 + ilen
+            if next - cur_start > max_blk && pos > cur_start {
+                offs.push(cur_start); lens.push(pos - cur_start)
+                cur_start = pos
+            }
+            pos = next
+            if pos - cur_start >= target && n - pos >= 65_536 {
+                offs.push(cur_start); lens.push(pos - cur_start)
+                cur_start = pos
+            }
+        }
+    } else {
+        let pos: u64 = 0
+        while pos + 12 <= n {
+            let bl = std.bytes.load_u32_le(src, pos + 4).to_u64()
+            if bl < 12 || (bl & 3) != 0 || bl > n - pos { break }
+            if std.bytes.load_u32_le(src, pos + bl - 4).to_u64() != bl { break }
+            let next = pos + bl
+            if next - cur_start > max_blk && pos > cur_start {
+                offs.push(cur_start); lens.push(pos - cur_start)
+                cur_start = pos
+            }
+            pos = next
+            if pos - cur_start >= target && n - pos >= 65_536 {
+                offs.push(cur_start); lens.push(pos - cur_start)
+                cur_start = pos
+            }
+        }
+    }
+    if cur_start < n {
+        let rem = n - cur_start
+        if rem > max_blk {
+            let sub = cur_start
+            while sub < n {
+                let take = std.num.min(max_blk, n - sub)
+                offs.push(sub); lens.push(take); sub += take
+            }
+        } else {
+            offs.push(cur_start); lens.push(rem)
+        }
+    }
+    (offs, lens)
+}
+
+/// Bounded-RAM live pipe helper: returns last complete packet / PCAPNG block end inside `buf`.
+@overflow(wrap)
+pub fn pcap_find_last_pkt_end(buf: [u8], mode: u8, is_first: bool) -> u64 {
+    let n = buf.len()
+    let last_ok: u64 = 0
+    if mode <= 4u8 {
+        let be = mode == 2u8 || mode == 4u8
+        let pos: u64 = if is_first { 24 } else { 0 }
+        while pos + 16 <= n {
+            let ilen = pcap_ld32(buf, pos + 8, be).to_u64()
+            if ilen > 262_144 || pos + 16 + ilen > n { break }
+            pos += 16 + ilen
+            last_ok = pos
+        }
+    } else if mode == 5u8 {
+        let pos: u64 = 0
+        while pos + 12 <= n {
+            let bl = std.bytes.load_u32_le(buf, pos + 4).to_u64()
+            if bl < 12 || (bl & 3) != 0 || bl > n - pos { break }
+            if std.bytes.load_u32_le(buf, pos + bl - 4).to_u64() != bl { break }
+            pos += bl
+            last_ok = pos
+        }
+    }
+    last_ok
+}
+
+/// L1-hot 256-entry open-addressed flow dictionary lookup/insert (fixed 56-byte normalized flow tuple!).
+@overflow(wrap)
+priv fn pcap_flow_intern(
+    tuple: [u8; 56], mut flows_flat: Vec<u8>, mut htab: [u16; 512], mut n_flows: u64,
+) -> (bool, u8) {
+    let h: u64 = 14_695_981_039_346_656_037u64
+    for i in 0..7u64 {
+        let w = std.bytes.load_u64_le(tuple, i * 8)
+        h = (h ^ w) * 1_099_511_628_211u64
+    }
+    let slot = (h ^ (h >> 17)) & 511u64
+    for _ in 0..512u64 {
+        let cur = htab[slot]
+        if cur == 0u16 {
+            if n_flows >= PCAP_MAX_FLOWS { return (false, 0u8) }
+            let fid = n_flows
+            for k in 0..PCAP_FLOW_TUPLE_BYTES { flows_flat.push(tuple[k]) }
+            htab[slot] = (fid + 1).to_u16()
+            n_flows = fid + 1
+            return (true, fid.to_u8())
+        }
+        let fid = (cur - 1u16).to_u64()
+        let base = fid * PCAP_FLOW_TUPLE_BYTES
+        let eq = for k in 0..PCAP_FLOW_TUPLE_BYTES {
+            if flows_flat[base + k] != tuple[k] { break false }
+        } else { true }
+        if eq { return (true, fid.to_u8()) }
+        slot = (slot + 1) & 511u64
+    }
+    (false, 0u8)
+}
+
+/// Helper: compresses a byte blob using `TURBO` (fast/turbo) or `DC5` (high/arch) with 1B mode tag!
+@overflow(wrap)
+priv fn pcap_enc_blob(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, use_dc: bool) -> u64 {
+    let n = src.len()
+    if n == 0 {
+        if d_at >= d_end { return 0 }
+        dst[d_at] = 0u8
+        return 1
+    }
+    if d_at + 16 >= d_end { return 0 }
+    let p = put_varint(mut dst, d_at + 1, n.to_u32())
+    if use_dc && n >= 1024 && n <= DC_MAX_BLK.to_u64() {
+        let ws = DcEncWs.new()
+        let cs = dc_compress(src, mut dst, p + 4, d_end, mut ws, LzLevel.Fast)
+        if cs > 0 && cs < n {
+            dst[d_at] = 2u8
+            std.bytes.store_u32_le_slice(mut dst, p, cs.to_u32())
+            return (p + 4 + cs) - d_at
+        }
+    }
+    let cs_t = turbo_lz_compress_stack(src, mut dst, p + 4, d_end)
+    if cs_t > 0 && cs_t < n {
+        dst[d_at] = 1u8
+        std.bytes.store_u32_le_slice(mut dst, p, cs_t.to_u32())
+        return (p + 4 + cs_t) - d_at
+    }
+    if p + 4 + n > d_end { return 0 }
+    dst[d_at] = 3u8
+    std.bytes.store_u32_le_slice(mut dst, p, n.to_u32())
+    copy_bytes(mut dst, p + 4, src, 0, n)
+    (p + 4 + n) - d_at
+}
+
+@overflow(wrap)
+priv fn pcap_dec_blob(src: [u8], mut pos: u64, s_end: u64) -> Option<Vec<u8>> {
+    if pos >= s_end { return .None }
+    let m = src[pos]; pos += 1
+    if m == 0u8 { return .Some(Vec.new<u8>()) }
+    let .Some(ul32) = get_varint(src, mut pos, s_end) else { return .None }
+    let ulen = ul32.to_u64()
+    if ulen > 33_554_432 || pos + 4 > s_end { return .None }
+    let clen = std.bytes.load_u32_le(src, pos).to_u64(); pos += 4
+    if clen > s_end - pos { return .None }
+    let out = Vec.filled(ulen, 0u8)
+    let om = out.items.slice_mut(0, ulen)
+    if m == 1u8 {
+        if !turbo_lz_decompress(src, pos, pos + clen, mut om, 0, ulen) { return .None }
+    } else if m == 2u8 {
+        let ws = DcDecWs.new()
+        if !dc_decompress(src, pos, pos + clen, mut om, 0, ulen, mut ws) { return .None }
+    } else if m == 3u8 {
+        if clen != ulen { return .None }
+        copy_bytes(mut om, 0, src, pos, ulen)
+    } else {
+        return .None
+    }
+    pos += clen
+    .Some(move out)
+}
+
+/// Self-contained `.pcap` & `.pcapng` frame compressor (100% bijective across valid & malformed packets!).
+@overflow(wrap)
+priv fn pcap_compress_frame(
+    src: [u8], mode: u8, linktype: u32, is_first: bool,
+    mut dst: [u8], d_at: u64, d_end: u64, use_fse: bool,
+) -> u64 {
+    let n = src.len()
+    if mode == 0 || mode > 5 || n < 64 || d_at + 64 >= d_end { return 0 }
+    let is_ng = mode == 5u8
+    let be = mode == 2u8 || mode == 4u8
+    let is_ns = mode == 3u8 || mode == 4u8
+    let ts_scale: u64 = if is_ns { 1_000_000_000u64 } else { 1_000_000u64 }
+    let sflags: u8 = if use_fse { 1u8 } else { 0u8 }
+    let hdr_len: u64 = if !is_ng && is_first { 24 } else { 0 }
+    if hdr_len >= n { return 0 }
+
+    // Per-record metadata columns
+    let col_kind: Vec<u8> = []
+    let col_ts_full: Vec<i64> = []
+    let col_ts_sec: Vec<i64> = []
+    let col_ts_sub: Vec<i64> = []
+    let can_combine_ts = !is_ng
+    let col_ilen: Vec<i64> = []
+    let col_odiff: Vec<i64> = []
+    let col_ifid: Vec<i64> = []
+
+    // Flow table & per-flow predictive state
+    let flows_flat: Vec<u8> = []
+    let htab = [0u16; 512]
+    let n_flows: u64 = 0
+    let f_has_init = [false; 256]
+    let f_ipid = [0u16; 256]
+    let f_seq = [0u32; 256]
+    let f_ack = [0u32; 256]
+    let f_win = [0u16; 256]
+    let f_tsval = [0u32; 256]
+    let f_tsecr = [0u32; 256]
+
+    // Structured header delta columns
+    let col_fid: Vec<u8> = []
+    let col_dipid: Vec<i64> = []
+    let col_dseq: Vec<i64> = []
+    let col_dack: Vec<i64> = []
+    let col_dwin: Vec<i64> = []
+    let col_tflags: Vec<u8> = []
+    let col_urg: Vec<i64> = []
+    let col_optk: Vec<u8> = []
+    let col_dtsval: Vec<i64> = []
+    let col_dtsecr: Vec<i64> = []
+    let col_opt_raw: Vec<u8> = []
+    let col_opt_rlen: Vec<i64> = []
+
+    // Deterministic checksum elision exception streams
+    let col_ip_exc_f: Vec<u8> = []
+    let col_ip_exc_v: Vec<u8> = []
+    let col_l4_exc_f: Vec<u8> = []
+    let col_l4_exc_v: Vec<u8> = []
+
+    // Flow-grouped payload tracking + raw escape blob
+    let pay_flow_id: Vec<u8> = []
+    let pay_src_off: Vec<u64> = []
+    let pay_src_len: Vec<u64> = []
+    let flow_pay_tot = [0u64; 256]
+    let raw_blob: Vec<u8> = []
+
+    let pos = hdr_len
+    let n_struct: u64 = 0
+    while pos < n {
+        let pkt_off: u64 = 0
+        let pkt_len: u64 = 0
+        let is_raw_ng = false
+
+        if !is_ng {
+            if pos + 16 > n { return 0 }
+            let tsec = pcap_ld32(src, pos, be).to_u64()
+            let tsub = pcap_ld32(src, pos + 4, be).to_u64()
+            let ilen = pcap_ld32(src, pos + 8, be).to_u64()
+            let olen = pcap_ld32(src, pos + 12, be).to_u64()
+            if ilen > 262_144 || pos + 16 + ilen > n { return 0 }
+            if can_combine_ts {
+                if tsub < ts_scale && tsec < 9_000_000_000u64 {
+                    col_ts_full.push((tsec * ts_scale + tsub).to_i64())
+                } else {
+                    can_combine_ts = false
+                }
+            }
+            col_ts_sec.push(tsec.to_i64())
+            col_ts_sub.push(tsub.to_i64())
+            col_ilen.push(ilen.to_i64())
+            col_odiff.push(olen.to_i64() - ilen.to_i64())
+            pkt_off = pos + 16
+            pkt_len = ilen
+            pos += 16 + ilen
+        } else {
+            if pos + 12 > n { return 0 }
+            let bt = std.bytes.load_u32_le(src, pos)
+            let bl = std.bytes.load_u32_le(src, pos + 4).to_u64()
+            if bl < 12 || (bl & 3) != 0 || bl > n - pos { return 0 }
+            if std.bytes.load_u32_le(src, pos + bl - 4).to_u64() != bl { return 0 }
+            if bt == 6u32 && bl >= 32 {
+                let ifid = std.bytes.load_u32_le(src, pos + 8)
+                let tshi = std.bytes.load_u32_le(src, pos + 12).to_u64()
+                let tslo = std.bytes.load_u32_le(src, pos + 16).to_u64()
+                let clen = std.bytes.load_u32_le(src, pos + 20).to_u64()
+                let olen = std.bytes.load_u32_le(src, pos + 24).to_u64()
+                let pad = (4 - (clen & 3)) & 3
+                let pad_zero = 32 + clen + pad == bl
+                if pad_zero {
+                    for pi in 0..pad {
+                        if src[pos + 28 + clen + pi] != 0u8 { pad_zero = false; break }
+                    }
+                }
+                if pad_zero && clen <= 262_144 {
+                    col_ifid.push(ifid.to_i64())
+                    col_ts_full.push(((tshi << 32) | tslo).to_i64())
+                    col_ilen.push(clen.to_i64())
+                    col_odiff.push(olen.to_i64() - clen.to_i64())
+                    pkt_off = pos + 28
+                    pkt_len = clen
+                    pos += bl
+                } else {
+                    is_raw_ng = true
+                }
+            } else {
+                is_raw_ng = true
+            }
+            if is_raw_ng {
+                col_kind.push(PCAP_KIND_NG_RAW_BLK)
+                col_ilen.push(bl.to_i64())
+                for bi in 0..bl { raw_blob.push(src[pos + bi]) }
+                pos += bl
+                continue
+            }
+        }
+
+        // Dissect Ethernet (linktype == 1) IPv4 / IPv6 TCP / UDP
+        let classified = false
+        if linktype == 1u32 && pkt_len >= 42 {
+            let etype = std.bytes.load_u16_be(src, pkt_off + 12)
+            if etype == 0x0800u16 && src[pkt_off + 14] == 0x45u8 {
+                let ip_off = pkt_off + 14
+                let ip_tlen = std.bytes.load_u16_be(src, ip_off + 2).to_u64()
+                let proto = src[ip_off + 9]
+                if 14 + ip_tlen == pkt_len && (proto == 6u8 || proto == 17u8) {
+                    let l4_off = ip_off + 20
+                    let l4_len = ip_tlen - 20
+                    let ok_l4 = if proto == 6u8 {
+                        if l4_len < 20 { false }
+                        else {
+                            let thl = ((src[l4_off + 12] >> 4).to_u64()) * 4
+                            thl >= 20 && thl <= l4_len && (src[l4_off + 12] & 0x0Fu8) == 0u8
+                        }
+                    } else {
+                        l4_len >= 8 && std.bytes.load_u16_be(src, l4_off + 4).to_u64() == l4_len
+                    }
+                    if ok_l4 {
+                        // Build 56-byte normalized flow key
+                        let fkey = [0u8; 56]
+                        fkey[0] = 4u8
+                        fkey[1] = proto
+                        fkey[2] = src[ip_off + 1] // dscp_ecn
+                        fkey[3] = src[ip_off + 8] // ttl
+                        fkey[4] = src[ip_off + 6]; fkey[5] = src[ip_off + 7] // flags_frag
+                        for k in 0..12u64 { fkey[6 + k] = src[pkt_off + k] } // dmac+smac
+                        for k in 0..8u64 { fkey[18 + k] = src[ip_off + 12 + k] } // sip+dip
+                        for k in 0..4u64 { fkey[26 + k] = src[l4_off + k] } // sport+dport
+                        let (fok, fid) = pcap_flow_intern(fkey, mut flows_flat, mut htab, mut n_flows)
+                        if fok {
+                            let fi = fid.to_u64()
+                            let kind = if proto == 6u8 { PCAP_KIND_V4_TCP } else { PCAP_KIND_V4_UDP }
+                            col_kind.push(kind)
+                            col_fid.push(fid)
+                            let ip_id = std.bytes.load_u16_be(src, ip_off + 4)
+                            let pred_id: u16 = if f_has_init[fi] { f_ipid[fi] + 1u16 } else { 0u16 }
+                            col_dipid.push((ip_id - pred_id).to_i16().to_i64())
+                            f_ipid[fi] = ip_id
+
+                            // IPv4 checksum elision
+                            let got_ipck = std.bytes.load_u16_be(src, ip_off + 10)
+                            let exp_ipck = pcap_ipv4_cksum(src, ip_off)
+                            if got_ipck == exp_ipck {
+                                col_ip_exc_f.push(0u8)
+                            } else {
+                                col_ip_exc_f.push(1u8)
+                                col_ip_exc_v.push((got_ipck >> 8).to_u8())
+                                col_ip_exc_v.push((got_ipck & 0xFFu16).to_u8())
+                            }
+
+                            // L4 checksum elision
+                            let ck_rel: u64 = if proto == 6u8 { 16 } else { 6 }
+                            let got_l4ck = std.bytes.load_u16_be(src, l4_off + ck_rel)
+                            let exp_l4ck = pcap_v4_l4_cksum(src, ip_off, l4_off, l4_len, proto)
+                            if got_l4ck == exp_l4ck {
+                                col_l4_exc_f.push(0u8)
+                            } else {
+                                col_l4_exc_f.push(1u8)
+                                col_l4_exc_v.push((got_l4ck >> 8).to_u8())
+                                col_l4_exc_v.push((got_l4ck & 0xFFu16).to_u8())
+                            }
+
+                            let pay_off: u64 = 0
+                            let pay_len: u64 = 0
+                            if proto == 6u8 {
+                                let thl = ((src[l4_off + 12] >> 4).to_u64()) * 4
+                                pay_off = l4_off + thl
+                                pay_len = l4_len - thl
+                                let seq = std.bytes.load_u32_be(src, l4_off + 4)
+                                let ack = std.bytes.load_u32_be(src, l4_off + 8)
+                                let win = std.bytes.load_u16_be(src, l4_off + 14)
+                                let urg = std.bytes.load_u16_be(src, l4_off + 18)
+                                col_dseq.push((seq - f_seq[fi]).to_i32().to_i64())
+                                col_dack.push((ack - f_ack[fi]).to_i32().to_i64())
+                                col_dwin.push((win - f_win[fi]).to_i16().to_i64())
+                                f_seq[fi] = seq + pay_len.to_u32()
+                                f_ack[fi] = ack
+                                f_win[fi] = win
+                                col_tflags.push(src[l4_off + 13])
+                                col_urg.push(urg.to_i64())
+                                if thl == 20 {
+                                    col_optk.push(0u8)
+                                } else if thl == 32 && src[l4_off + 20] == 1u8 && src[l4_off + 21] == 1u8
+                                    && src[l4_off + 22] == 8u8 && src[l4_off + 23] == 10u8
+                                {
+                                    col_optk.push(1u8)
+                                    let tv = std.bytes.load_u32_be(src, l4_off + 24)
+                                    let te = std.bytes.load_u32_be(src, l4_off + 28)
+                                    col_dtsval.push((tv - f_tsval[fi]).to_i32().to_i64())
+                                    col_dtsecr.push((te - f_tsecr[fi]).to_i32().to_i64())
+                                    f_tsval[fi] = tv; f_tsecr[fi] = te
+                                } else {
+                                    col_optk.push(2u8)
+                                    let olen = thl - 20
+                                    col_opt_rlen.push(olen.to_i64())
+                                    for oi in 0..olen { col_opt_raw.push(src[l4_off + 20 + oi]) }
+                                }
+                            } else {
+                                pay_off = l4_off + 8
+                                pay_len = l4_len - 8
+                            }
+                            f_has_init[fi] = true
+                            pay_flow_id.push(fid)
+                            pay_src_off.push(pay_off)
+                            pay_src_len.push(pay_len)
+                            flow_pay_tot[fi] += pay_len
+                            n_struct += 1
+                            classified = true
+                        }
+                    }
+                }
+            } else if etype == 0x86DDu16 && pkt_len >= 62 && (src[pkt_off + 14] >> 4) == 6u8 {
+                let ip6_off = pkt_off + 14
+                let ip6_plen = std.bytes.load_u16_be(src, ip6_off + 4).to_u64()
+                let nh = src[ip6_off + 6]
+                if 54 + ip6_plen == pkt_len && (nh == 6u8 || nh == 17u8) {
+                    let l4_off = ip6_off + 40
+                    let l4_len = ip6_plen
+                    let ok_l4 = if nh == 6u8 {
+                        if l4_len < 20 { false }
+                        else {
+                            let thl = ((src[l4_off + 12] >> 4).to_u64()) * 4
+                            thl >= 20 && thl <= l4_len && (src[l4_off + 12] & 0x0Fu8) == 0u8
+                        }
+                    } else {
+                        l4_len >= 8 && std.bytes.load_u16_be(src, l4_off + 4).to_u64() == l4_len
+                    }
+                    if ok_l4 {
+                        let fkey = [0u8; 56]
+                        fkey[0] = 6u8
+                        fkey[1] = nh
+                        fkey[2] = src[ip6_off + 7] // hop_limit
+                        for k in 0..4u64 { fkey[3 + k] = src[ip6_off + k] } // ver_tc_flow
+                        for k in 0..12u64 { fkey[7 + k] = src[pkt_off + k] } // dmac+smac
+                        for k in 0..32u64 { fkey[19 + k] = src[ip6_off + 8 + k] } // sip6+dip6
+                        for k in 0..4u64 { fkey[51 + k] = src[l4_off + k] } // sport+dport
+                        let (fok, fid) = pcap_flow_intern(fkey, mut flows_flat, mut htab, mut n_flows)
+                        if fok {
+                            let fi = fid.to_u64()
+                            let kind = if nh == 6u8 { PCAP_KIND_V6_TCP } else { PCAP_KIND_V6_UDP }
+                            col_kind.push(kind)
+                            col_fid.push(fid)
+                            let ck_rel: u64 = if nh == 6u8 { 16 } else { 6 }
+                            let got_l4ck = std.bytes.load_u16_be(src, l4_off + ck_rel)
+                            let exp_l4ck = pcap_v6_l4_cksum(src, ip6_off, l4_off, l4_len, nh)
+                            if got_l4ck == exp_l4ck {
+                                col_l4_exc_f.push(0u8)
+                            } else {
+                                col_l4_exc_f.push(1u8)
+                                col_l4_exc_v.push((got_l4ck >> 8).to_u8())
+                                col_l4_exc_v.push((got_l4ck & 0xFFu16).to_u8())
+                            }
+                            let pay_off: u64 = 0
+                            let pay_len: u64 = 0
+                            if nh == 6u8 {
+                                let thl = ((src[l4_off + 12] >> 4).to_u64()) * 4
+                                pay_off = l4_off + thl
+                                pay_len = l4_len - thl
+                                let seq = std.bytes.load_u32_be(src, l4_off + 4)
+                                let ack = std.bytes.load_u32_be(src, l4_off + 8)
+                                let win = std.bytes.load_u16_be(src, l4_off + 14)
+                                let urg = std.bytes.load_u16_be(src, l4_off + 18)
+                                col_dseq.push((seq - f_seq[fi]).to_i32().to_i64())
+                                col_dack.push((ack - f_ack[fi]).to_i32().to_i64())
+                                col_dwin.push((win - f_win[fi]).to_i16().to_i64())
+                                f_seq[fi] = seq + pay_len.to_u32()
+                                f_ack[fi] = ack
+                                f_win[fi] = win
+                                col_tflags.push(src[l4_off + 13])
+                                col_urg.push(urg.to_i64())
+                                if thl == 20 {
+                                    col_optk.push(0u8)
+                                } else if thl == 32 && src[l4_off + 20] == 1u8 && src[l4_off + 21] == 1u8
+                                    && src[l4_off + 22] == 8u8 && src[l4_off + 23] == 10u8
+                                {
+                                    col_optk.push(1u8)
+                                    let tv = std.bytes.load_u32_be(src, l4_off + 24)
+                                    let te = std.bytes.load_u32_be(src, l4_off + 28)
+                                    col_dtsval.push((tv - f_tsval[fi]).to_i32().to_i64())
+                                    col_dtsecr.push((te - f_tsecr[fi]).to_i32().to_i64())
+                                    f_tsval[fi] = tv; f_tsecr[fi] = te
+                                } else {
+                                    col_optk.push(2u8)
+                                    let olen = thl - 20
+                                    col_opt_rlen.push(olen.to_i64())
+                                    for oi in 0..olen { col_opt_raw.push(src[l4_off + 20 + oi]) }
+                                }
+                            } else {
+                                pay_off = l4_off + 8
+                                pay_len = l4_len - 8
+                            }
+                            f_has_init[fi] = true
+                            pay_flow_id.push(fid)
+                            pay_src_off.push(pay_off)
+                            pay_src_len.push(pay_len)
+                            flow_pay_tot[fi] += pay_len
+                            n_struct += 1
+                            classified = true
+                        }
+                    }
+                }
+            }
+        }
+        if !classified {
+            col_kind.push(PCAP_KIND_RAW)
+            for bi in 0..pkt_len { raw_blob.push(src[pkt_off + bi]) }
+        }
+    }
+
+    let n_items = col_kind.len()
+    if n_items < 8 || n_struct * 4 < n_items { return 0 }
+
+    // Scatter payloads into flow-grouped contiguous buffer (`all_pays`)
+    let f_cur = [0u64; 256]
+    let tot_pay: u64 = 0
+    for fi in 0..n_flows {
+        f_cur[fi] = tot_pay
+        tot_pay += flow_pay_tot[fi]
+    }
+    let all_pays = Vec.filled(tot_pay, 0u8)
+    let apm = all_pays.items.slice_mut(0, tot_pay)
+    for pi in 0..pay_flow_id.len() {
+        let fi = pay_flow_id[pi].to_u64()
+        let pl = pay_src_len[pi]
+        if pl > 0 {
+            copy_bytes(mut apm, f_cur[fi], src, pay_src_off[pi], pl)
+            f_cur[fi] += pl
+        }
+    }
+
+    let p = d_at
+    dst[p] = PCAP_FRAME_MAGIC; p += 1
+    let fl: u8 = mode | (if hdr_len > 0 { 0x10u8 } else { 0u8 }) | (if can_combine_ts || is_ng { 0x20u8 } else { 0u8 })
+    dst[p] = fl; p += 1
+    if hdr_len > 0 {
+        copy_bytes(mut dst, p, src, 0, 24); p += 24
+    }
+    p = put_varint(mut dst, p, n_items.to_u32())
+    dst[p] = n_flows.to_u8(); p += 1
+
+    // Flow dictionary + flow payload lengths
+    if n_flows > 0 {
+        let fl_sz = pcap_enc_blob(flows_flat, mut dst, p, d_end, false)
+        if fl_sz == 0 { return 0 }
+        p += fl_sz
+        let fpl: Vec<i64> = Vec.with_capacity(n_flows)
+        for fi in 0..n_flows { fpl.push(flow_pay_tot[fi].to_i64()) }
+        let c_fpl = sql_encode_i64_col(fpl, mut dst, p, d_end, sflags)
+        if c_fpl == 0 { return 0 }
+        p += c_fpl
+    }
+
+    // Kind stream
+    let c_k = ct_enc_stream_flags(col_kind, mut dst, p, d_end, sflags | 6u8)
+    if c_k == 0 { return 0 }
+    p += c_k
+
+    // Packet lengths (`col_ilen` has `n_items` entries)
+    let c_il = sql_encode_i64_col(col_ilen, mut dst, p, d_end, sflags)
+    if c_il == 0 { return 0 }
+    p += c_il
+
+    // Packet metadata for non-NG-raw-block entries (`n_pkts`)
+    let n_pkts = col_odiff.len()
+    if n_pkts > 0 {
+        if can_combine_ts || is_ng {
+            let c_ts = sql_encode_i64_col(col_ts_full, mut dst, p, d_end, sflags)
+            if c_ts == 0 { return 0 }
+            p += c_ts
+        } else {
+            let c_s = sql_encode_i64_col(col_ts_sec, mut dst, p, d_end, sflags)
+            if c_s == 0 { return 0 }
+            p += c_s
+            let c_u = sql_encode_i64_col(col_ts_sub, mut dst, p, d_end, sflags)
+            if c_u == 0 { return 0 }
+            p += c_u
+        }
+        let c_od = sql_encode_i64_col(col_odiff, mut dst, p, d_end, sflags)
+        if c_od == 0 { return 0 }
+        p += c_od
+        if is_ng {
+            let c_if = sql_encode_i64_col(col_ifid, mut dst, p, d_end, sflags)
+            if c_if == 0 { return 0 }
+            p += c_if
+        }
+    }
+
+    // Structured header columns
+    if col_fid.len() > 0 {
+        let c1 = ct_enc_stream_flags(col_fid, mut dst, p, d_end, sflags | 6u8)
+        if c1 == 0 { return 0 }
+        p += c1
+    }
+    if col_dipid.len() > 0 {
+        let c1 = sql_encode_i64_col(col_dipid, mut dst, p, d_end, sflags)
+        if c1 == 0 { return 0 }
+        p += c1
+        let c2 = ct_enc_stream_flags(col_ip_exc_f, mut dst, p, d_end, sflags | 6u8)
+        if c2 == 0 { return 0 }
+        p += c2
+        let c3 = pcap_enc_blob(col_ip_exc_v, mut dst, p, d_end, false)
+        if c3 == 0 { return 0 }
+        p += c3
+    }
+    if col_l4_exc_f.len() > 0 {
+        let c2 = ct_enc_stream_flags(col_l4_exc_f, mut dst, p, d_end, sflags | 6u8)
+        if c2 == 0 { return 0 }
+        p += c2
+        let c3 = pcap_enc_blob(col_l4_exc_v, mut dst, p, d_end, false)
+        if c3 == 0 { return 0 }
+        p += c3
+    }
+    if col_dseq.len() > 0 {
+        let c1 = sql_encode_i64_col(col_dseq, mut dst, p, d_end, sflags)
+        if c1 == 0 { return 0 }
+        p += c1
+        let c2 = sql_encode_i64_col(col_dack, mut dst, p, d_end, sflags)
+        if c2 == 0 { return 0 }
+        p += c2
+        let c3 = sql_encode_i64_col(col_dwin, mut dst, p, d_end, sflags)
+        if c3 == 0 { return 0 }
+        p += c3
+        let c4 = ct_enc_stream_flags(col_tflags, mut dst, p, d_end, sflags | 6u8)
+        if c4 == 0 { return 0 }
+        p += c4
+        let c5 = sql_encode_i64_col(col_urg, mut dst, p, d_end, sflags)
+        if c5 == 0 { return 0 }
+        p += c5
+        let c6 = ct_enc_stream_flags(col_optk, mut dst, p, d_end, sflags | 6u8)
+        if c6 == 0 { return 0 }
+        p += c6
+        if col_dtsval.len() > 0 {
+            let c7 = sql_encode_i64_col(col_dtsval, mut dst, p, d_end, sflags)
+            if c7 == 0 { return 0 }
+            p += c7
+            let c8 = sql_encode_i64_col(col_dtsecr, mut dst, p, d_end, sflags)
+            if c8 == 0 { return 0 }
+            p += c8
+        }
+        if col_opt_rlen.len() > 0 {
+            let c9 = sql_encode_i64_col(col_opt_rlen, mut dst, p, d_end, sflags)
+            if c9 == 0 { return 0 }
+            p += c9
+            let c10 = pcap_enc_blob(col_opt_raw, mut dst, p, d_end, false)
+            if c10 == 0 { return 0 }
+            p += c10
+        }
+    }
+
+    // Flow-grouped contiguous payloads + raw escape blob
+    let c_pay = pcap_enc_blob(all_pays, mut dst, p, d_end, use_fse)
+    if c_pay == 0 { return 0 }
+    p += c_pay
+    let c_raw = pcap_enc_blob(raw_blob, mut dst, p, d_end, use_fse)
+    if c_raw == 0 { return 0 }
+    p += c_raw
+    p - d_at
+}
+
+/// Self-contained `.pcap` & `.pcapng` frame decompressor (100% mathematically bit-exact!).
+@overflow(wrap)
+pub fn pcap_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    if s_at >= s_end || s_end > src.len() || d_at > dst.len() || orig_n > dst.len() - d_at { return false }
+    if s_end - s_at < 8 || src[s_at] != PCAP_FRAME_MAGIC { return false }
+    let pos = s_at + 1
+    let fl = src[pos]; pos += 1
+    let mode = fl & 0x0Fu8
+    if mode == 0 || mode > 5 { return false }
+    let has_hdr = (fl & 0x10u8) != 0
+    let comb_ts = (fl & 0x20u8) != 0
+    let is_ng = mode == 5u8
+    let be = mode == 2u8 || mode == 4u8
+    let is_ns = mode == 3u8 || mode == 4u8
+    let ts_scale: u64 = if is_ns { 1_000_000_000u64 } else { 1_000_000u64 }
+
+    let out_p = d_at
+    let out_end = d_at + orig_n
+    if has_hdr {
+        if pos + 24 > s_end || out_p + 24 > out_end { return false }
+        copy_bytes(mut dst, out_p, src, pos, 24)
+        pos += 24; out_p += 24
+    }
+    let .Some(ni32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_items = ni32.to_u64()
+    if n_items == 0 || n_items > 2_097_152 || pos >= s_end { return false }
+    let n_flows = src[pos].to_u64(); pos += 1
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+
+    let flows_flat: Vec<u8> = []
+    let f_pcur = [0u64; 256]
+    let f_pend = [0u64; 256]
+    if n_flows > 0 {
+        let .Some(ff) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        if ff.len() != n_flows * PCAP_FLOW_TUPLE_BYTES { return false }
+        flows_flat = move ff
+        let fpl = Vec.filled(n_flows, 0i64)
+        let fplm = fpl.items.slice_mut(0, n_flows)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_flows, mut fplm, mut hdec, mut f10) { return false }
+        let acc: u64 = 0
+        for fi in 0..n_flows {
+            if fpl[fi] < 0 { return false }
+            f_pcur[fi] = acc
+            acc += fpl[fi].to_u64()
+            f_pend[fi] = acc
+        }
+    }
+
+    let col_kind = Vec.filled(n_items, 0u8)
+    let ckm = col_kind.items.slice_mut(0, n_items)
+    if !ct_dec_stream(src, mut pos, s_end, mut ckm, 0, n_items, mut hdec, mut f10) { return false }
+
+    let col_ilen = Vec.filled(n_items, 0i64)
+    let cilm = col_ilen.items.slice_mut(0, n_items)
+    if !sql_decode_i64_col(src, mut pos, s_end, n_items, mut cilm, mut hdec, mut f10) { return false }
+
+    let n_pkts: u64 = 0
+    let n_struct: u64 = 0
+    let n_v4: u64 = 0
+    let n_tcp: u64 = 0
+    for i in 0..n_items {
+        let k = col_kind[i]
+        if k > PCAP_KIND_NG_RAW_BLK { return false }
+        if k != PCAP_KIND_NG_RAW_BLK { n_pkts += 1 }
+        if k >= PCAP_KIND_V4_TCP && k <= PCAP_KIND_V6_UDP {
+            n_struct += 1
+            if k == PCAP_KIND_V4_TCP || k == PCAP_KIND_V4_UDP { n_v4 += 1 }
+            if k == PCAP_KIND_V4_TCP || k == PCAP_KIND_V6_TCP { n_tcp += 1 }
+        }
+    }
+
+    let col_ts_full: Vec<i64> = []
+    let col_ts_sec: Vec<i64> = []
+    let col_ts_sub: Vec<i64> = []
+    let col_odiff: Vec<i64> = []
+    let col_ifid: Vec<i64> = []
+    if n_pkts > 0 {
+        if comb_ts || is_ng {
+            col_ts_full = Vec.filled(n_pkts, 0i64)
+            let tm = col_ts_full.items.slice_mut(0, n_pkts)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_pkts, mut tm, mut hdec, mut f10) { return false }
+        } else {
+            col_ts_sec = Vec.filled(n_pkts, 0i64)
+            let sm = col_ts_sec.items.slice_mut(0, n_pkts)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_pkts, mut sm, mut hdec, mut f10) { return false }
+            col_ts_sub = Vec.filled(n_pkts, 0i64)
+            let um = col_ts_sub.items.slice_mut(0, n_pkts)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_pkts, mut um, mut hdec, mut f10) { return false }
+        }
+        col_odiff = Vec.filled(n_pkts, 0i64)
+        let odm = col_odiff.items.slice_mut(0, n_pkts)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_pkts, mut odm, mut hdec, mut f10) { return false }
+        if is_ng {
+            col_ifid = Vec.filled(n_pkts, 0i64)
+            let ifm = col_ifid.items.slice_mut(0, n_pkts)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_pkts, mut ifm, mut hdec, mut f10) { return false }
+        }
+    }
+
+    let col_fid: Vec<u8> = []
+    let col_dipid: Vec<i64> = []
+    let col_ip_exc_f: Vec<u8> = []
+    let col_ip_exc_v: Vec<u8> = []
+    let col_l4_exc_f: Vec<u8> = []
+    let col_l4_exc_v: Vec<u8> = []
+    let col_dseq: Vec<i64> = []
+    let col_dack: Vec<i64> = []
+    let col_dwin: Vec<i64> = []
+    let col_tflags: Vec<u8> = []
+    let col_urg: Vec<i64> = []
+    let col_optk: Vec<u8> = []
+    let col_dtsval: Vec<i64> = []
+    let col_dtsecr: Vec<i64> = []
+    let col_opt_rlen: Vec<i64> = []
+    let col_opt_raw: Vec<u8> = []
+
+    if n_struct > 0 {
+        col_fid = Vec.filled(n_struct, 0u8)
+        let fm = col_fid.items.slice_mut(0, n_struct)
+        if !ct_dec_stream(src, mut pos, s_end, mut fm, 0, n_struct, mut hdec, mut f10) { return false }
+    }
+    if n_v4 > 0 {
+        col_dipid = Vec.filled(n_v4, 0i64)
+        let dm = col_dipid.items.slice_mut(0, n_v4)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_v4, mut dm, mut hdec, mut f10) { return false }
+        col_ip_exc_f = Vec.filled(n_v4, 0u8)
+        let efm = col_ip_exc_f.items.slice_mut(0, n_v4)
+        if !ct_dec_stream(src, mut pos, s_end, mut efm, 0, n_v4, mut hdec, mut f10) { return false }
+        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        col_ip_exc_v = move ev
+    }
+    if n_struct > 0 {
+        col_l4_exc_f = Vec.filled(n_struct, 0u8)
+        let efm = col_l4_exc_f.items.slice_mut(0, n_struct)
+        if !ct_dec_stream(src, mut pos, s_end, mut efm, 0, n_struct, mut hdec, mut f10) { return false }
+        let .Some(ev) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+        col_l4_exc_v = move ev
+    }
+    if n_tcp > 0 {
+        col_dseq = Vec.filled(n_tcp, 0i64)
+        let s1 = col_dseq.items.slice_mut(0, n_tcp)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_tcp, mut s1, mut hdec, mut f10) { return false }
+        col_dack = Vec.filled(n_tcp, 0i64)
+        let s2 = col_dack.items.slice_mut(0, n_tcp)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_tcp, mut s2, mut hdec, mut f10) { return false }
+        col_dwin = Vec.filled(n_tcp, 0i64)
+        let s3 = col_dwin.items.slice_mut(0, n_tcp)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_tcp, mut s3, mut hdec, mut f10) { return false }
+        col_tflags = Vec.filled(n_tcp, 0u8)
+        let s4 = col_tflags.items.slice_mut(0, n_tcp)
+        if !ct_dec_stream(src, mut pos, s_end, mut s4, 0, n_tcp, mut hdec, mut f10) { return false }
+        col_urg = Vec.filled(n_tcp, 0i64)
+        let s5 = col_urg.items.slice_mut(0, n_tcp)
+        if !sql_decode_i64_col(src, mut pos, s_end, n_tcp, mut s5, mut hdec, mut f10) { return false }
+        col_optk = Vec.filled(n_tcp, 0u8)
+        let s6 = col_optk.items.slice_mut(0, n_tcp)
+        if !ct_dec_stream(src, mut pos, s_end, mut s6, 0, n_tcp, mut hdec, mut f10) { return false }
+        let n_tsopt: u64 = 0
+        let n_ropt: u64 = 0
+        for ti in 0..n_tcp {
+            if col_optk[ti] == 1u8 { n_tsopt += 1 }
+            else if col_optk[ti] == 2u8 { n_ropt += 1 }
+            else if col_optk[ti] > 2u8 { return false }
+        }
+        if n_tsopt > 0 {
+            col_dtsval = Vec.filled(n_tsopt, 0i64)
+            let tv = col_dtsval.items.slice_mut(0, n_tsopt)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_tsopt, mut tv, mut hdec, mut f10) { return false }
+            col_dtsecr = Vec.filled(n_tsopt, 0i64)
+            let te = col_dtsecr.items.slice_mut(0, n_tsopt)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_tsopt, mut te, mut hdec, mut f10) { return false }
+        }
+        if n_ropt > 0 {
+            col_opt_rlen = Vec.filled(n_ropt, 0i64)
+            let rl = col_opt_rlen.items.slice_mut(0, n_ropt)
+            if !sql_decode_i64_col(src, mut pos, s_end, n_ropt, mut rl, mut hdec, mut f10) { return false }
+            let .Some(oraw) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+            col_opt_raw = move oraw
+        }
+    }
+
+    let .Some(all_pays) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+    let .Some(raw_blob) = pcap_dec_blob(src, mut pos, s_end) else { return false }
+    if pos != s_end { return false }
+
+    // Reconstruct exact packets with predictive flow state & deterministic checksums!
+    let f_has_init = [false; 256]
+    let f_ipid = [0u16; 256]
+    let f_seq = [0u32; 256]
+    let f_ack = [0u32; 256]
+    let f_win = [0u16; 256]
+    let f_tsval = [0u32; 256]
+    let f_tsecr = [0u32; 256]
+
+    let pi_pkt: u64 = 0
+    let pi_st: u64 = 0
+    let pi_v4: u64 = 0
+    let pi_tcp: u64 = 0
+    let pi_tsopt: u64 = 0
+    let pi_ropt: u64 = 0
+    let pi_oraw: u64 = 0
+    let pi_ipex: u64 = 0
+    let pi_l4ex: u64 = 0
+    let pi_raw: u64 = 0
+
+    for i in 0..n_items {
+        let kind = col_kind[i]
+        let ilen_i = col_ilen[i]
+        if ilen_i < 0 { return false }
+        let ilen = ilen_i.to_u64()
+        if kind == PCAP_KIND_NG_RAW_BLK {
+            if pi_raw + ilen > raw_blob.len() || out_p + ilen > out_end { return false }
+            copy_bytes(mut dst, out_p, raw_blob, pi_raw, ilen)
+            pi_raw += ilen; out_p += ilen
+            continue
+        }
+
+        let olen = (ilen_i + col_odiff[pi_pkt]).to_u64()
+        let pkt_at: u64 = 0
+        let ng_pad: u64 = 0
+        let ng_bl: u64 = 0
+        if !is_ng {
+            if out_p + 16 + ilen > out_end { return false }
+            let tsec: u32 = 0; let tsub: u32 = 0
+            if comb_ts {
+                let tf = col_ts_full[pi_pkt].to_u64()
+                tsec = (tf / ts_scale).to_u32()
+                tsub = (tf % ts_scale).to_u32()
+            } else {
+                tsec = col_ts_sec[pi_pkt].to_u32()
+                tsub = col_ts_sub[pi_pkt].to_u32()
+            }
+            pcap_st32(mut dst, out_p, tsec, be)
+            pcap_st32(mut dst, out_p + 4, tsub, be)
+            pcap_st32(mut dst, out_p + 8, ilen.to_u32(), be)
+            pcap_st32(mut dst, out_p + 12, olen.to_u32(), be)
+            pkt_at = out_p + 16
+        } else {
+            ng_pad = (4 - (ilen & 3)) & 3
+            ng_bl = 32 + ilen + ng_pad
+            if out_p + ng_bl > out_end { return false }
+            let t64 = col_ts_full[pi_pkt].to_u64()
+            std.bytes.store_u32_le_slice(mut dst, out_p, 6u32)
+            std.bytes.store_u32_le_slice(mut dst, out_p + 4, ng_bl.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, out_p + 8, col_ifid[pi_pkt].to_u32())
+            std.bytes.store_u32_le_slice(mut dst, out_p + 12, (t64 >> 32).to_u32())
+            std.bytes.store_u32_le_slice(mut dst, out_p + 16, (t64 & 0xFFFF_FFFFu64).to_u32())
+            std.bytes.store_u32_le_slice(mut dst, out_p + 20, ilen.to_u32())
+            std.bytes.store_u32_le_slice(mut dst, out_p + 24, olen.to_u32())
+            pkt_at = out_p + 28
+        }
+        pi_pkt += 1
+
+        if kind == PCAP_KIND_RAW {
+            if pi_raw + ilen > raw_blob.len() { return false }
+            if ilen > 0 { copy_bytes(mut dst, pkt_at, raw_blob, pi_raw, ilen); pi_raw += ilen }
+        } else if kind == PCAP_KIND_V4_TCP || kind == PCAP_KIND_V4_UDP {
+            if ilen < 34 || pi_st >= n_struct || pi_v4 >= n_v4 { return false }
+            let fid = col_fid[pi_st].to_u64()
+            if fid >= n_flows { return false }
+            let fb = fid * PCAP_FLOW_TUPLE_BYTES
+            let proto = flows_flat[fb + 1]
+            let ip_off = pkt_at + 14
+            let l4_off = ip_off + 20
+            let l4_len = ilen - 34
+            if kind == PCAP_KIND_V4_UDP && l4_len < 8 { return false }
+            if kind == PCAP_KIND_V4_TCP && (l4_len < 20 || pi_tcp >= n_tcp) { return false }
+            // Ethernet header
+            copy_bytes(mut dst, pkt_at, flows_flat, fb + 6, 12)
+            dst[pkt_at + 12] = 0x08u8; dst[pkt_at + 13] = 0x00u8
+            // IPv4 header
+            let pred_id: u16 = if f_has_init[fid] { f_ipid[fid] + 1u16 } else { 0u16 }
+            let ip_id = pred_id + col_dipid[pi_v4].to_u16()
+            f_ipid[fid] = ip_id
+            dst[ip_off] = 0x45u8
+            dst[ip_off + 1] = flows_flat[fb + 2]
+            std.bytes.store_u16_be_slice(mut dst, ip_off + 2, (ilen - 14).to_u16())
+            std.bytes.store_u16_be_slice(mut dst, ip_off + 4, ip_id)
+            dst[ip_off + 6] = flows_flat[fb + 4]; dst[ip_off + 7] = flows_flat[fb + 5]
+            dst[ip_off + 8] = flows_flat[fb + 3]
+            dst[ip_off + 9] = proto
+            dst[ip_off + 10] = 0u8; dst[ip_off + 11] = 0u8
+            copy_bytes(mut dst, ip_off + 12, flows_flat, fb + 18, 8)
+            let ip_ck: u16 = if col_ip_exc_f[pi_v4] == 0u8 {
+                pcap_ipv4_cksum(dst, ip_off)
+            } else {
+                if pi_ipex + 2 > col_ip_exc_v.len() { return false }
+                let v = ((col_ip_exc_v[pi_ipex].to_u16()) << 8) | col_ip_exc_v[pi_ipex + 1].to_u16()
+                pi_ipex += 2; v
+            }
+            std.bytes.store_u16_be_slice(mut dst, ip_off + 10, ip_ck)
+            pi_v4 += 1
+
+            // L4 header + payload
+            copy_bytes(mut dst, l4_off, flows_flat, fb + 26, 4)
+            let pay_off: u64 = 0
+            let pay_len: u64 = 0
+            if kind == PCAP_KIND_V4_TCP {
+                let optk = col_optk[pi_tcp]
+                let thl: u64 = if optk == 0u8 { 20 } else if optk == 1u8 { 32 } else {
+                    if pi_ropt >= col_opt_rlen.len() || col_opt_rlen[pi_ropt] < 0 { return false }
+                    20 + col_opt_rlen[pi_ropt].to_u64()
+                }
+                if thl > l4_len || (optk == 1u8 && pi_tsopt >= col_dtsval.len()) { return false }
+                pay_off = l4_off + thl; pay_len = l4_len - thl
+                let seq = f_seq[fid] + col_dseq[pi_tcp].to_u32()
+                let ack = f_ack[fid] + col_dack[pi_tcp].to_u32()
+                let win = f_win[fid] + col_dwin[pi_tcp].to_u16()
+                f_seq[fid] = seq + pay_len.to_u32()
+                f_ack[fid] = ack; f_win[fid] = win
+                std.bytes.store_u32_be_slice(mut dst, l4_off + 4, seq)
+                std.bytes.store_u32_be_slice(mut dst, l4_off + 8, ack)
+                dst[l4_off + 12] = ((thl / 4) << 4).to_u8()
+                dst[l4_off + 13] = col_tflags[pi_tcp]
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 14, win)
+                dst[l4_off + 16] = 0u8; dst[l4_off + 17] = 0u8
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 18, col_urg[pi_tcp].to_u16())
+                if optk == 1u8 {
+                    dst[l4_off + 20] = 1u8; dst[l4_off + 21] = 1u8; dst[l4_off + 22] = 8u8; dst[l4_off + 23] = 10u8
+                    let tv = f_tsval[fid] + col_dtsval[pi_tsopt].to_u32()
+                    let te = f_tsecr[fid] + col_dtsecr[pi_tsopt].to_u32()
+                    f_tsval[fid] = tv; f_tsecr[fid] = te
+                    std.bytes.store_u32_be_slice(mut dst, l4_off + 24, tv)
+                    std.bytes.store_u32_be_slice(mut dst, l4_off + 28, te)
+                    pi_tsopt += 1
+                } else if optk == 2u8 {
+                    let olen = thl - 20
+                    if pi_oraw + olen > col_opt_raw.len() { return false }
+                    copy_bytes(mut dst, l4_off + 20, col_opt_raw, pi_oraw, olen)
+                    pi_oraw += olen; pi_ropt += 1
+                }
+                pi_tcp += 1
+            } else {
+                pay_off = l4_off + 8; pay_len = l4_len - 8
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 4, l4_len.to_u16())
+                dst[l4_off + 6] = 0u8; dst[l4_off + 7] = 0u8
+            }
+            if pay_len > 0 {
+                let pc = f_pcur[fid]
+                if pc + pay_len > f_pend[fid] || pc + pay_len > all_pays.len() { return false }
+                copy_bytes(mut dst, pay_off, all_pays, pc, pay_len)
+                f_pcur[fid] = pc + pay_len
+            }
+            let ck_rel: u64 = if kind == PCAP_KIND_V4_TCP { 16 } else { 6 }
+            let l4_ck: u16 = if col_l4_exc_f[pi_st] == 0u8 {
+                pcap_v4_l4_cksum(dst, ip_off, l4_off, l4_len, proto)
+            } else {
+                if pi_l4ex + 2 > col_l4_exc_v.len() { return false }
+                let v = ((col_l4_exc_v[pi_l4ex].to_u16()) << 8) | col_l4_exc_v[pi_l4ex + 1].to_u16()
+                pi_l4ex += 2; v
+            }
+            std.bytes.store_u16_be_slice(mut dst, l4_off + ck_rel, l4_ck)
+            f_has_init[fid] = true
+            pi_st += 1
+        } else {
+            // IPv6 TCP or UDP
+            if ilen < 54 || pi_st >= n_struct { return false }
+            let fid = col_fid[pi_st].to_u64()
+            if fid >= n_flows { return false }
+            let fb = fid * PCAP_FLOW_TUPLE_BYTES
+            let nh = flows_flat[fb + 1]
+            let ip6_off = pkt_at + 14
+            let l4_off = ip6_off + 40
+            let l4_len = ilen - 54
+            if kind == PCAP_KIND_V6_UDP && l4_len < 8 { return false }
+            if kind == PCAP_KIND_V6_TCP && (l4_len < 20 || pi_tcp >= n_tcp) { return false }
+            copy_bytes(mut dst, pkt_at, flows_flat, fb + 7, 12)
+            dst[pkt_at + 12] = 0x86u8; dst[pkt_at + 13] = 0xDDu8
+            copy_bytes(mut dst, ip6_off, flows_flat, fb + 3, 4)
+            std.bytes.store_u16_be_slice(mut dst, ip6_off + 4, l4_len.to_u16())
+            dst[ip6_off + 6] = nh
+            dst[ip6_off + 7] = flows_flat[fb + 2]
+            copy_bytes(mut dst, ip6_off + 8, flows_flat, fb + 19, 32)
+            copy_bytes(mut dst, l4_off, flows_flat, fb + 51, 4)
+
+            let pay_off: u64 = 0
+            let pay_len: u64 = 0
+            if kind == PCAP_KIND_V6_TCP {
+                let optk = col_optk[pi_tcp]
+                let thl: u64 = if optk == 0u8 { 20 } else if optk == 1u8 { 32 } else {
+                    if pi_ropt >= col_opt_rlen.len() || col_opt_rlen[pi_ropt] < 0 { return false }
+                    20 + col_opt_rlen[pi_ropt].to_u64()
+                }
+                if thl > l4_len || (optk == 1u8 && pi_tsopt >= col_dtsval.len()) { return false }
+                pay_off = l4_off + thl; pay_len = l4_len - thl
+                let seq = f_seq[fid] + col_dseq[pi_tcp].to_u32()
+                let ack = f_ack[fid] + col_dack[pi_tcp].to_u32()
+                let win = f_win[fid] + col_dwin[pi_tcp].to_u16()
+                f_seq[fid] = seq + pay_len.to_u32()
+                f_ack[fid] = ack; f_win[fid] = win
+                std.bytes.store_u32_be_slice(mut dst, l4_off + 4, seq)
+                std.bytes.store_u32_be_slice(mut dst, l4_off + 8, ack)
+                dst[l4_off + 12] = ((thl / 4) << 4).to_u8()
+                dst[l4_off + 13] = col_tflags[pi_tcp]
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 14, win)
+                dst[l4_off + 16] = 0u8; dst[l4_off + 17] = 0u8
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 18, col_urg[pi_tcp].to_u16())
+                if optk == 1u8 {
+                    dst[l4_off + 20] = 1u8; dst[l4_off + 21] = 1u8; dst[l4_off + 22] = 8u8; dst[l4_off + 23] = 10u8
+                    let tv = f_tsval[fid] + col_dtsval[pi_tsopt].to_u32()
+                    let te = f_tsecr[fid] + col_dtsecr[pi_tsopt].to_u32()
+                    f_tsval[fid] = tv; f_tsecr[fid] = te
+                    std.bytes.store_u32_be_slice(mut dst, l4_off + 24, tv)
+                    std.bytes.store_u32_be_slice(mut dst, l4_off + 28, te)
+                    pi_tsopt += 1
+                } else if optk == 2u8 {
+                    let olen = thl - 20
+                    if pi_oraw + olen > col_opt_raw.len() { return false }
+                    copy_bytes(mut dst, l4_off + 20, col_opt_raw, pi_oraw, olen)
+                    pi_oraw += olen; pi_ropt += 1
+                }
+                pi_tcp += 1
+            } else {
+                pay_off = l4_off + 8; pay_len = l4_len - 8
+                std.bytes.store_u16_be_slice(mut dst, l4_off + 4, l4_len.to_u16())
+                dst[l4_off + 6] = 0u8; dst[l4_off + 7] = 0u8
+            }
+            if pay_len > 0 {
+                let pc = f_pcur[fid]
+                if pc + pay_len > f_pend[fid] || pc + pay_len > all_pays.len() { return false }
+                copy_bytes(mut dst, pay_off, all_pays, pc, pay_len)
+                f_pcur[fid] = pc + pay_len
+            }
+            let ck_rel: u64 = if kind == PCAP_KIND_V6_TCP { 16 } else { 6 }
+            let l4_ck: u16 = if col_l4_exc_f[pi_st] == 0u8 {
+                pcap_v6_l4_cksum(dst, ip6_off, l4_off, l4_len, nh)
+            } else {
+                if pi_l4ex + 2 > col_l4_exc_v.len() { return false }
+                let v = ((col_l4_exc_v[pi_l4ex].to_u16()) << 8) | col_l4_exc_v[pi_l4ex + 1].to_u16()
+                pi_l4ex += 2; v
+            }
+            std.bytes.store_u16_be_slice(mut dst, l4_off + ck_rel, l4_ck)
+            f_has_init[fid] = true
+            pi_st += 1
+        }
+
+        if !is_ng {
+            out_p += 16 + ilen
+        } else {
+            for zi in 0..ng_pad { dst[pkt_at + ilen + zi] = 0u8 }
+            std.bytes.store_u32_le_slice(mut dst, out_p + ng_bl - 4, ng_bl.to_u32())
+            out_p += ng_bl
+        }
+    }
+    out_p == out_end && pi_raw == raw_blob.len() && pi_ipex == col_ip_exc_v.len() && pi_l4ex == col_l4_exc_v.len()
+}
