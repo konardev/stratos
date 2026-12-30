@@ -6385,3 +6385,249 @@ test "v135_mlsci_safetensors_and_netcdf3_regression" {
         }
     }
 }
+
+priv fn t136_build_clf_log(n_lines: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n_lines * 160)
+    let methods = ["GET", "POST", "PUT"]
+    let langs = ["en", "de", "fr"]
+    let uas = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0",
+        "curl/8.10.1",
+        "stratos-sync/1.36.0",
+    ]
+    for i in 0..n_lines {
+        if i == 17 {
+            // Non-CLF escaped line + embedded raw 0x01 byte!
+            b.push_str("raw malformed line ")
+            b.push_byte(1u8)
+            b.push_str(" check\r\n")
+            continue
+        }
+        let ip2 = (i * 7 + 3) % 250 + 1
+        let ip3 = (i * 13 + 11) % 250 + 1
+        let sec = i % 60
+        let min = (i / 60) % 60
+        let s2 = if sec < 10 { "0${sec}" } else { "${sec}" }
+        let m2 = if min < 10 { "0${min}" } else { "${min}" }
+        let meth = methods[i % 3]
+        let lang = langs[i % 3]
+        let ua = uas[i % 3]
+        let st: u64 = if i % 11 == 0 { 404 } else if i % 7 == 0 { 304 } else { 200 }
+        let sz = if st == 304 { 0 } else { 400 + (i * 37) % 12000 }
+        let rt_ms = (i * 19 + 5) % 900
+        let rt_s = if rt_ms < 10 { "00${rt_ms}" } else if rt_ms < 100 { "0${rt_ms}" } else { "${rt_ms}" }
+        if i % 2 == 0 {
+            b.push_str("198.51.${ip2}.${ip3} - - [30/Dec/2026:12:${m2}:${s2} +0000] \"${meth} /api/v2/items/${10000 + i}?page=${1 + (i % 5)}&lang=${lang} HTTP/2.0\" ${st} ${sz} \"https://app.stratos.dev/\" \"${ua}\" 0.${rt_s}")
+        } else {
+            b.push_str("10.24.${ip2}.${ip3} - - [30/Dec/2026:12:${m2}:${s2} +0000] \"GET /static/app.a4f9c210.js HTTP/1.1\" ${st} ${sz} \"-\" \"${ua}\" 0.${rt_s}")
+        }
+        // Mix LF, CRLF, and final no-newline line for strict bijectivity!
+        if i + 1 == n_lines {
+            // no trailing newline on final line
+        } else if i % 19 == 0 {
+            b.push_str("\r\n")
+        } else {
+            b.push_byte(10u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t136_build_syslog_and_bsd(n_lines: u64, bsd_mode: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n_lines * 140)
+    let lvls = ["INFO", "WARN", "ERROR", "DEBUG"]
+    let users = ["deploy", "svc-ingest", "k8s-admin"]
+    let hex_ch = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    for i in 0..n_lines {
+        let sec = i % 60
+        let min = (i / 60) % 60
+        let s2 = if sec < 10 { "0${sec}" } else { "${sec}" }
+        let m2 = if min < 10 { "0${min}" } else { "${min}" }
+        if bsd_mode {
+            // Space-padded single-digit day `Dec  5`!
+            let dy = 5 + (i / 3600)
+            let d2 = if dy < 10 { " ${dy}" } else { "${dy}" }
+            let u = users[i % 3]
+            b.push_str("Dec ${d2} 09:${m2}:${s2} prod-node-0${1 + (i % 4)} sshd[${14000 + i}]: Accepted publickey for ${u} from 10.42.${i % 8}.${2 + (i % 200)} port ${40000 + i} ssh2\n")
+        } else if i % 3 == 0 {
+            let ms = (i * 37) % 1000
+            let ms3 = if ms < 10 { "00${ms}" } else if ms < 100 { "0${ms}" } else { "${ms}" }
+            b.push_str("<134>1 2026-12-30T08:${m2}:${s2}.${ms3}Z prod-node-0${1 + (i % 4)} envoy ${14000 + (i % 8)} - - upstream_rq_200 cluster=payments_v2 latency_ms=${1 + (i % 90)}.${10 + (i % 89)} bytes_rx=${64 + i} client=10.42.1.${2 + (i % 200)}\n")
+        } else if i % 3 == 1 {
+            let ms = (i * 37) % 1000
+            let ms3 = if ms < 10 { "00${ms}" } else if ms < 100 { "0${ms}" } else { "${ms}" }
+            let lv = lvls[i % 4]
+            let h0 = hex_ch[i % 16]; let h1 = hex_ch[(i * 3) % 16]
+            b.push_str("2026-12-30T08:${m2}:${s2}.${ms3}Z ${lv} [worker-0${1 + (i % 8)}] BatchWriter - Flushed 4096 records (${180000 + i * 11} bytes) to shard=${i % 16} in ${10 + (i % 40)}.${10 + (i % 89)}ms trace=9f8a7b6c5d4e${h0}${h1}${h1}${h0}\n")
+        } else {
+            let ms = (i * 37) % 1000
+            let ms3 = if ms < 10 { "00${ms}" } else if ms < 100 { "0${ms}" } else { "${ms}" }
+            let u = users[i % 3]
+            b.push_str("<86>1 2026-12-30T08:${m2}:${s2}.${ms3}Z prod-node-01 sshd ${22000 + i} - - Accepted publickey for ${u} from 10.42.2.${1 + (i % 200)} port ${50000 + i} ssh2\n")
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t136_build_xml_gpx_and_catalog(n_items: u64, is_gpx: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(n_items * 240)
+    if is_gpx {
+        // Include UTF-8 BOM + <?xml?> + comment + CDATA + self-closing tag + single-quoted attr!
+        b.push_byte(0xEFu8); b.push_byte(0xBBu8); b.push_byte(0xBFu8)
+        b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version='1.1' creator=\"STRATOS\">\n  <!-- 1Hz Track -->\n  <metadata><desc><![CDATA[Coastal <route> & climb]]></desc><empty/></metadata>\n  <trk><trkseg>\n")
+        let lat_i: i64 = 37_774_912
+        let lon_i: i64 = -122_419_421
+        let ele_i: i64 = 1482
+        for i in 0..n_items {
+            lat_i += 65 + (i % 7).to_i64()
+            lon_i += 80 - (i % 5).to_i64()
+            ele_i += (i % 3).to_i64() - 1
+            let sec = i % 60
+            let min = (i / 60) % 60
+            let s2 = if sec < 10 { "0${sec}" } else { "${sec}" }
+            let m2 = if min < 10 { "0${min}" } else { "${min}" }
+            let la_w = lat_i / 1_000_000; let la_f = lat_i % 1_000_000
+            let lo_abs = -lon_i; let lo_w = lo_abs / 1_000_000; let lo_f = lo_abs % 1_000_000
+            let el_w = ele_i / 100; let el_f = ele_i % 100
+            let ef2 = if el_f < 10 { "0${el_f}" } else { "${el_f}" }
+            b.push_str("    <trkpt lat=\"${la_w}.${la_f}\" lon=\"-${lo_w}.${lo_f}\"><ele>${el_w}.${ef2}</ele><time>2026-12-30T12:${m2}:${s2}Z</time><extensions><gpxtpx:hr>${130 + (i % 25)}</gpxtpx:hr><gpxtpx:cad>${82 + (i % 10)}</gpxtpx:cad></extensions></trkpt>\n")
+        }
+        b.push_str("  </trkseg></trk>\n</gpx>\n")
+    } else {
+        let brands = ["StratosLab", "AudioTech", "NovaCore", "HyperGrid"]
+        let adjs = ["Pro", "Ultra", "Wireless", "Compact"]
+        let nouns = ["Headphones", "NVMe SSD", "Monitor 4K", "Dock USB4"]
+        let cats = ["electronics", "audio", "computers", "storage"]
+        b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<catalog version=\"2.4\">\n")
+        for i in 0..n_items {
+            let sku = 100000 + i * 3
+            let sec = i % 60
+            let min = (i / 60) % 60
+            let s2 = if sec < 10 { "0${sec}" } else { "${sec}" }
+            let m2 = if min < 10 { "0${min}" } else { "${min}" }
+            let br = brands[i % 4]
+            let adj = adjs[(i / 4) % 4]
+            let noun = nouns[(i / 16) % 4]
+            let cat = cats[i % 4]
+            let p_c = 10 + (i * 17) % 89
+            let r_c = 10 + (i * 7) % 89
+            b.push_str("  <product id=\"SKU-0${sku}\" category=\"${cat}\" currency=\"USD\">\n    <title>${br} ${adj} ${noun} Gen-${1 + (i % 5)}</title>\n    <price>${49 + (i * 13) % 900}.${p_c}</price>\n    <stock>${10 + (i * 29) % 1500}</stock>\n    <rating>4.${r_c}</rating>\n    <updated>2026-12-30T10:${m2}:${s2}Z</updated>\n    <seller id=\"VND-000${1 + (i % 4)}\">${br} Official &amp; Co</seller>\n  </product>\n")
+        }
+        b.push_str("</catalog>\n")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v136_log_and_xml_ast_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+        let clf_log = t136_build_clf_log(600)
+        let k8s_log = t136_build_syslog_and_bsd(600, false)
+        let bsd_log = t136_build_syslog_and_bsd(400, true)
+        let gpx_xml = t136_build_xml_gpx_and_catalog(500, true)
+        let cat_xml = t136_build_xml_gpx_and_catalog(400, false)
+
+        assert detect_log_stream(clf_log)
+        assert detect_log_stream(k8s_log)
+        assert detect_log_stream(bsd_log)
+        assert !detect_xml_stream(clf_log)
+        assert !detect_xml_stream(k8s_log)
+        assert detect_xml_stream(gpx_xml)
+        assert detect_xml_stream(cat_xml)
+        assert !detect_log_stream(gpx_xml)
+        assert !detect_log_stream(cat_xml)
+
+        let cases = [clf_log, k8s_log, bsd_log, gpx_xml, cat_xml]
+        let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
+
+        // 1. All 5 profiles + STSK O(1) seek across all 5 log/XML workloads!
+        for ci in 0..5u64 {
+            let src_c = cases[ci]
+            for pi in 0..5u64 {
+                let prof = profs[pi]
+                let p = Params.default_for(prof)
+                p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
+                let bnd = compress_bound(src_c.len(), p)
+                let dst = Vec.filled(bnd, 0u8)
+                let .Ok(csz) = eng.compress(src_c, mut dst.items.slice_mut(0, bnd), p, Dict.empty()) else { assert false; return }
+                // Must achieve strong compression on every structured log & XML workload!
+                assert csz * 5 < src_c.len()
+                let dec = Vec.filled(src_c.len(), 0u8)
+                let .Ok(dsz) = eng.decompress(dst[0..csz], mut dec.items.slice_mut(0, dec.len()), Dict.empty(), 0) else { assert false; return }
+                assert dsz == src_c.len() && eq_bytes(src_c, dec)
+                if prof == .Fast {
+                    let .Ok(idx) = seek_index_load(dst[0..csz]) else { assert false; return }
+                    let sl_off: u64 = 4_096
+                    let sl_len: u64 = 2_048
+                    let slice = Vec.filled(sl_len, 0u8)
+                    let .Ok(got) = seek_read_range(dst[0..csz], idx, sl_off, sl_len, mut slice.items.slice_mut(0, sl_len), Dict.empty()) else { assert false; return }
+                    assert got == sl_len && eq_bytes(src_c[sl_off..sl_off + sl_len], slice)
+                }
+            }
+        }
+
+        // 2. Bounded-RAM live CStream/DStream pipes on CLF, Syslog, GPX, and Catalog XML!
+        for ci in [0u64, 1u64, 3u64, 4u64] {
+            let src_p = cases[ci]
+            let cs = CStream.new()
+            let cp = Params.default_for(.Fast)
+            cp.block_size = 32_768
+            cp.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            assert cs.init(cp, std.u64.MAX, Dict.empty()) == .Ok
+            let sout = Vec.filled(src_p.len() + 65_536, 0u8)
+            let sm = sout.items.slice_mut(0, sout.len())
+            let sop: u64 = 0
+            let sip: u64 = 0
+            while sip < src_p.len() {
+                let se = std.num.min(src_p.len(), sip + 3_331)
+                let ipc: u64 = 0
+                assert cs.step(mut sm, mut sop, src_p[sip..se], mut ipc, .Continue) == .Ok
+                sip += ipc
+            }
+            let emp: [u8] = []
+            let ipe: u64 = 0
+            assert cs.step(mut sm, mut sop, emp, mut ipe, .End) == .StreamEnd
+            assert cs.mem_stats().peak_arena_bytes < 4_194_304
+            let dec_p = Vec.filled(src_p.len(), 0u8)
+            let .Ok(dsp) = eng.decompress(sout[0..sop], mut dec_p.items.slice_mut(0, dec_p.len()), Dict.empty(), 0) else { assert false; return }
+            assert dsp == src_p.len() && eq_bytes(src_p, dec_p)
+        }
+
+        // 3. Adversarial fail-closed corruption, reserved-bit & trailing-garbage rejection!
+        let dws = DcEncWs.new()
+        let ddec = DcDecWs.new()
+        let k8s_c = cases[1].view_of()
+        let lcap = k8s_c.len() + 4_096
+        let lbuf = Vec.filled(lcap, 0u8)
+        let lsz = log_compress_frame(k8s_c, mut lbuf.items.slice_mut(0, lcap), 0, lcap, 1u8, false, mut dws)
+        assert lsz > 16
+        let lout = Vec.filled(k8s_c.len(), 0u8)
+        let lbad = lbuf.slice(0, lsz); lbad[1] = 9u8 // invalid lmode
+        assert !log_decompress_frame(lbad, 0, lsz, mut lout.items.slice_mut(0, k8s_c.len()), 0, k8s_c.len(), mut ddec)
+        assert !log_decompress_frame(lbuf, 0, lsz - 2, mut lout.items.slice_mut(0, k8s_c.len()), 0, k8s_c.len(), mut ddec)
+        let ltr = lbuf.slice(0, lsz); ltr.push(0xAAu8)
+        assert !log_decompress_frame(ltr, 0, lsz + 1, mut lout.items.slice_mut(0, k8s_c.len()), 0, k8s_c.len(), mut ddec)
+
+        let gpx_c = cases[3].view_of()
+        let xcap = gpx_c.len() + 4_096
+        let xbuf = Vec.filled(xcap, 0u8)
+        let xsz = xml_compress_frame(gpx_c, mut xbuf.items.slice_mut(0, xcap), 0, xcap, 1u8, false, mut dws)
+        assert xsz > 16
+        let xout = Vec.filled(gpx_c.len(), 0u8)
+        let xbad = xbuf.slice(0, xsz); xbad[1] = 1u8 // non-zero reserved flags!
+        assert !xml_decompress_frame(xbad, 0, xsz, mut xout.items.slice_mut(0, gpx_c.len()), 0, gpx_c.len(), mut ddec)
+        assert !xml_decompress_frame(xbuf, 0, xsz - 2, mut xout.items.slice_mut(0, gpx_c.len()), 0, gpx_c.len(), mut ddec)
+        let xtr = xbuf.slice(0, xsz); xtr.push(0xBBu8)
+        assert !xml_decompress_frame(xtr, 0, xsz + 1, mut xout.items.slice_mut(0, gpx_c.len()), 0, gpx_c.len(), mut ddec)
+
+        // 4. Zero false positives on random, telemetry, text, GeoJSON!
+        let rnd = gen_random(16_384, 139)
+        let tel = gen_telemetry(16_384, 32)
+        let txt = gen_text(16_384)
+        let gj_fp = t134_build_geojson(20, false)
+        for fp in [rnd, tel, txt, gj_fp] {
+            assert !detect_log_stream(fp)
+            assert !detect_xml_stream(fp)
+        }
+    }
+}

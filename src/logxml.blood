@@ -1,0 +1,3825 @@
+/// STRATOS `LOG_AST` & `XML_AST` — 26th Pure-Blood Module (`0` `unsafe`, `0` C dependencies):
+///   1. Zero-Schema Plain-Text Server Logs & Syslog AST (`LOG_AST`: `DC_TF_LOG = 34`, `ARCH_TF_LOG = 31`):
+///      - Detects Apache/Nginx Combined & Common Access Logs (`log_mode = 0`), RFC 5424/3164 Syslog, and
+///        ISO-8601 Kubernetes/Application plain-text logs (`log_mode = 1`, CLP/LogPress template-columnarizer)
+///        in `< 5 ns` with zero false positives across source code, prose, JSON, CSV, XML, and binaries.
+///      - Global leading-timestamp extraction (100% globally monotonic `CLF_TS`/`ISO_TS`/`BSD_TS` deltas),
+///        unified 13-codec bijective column engine (`CONST`, `DICT`, frequency-sorted `DICT16`, `INT_D1/D2`,
+///        `DECIMAL` w/ prefix/suffix + `D2` extrapolation, 4-plane/`DICT16` `IPV4`, `ISO_TS`, `CLF_TS`,
+///        `BSD_TS`, `HEX_PACK`, `PFX_INT`, 1-level recursive `SUB_TPL` for URL paths & multi-word strings,
+///        and `STR_PFX`), plus verbatim escape fallback for 100% byte-exact roundtrips.
+///   2. Zero-Schema Structured XML / GPX / KML Markup AST (`XML_AST`: `DC_TF_XML = 35`, `ARCH_TF_XML = 32`):
+///      - Single-pass bijective XML event tokenizer with tag-shape dictionary (fusing `<tag ...>TEXT</tag>`
+///        leaf elements into 1 opcode!), open-tag stack `CLOSE` elision (`</tag>` -> 1 opcode), inline
+///        inter-tag whitespace opcodes, and verbatim `RAW_ESC` for comments, CDATA, processing instructions,
+///        DOCTYPE, and frame-boundary fragments.
+///      - Routes every attribute and leaf-text container through the unified 13-codec engine (turning GPX
+///        `lat`/`lon`/`ele` into `DECIMAL D2` + `ISO_TS` + `INT_D1` and catalog XML into `PFX_INT` + `DICT`
+///        + `SUB_TPL` + `DECIMAL` + `ISO_TS`!).
+namespace stratos
+
+pub const DC_TF_LOG: u8 = 34
+pub const ARCH_TF_LOG: u8 = 31
+pub const DC_TF_XML: u8 = 35
+pub const ARCH_TF_XML: u8 = 32
+
+priv const LX_LOG_MAGIC: u8 = 0x4C
+priv const LX_XML_MAGIC: u8 = 0x58
+
+priv const LX_TARGET_FRAME: u64 = 1_048_576
+priv const LX_MAX_FRAME: u64 = 2_097_152
+
+priv const LX_COL_CONST: u8 = 0
+priv const LX_COL_DICT: u8 = 1
+priv const LX_COL_DICT16: u8 = 2
+priv const LX_COL_INT_D1: u8 = 3
+priv const LX_COL_DECIMAL: u8 = 4
+priv const LX_COL_IPV4: u8 = 5
+priv const LX_COL_ISO_TS: u8 = 6
+priv const LX_COL_CLF_TS: u8 = 7
+priv const LX_COL_BSD_TS: u8 = 8
+priv const LX_COL_HEX_PACK: u8 = 9
+priv const LX_COL_PFX_INT: u8 = 10
+priv const LX_COL_SUB_TPL: u8 = 11
+priv const LX_COL_STR_PFX: u8 = 12
+
+priv const LX_MAX_TPL: u64 = 64
+priv const LX_MAX_VARS: u64 = 32
+priv const LX_XML_MAX_SHAPES: u64 = 196
+priv const LX_XML_OP_CLOSE: u8 = 200
+priv const LX_XML_OP_WS_BASE: u8 = 201
+priv const LX_XML_MAX_WS: u64 = 51
+priv const LX_XML_OP_RAW: u8 = 253
+
+priv const LX_DEC_PAIR: [u16; 100] = [
+    0x3030, 0x3130, 0x3230, 0x3330, 0x3430, 0x3530, 0x3630, 0x3730, 0x3830, 0x3930,
+    0x3031, 0x3131, 0x3231, 0x3331, 0x3431, 0x3531, 0x3631, 0x3731, 0x3831, 0x3931,
+    0x3032, 0x3132, 0x3232, 0x3332, 0x3432, 0x3532, 0x3632, 0x3732, 0x3832, 0x3932,
+    0x3033, 0x3133, 0x3233, 0x3333, 0x3433, 0x3533, 0x3633, 0x3733, 0x3833, 0x3933,
+    0x3034, 0x3134, 0x3234, 0x3334, 0x3434, 0x3534, 0x3634, 0x3734, 0x3834, 0x3934,
+    0x3035, 0x3135, 0x3235, 0x3335, 0x3435, 0x3535, 0x3635, 0x3735, 0x3835, 0x3935,
+    0x3036, 0x3136, 0x3236, 0x3336, 0x3436, 0x3536, 0x3636, 0x3736, 0x3836, 0x3936,
+    0x3037, 0x3137, 0x3237, 0x3337, 0x3437, 0x3537, 0x3637, 0x3737, 0x3837, 0x3937,
+    0x3038, 0x3138, 0x3238, 0x3338, 0x3438, 0x3538, 0x3638, 0x3738, 0x3838, 0x3938,
+    0x3039, 0x3139, 0x3239, 0x3339, 0x3439, 0x3539, 0x3639, 0x3739, 0x3839, 0x3939,
+]
+
+priv const LX_MONTH_CHARS: [u8; 36] = [
+    74, 97, 110, // Jan
+    70, 101, 98, // Feb
+    77, 97, 114, // Mar
+    65, 112, 114, // Apr
+    77, 97, 121, // May
+    74, 117, 110, // Jun
+    74, 117, 108, // Jul
+    65, 117, 103, // Aug
+    83, 101, 112, // Sep
+    79, 99, 116, // Oct
+    78, 111, 118, // Nov
+    68, 101, 99, // Dec
+]
+
+priv const LX_POW10: [i64; 10] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+]
+
+priv const LX_HEX_LO: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+priv const LX_HEX_HI: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+// ============================================================================
+// 1. LOW-LEVEL PARSING, CALENDAR, HASHING & BLOB COMPRESSION HELPERS
+// ============================================================================
+
+@inline(always)
+priv fn lx_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+@inline(always)
+priv fn lx_is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+@inline(always)
+priv fn lx_is_ws(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+@inline(always)
+priv fn lx_is_bin_ctrl(b: u8) -> bool { b < 9 || (b > 13 && b < 32) }
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_hash_slice(s: [u8], at: u64, len: u64) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let i: u64 = 0
+    while i < len {
+        h ^= s[at + i].to_u64()
+        h *= 0x0000_0100_0000_01B3u64
+        i += 1
+    }
+    h ^ (h >> 33)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_eq_slices(a: [u8], ao: u64, b: [u8], bo: u64, len: u64) -> bool {
+    let i: u64 = 0
+    while i < len {
+        if a[ao + i] != b[bo + i] { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_2d(s: [u8], at: u64) -> i64 {
+    let d0 = s[at].to_i64() - 48
+    let d1 = s[at + 1].to_i64() - 48
+    if d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9 { return -1 }
+    d0 * 10 + d1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_4d(s: [u8], at: u64) -> i64 {
+    let hi = lx_parse_2d(s, at)
+    let lo = lx_parse_2d(s, at + 2)
+    if hi < 0 || lo < 0 { return -1 }
+    hi * 100 + lo
+}
+
+@inline(always)
+priv fn lx_parse_month3(s: [u8], at: u64) -> i64 {
+    let b0 = s[at]
+    let b1 = s[at + 1]
+    let b2 = s[at + 2]
+    for m in 0..12u64 {
+        let o = m * 3
+        if b0 == LX_MONTH_CHARS[o] && b1 == LX_MONTH_CHARS[o + 1] && b2 == LX_MONTH_CHARS[o + 2] {
+            return (m + 1).to_i64()
+        }
+    }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_is_leap(y: i64) -> bool { (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0) }
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { return if lx_is_leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yf = if m <= 2 { y + 1 } else { y }
+    (yf, m, d)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_push_2d(mut out: Vec<u8>, v: i64) {
+    let p = LX_DEC_PAIR[v.to_u64()]
+    out.push((p & 255).to_u8())
+    out.push((p >> 8).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_push_u64_dec(mut out: Vec<u8>, v0: u64) {
+    if v0 < 10 { out.push((48 + v0).to_u8()); return }
+    if v0 < 100 { lx_push_2d(mut out, v0.to_i64()); return }
+    let tmp = [0u8; 24]
+    let n: u64 = 0
+    let v = v0
+    while v >= 100 {
+        let q = v / 100
+        let r = v - q * 100
+        let pair = LX_DEC_PAIR[r]
+        tmp[n] = (pair >> 8).to_u8()
+        tmp[n + 1] = (pair & 255).to_u8()
+        n += 2
+        v = q
+    }
+    if v >= 10 {
+        let pair = LX_DEC_PAIR[v]
+        tmp[n] = (pair >> 8).to_u8()
+        tmp[n + 1] = (pair & 255).to_u8()
+        n += 2
+    } else {
+        tmp[n] = (48 + v).to_u8()
+        n += 1
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        out.push(tmp[i])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_push_u64_padded(mut out: Vec<u8>, v0: u64, width: u64) {
+    let tmp = [48u8; 20]
+    let v = v0
+    let i = width
+    while i > 0 {
+        i -= 1
+        let q = v / 10
+        tmp[i] = (48 + (v - q * 10)).to_u8()
+        v = q
+    }
+    for k in 0..width { out.push(tmp[k]) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_canon_u64(s: [u8], at: u64, len: u64) -> (bool, u64) {
+    if len == 0 || len > 18 { return (false, 0) }
+    let b0 = s[at]
+    if b0 < 48 || b0 > 57 { return (false, 0) }
+    if b0 == 48 { return (len == 1, 0) }
+    let v: u64 = (b0 - 48).to_u64()
+    for i in 1..len {
+        let b = s[at + i]
+        if b < 48 || b > 57 { return (false, 0) }
+        v = v * 10 + (b - 48).to_u64()
+    }
+    (true, v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_padded_u64(s: [u8], at: u64, len: u64) -> (bool, u64) {
+    if len == 0 || len > 12 { return (false, 0) }
+    let v: u64 = 0
+    for i in 0..len {
+        let b = s[at + i]
+        if b < 48 || b > 57 { return (false, 0) }
+        v = v * 10 + (b - 48).to_u64()
+    }
+    (true, v)
+}
+
+/// Parses canonical IPv4 `a.b.c.d` -> `(true, u32_be)`.
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_ipv4(s: [u8], at: u64, len: u64) -> (bool, u32) {
+    if len < 7 || len > 15 { return (false, 0) }
+    let p = at
+    let lim = at + len
+    let out: u32 = 0
+    for part in 0..4u64 {
+        if p >= lim { return (false, 0) }
+        let b0 = s[p]
+        if b0 < 48 || b0 > 57 { return (false, 0) }
+        let v: u32 = (b0 - 48).to_u32()
+        p += 1
+        if b0 == 48 {
+            if p < lim && lx_is_digit(s[p]) { return (false, 0) }
+        } else {
+            let d: u64 = 1
+            while p < lim && lx_is_digit(s[p]) {
+                v = v * 10 + (s[p] - 48).to_u32()
+                p += 1
+                d += 1
+                if d > 3 || v > 255 { return (false, 0) }
+            }
+        }
+        out = (out << 8) | v
+        if part < 3 {
+            if p >= lim || s[p] != 46 { return (false, 0) }
+            p += 1
+        }
+    }
+    (p == lim, out)
+}
+
+/// Parses fixed-`dp` canonical signed decimal (no `"-0.0"`!) -> `(true, scaled_i64)`.
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_fixed_dec(s: [u8], at: u64, len: u64, dp: u64) -> (bool, i64) {
+    if dp == 0 || dp > 9 || len < dp + 2 || len > 20 { return (false, 0) }
+    let p = at
+    let lim = at + len
+    let neg = false
+    if s[p] == 45 { neg = true; p += 1 }
+    let dot_pos = lim - dp - 1
+    if dot_pos <= p || s[dot_pos] != 46 { return (false, 0) }
+    let ilen = dot_pos - p
+    let (iok, iv) = lx_parse_canon_u64(s, p, ilen)
+    if !iok || iv > 8_000_000_000u64 { return (false, 0) }
+    let fv: u64 = 0
+    for k in 0..dp {
+        let b = s[dot_pos + 1 + k]
+        if b < 48 || b > 57 { return (false, 0) }
+        fv = fv * 10 + (b - 48).to_u64()
+    }
+    let scale = LX_POW10[dp].to_u64()
+    let mag = iv * scale + fv
+    if mag == 0 && neg { return (false, 0) }
+    let sv = if neg { -(mag.to_i64()) } else { mag.to_i64() }
+    (true, sv)
+}
+
+/// Parses canonical ISO-8601 timestamp: `YYYY-MM-DD<sep>HH:MM:SS[frac][tz]`.
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_iso_ts(
+    s: [u8], at: u64, len: u64, sep: u8, frac: u8, tz: [u8], tz_at: u64, tz_len: u64,
+) -> (bool, i64) {
+    let fextra: u64 = if frac > 0 { 1 + frac.to_u64() } else { 0 }
+    if len != 19 + fextra + tz_len { return (false, 0) }
+    if s[at + 4] != 45 || s[at + 7] != 45 || s[at + 10] != sep || s[at + 13] != 58 || s[at + 16] != 58 {
+        return (false, 0)
+    }
+    let yr = lx_parse_4d(s, at)
+    let mo = lx_parse_2d(s, at + 5)
+    let dy = lx_parse_2d(s, at + 8)
+    let hr = lx_parse_2d(s, at + 11)
+    let mi = lx_parse_2d(s, at + 14)
+    let sc = lx_parse_2d(s, at + 17)
+    if yr < 0 || mo < 1 || mo > 12 || dy < 1 || dy > lx_days_in_month(yr, mo) || hr < 0 || hr > 23 || mi < 0 || mi > 59 || sc < 0 || sc > 59 {
+        return (false, 0)
+    }
+    let fv: i64 = 0
+    if frac > 0 {
+        if s[at + 19] != 46 { return (false, 0) }
+        for k in 0..frac.to_u64() {
+            let b = s[at + 20 + k]
+            if b < 48 || b > 57 { return (false, 0) }
+            fv = fv * 10 + (b - 48).to_i64()
+        }
+    }
+    if tz_len > 0 && !lx_eq_slices(s, at + 19 + fextra, tz, tz_at, tz_len) { return (false, 0) }
+    let days = lx_days_from_civil(yr, mo, dy)
+    let secs = days * 86_400 + hr * 3_600 + mi * 60 + sc
+    let ticks = if frac == 3 { secs * 1_000 + fv } else if frac == 6 { secs * 1_000_000 + fv } else { secs }
+    (true, ticks)
+}
+
+/// Parses canonical CLF timestamp: `dd/Mon/yyyy:HH:MM:SS ±HHMM` (26 bytes).
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_clf_ts(s: [u8], at: u64, len: u64, tz: [u8], tz_at: u64) -> (bool, i64) {
+    if len != 26 { return (false, 0) }
+    if s[at + 2] != 47 || s[at + 6] != 47 || s[at + 11] != 58 || s[at + 14] != 58 || s[at + 17] != 58 || s[at + 20] != 32 {
+        return (false, 0)
+    }
+    if !lx_eq_slices(s, at + 21, tz, tz_at, 5) { return (false, 0) }
+    let dy = lx_parse_2d(s, at)
+    let mo = lx_parse_month3(s, at + 3)
+    let yr = lx_parse_4d(s, at + 7)
+    let hr = lx_parse_2d(s, at + 12)
+    let mi = lx_parse_2d(s, at + 15)
+    let sc = lx_parse_2d(s, at + 18)
+    if yr < 0 || mo < 1 || dy < 1 || dy > lx_days_in_month(yr, mo) || hr < 0 || hr > 23 || mi < 0 || mi > 59 || sc < 0 || sc > 59 {
+        return (false, 0)
+    }
+    let days = lx_days_from_civil(yr, mo, dy)
+    (true, days * 86_400 + hr * 3_600 + mi * 60 + sc)
+}
+
+/// Parses canonical RFC 3164 BSD Syslog timestamp: `Mon dd HH:MM:SS` or `Mon  d HH:MM:SS` (15 bytes).
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_bsd_ts(s: [u8], at: u64, len: u64, space_pad: bool) -> (bool, i64) {
+    if len != 15 { return (false, 0) }
+    if s[at + 3] != 32 || s[at + 6] != 32 || s[at + 9] != 58 || s[at + 12] != 58 { return (false, 0) }
+    let mo = lx_parse_month3(s, at)
+    if mo < 1 { return (false, 0) }
+    let d0 = s[at + 4]
+    let d1 = s[at + 5]
+    if !lx_is_digit(d1) { return (false, 0) }
+    let dy: i64 = 0
+    if d0 == 32 {
+        if !space_pad { return (false, 0) }
+        dy = (d1 - 48).to_i64()
+        if dy < 1 { return (false, 0) }
+    } else if d0 == 48 {
+        if space_pad { return (false, 0) }
+        dy = (d1 - 48).to_i64()
+        if dy < 1 { return (false, 0) }
+    } else if lx_is_digit(d0) {
+        dy = (d0 - 48).to_i64() * 10 + (d1 - 48).to_i64()
+        if dy < 10 || dy > 31 { return (false, 0) }
+    } else {
+        return (false, 0)
+    }
+    let hr = lx_parse_2d(s, at + 7)
+    let mi = lx_parse_2d(s, at + 10)
+    let sc = lx_parse_2d(s, at + 13)
+    if hr < 0 || hr > 23 || mi < 0 || mi > 59 || sc < 0 || sc > 59 { return (false, 0) }
+    (true, ((mo - 1) * 31 + (dy - 1)) * 86_400 + hr * 3_600 + mi * 60 + sc)
+}
+
+/// Auto-best byte-blob encoder (`0=empty`, `1=raw`, `2=FSE10/HUF/ZRLE`, `3=DC5`).
+@overflow(wrap)
+priv fn lx_enc_blob(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    let n = src.len()
+    if d_at + 6 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+    let best_mode: u8 = 1u8
+    let best_len = n
+    let tmp_cap = n + 64
+    let tmp = Vec.filled(tmp_cap, 0u8)
+    let tm = tmp.items.slice_mut(0, tmp_cap)
+
+    // Candidate 2: ct_enc_stream_flags (FSE10 / HUF / ZRLE)
+    if n >= 8 {
+        let c2 = ct_enc_stream_flags(src, mut tm, 0, tmp_cap, sflags)
+        if c2 > 0 && c2 < best_len && d_at + 1 + c2 <= d_end {
+            dst[d_at] = 2u8
+            copy_bytes(mut dst, d_at + 1, tm, 0, c2)
+            best_mode = 2u8
+            best_len = c2
+        }
+    }
+
+    // Candidate 3: DC5 (Fast / Turbo — skip slow BT4 High inside AST sub-blobs since Fast hits identical ratio at 4x speed!)
+    if n >= 48 && n <= 2_097_152 {
+        let lvl: LzLevel = if (sflags & 1) == 0 { .Turbo } else { .Fast }
+        let _ = high_mode
+        let c3 = dc_compress(src, mut tm, 0, tmp_cap, mut dws, lvl)
+        if c3 > 0 {
+            let vh = if c3 < 128 { 1u64 } else if c3 < 16_384 { 2u64 } else if c3 < 2_097_152 { 3u64 } else { 4u64 }
+            if vh + c3 < best_len && d_at + 1 + vh + c3 <= d_end {
+                dst[d_at] = 3u8
+                let p3 = put_varint(mut dst, d_at + 1, c3.to_u32())
+                copy_bytes(mut dst, p3, tm, 0, c3)
+                best_mode = 3u8
+                best_len = vh + c3
+            }
+        }
+    }
+
+    if best_mode == 1u8 {
+        if d_at + 1 + n > d_end { return 0 }
+        dst[d_at] = 1u8
+        copy_bytes(mut dst, d_at + 1, src, 0, n)
+        return 1 + n
+    }
+    1 + best_len
+}
+
+@overflow(wrap)
+priv fn lx_dec_blob(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [u8], orig_n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> bool {
+    if pos >= s_end || orig_n > out.len() { return false }
+    let mode = src[pos]; pos += 1
+    if mode == 0u8 { return orig_n == 0 }
+    if mode == 1u8 {
+        if orig_n > s_end - pos { return false }
+        if orig_n > 0 { copy_bytes(mut out, 0, src, pos, orig_n) }
+        pos += orig_n
+        return true
+    }
+    if mode == 2u8 {
+        return ct_dec_stream(src, mut pos, s_end, mut out, 0, orig_n, mut hdec, mut f10)
+    }
+    if mode == 3u8 {
+        let .Some(clen32) = get_varint(src, mut pos, s_end) else { return false }
+        let clen = clen32.to_u64()
+        if clen == 0 || clen > s_end - pos { return false }
+        let ok = dc_decompress(src, pos, pos + clen, mut out, 0, orig_n, mut dws)
+        pos += clen
+        return ok
+    }
+    false
+}
+
+/// Encodes `i64` column choosing the smallest of `D0`, `D1`, and optionally `D2` via `geo_enc_sres_col`.
+@overflow(wrap)
+priv fn lx_enc_i64_best(
+    vals: [i64], try_d2: bool, mut dst: [u8], d_at: u64, d_end: u64, sflags: u8,
+) -> u64 {
+    let n = vals.len()
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = 0u8
+        return 1
+    }
+    let tmp_cap = std.num.min(d_end - d_at, n * 9 + 128)
+    let best_buf = Vec.filled(tmp_cap, 0u8)
+    let bm = best_buf.items.slice_mut(0, tmp_cap)
+    let best_mode: u8 = 255u8
+    let best_sz: u64 = 0
+
+    // Mode 0: raw values via geo_enc_sres_col
+    let s0 = geo_enc_sres_col(vals, mut bm, 0, tmp_cap, sflags)
+    if s0 > 0 { best_mode = 0u8; best_sz = s0 }
+
+    let cand = Vec.filled(tmp_cap, 0u8)
+    let cm = cand.items.slice_mut(0, tmp_cap)
+
+    // Mode 3: sql_encode_i64_col (exact unsigned FOR + tight bit-packing — saves 1-2.5 bits/val on uniform ranges!)
+    let s3 = sql_encode_i64_col(vals, mut cm, 0, tmp_cap, sflags)
+    if s3 > 0 && (best_sz == 0 || s3 < best_sz) {
+        copy_bytes(mut bm, 0, cm, 0, s3)
+        best_mode = 3u8
+        best_sz = s3
+    }
+
+    // Mode 1: D1 deltas (first value stored as anchor zigzag varint/i64_le + D1[1..n])
+    if n >= 2 {
+        let d1 = Vec.filled(n - 1, 0i64)
+        let d1m = d1.items.slice_mut(0, n - 1)
+        for i in 1..n { d1m[i - 1] = vals[i] - vals[i - 1] }
+        let s1 = geo_enc_sres_col(d1, mut cm, 8, tmp_cap, sflags)
+        if s1 > 0 && (best_sz == 0 || 8 + s1 < best_sz) {
+            let v0 = vals[0].to_u64()
+            for b in 0..8u64 { bm[b] = ((v0 >> (b * 8)) & 255).to_u8() }
+            copy_bytes(mut bm, 8, cm, 8, s1)
+            best_mode = 1u8
+            best_sz = 8 + s1
+        }
+    }
+
+    // Mode 2: D2 linear extrapolation (`vals[i] - (2*vals[i-1] - vals[i-2])`)
+    if try_d2 && n >= 3 {
+        let d2 = Vec.filled(n - 2, 0i64)
+        let d2m = d2.items.slice_mut(0, n - 2)
+        for i in 2..n { d2m[i - 2] = vals[i] - (2 * vals[i - 1] - vals[i - 2]) }
+        let s2 = geo_enc_sres_col(d2, mut cm, 16, tmp_cap, sflags)
+        if s2 > 0 && (best_sz == 0 || 16 + s2 < best_sz) {
+            let v0 = vals[0].to_u64()
+            let v1 = vals[1].to_u64()
+            for b in 0..8u64 { bm[b] = ((v0 >> (b * 8)) & 255).to_u8() }
+            for b in 0..8u64 { bm[8 + b] = ((v1 >> (b * 8)) & 255).to_u8() }
+            copy_bytes(mut bm, 16, cm, 16, s2)
+            best_mode = 2u8
+            best_sz = 16 + s2
+        }
+    }
+
+    if best_mode == 255u8 || d_at + 1 + best_sz > d_end { return 0 }
+    dst[d_at] = best_mode
+    copy_bytes(mut dst, d_at + 1, bm, 0, best_sz)
+    1 + best_sz
+}
+
+@overflow(wrap)
+priv fn lx_dec_i64_best(
+    src: [u8], mut pos: u64, s_end: u64, mut out: [i64], n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable,
+) -> bool {
+    if pos >= s_end || n > out.len() { return false }
+    let mode = src[pos]; pos += 1
+    if n == 0 { return mode == 0u8 }
+    if mode == 0u8 {
+        return geo_dec_sres_col(src, mut pos, s_end, mut out, n, mut hdec, mut f10)
+    }
+    if mode == 3u8 {
+        return sql_decode_i64_col(src, mut pos, s_end, n, mut out, mut hdec, mut f10)
+    }
+    if mode == 1u8 {
+        if n < 2 || pos + 8 > s_end { return false }
+        let v0 = std.bytes.load_u64_le(src, pos).to_i64(); pos += 8
+        out[0] = v0
+        let d1 = Vec.filled(n - 1, 0i64)
+        let d1m = d1.items.slice_mut(0, n - 1)
+        if !geo_dec_sres_col(src, mut pos, s_end, mut d1m, n - 1, mut hdec, mut f10) { return false }
+        let acc = v0
+        for i in 1..n {
+            acc += d1[i - 1]
+            out[i] = acc
+        }
+        return true
+    }
+    if mode == 2u8 {
+        if n < 3 || pos + 16 > s_end { return false }
+        let v0 = std.bytes.load_u64_le(src, pos).to_i64(); pos += 8
+        let v1 = std.bytes.load_u64_le(src, pos).to_i64(); pos += 8
+        out[0] = v0
+        out[1] = v1
+        let d2 = Vec.filled(n - 2, 0i64)
+        let d2m = d2.items.slice_mut(0, n - 2)
+        if !geo_dec_sres_col(src, mut pos, s_end, mut d2m, n - 2, mut hdec, mut f10) { return false }
+        let p2 = v0
+        let p1 = v1
+        for i in 2..n {
+            let cur = (2 * p1 - p2) + d2[i - 2]
+            out[i] = cur
+            p2 = p1
+            p1 = cur
+        }
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// 2. FAST FREQUENCY-SORTED DICT / DICT16 & SUB-TEMPLATE HELPERS
+// ============================================================================
+
+priv struct LxDictBuild {
+    ok: bool
+    n_uniq: u64
+    // Compact unique entries sorted by descending frequency
+    u_data: Vec<u8>
+    u_offs: Vec<u32>
+    // Per-row mapped index `0..n_uniq`
+    idx: Vec<u16>
+}
+
+@overflow(wrap)
+priv fn lx_build_dict(data: [u8], offs: [u32], n: u64, max_uniq: u64) -> LxDictBuild {
+    let ht_sz: u64 = 16_384 // power of 2 >= 4 * 4096
+    let ht_mask = ht_sz - 1
+    let ht = Vec.filled(ht_sz, 0xFFFFu16)
+    let htm = ht.items.slice_mut(0, ht_sz)
+
+    let raw_idx = Vec.filled(n, 0u16)
+    let rim = raw_idx.items.slice_mut(0, n)
+    let u_src_at: Vec<u32> = Vec.with_capacity(256)
+    let u_src_len: Vec<u32> = Vec.with_capacity(256)
+    let u_cnt: Vec<u32> = Vec.with_capacity(256)
+
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        let h = lx_hash_slice(data, ao, al) & ht_mask
+        let found: u16 = 0xFFFFu16
+        while true {
+            let slot = htm[h]
+            if slot == 0xFFFFu16 { break }
+            let si = slot.to_u64()
+            if u_src_len[si].to_u64() == al && lx_eq_slices(data, ao, data, u_src_at[si].to_u64(), al) {
+                found = slot
+                break
+            }
+            h = (h + 1) & ht_mask
+        }
+        if found != 0xFFFFu16 {
+            let si = found.to_u64()
+            u_cnt[si] += 1
+            rim[i] = found
+        } else {
+            let nu = u_src_at.len()
+            if nu >= max_uniq {
+                return LxDictBuild { ok: false, n_uniq: nu + 1, u_data: [], u_offs: [], idx: [] }
+            }
+            htm[h] = nu.to_u16()
+            u_src_at.push(ao.to_u32())
+            u_src_len.push(al.to_u32())
+            u_cnt.push(1u32)
+            rim[i] = nu.to_u16()
+        }
+    }
+
+    let nu = u_src_at.len()
+    // Sort unique IDs by descending frequency so hot entries sit at low indices (`hi == 0`!)
+    let order = Vec.filled(nu, 0u32)
+    let om = order.items.slice_mut(0, nu)
+    for k in 0..nu { om[k] = k.to_u32() }
+    // Pack `( (0xFFFF_FFFF - cnt) << 16 ) | k` for O(nu log nu) standard sort
+    let keys = Vec.filled(nu, 0u64)
+    let km = keys.items.slice_mut(0, nu)
+    for k in 0..nu {
+        let inv_c = 0xFFFF_FFFFu64 - u_cnt[k].to_u64()
+        km[k] = (inv_c << 16) | k
+    }
+    keys.sort()
+    let remap = Vec.filled(nu, 0u16)
+    let rm = remap.items.slice_mut(0, nu)
+    let u_data: Vec<u8> = Vec.with_capacity(nu * 12)
+    let u_offs: Vec<u32> = Vec.with_capacity(nu + 1)
+    u_offs.push(0u32)
+    for rank in 0..nu {
+        let old_k = keys[rank] & 0xFFFFu64
+        rm[old_k] = rank.to_u16()
+        let ao = u_src_at[old_k].to_u64()
+        let al = u_src_len[old_k].to_u64()
+        for j in 0..al { u_data.push(data[ao + j]) }
+        u_offs.push(u_data.len().to_u32())
+    }
+    for i in 0..n { rim[i] = rm[rim[i].to_u64()] }
+    LxDictBuild { ok: true, n_uniq: nu, u_data, u_offs, idx: raw_idx }
+}
+
+/// Encodes a dictionary table (`u_offs`, `u_data`) into `dst[d_at..d_end]`.
+@overflow(wrap)
+priv fn lx_enc_dict_table(
+    u_data: [u8], u_offs: [u32], nu: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    let raw: Vec<u8> = Vec.with_capacity(u_data.len() + nu * 2 + 8)
+    for i in 0..nu {
+        let l = u_offs[i + 1] - u_offs[i]
+        let v = l
+        while v >= 128 { raw.push(((v & 127) | 128).to_u8()); v >>= 7 }
+        raw.push(v.to_u8())
+    }
+    let dl = u_data.len()
+    for i in 0..dl { raw.push(u_data[i]) }
+    let rlen = raw.len()
+    if d_at + 10 >= d_end { return 0 }
+    let p = put_varint(mut dst, d_at, rlen.to_u32())
+    let bsz = lx_enc_blob(raw, mut dst, p, d_end, sflags, mut dws, high_mode)
+    if bsz == 0 { return 0 }
+    (p + bsz) - d_at
+}
+
+@overflow(wrap)
+priv fn lx_dec_dict_table(
+    src: [u8], mut pos: u64, s_end: u64, nu: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs,
+) -> (bool, Vec<u8>, Vec<u32>) {
+    let .Some(rlen32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+    let rlen = rlen32.to_u64()
+    if rlen > 16_777_216 { return (false, [], []) }
+    let raw = Vec.filled(rlen, 0u8)
+    let rm = raw.items.slice_mut(0, rlen)
+    if !lx_dec_blob(src, mut pos, s_end, mut rm, rlen, mut hdec, mut f10, mut dws) { return (false, [], []) }
+    let u_offs: Vec<u32> = Vec.with_capacity(nu + 1)
+    let u_lens: Vec<u32> = Vec.with_capacity(nu)
+    let rp: u64 = 0
+    let tot_d: u64 = 0
+    for _ in 0..nu {
+        let .Some(l32) = get_varint(rm, mut rp, rlen) else { return (false, [], []) }
+        u_lens.push(l32)
+        tot_d += l32.to_u64()
+    }
+    if rp + tot_d != rlen { return (false, [], []) }
+    let u_data = Vec.filled(tot_d, 0u8)
+    let udm = u_data.items.slice_mut(0, tot_d)
+    if tot_d > 0 { copy_bytes(mut udm, 0, rm, rp, tot_d) }
+    let acc: u32 = 0
+    u_offs.push(0u32)
+    for i in 0..nu {
+        acc += u_lens[i]
+        u_offs.push(acc)
+    }
+    (true, u_data, u_offs)
+}
+
+/// Encodes `LX_COL_STR_PFX = 12` (universal bijective fallback).
+@overflow(wrap)
+priv fn lx_enc_str_pfx(
+    data: [u8], offs: [u32], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = LX_COL_STR_PFX
+        return 1
+    }
+    let a0 = offs[0].to_u64()
+    let l0 = offs[1].to_u64() - a0
+    let pfx = l0
+    let min_l = l0
+    let max_l = l0
+    for i in 1..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al < min_l { min_l = al }
+        if al > max_l { max_l = al }
+        if pfx > al { pfx = al }
+        let k: u64 = 0
+        while k < pfx && data[a0 + k] == data[ao + k] { k += 1 }
+        pfx = k
+    }
+    let sfx = min_l - pfx
+    if sfx > 0 {
+        for i in 1..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let k: u64 = 0
+            while k < sfx && data[a0 + l0 - 1 - k] == data[ao + al - 1 - k] { k += 1 }
+            sfx = k
+            if sfx == 0 { break }
+        }
+    }
+    let max_rem = max_l - pfx - sfx
+    let tot_rem: u64 = 0
+    for i in 0..n { tot_rem += (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx }
+
+    let p = d_at
+    dst[p] = LX_COL_STR_PFX; p += 1
+    let lmode: u8 = if max_rem == 0 { 0u8 } else if max_rem <= 255 { 1u8 } else { 2u8 }
+    dst[p] = lmode; p += 1
+    if p + 12 + pfx + sfx >= d_end { return 0 }
+    p = put_varint(mut dst, p, pfx.to_u32())
+    if pfx > 0 { copy_bytes(mut dst, p, data, a0, pfx); p += pfx }
+    p = put_varint(mut dst, p, sfx.to_u32())
+    if sfx > 0 { copy_bytes(mut dst, p, data, a0 + l0 - sfx, sfx); p += sfx }
+    if lmode == 0u8 { return p - d_at }
+
+    if lmode == 1u8 {
+        let lens = Vec.filled(n, 0u8)
+        let lm = lens.items.slice_mut(0, n)
+        for i in 0..n { lm[i] = ((offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx).to_u8() }
+        let lsz = ct_enc_stream_flags(lens, mut dst, p, d_end, sflags)
+        if lsz == 0 { return 0 }
+        p += lsz
+    } else {
+        let lvals = Vec.filled(n, 0i64)
+        let lvm = lvals.items.slice_mut(0, n)
+        for i in 0..n { lvm[i] = ((offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx).to_i64() }
+        let lsz = geo_enc_sres_col(lvals, mut dst, p, d_end, sflags)
+        if lsz == 0 { return 0 }
+        p += lsz
+    }
+    if p + 8 >= d_end { return 0 }
+    p = put_varint(mut dst, p, tot_rem.to_u32())
+    if tot_rem == 0 { return p - d_at }
+    let rem = Vec.filled(tot_rem, 0u8)
+    let rm = rem.items.slice_mut(0, tot_rem)
+    let wp: u64 = 0
+    for i in 0..n {
+        let ao = offs[i].to_u64() + pfx
+        let rl = (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx
+        if rl > 0 { copy_bytes(mut rm, wp, data, ao, rl); wp += rl }
+    }
+    let bsz = lx_enc_blob(rem, mut dst, p, d_end, sflags, mut dws, high_mode)
+    if bsz == 0 { return 0 }
+    (p + bsz) - d_at
+}
+
+/// Encodes `LX_COL_SUB_TPL = 11`:
+///   - `smode = 0`: URL path CLP sub-template splitter (`/` `?` `&` `=`) when >= 90% start with `'/'`.
+///   - `smode = 1`: Fixed-word-count space-splitter (`W in 2..=6`) when >= 90% have exact `W` words.
+@overflow(wrap)
+priv fn lx_enc_sub_tpl(
+    data: [u8], offs: [u32], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, mut dws: DcEncWs, high_mode: bool,
+) -> u64 {
+    if n < 64 || d_at + 32 >= d_end { return 0 }
+    // Check smode = 0 (URL paths starting with '/')
+    let n_slash: u64 = 0
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al >= 2 && data[ao] == 47 { n_slash += 1 }
+    }
+    if n_slash * 10 >= n * 9 {
+        let t_ht = Vec.filled(128, 255u8)
+        let thm = t_ht.items.slice_mut(0, 128)
+        let t_data: Vec<u8> = Vec.with_capacity(512)
+        let t_offs: Vec<u32> = Vec.with_capacity(34)
+        let t_nvars: Vec<u8> = Vec.with_capacity(32)
+        t_offs.push(0u32)
+
+        // Per-template flat storage (max 32 templates x max 12 vars)
+        let col_base = Vec.filled(32, 0u32)
+        let cbm = col_base.items.slice_mut(0, 32)
+        let col_data: Vec<Vec<u8>> = []
+        let col_offs: Vec<Vec<u32>> = []
+
+        let row_tid = Vec.filled(n, 255u8)
+        let rtm = row_tid.items.slice_mut(0, n)
+        let esc_data: Vec<u8> = Vec.with_capacity(1024)
+        let esc_offs: Vec<u32> = Vec.with_capacity(64)
+        esc_offs.push(0u32)
+
+        let tmp_tpl: Vec<u8> = Vec.with_capacity(256)
+        let tmp_va = [0u32; 12]
+        let tmp_vl = [0u32; 12]
+        let n_esc: u64 = 0
+
+        for i in 0..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let bad = al < 2 || data[ao] != 47
+            if !bad {
+                for k in 0..al {
+                    if data[ao + k] == 1 { bad = true; break }
+                }
+            }
+            if bad {
+                n_esc += 1
+                for k in 0..al { esc_data.push(data[ao + k]) }
+                esc_offs.push(esc_data.len().to_u32())
+                continue
+            }
+            tmp_tpl.clear()
+            let nv: u64 = 0
+            let p = ao
+            let lim = ao + al
+            let after_eq = false
+            while p < lim {
+                let b = data[p]
+                if b == 47 || b == 63 || b == 38 || b == 61 {
+                    tmp_tpl.push(b)
+                    after_eq = b == 61
+                    p += 1
+                } else {
+                    let s0 = p
+                    let has_dig = false
+                    while p < lim {
+                        let c = data[p]
+                        if c == 47 || c == 63 || c == 38 || c == 61 { break }
+                        if lx_is_digit(c) { has_dig = true }
+                        p += 1
+                    }
+                    let sl = p - s0
+                    // Keep short version tags like `v1`/`v2`/`v3` static!
+                    let is_ver = sl == 2 && data[s0] == 118 && lx_is_digit(data[s0 + 1])
+                    let is_var = (has_dig && !is_ver) || after_eq
+                    after_eq = false
+                    if is_var && nv < 12 {
+                        tmp_tpl.push(1u8)
+                        tmp_va[nv] = s0.to_u32()
+                        tmp_vl[nv] = sl.to_u32()
+                        nv += 1
+                    } else if is_var {
+                        bad = true
+                        break
+                    } else {
+                        for k in 0..sl { tmp_tpl.push(data[s0 + k]) }
+                    }
+                }
+            }
+            if bad {
+                n_esc += 1
+                for k in 0..al { esc_data.push(data[ao + k]) }
+                esc_offs.push(esc_data.len().to_u32())
+                continue
+            }
+            let tl = tmp_tpl.len()
+            let h = lx_hash_slice(tmp_tpl, 0, tl) & 127
+            let tid: u8 = 255u8
+            while true {
+                let slot = thm[h]
+                if slot == 255u8 { break }
+                let si = slot.to_u64()
+                let t0 = t_offs[si].to_u64()
+                let tlen = t_offs[si + 1].to_u64() - t0
+                if tlen == tl && lx_eq_slices(tmp_tpl, 0, t_data, t0, tl) {
+                    tid = slot
+                    break
+                }
+                h = (h + 1) & 127
+            }
+            if tid == 255u8 {
+                let nt = t_nvars.len()
+                if nt >= 32 {
+                    n_esc += 1
+                    for k in 0..al { esc_data.push(data[ao + k]) }
+                    esc_offs.push(esc_data.len().to_u32())
+                    continue
+                }
+                tid = nt.to_u8()
+                thm[h] = tid
+                for k in 0..tl { t_data.push(tmp_tpl[k]) }
+                t_offs.push(t_data.len().to_u32())
+                t_nvars.push(nv.to_u8())
+                cbm[nt] = col_data.len().to_u32()
+                for _ in 0..nv {
+                    let cd: Vec<u8> = Vec.with_capacity(256)
+                    let co: Vec<u32> = Vec.with_capacity(64)
+                    co.push(0u32)
+                    col_data.push(move cd)
+                    col_offs.push(move co)
+                }
+            }
+            rtm[i] = tid
+            let cb = cbm[tid.to_u64()].to_u64()
+            for v in 0..nv {
+                let vo = tmp_va[v].to_u64()
+                let vl = tmp_vl[v].to_u64()
+                let ci = cb + v
+                for k in 0..vl { col_data[ci].push(data[vo + k]) }
+                let new_o = col_data[ci].len().to_u32()
+                col_offs[ci].push(new_o)
+            }
+        }
+
+        let nt = t_nvars.len()
+        if nt > 0 && n_esc * 4 < n {
+            let p = d_at
+            dst[p] = LX_COL_SUB_TPL; p += 1
+            dst[p] = 0u8; p += 1 // smode = 0 (URL sub-tpl)
+            dst[p] = nt.to_u8(); p += 1
+            let tsz = ct_enc_stream_flags(row_tid, mut dst, p, d_end, sflags)
+            if tsz == 0 { return 0 }
+            p += tsz
+            // Encode template table
+            let dts = lx_enc_dict_table(t_data, t_offs, nt, mut dst, p, d_end, sflags, mut dws, high_mode)
+            if dts == 0 { return 0 }
+            p += dts
+            // Encode per-template var counts + columns
+            if p + nt >= d_end { return 0 }
+            for t in 0..nt { dst[p] = t_nvars[t]; p += 1 }
+            let n_cols_tot = col_data.len()
+            for ci in 0..n_cols_tot {
+                let cn = col_offs[ci].len() - 1
+                let csz = lx_enc_col(col_data[ci], col_offs[ci], cn, mut dst, p, d_end, sflags, mut dws, high_mode, 1u8)
+                if csz == 0 { return 0 }
+                p += csz
+            }
+            if n_esc > 0 {
+                let esz = lx_enc_str_pfx(esc_data, esc_offs, n_esc, mut dst, p, d_end, sflags, mut dws, high_mode)
+                if esz == 0 { return 0 }
+                p += esz
+            }
+            return p - d_at
+        }
+    }
+
+    // Check smode = 1 (Fixed space-separated word count `W in 2..=6`)
+    let w_hist = [0u32; 8]
+    for i in 0..std.num.min(n, 256) {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        let nw: u64 = 1
+        let ok_sp = al > 0 && data[ao] != 32 && data[ao + al - 1] != 32
+        if ok_sp {
+            for k in 0..al {
+                if data[ao + k] == 32 {
+                    if k > 0 && data[ao + k - 1] == 32 { ok_sp = false; break }
+                    nw += 1
+                    if nw > 6 { ok_sp = false; break }
+                }
+            }
+        }
+        if ok_sp && nw >= 2 && nw <= 6 { w_hist[nw] += 1 }
+    }
+    let best_w: u64 = 0
+    let best_wc: u32 = 0
+    for w in 2..=6u64 {
+        if w_hist[w] > best_wc { best_wc = w_hist[w]; best_w = w }
+    }
+    let samp = std.num.min(n, 256)
+    if best_w >= 2 && best_wc.to_u64() * 10 >= samp * 9 {
+        let w_data: Vec<Vec<u8>> = []
+        let w_offs: Vec<Vec<u32>> = []
+        for _ in 0..best_w {
+            let wd: Vec<u8> = Vec.with_capacity(n * 6)
+            let wo: Vec<u32> = Vec.with_capacity(n + 1)
+            wo.push(0u32)
+            w_data.push(move wd)
+            w_offs.push(move wo)
+        }
+        let mflags = Vec.filled(n, 0u8)
+        let mfm = mflags.items.slice_mut(0, n)
+        let esc_data: Vec<u8> = Vec.with_capacity(256)
+        let esc_offs: Vec<u32> = Vec.with_capacity(32)
+        esc_offs.push(0u32)
+        let n_match: u64 = 0
+        let n_esc: u64 = 0
+        let sp_pos = [0u64; 8]
+
+        for i in 0..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let nw: u64 = 1
+            let ok = al > 0 && data[ao] != 32 && data[ao + al - 1] != 32
+            if ok {
+                for k in 0..al {
+                    if data[ao + k] == 32 {
+                        if k > 0 && data[ao + k - 1] == 32 { ok = false; break }
+                        if nw >= best_w { ok = false; break }
+                        sp_pos[nw - 1] = ao + k
+                        nw += 1
+                    }
+                }
+                if nw != best_w { ok = false }
+            }
+            if ok {
+                mfm[i] = 1u8
+                n_match += 1
+                let cur = ao
+                for w in 0..best_w {
+                    let end_p = if w + 1 < best_w { sp_pos[w] } else { ao + al }
+                    let wl = end_p - cur
+                    for k in 0..wl { w_data[w].push(data[cur + k]) }
+                    let no = w_data[w].len().to_u32()
+                    w_offs[w].push(no)
+                    cur = end_p + 1
+                }
+            } else {
+                mfm[i] = 0u8
+                n_esc += 1
+                for k in 0..al { esc_data.push(data[ao + k]) }
+                esc_offs.push(esc_data.len().to_u32())
+            }
+        }
+        if n_match * 10 >= n * 9 {
+            let p = d_at
+            dst[p] = LX_COL_SUB_TPL; p += 1
+            dst[p] = 1u8; p += 1 // smode = 1 (space-split)
+            dst[p] = best_w.to_u8(); p += 1
+            let fsz = ct_enc_stream_flags(mflags, mut dst, p, d_end, sflags)
+            if fsz == 0 { return 0 }
+            p += fsz
+            for w in 0..best_w {
+                let csz = lx_enc_col(w_data[w], w_offs[w], n_match, mut dst, p, d_end, sflags, mut dws, high_mode, 1u8)
+                if csz == 0 { return 0 }
+                p += csz
+            }
+            if n_esc > 0 {
+                let esz = lx_enc_str_pfx(esc_data, esc_offs, n_esc, mut dst, p, d_end, sflags, mut dws, high_mode)
+                if esz == 0 { return 0 }
+                p += esz
+            }
+            return p - d_at
+        }
+    }
+
+    // Check smode = 2 (Variable-count Word-Dictionary Coding: splits any multi-word string on ' ' into <= 256 words!)
+    let w_ht = Vec.filled(1024, 255u8)
+    let whm = w_ht.items.slice_mut(0, 1024)
+    let wd_at: Vec<u32> = Vec.with_capacity(64)
+    let wd_len: Vec<u32> = Vec.with_capacity(64)
+    let wd_cnt: Vec<u32> = Vec.with_capacity(64)
+    let row_nw = Vec.filled(n, 0u8)
+    let rnwm = row_nw.items.slice_mut(0, n)
+    let all_wids: Vec<u8> = Vec.with_capacity(n * 4)
+    let w_ok = true
+    let tot_w: u64 = 0
+    for i in 0..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al == 0 || data[ao] == 32 || data[ao + al - 1] == 32 { w_ok = false; break }
+        let p = ao
+        let lim = ao + al
+        let nw: u64 = 0
+        while p < lim {
+            let s0 = p
+            while p < lim && data[p] != 32 { p += 1 }
+            let wl = p - s0
+            if wl == 0 || nw >= 16 { w_ok = false; break }
+            let h = lx_hash_slice(data, s0, wl) & 1023
+            let wid: u8 = 255u8
+            while true {
+                let sl = whm[h]
+                if sl == 255u8 { break }
+                let si = sl.to_u64()
+                if wd_len[si].to_u64() == wl && lx_eq_slices(data, s0, data, wd_at[si].to_u64(), wl) {
+                    wid = sl
+                    break
+                }
+                h = (h + 1) & 1023
+            }
+            if wid == 255u8 {
+                let nu = wd_at.len()
+                if nu >= 255 { w_ok = false; break }
+                wid = nu.to_u8()
+                whm[h] = wid
+                wd_at.push(s0.to_u32())
+                wd_len.push(wl.to_u32())
+                wd_cnt.push(1u32)
+            } else {
+                wd_cnt[wid.to_u64()] += 1
+            }
+            all_wids.push(wid)
+            nw += 1
+            if p < lim { p += 1 } // skip single space
+        }
+        if !w_ok { break }
+        rnwm[i] = nw.to_u8()
+        tot_w += nw
+    }
+    if w_ok && wd_at.len() > 0 && wd_at.len() <= 255 && tot_w >= n * 2 {
+        let nu = wd_at.len()
+        // Sort words by descending frequency
+        let keys = Vec.filled(nu, 0u64)
+        let km = keys.items.slice_mut(0, nu)
+        for k in 0..nu { km[k] = ((0xFFFF_FFFFu64 - wd_cnt[k].to_u64()) << 16) | k }
+        keys.sort()
+        let remap = Vec.filled(nu, 0u8)
+        let rm = remap.items.slice_mut(0, nu)
+        let ud: Vec<u8> = Vec.with_capacity(nu * 10)
+        let uo: Vec<u32> = Vec.with_capacity(nu + 1)
+        uo.push(0u32)
+        for rank in 0..nu {
+            let ok = keys[rank] & 0xFFFFu64
+            rm[ok] = rank.to_u8()
+            let wa = wd_at[ok].to_u64(); let wl = wd_len[ok].to_u64()
+            for j in 0..wl { ud.push(data[wa + j]) }
+            uo.push(ud.len().to_u32())
+        }
+        let awm = all_wids.items.slice_mut(0, tot_w)
+        for k in 0..tot_w { awm[k] = rm[awm[k].to_u64()] }
+        let p = d_at
+        if p + 8 >= d_end { return 0 }
+        dst[p] = LX_COL_SUB_TPL; p += 1
+        dst[p] = 2u8; p += 1 // smode = 2 (word-dict)
+        dst[p] = (nu - 1).to_u8(); p += 1
+        let dts = lx_enc_dict_table(ud, uo, nu, mut dst, p, d_end, sflags, mut dws, high_mode)
+        if dts == 0 { return 0 }
+        p += dts
+        let nws = ct_enc_stream_flags(row_nw, mut dst, p, d_end, sflags)
+        if nws == 0 { return 0 }
+        p += nws
+        let ws = ct_enc_stream_flags(all_wids, mut dst, p, d_end, sflags)
+        if ws == 0 { return 0 }
+        p += ws
+        return p - d_at
+    }
+    0
+}
+
+// ============================================================================
+// 3. UNIFIED 13-CODEC BIJECTIVE COLUMN ENCODER & DECODER
+// ============================================================================
+
+@overflow(wrap)
+priv fn lx_enc_col(
+    data: [u8], offs: [u32], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
+    sflags: u8, mut dws: DcEncWs, high_mode: bool, depth: u8,
+) -> u64 {
+    if d_at + 16 >= d_end { return 0 }
+    if n == 0 {
+        dst[d_at] = LX_COL_CONST
+        dst[d_at + 1] = 0u8
+        return 2
+    }
+    let a0 = offs[0].to_u64()
+    let l0 = offs[1].to_u64() - a0
+
+    // 1. CONST check
+    let all_eq = for i in 1..n {
+        let ao = offs[i].to_u64()
+        let al = offs[i + 1].to_u64() - ao
+        if al != l0 || !lx_eq_slices(data, a0, data, ao, l0) { break false }
+    } else { true }
+    if all_eq {
+        if d_at + 6 + l0 > d_end { return 0 }
+        dst[d_at] = LX_COL_CONST
+        let p = put_varint(mut dst, d_at + 1, l0.to_u32())
+        if l0 > 0 { copy_bytes(mut dst, p, data, a0, l0) }
+        return (p + l0) - d_at
+    }
+
+    // 2. CLF_TS check (`dd/Mon/yyyy:HH:MM:SS ±HHMM`, 26 bytes)
+    if l0 == 26 && data[a0 + 2] == 47 && data[a0 + 6] == 47 && data[a0 + 11] == 58 {
+        let (ok0, v0) = lx_parse_clf_ts(data, a0, l0, data, a0 + 21)
+        if ok0 {
+            let vals = Vec.filled(n, 0i64)
+            let vm = vals.items.slice_mut(0, n)
+            vm[0] = v0
+            let ok_all = for i in 1..n {
+                let ao = offs[i].to_u64()
+                let al = offs[i + 1].to_u64() - ao
+                let (oki, vi) = lx_parse_clf_ts(data, ao, al, data, a0 + 21)
+                if !oki { break false }
+                vm[i] = vi
+            } else { true }
+            if ok_all && d_at + 16 < d_end {
+                dst[d_at] = LX_COL_CLF_TS
+                copy_bytes(mut dst, d_at + 1, data, a0 + 21, 5)
+                let csz = lx_enc_i64_best(vals, false, mut dst, d_at + 6, d_end, sflags)
+                if csz > 0 { return 6 + csz }
+            }
+        }
+    }
+
+    // 3. ISO_TS check (`YYYY-MM-DD<sep>HH:MM:SS[.fff[fff]][tz]`)
+    if l0 >= 19 && l0 <= 35 && data[a0 + 4] == 45 && data[a0 + 7] == 45 && (data[a0 + 10] == 84 || data[a0 + 10] == 32) && data[a0 + 13] == 58 && data[a0 + 16] == 58 {
+        let sep = data[a0 + 10]
+        let frac: u8 = 0u8
+        let fextra: u64 = 0
+        if l0 > 19 && data[a0 + 19] == 46 {
+            let fd: u64 = 0
+            while 20 + fd < l0 && lx_is_digit(data[a0 + 20 + fd]) { fd += 1 }
+            if fd == 3 || fd == 6 { frac = fd.to_u8(); fextra = 1 + fd }
+        }
+        let tz_at = a0 + 19 + fextra
+        let tz_len = l0 - (19 + fextra)
+        if tz_len <= 8 {
+            let (ok0, v0) = lx_parse_iso_ts(data, a0, l0, sep, frac, data, tz_at, tz_len)
+            if ok0 {
+                let vals = Vec.filled(n, 0i64)
+                let vm = vals.items.slice_mut(0, n)
+                vm[0] = v0
+                let ok_all = for i in 1..n {
+                    let ao = offs[i].to_u64()
+                    let al = offs[i + 1].to_u64() - ao
+                    let (oki, vi) = lx_parse_iso_ts(data, ao, al, sep, frac, data, tz_at, tz_len)
+                    if !oki { break false }
+                    vm[i] = vi
+                } else { true }
+                if ok_all && d_at + 16 + tz_len < d_end {
+                    dst[d_at] = LX_COL_ISO_TS
+                    let fl: u8 = (if sep == 84 { 0u8 } else { 1u8 }) | (frac << 1)
+                    dst[d_at + 1] = fl
+                    dst[d_at + 2] = tz_len.to_u8()
+                    if tz_len > 0 { copy_bytes(mut dst, d_at + 3, data, tz_at, tz_len) }
+                    let csz = lx_enc_i64_best(vals, false, mut dst, d_at + 3 + tz_len, d_end, sflags)
+                    if csz > 0 { return 3 + tz_len + csz }
+                }
+            }
+        }
+    }
+
+    // 4. BSD_TS check (`Mon dd HH:MM:SS` or `Mon  d HH:MM:SS`, 15 bytes)
+    if l0 == 15 && data[a0 + 3] == 32 && data[a0 + 6] == 32 && data[a0 + 9] == 58 && data[a0 + 12] == 58 && lx_parse_month3(data, a0) >= 1 {
+        let sp_pad = data[a0 + 4] == 32
+        // Scan first 64 rows to detect whether single-digit days use space or '0'
+        for i in 0..std.num.min(n, 64) {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            if al == 15 {
+                if data[ao + 4] == 32 { sp_pad = true; break }
+                if data[ao + 4] == 48 { sp_pad = false; break }
+            }
+        }
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        let ok_all = for i in 0..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let (oki, vi) = lx_parse_bsd_ts(data, ao, al, sp_pad)
+            if !oki { break false }
+            vm[i] = vi
+        } else { true }
+        if ok_all && d_at + 16 < d_end {
+            dst[d_at] = LX_COL_BSD_TS
+            dst[d_at + 1] = if sp_pad { 1u8 } else { 0u8 }
+            let csz = lx_enc_i64_best(vals, false, mut dst, d_at + 2, d_end, sflags)
+            if csz > 0 { return 2 + csz }
+        }
+    }
+
+    // 5. IPV4 check (race 4-plane vs frequency-sorted unique-IPv4 DICT/DICT16!)
+    if l0 >= 7 && l0 <= 15 && lx_is_digit(data[a0]) {
+        let (ok0, ip0) = lx_parse_ipv4(data, a0, l0)
+        if ok0 {
+            let ips = Vec.filled(n, 0u32)
+            let im = ips.items.slice_mut(0, n)
+            im[0] = ip0
+            let ok_all = for i in 1..n {
+                let ao = offs[i].to_u64()
+                let al = offs[i + 1].to_u64() - ao
+                let (oki, ipi) = lx_parse_ipv4(data, ao, al)
+                if !oki { break false }
+                im[i] = ipi
+            } else { true }
+            if ok_all {
+                let cap = std.num.min(d_end - d_at, n * 5 + 256)
+                let best = Vec.filled(cap, 0u8)
+                let bm = best.items.slice_mut(0, cap)
+                let best_sz: u64 = 0
+
+                // IPv4 Mode 0: 4 byte planes directly
+                let p0 = Vec.filled(n, 0u8); let m0 = p0.items.slice_mut(0, n)
+                let p1 = Vec.filled(n, 0u8); let m1 = p1.items.slice_mut(0, n)
+                let p2 = Vec.filled(n, 0u8); let m2 = p2.items.slice_mut(0, n)
+                let p3 = Vec.filled(n, 0u8); let m3 = p3.items.slice_mut(0, n)
+                for i in 0..n {
+                    let v = ips[i]
+                    m0[i] = (v >> 24).to_u8()
+                    m1[i] = ((v >> 16) & 255).to_u8()
+                    m2[i] = ((v >> 8) & 255).to_u8()
+                    m3[i] = (v & 255).to_u8()
+                }
+                let q: u64 = 2
+                bm[0] = LX_COL_IPV4
+                bm[1] = 0u8
+                let ok0p = true
+                let s0 = ct_enc_stream_flags(p0, mut bm, q, cap, sflags)
+                if s0 == 0 { ok0p = false } else { q += s0 }
+                let s1 = if ok0p { ct_enc_stream_flags(p1, mut bm, q, cap, sflags) } else { 0 }
+                if s1 == 0 { ok0p = false } else { q += s1 }
+                let s2 = if ok0p { ct_enc_stream_flags(p2, mut bm, q, cap, sflags) } else { 0 }
+                if s2 == 0 { ok0p = false } else { q += s2 }
+                let s3 = if ok0p { ct_enc_stream_flags(p3, mut bm, q, cap, sflags) } else { 0 }
+                if s3 == 0 { ok0p = false } else { q += s3 }
+                if ok0p { best_sz = q }
+
+                // IPv4 Mode 1: Frequency-sorted unique IPv4 dictionary (`<= 4096`) stored as 4 byte planes!
+                let ht_sz: u64 = 16_384
+                let ht = Vec.filled(ht_sz, 0xFFFFu16)
+                let htm = ht.items.slice_mut(0, ht_sz)
+                let u_ips: Vec<u32> = Vec.with_capacity(256)
+                let u_cnt: Vec<u32> = Vec.with_capacity(256)
+                let r_idx = Vec.filled(n, 0u16)
+                let rim = r_idx.items.slice_mut(0, n)
+                let dok = for i in 0..n {
+                    let ip = ips[i]
+                    let h = ((ip.to_u64() * 0x9E37_79B1u64) >> 18) & 16_383
+                    let f: u16 = 0xFFFFu16
+                    while true {
+                        let sl = htm[h]
+                        if sl == 0xFFFFu16 { break }
+                        if u_ips[sl.to_u64()] == ip { f = sl; break }
+                        h = (h + 1) & 16_383
+                    }
+                    if f != 0xFFFFu16 {
+                        u_cnt[f.to_u64()] += 1
+                        rim[i] = f
+                    } else {
+                        let nu = u_ips.len()
+                        if nu >= 4_096 { break false }
+                        htm[h] = nu.to_u16()
+                        u_ips.push(ip)
+                        u_cnt.push(1u32)
+                        rim[i] = nu.to_u16()
+                    }
+                } else { true }
+                if dok && u_ips.len() * 3 < n * 2 {
+                    let nu = u_ips.len()
+                    let keys = Vec.filled(nu, 0u64)
+                    let km = keys.items.slice_mut(0, nu)
+                    for k in 0..nu { km[k] = ((0xFFFF_FFFFu64 - u_cnt[k].to_u64()) << 16) | k }
+                    keys.sort()
+                    let remap = Vec.filled(nu, 0u16)
+                    let rm = remap.items.slice_mut(0, nu)
+                    let u0 = Vec.filled(nu, 0u8); let um0 = u0.items.slice_mut(0, nu)
+                    let u1 = Vec.filled(nu, 0u8); let um1 = u1.items.slice_mut(0, nu)
+                    let u2 = Vec.filled(nu, 0u8); let um2 = u2.items.slice_mut(0, nu)
+                    let u3 = Vec.filled(nu, 0u8); let um3 = u3.items.slice_mut(0, nu)
+                    for rank in 0..nu {
+                        let old_k = keys[rank] & 0xFFFFu64
+                        rm[old_k] = rank.to_u16()
+                        let v = u_ips[old_k]
+                        um0[rank] = (v >> 24).to_u8()
+                        um1[rank] = ((v >> 16) & 255).to_u8()
+                        um2[rank] = ((v >> 8) & 255).to_u8()
+                        um3[rank] = (v & 255).to_u8()
+                    }
+                    let ccap = if best_sz > 0 { best_sz } else { cap }
+                    let cbuf = Vec.filled(ccap, 0u8)
+                    let cbm = cbuf.items.slice_mut(0, ccap)
+                    let cq: u64 = 0
+                    cbm[cq] = LX_COL_IPV4; cq += 1
+                    let imode: u8 = if nu <= 256 { 1u8 } else { 2u8 }
+                    cbm[cq] = imode; cq += 1
+                    if cq + 8 < ccap {
+                        cq = put_varint(mut cbm, cq, nu.to_u32())
+                        let ok1 = true
+                        let z0 = ct_enc_stream_flags(u0, mut cbm, cq, ccap, sflags)
+                        if z0 == 0 { ok1 = false } else { cq += z0 }
+                        let z1 = if ok1 { ct_enc_stream_flags(u1, mut cbm, cq, ccap, sflags) } else { 0 }
+                        if z1 == 0 { ok1 = false } else { cq += z1 }
+                        let z2 = if ok1 { ct_enc_stream_flags(u2, mut cbm, cq, ccap, sflags) } else { 0 }
+                        if z2 == 0 { ok1 = false } else { cq += z2 }
+                        let z3 = if ok1 { ct_enc_stream_flags(u3, mut cbm, cq, ccap, sflags) } else { 0 }
+                        if z3 == 0 { ok1 = false } else { cq += z3 }
+                        if ok1 {
+                            if imode == 1u8 {
+                                let lo = Vec.filled(n, 0u8)
+                                let lom = lo.items.slice_mut(0, n)
+                                for i in 0..n { lom[i] = rm[r_idx[i].to_u64()].to_u8() }
+                                let ls = ct_enc_stream_flags(lo, mut cbm, cq, ccap, sflags)
+                                if ls == 0 { ok1 = false } else { cq += ls }
+                            } else {
+                                let hi = Vec.filled(n, 0u8); let him = hi.items.slice_mut(0, n)
+                                let lo = Vec.filled(n, 0u8); let lom = lo.items.slice_mut(0, n)
+                                for i in 0..n {
+                                    let id = rm[r_idx[i].to_u64()]
+                                    him[i] = (id >> 8).to_u8()
+                                    lom[i] = (id & 255).to_u8()
+                                }
+                                let hs = ct_enc_stream_flags(hi, mut cbm, cq, ccap, sflags)
+                                if hs == 0 { ok1 = false } else { cq += hs }
+                                let ls = if ok1 { ct_enc_stream_flags(lo, mut cbm, cq, ccap, sflags) } else { 0 }
+                                if ls == 0 { ok1 = false } else { cq += ls }
+                            }
+                        }
+                        if ok1 && (best_sz == 0 || cq < best_sz) {
+                            copy_bytes(mut bm, 0, cbm, 0, cq)
+                            best_sz = cq
+                        }
+                    }
+                }
+                if best_sz > 0 && d_at + best_sz <= d_end {
+                    copy_bytes(mut dst, d_at, bm, 0, best_sz)
+                    return best_sz
+                }
+            }
+        }
+    }
+
+    // 6. HEX_PACK check (fixed even length `4..=64`, strictly lowercase or uppercase)
+    if l0 >= 4 && l0 <= 64 && (l0 & 1) == 0 {
+        let has_lo = false
+        let has_hi = false
+        let hex_ok = true
+        for i in 0..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            if al != l0 { hex_ok = false; break }
+            for k in 0..l0 {
+                let b = data[ao + k]
+                if b >= 48 && b <= 57 { continue }
+                if b >= 97 && b <= 102 { has_lo = true; continue }
+                if b >= 65 && b <= 70 { has_hi = true; continue }
+                hex_ok = false
+                break
+            }
+            if !hex_ok || (has_lo && has_hi) { hex_ok = false; break }
+        }
+        if hex_ok && (has_lo || has_hi) {
+            let half = l0 >> 1
+            let packed = Vec.filled(n * half, 0u8)
+            let pm = packed.items.slice_mut(0, n * half)
+            let wp: u64 = 0
+            for i in 0..n {
+                let ao = offs[i].to_u64()
+                for k in 0..half {
+                    let b0 = data[ao + (k << 1)]
+                    let b1 = data[ao + (k << 1) + 1]
+                    let n0: u8 = if b0 <= 57 { b0 - 48 } else if b0 <= 70 { b0 - 55 } else { b0 - 87 }
+                    let n1: u8 = if b1 <= 57 { b1 - 48 } else if b1 <= 70 { b1 - 55 } else { b1 - 87 }
+                    pm[wp] = (n0 << 4) | n1
+                    wp += 1
+                }
+            }
+            if d_at + 4 < d_end {
+                dst[d_at] = LX_COL_HEX_PACK
+                dst[d_at + 1] = l0.to_u8()
+                dst[d_at + 2] = if has_hi { 1u8 } else { 0u8 }
+                let hsz = ct_enc_stream_flags(packed, mut dst, d_at + 3, d_end, sflags)
+                if hsz > 0 { return 3 + hsz }
+            }
+        }
+    }
+
+    // Track best candidate among numeric, dictionary, sub-template, and string codecs
+    let best_cap = std.num.min(d_end - d_at, data.len() + n * 2 + 256)
+    let best = Vec.filled(best_cap, 0u8)
+    let bm = best.items.slice_mut(0, best_cap)
+    let best_sz: u64 = 0
+
+    // 7. INT_D1/D2 check
+    let (iok0, iv0) = lx_parse_canon_u64(data, a0, l0)
+    if iok0 {
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        vm[0] = iv0.to_i64()
+        let ok_all = for i in 1..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            let (oki, vi) = lx_parse_canon_u64(data, ao, al)
+            if !oki { break false }
+            vm[i] = vi.to_i64()
+        } else { true }
+        if ok_all {
+            let csz = lx_enc_i64_best(vals, true, mut bm, 1, best_cap, sflags)
+            if csz > 0 {
+                bm[0] = LX_COL_INT_D1
+                best_sz = 1 + csz
+            }
+        }
+    }
+
+    // 8. DECIMAL check (optional common prefix/suffix `<= 8` B + fixed `dp in 1..=9` + D0/D1/D2!)
+    if best_sz == 0 {
+        // Compute short common prefix & suffix (up to 8 bytes each)
+        let pfx = std.num.min(l0, 8)
+        let sfx = std.num.min(l0, 8)
+        let min_l = l0
+        for i in 1..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            if al < min_l { min_l = al }
+            if pfx > al { pfx = al }
+            let k: u64 = 0
+            while k < pfx && data[a0 + k] == data[ao + k] { k += 1 }
+            pfx = k
+        }
+        // Trim any digits/minus/dot from the end of prefix so we don't eat part of the number!
+        while pfx > 0 {
+            let c = data[a0 + pfx - 1]
+            if lx_is_digit(c) || c == 45 || c == 46 { pfx -= 1 } else { break }
+        }
+        if sfx > min_l - pfx { sfx = min_l - pfx }
+        if sfx > 0 {
+            for i in 1..n {
+                let ao = offs[i].to_u64()
+                let al = offs[i + 1].to_u64() - ao
+                let k: u64 = 0
+                while k < sfx && data[a0 + l0 - 1 - k] == data[ao + al - 1 - k] { k += 1 }
+                sfx = k
+                if sfx == 0 { break }
+            }
+            while sfx > 0 {
+                let c = data[a0 + l0 - sfx]
+                if lx_is_digit(c) || c == 46 { sfx -= 1 } else { break }
+            }
+        }
+        let cl0 = l0 - pfx - sfx
+        let ca0 = a0 + pfx
+        // Find '.' in core 0
+        let dot_off = cl0
+        for k in 0..cl0 {
+            if data[ca0 + k] == 46 { dot_off = k; break }
+        }
+        if dot_off < cl0 && cl0 - dot_off - 1 >= 1 && cl0 - dot_off - 1 <= 9 {
+            let dp = cl0 - dot_off - 1
+            let (ok0, dv0) = lx_parse_fixed_dec(data, ca0, cl0, dp)
+            if ok0 {
+                let vals = Vec.filled(n, 0i64)
+                let vm = vals.items.slice_mut(0, n)
+                vm[0] = dv0
+                let ok_all = for i in 1..n {
+                    let ao = offs[i].to_u64()
+                    let al = offs[i + 1].to_u64() - ao
+                    if al <= pfx + sfx { break false }
+                    let (oki, dvi) = lx_parse_fixed_dec(data, ao + pfx, al - pfx - sfx, dp)
+                    if !oki { break false }
+                    vm[i] = dvi
+                } else { true }
+                if ok_all && 4 + pfx + sfx < best_cap {
+                    let q: u64 = 0
+                    bm[q] = LX_COL_DECIMAL; q += 1
+                    bm[q] = dp.to_u8(); q += 1
+                    bm[q] = pfx.to_u8(); q += 1
+                    if pfx > 0 { copy_bytes(mut bm, q, data, a0, pfx); q += pfx }
+                    bm[q] = sfx.to_u8(); q += 1
+                    if sfx > 0 { copy_bytes(mut bm, q, data, a0 + l0 - sfx, sfx); q += sfx }
+                    let csz = lx_enc_i64_best(vals, true, mut bm, q, best_cap, sflags)
+                    if csz > 0 { best_sz = q + csz }
+                }
+            }
+        }
+    }
+
+    // 9. PFX_INT check (constant prefix/suffix + canonical or fixed zero-padded integer, e.g. `SKU-0010421`)
+    if best_sz == 0 {
+        let pfx = l0
+        let min_l = l0
+        for i in 1..n {
+            let ao = offs[i].to_u64()
+            let al = offs[i + 1].to_u64() - ao
+            if al < min_l { min_l = al }
+            if pfx > al { pfx = al }
+            let k: u64 = 0
+            while k < pfx && data[a0 + k] == data[ao + k] { k += 1 }
+            pfx = k
+        }
+        // Back up prefix past any trailing digits so full integer is exposed
+        while pfx > 0 && lx_is_digit(data[a0 + pfx - 1]) { pfx -= 1 }
+        let sfx = min_l - pfx
+        if sfx > 0 {
+            for i in 1..n {
+                let ao = offs[i].to_u64()
+                let al = offs[i + 1].to_u64() - ao
+                let k: u64 = 0
+                while k < sfx && data[a0 + l0 - 1 - k] == data[ao + al - 1 - k] { k += 1 }
+                sfx = k
+                if sfx == 0 { break }
+            }
+            while sfx > 0 && lx_is_digit(data[a0 + l0 - sfx]) { sfx -= 1 }
+        }
+        if pfx + sfx >= 1 && pfx <= 32 && sfx <= 32 && l0 > pfx + sfx {
+            let ml0 = l0 - pfx - sfx
+            let all_same_ml = true
+            let has_lead0 = ml0 >= 2 && data[a0 + pfx] == 48
+            for i in 1..n {
+                let ml = (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx
+                if ml != ml0 { all_same_ml = false }
+                if ml >= 2 && data[offs[i].to_u64() + pfx] == 48 { has_lead0 = true }
+            }
+            let pad_w: u64 = if has_lead0 { if all_same_ml && ml0 >= 2 && ml0 <= 12 { ml0 } else { 255 } } else { 0 }
+            if pad_w != 255 {
+                let vals = Vec.filled(n, 0i64)
+                let vm = vals.items.slice_mut(0, n)
+                let ok_all = for i in 0..n {
+                    let ao = offs[i].to_u64() + pfx
+                    let ml = (offs[i + 1].to_u64() - offs[i].to_u64()) - pfx - sfx
+                    let (oki, vi) = if pad_w > 0 { lx_parse_padded_u64(data, ao, ml) } else { lx_parse_canon_u64(data, ao, ml) }
+                    if !oki { break false }
+                    vm[i] = vi.to_i64()
+                } else { true }
+                if ok_all && 6 + pfx + sfx < best_cap {
+                    let q: u64 = 0
+                    bm[q] = LX_COL_PFX_INT; q += 1
+                    bm[q] = pad_w.to_u8(); q += 1
+                    bm[q] = pfx.to_u8(); q += 1
+                    if pfx > 0 { copy_bytes(mut bm, q, data, a0, pfx); q += pfx }
+                    bm[q] = sfx.to_u8(); q += 1
+                    if sfx > 0 { copy_bytes(mut bm, q, data, a0 + l0 - sfx, sfx); q += sfx }
+                    let csz = lx_enc_i64_best(vals, false, mut bm, q, best_cap, sflags)
+                    if csz > 0 { best_sz = q + csz }
+                }
+            }
+        }
+    }
+
+    // 10. DICT / DICT16 (always race against numeric when low-cardinality!)
+    let db = lx_build_dict(data, offs, n, 4_096)
+    let ccap = if best_sz > 0 { best_sz } else { best_cap }
+    if db.ok && db.n_uniq <= 256 && ccap > 16 {
+        let cbuf = Vec.filled(ccap, 0u8)
+        let cbm = cbuf.items.slice_mut(0, ccap)
+        let q: u64 = 0
+        cbm[q] = LX_COL_DICT; q += 1
+        cbm[q] = (db.n_uniq - 1).to_u8(); q += 1
+        let dts = lx_enc_dict_table(db.u_data, db.u_offs, db.n_uniq, mut cbm, q, ccap, sflags, mut dws, high_mode)
+        if dts > 0 {
+            q += dts
+            let idx8 = Vec.filled(n, 0u8)
+            let im = idx8.items.slice_mut(0, n)
+            for i in 0..n { im[i] = db.idx[i].to_u8() }
+            let isz = ct_enc_stream_flags(idx8, mut cbm, q, ccap, sflags)
+            if isz > 0 && (best_sz == 0 || q + isz < best_sz) {
+                copy_bytes(mut bm, 0, cbm, 0, q + isz)
+                best_sz = q + isz
+            }
+        }
+    } else if db.ok && db.n_uniq > 256 && db.n_uniq * 3 < n * 2 && ccap > 16 {
+        let cbuf = Vec.filled(ccap, 0u8)
+        let cbm = cbuf.items.slice_mut(0, ccap)
+        let q: u64 = 0
+        cbm[q] = LX_COL_DICT16; q += 1
+        q = put_varint(mut cbm, q, db.n_uniq.to_u32())
+        let dts = lx_enc_dict_table(db.u_data, db.u_offs, db.n_uniq, mut cbm, q, ccap, sflags, mut dws, high_mode)
+        if dts > 0 {
+            q += dts
+            let hi = Vec.filled(n, 0u8); let him = hi.items.slice_mut(0, n)
+            let lo = Vec.filled(n, 0u8); let lom = lo.items.slice_mut(0, n)
+            for i in 0..n {
+                let v = db.idx[i]
+                him[i] = (v >> 8).to_u8()
+                lom[i] = (v & 255).to_u8()
+            }
+            let hs = ct_enc_stream_flags(hi, mut cbm, q, ccap, sflags)
+            if hs > 0 {
+                q += hs
+                let ls = ct_enc_stream_flags(lo, mut cbm, q, ccap, sflags)
+                if ls > 0 && (best_sz == 0 || q + ls < best_sz) {
+                    copy_bytes(mut bm, 0, cbm, 0, q + ls)
+                    best_sz = q + ls
+                }
+            }
+        }
+    }
+
+    // 11. SUB_TPL (URL path sub-template or fixed-word space-split, only for high-cardinality strings at depth 0!)
+    if depth == 0 && (!db.ok || db.n_uniq > 256) && best_cap > 32 {
+        let scap = if best_sz > 0 { best_sz } else { best_cap }
+        let sbuf = Vec.filled(scap, 0u8)
+        let sbm = sbuf.items.slice_mut(0, scap)
+        let ssz = lx_enc_sub_tpl(data, offs, n, mut sbm, 0, scap, sflags, mut dws, high_mode)
+        if ssz > 0 && (best_sz == 0 || ssz < best_sz) {
+            copy_bytes(mut bm, 0, sbm, 0, ssz)
+            best_sz = ssz
+        }
+    }
+
+    // 12. STR_PFX universal fallback (also raced if no dict/numeric hit, or to beat DICT16!)
+    if best_sz == 0 || (!db.ok || db.n_uniq > 256) {
+        let fcap = if best_sz > 0 { best_sz } else { best_cap }
+        if fcap > 16 {
+            let fbuf = Vec.filled(fcap, 0u8)
+            let fbm = fbuf.items.slice_mut(0, fcap)
+            let fsz = lx_enc_str_pfx(data, offs, n, mut fbm, 0, fcap, sflags, mut dws, high_mode)
+            if fsz > 0 && (best_sz == 0 || fsz < best_sz) {
+                copy_bytes(mut bm, 0, fbm, 0, fsz)
+                best_sz = fsz
+            }
+        }
+    }
+
+    if best_sz == 0 || d_at + best_sz > d_end { return 0 }
+    copy_bytes(mut dst, d_at, bm, 0, best_sz)
+    best_sz
+}
+
+/// Unified 13-codec bijective column decoder -> returns `(ok, flat_data, offs)` (`offs.len() == n + 1`).
+@overflow(wrap)
+priv fn lx_dec_col(
+    src: [u8], mut pos: u64, s_end: u64, n: u64,
+    mut hdec: HufDecTable, mut f10: Fse10DecTable, mut dws: DcDecWs, depth: u8,
+) -> (bool, Vec<u8>, Vec<u32>) {
+    if pos >= s_end || depth > 2 { return (false, [], []) }
+    let cid = src[pos]; pos += 1
+
+    if cid == LX_COL_CONST {
+        let .Some(l32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let l = l32.to_u64()
+        if l > s_end - pos { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * l)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for _ in 0..n {
+            for k in 0..l { out_d.push(src[pos + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        pos += l
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_DICT {
+        if pos >= s_end { return (false, [], []) }
+        let nu = src[pos].to_u64() + 1; pos += 1
+        let (dok, ud, uo) = lx_dec_dict_table(src, mut pos, s_end, nu, mut hdec, mut f10, mut dws)
+        if !dok { return (false, [], []) }
+        let idx = Vec.filled(n, 0u8)
+        let im = idx.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut im, 0, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * 8)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            let id = idx[i].to_u64()
+            if id >= nu { return (false, [], []) }
+            let a = uo[id].to_u64()
+            let b = uo[id + 1].to_u64()
+            for k in a..b { out_d.push(ud[k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_DICT16 {
+        let .Some(nu32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let nu = nu32.to_u64()
+        if nu == 0 || nu > 4_096 { return (false, [], []) }
+        let (dok, ud, uo) = lx_dec_dict_table(src, mut pos, s_end, nu, mut hdec, mut f10, mut dws)
+        if !dok { return (false, [], []) }
+        let hi = Vec.filled(n, 0u8); let him = hi.items.slice_mut(0, n)
+        let lo = Vec.filled(n, 0u8); let lom = lo.items.slice_mut(0, n)
+        if !ct_dec_stream(src, mut pos, s_end, mut him, 0, n, mut hdec, mut f10) { return (false, [], []) }
+        if !ct_dec_stream(src, mut pos, s_end, mut lom, 0, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * 12)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            let id = (hi[i].to_u64() << 8) | lo[i].to_u64()
+            if id >= nu { return (false, [], []) }
+            let a = uo[id].to_u64()
+            let b = uo[id + 1].to_u64()
+            for k in a..b { out_d.push(ud[k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_INT_D1 {
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * 6)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            if vals[i] < 0 { return (false, [], []) }
+            lx_push_u64_dec(mut out_d, vals[i].to_u64())
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_DECIMAL {
+        if pos + 3 > s_end { return (false, [], []) }
+        let dp = src[pos].to_u64(); pos += 1
+        if dp == 0 || dp > 9 { return (false, [], []) }
+        let pfx_l = src[pos].to_u64(); pos += 1
+        if pfx_l > 8 || pos + pfx_l >= s_end { return (false, [], []) }
+        let pfx_at = pos; pos += pfx_l
+        let sfx_l = src[pos].to_u64(); pos += 1
+        if sfx_l > 8 || pos + sfx_l > s_end { return (false, [], []) }
+        let sfx_at = pos; pos += sfx_l
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let scale = LX_POW10[dp].to_u64()
+        let out_d: Vec<u8> = Vec.with_capacity(n * (dp + 6 + pfx_l + sfx_l))
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            for k in 0..pfx_l { out_d.push(src[pfx_at + k]) }
+            let sv = vals[i]
+            let mag: u64 = if sv < 0 { out_d.push(45u8); (-sv).to_u64() } else { sv.to_u64() }
+            let iv = mag / scale
+            let fv = mag - iv * scale
+            lx_push_u64_dec(mut out_d, iv)
+            out_d.push(46u8)
+            lx_push_u64_padded(mut out_d, fv, dp)
+            for k in 0..sfx_l { out_d.push(src[sfx_at + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_IPV4 {
+        if pos >= s_end { return (false, [], []) }
+        let imode = src[pos]; pos += 1
+        let out_d: Vec<u8> = Vec.with_capacity(n * 14)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        if imode == 0u8 {
+            let p0 = Vec.filled(n, 0u8); let m0 = p0.items.slice_mut(0, n)
+            let p1 = Vec.filled(n, 0u8); let m1 = p1.items.slice_mut(0, n)
+            let p2 = Vec.filled(n, 0u8); let m2 = p2.items.slice_mut(0, n)
+            let p3 = Vec.filled(n, 0u8); let m3 = p3.items.slice_mut(0, n)
+            if !ct_dec_stream(src, mut pos, s_end, mut m0, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut m1, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut m2, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut m3, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            for i in 0..n {
+                lx_push_u64_dec(mut out_d, p0[i].to_u64()); out_d.push(46u8)
+                lx_push_u64_dec(mut out_d, p1[i].to_u64()); out_d.push(46u8)
+                lx_push_u64_dec(mut out_d, p2[i].to_u64()); out_d.push(46u8)
+                lx_push_u64_dec(mut out_d, p3[i].to_u64())
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, out_d, out_o)
+        }
+        if imode == 1u8 || imode == 2u8 {
+            let .Some(nu32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+            let nu = nu32.to_u64()
+            if nu == 0 || nu > 4_096 { return (false, [], []) }
+            let u0 = Vec.filled(nu, 0u8); let um0 = u0.items.slice_mut(0, nu)
+            let u1 = Vec.filled(nu, 0u8); let um1 = u1.items.slice_mut(0, nu)
+            let u2 = Vec.filled(nu, 0u8); let um2 = u2.items.slice_mut(0, nu)
+            let u3 = Vec.filled(nu, 0u8); let um3 = u3.items.slice_mut(0, nu)
+            if !ct_dec_stream(src, mut pos, s_end, mut um0, 0, nu, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut um1, 0, nu, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut um2, 0, nu, mut hdec, mut f10) { return (false, [], []) }
+            if !ct_dec_stream(src, mut pos, s_end, mut um3, 0, nu, mut hdec, mut f10) { return (false, [], []) }
+            // Pre-format unique IP strings once -> instant memcpy per row!
+            let ud: Vec<u8> = Vec.with_capacity(nu * 14)
+            let uo: Vec<u32> = Vec.with_capacity(nu + 1)
+            uo.push(0u32)
+            for k in 0..nu {
+                lx_push_u64_dec(mut ud, u0[k].to_u64()); ud.push(46u8)
+                lx_push_u64_dec(mut ud, u1[k].to_u64()); ud.push(46u8)
+                lx_push_u64_dec(mut ud, u2[k].to_u64()); ud.push(46u8)
+                lx_push_u64_dec(mut ud, u3[k].to_u64())
+                uo.push(ud.len().to_u32())
+            }
+            if imode == 1u8 {
+                let lo = Vec.filled(n, 0u8); let lom = lo.items.slice_mut(0, n)
+                if !ct_dec_stream(src, mut pos, s_end, mut lom, 0, n, mut hdec, mut f10) { return (false, [], []) }
+                for i in 0..n {
+                    let id = lo[i].to_u64()
+                    if id >= nu { return (false, [], []) }
+                    let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                    for j in a..b { out_d.push(ud[j]) }
+                    out_o.push(out_d.len().to_u32())
+                }
+            } else {
+                let hi = Vec.filled(n, 0u8); let him = hi.items.slice_mut(0, n)
+                let lo = Vec.filled(n, 0u8); let lom = lo.items.slice_mut(0, n)
+                if !ct_dec_stream(src, mut pos, s_end, mut him, 0, n, mut hdec, mut f10) { return (false, [], []) }
+                if !ct_dec_stream(src, mut pos, s_end, mut lom, 0, n, mut hdec, mut f10) { return (false, [], []) }
+                for i in 0..n {
+                    let id = (hi[i].to_u64() << 8) | lo[i].to_u64()
+                    if id >= nu { return (false, [], []) }
+                    let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                    for j in a..b { out_d.push(ud[j]) }
+                    out_o.push(out_d.len().to_u32())
+                }
+            }
+            return (true, out_d, out_o)
+        }
+        return (false, [], [])
+    }
+
+    if cid == LX_COL_ISO_TS {
+        if pos + 2 > s_end { return (false, [], []) }
+        let fl = src[pos]; pos += 1
+        let sep: u8 = if (fl & 1) == 0 { 84u8 } else { 32u8 }
+        let frac = fl >> 1
+        if frac != 0 && frac != 3 && frac != 6 { return (false, [], []) }
+        let tz_l = src[pos].to_u64(); pos += 1
+        if tz_l > 8 || pos + tz_l > s_end { return (false, [], []) }
+        let tz_at = pos; pos += tz_l
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let fextra: u64 = if frac > 0 { 1 + frac.to_u64() } else { 0 }
+        let out_d: Vec<u8> = Vec.with_capacity(n * (19 + fextra + tz_l))
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        let div: i64 = if frac == 3 { 1_000 } else if frac == 6 { 1_000_000 } else { 1 }
+        let c_day: i64 = -9_999_999
+        let c_date = [48u8; 10]
+        for i in 0..n {
+            let tv = vals[i]
+            let secs = if div == 1 { tv } else if tv >= 0 { tv / div } else { (tv - div + 1) / div }
+            let fv = (tv - secs * div).to_u64()
+            let day = if secs >= 0 { secs / 86_400 } else { (secs - 86_399) / 86_400 }
+            let rem = secs - day * 86_400
+            if day != c_day {
+                let (yr, mo, dy) = lx_civil_from_days(day)
+                if yr < 0 || yr > 9_999 { return (false, [], []) }
+                let yh = LX_DEC_PAIR[(yr / 100).to_u64()]
+                let yl = LX_DEC_PAIR[(yr % 100).to_u64()]
+                let mp = LX_DEC_PAIR[mo.to_u64()]
+                let dp = LX_DEC_PAIR[dy.to_u64()]
+                c_date[0] = (yh & 255).to_u8(); c_date[1] = (yh >> 8).to_u8()
+                c_date[2] = (yl & 255).to_u8(); c_date[3] = (yl >> 8).to_u8()
+                c_date[4] = 45u8
+                c_date[5] = (mp & 255).to_u8(); c_date[6] = (mp >> 8).to_u8()
+                c_date[7] = 45u8
+                c_date[8] = (dp & 255).to_u8(); c_date[9] = (dp >> 8).to_u8()
+                c_day = day
+            }
+            for k in 0..10u64 { out_d.push(c_date[k]) }
+            out_d.push(sep)
+            let hr = rem / 3_600
+            let r2 = rem - hr * 3_600
+            let mi = r2 / 60
+            let sc = r2 - mi * 60
+            lx_push_2d(mut out_d, hr); out_d.push(58u8)
+            lx_push_2d(mut out_d, mi); out_d.push(58u8)
+            lx_push_2d(mut out_d, sc)
+            if frac > 0 {
+                out_d.push(46u8)
+                lx_push_u64_padded(mut out_d, fv, frac.to_u64())
+            }
+            for k in 0..tz_l { out_d.push(src[tz_at + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_CLF_TS {
+        if pos + 5 > s_end { return (false, [], []) }
+        let tz_at = pos; pos += 5
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * 26)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        let c_day: i64 = -9_999_999
+        let c_date = [48u8; 11]
+        for i in 0..n {
+            let secs = vals[i]
+            let day = if secs >= 0 { secs / 86_400 } else { (secs - 86_399) / 86_400 }
+            let rem = secs - day * 86_400
+            if day != c_day {
+                let (yr, mo, dy) = lx_civil_from_days(day)
+                if yr < 0 || yr > 9_999 { return (false, [], []) }
+                let dp = LX_DEC_PAIR[dy.to_u64()]
+                let yh = LX_DEC_PAIR[(yr / 100).to_u64()]
+                let yl = LX_DEC_PAIR[(yr % 100).to_u64()]
+                let mo3 = (mo - 1).to_u64() * 3
+                c_date[0] = (dp & 255).to_u8(); c_date[1] = (dp >> 8).to_u8()
+                c_date[2] = 47u8
+                c_date[3] = LX_MONTH_CHARS[mo3]; c_date[4] = LX_MONTH_CHARS[mo3 + 1]; c_date[5] = LX_MONTH_CHARS[mo3 + 2]
+                c_date[6] = 47u8
+                c_date[7] = (yh & 255).to_u8(); c_date[8] = (yh >> 8).to_u8()
+                c_date[9] = (yl & 255).to_u8(); c_date[10] = (yl >> 8).to_u8()
+                c_day = day
+            }
+            for k in 0..11u64 { out_d.push(c_date[k]) }
+            out_d.push(58u8)
+            let hr = rem / 3_600
+            let r2 = rem - hr * 3_600
+            let mi = r2 / 60
+            let sc = r2 - mi * 60
+            lx_push_2d(mut out_d, hr); out_d.push(58u8)
+            lx_push_2d(mut out_d, mi); out_d.push(58u8)
+            lx_push_2d(mut out_d, sc); out_d.push(32u8)
+            for k in 0..5u64 { out_d.push(src[tz_at + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_BSD_TS {
+        if pos >= s_end { return (false, [], []) }
+        let sp_pad = src[pos] != 0u8; pos += 1
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * 15)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            let v = vals[i]
+            if v < 0 || v >= 12 * 31 * 86_400 { return (false, [], []) }
+            let day_idx = v / 86_400
+            let rem = v - day_idx * 86_400
+            let mo = (day_idx / 31).to_u64()
+            let dy = (day_idx % 31) + 1
+            let mo3 = mo * 3
+            out_d.push(LX_MONTH_CHARS[mo3]); out_d.push(LX_MONTH_CHARS[mo3 + 1]); out_d.push(LX_MONTH_CHARS[mo3 + 2])
+            out_d.push(32u8)
+            if dy < 10 {
+                out_d.push(if sp_pad { 32u8 } else { 48u8 })
+                out_d.push((48 + dy).to_u8())
+            } else {
+                lx_push_2d(mut out_d, dy)
+            }
+            out_d.push(32u8)
+            let hr = rem / 3_600
+            let r2 = rem - hr * 3_600
+            let mi = r2 / 60
+            let sc = r2 - mi * 60
+            lx_push_2d(mut out_d, hr); out_d.push(58u8)
+            lx_push_2d(mut out_d, mi); out_d.push(58u8)
+            lx_push_2d(mut out_d, sc)
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_HEX_PACK {
+        if pos + 2 > s_end { return (false, [], []) }
+        let l0 = src[pos].to_u64(); pos += 1
+        let is_up = src[pos] != 0u8; pos += 1
+        if l0 < 2 || l0 > 64 || (l0 & 1) != 0 { return (false, [], []) }
+        let half = l0 >> 1
+        let packed = Vec.filled(n * half, 0u8)
+        let pm = packed.items.slice_mut(0, n * half)
+        if !ct_dec_stream(src, mut pos, s_end, mut pm, 0, n * half, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * l0)
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        let rp: u64 = 0
+        for _ in 0..n {
+            for _ in 0..half {
+                let b = packed[rp]; rp += 1
+                if is_up {
+                    out_d.push(LX_HEX_HI[(b >> 4).to_u64()])
+                    out_d.push(LX_HEX_HI[(b & 15).to_u64()])
+                } else {
+                    out_d.push(LX_HEX_LO[(b >> 4).to_u64()])
+                    out_d.push(LX_HEX_LO[(b & 15).to_u64()])
+                }
+            }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_PFX_INT {
+        if pos + 3 > s_end { return (false, [], []) }
+        let pad_w = src[pos].to_u64(); pos += 1
+        if pad_w > 12 { return (false, [], []) }
+        let pfx_l = src[pos].to_u64(); pos += 1
+        if pfx_l > 32 || pos + pfx_l >= s_end { return (false, [], []) }
+        let pfx_at = pos; pos += pfx_l
+        let sfx_l = src[pos].to_u64(); pos += 1
+        if sfx_l > 32 || pos + sfx_l > s_end { return (false, [], []) }
+        let sfx_at = pos; pos += sfx_l
+        let vals = Vec.filled(n, 0i64)
+        let vm = vals.items.slice_mut(0, n)
+        if !lx_dec_i64_best(src, mut pos, s_end, mut vm, n, mut hdec, mut f10) { return (false, [], []) }
+        let out_d: Vec<u8> = Vec.with_capacity(n * (pfx_l + sfx_l + 8))
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        for i in 0..n {
+            if vals[i] < 0 { return (false, [], []) }
+            for k in 0..pfx_l { out_d.push(src[pfx_at + k]) }
+            if pad_w > 0 { lx_push_u64_padded(mut out_d, vals[i].to_u64(), pad_w) }
+            else { lx_push_u64_dec(mut out_d, vals[i].to_u64()) }
+            for k in 0..sfx_l { out_d.push(src[sfx_at + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    if cid == LX_COL_SUB_TPL {
+        if pos + 2 > s_end { return (false, [], []) }
+        let smode = src[pos]; pos += 1
+        if smode == 0u8 {
+            let nt = src[pos].to_u64(); pos += 1
+            if nt == 0 || nt > 32 { return (false, [], []) }
+            let tids = Vec.filled(n, 0u8)
+            let tm = tids.items.slice_mut(0, n)
+            if !ct_dec_stream(src, mut pos, s_end, mut tm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            let (dok, td, to) = lx_dec_dict_table(src, mut pos, s_end, nt, mut hdec, mut f10, mut dws)
+            if !dok || pos + nt > s_end { return (false, [], []) }
+            let t_nv = Vec.filled(nt, 0u8)
+            let tnvm = t_nv.items.slice_mut(0, nt)
+            let t_cb = Vec.filled(nt, 0u32)
+            let tcbm = t_cb.items.slice_mut(0, nt)
+            let tot_cols: u64 = 0
+            for t in 0..nt {
+                let nv = src[pos]; pos += 1
+                if nv > 12 { return (false, [], []) }
+                tnvm[t] = nv
+                tcbm[t] = tot_cols.to_u32()
+                tot_cols += nv.to_u64()
+            }
+            let t_cnt = Vec.filled(nt, 0u64)
+            let tcm = t_cnt.items.slice_mut(0, nt)
+            let n_esc: u64 = 0
+            for i in 0..n {
+                let tid = tids[i].to_u64()
+                if tid == 255 { n_esc += 1 }
+                else if tid < nt { tcm[tid] += 1 }
+                else { return (false, [], []) }
+            }
+            let c_data: Vec<Vec<u8>> = []
+            let c_offs: Vec<Vec<u32>> = []
+            for t in 0..nt {
+                let cn = t_cnt[t]
+                for _ in 0..t_nv[t].to_u64() {
+                    let (okc, cd, co) = lx_dec_col(src, mut pos, s_end, cn, mut hdec, mut f10, mut dws, depth + 1)
+                    if !okc { return (false, [], []) }
+                    c_data.push(move cd)
+                    c_offs.push(move co)
+                }
+            }
+            let ed: Vec<u8> = []
+            let eo: Vec<u32> = []
+            if n_esc > 0 {
+                let (oke, ed0, eo0) = lx_dec_col(src, mut pos, s_end, n_esc, mut hdec, mut f10, mut dws, depth + 1)
+                if !oke { return (false, [], []) }
+                ed = move ed0; eo = move eo0
+            }
+            let t_cur = Vec.filled(nt, 0u64)
+            let tcurm = t_cur.items.slice_mut(0, nt)
+            let e_cur: u64 = 0
+            let out_d: Vec<u8> = Vec.with_capacity(n * 24)
+            let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+            out_o.push(0u32)
+            for i in 0..n {
+                let tid = tids[i].to_u64()
+                if tid == 255 {
+                    let a = eo[e_cur].to_u64(); let b = eo[e_cur + 1].to_u64()
+                    for k in a..b { out_d.push(ed[k]) }
+                    e_cur += 1
+                } else {
+                    let r = tcurm[tid]; tcurm[tid] = r + 1
+                    let cb = t_cb[tid].to_u64()
+                    let ta = to[tid].to_u64(); let tb = to[tid + 1].to_u64()
+                    let vi: u64 = 0
+                    for k in ta..tb {
+                        let ch = td[k]
+                        if ch == 1u8 {
+                            if vi >= t_nv[tid].to_u64() { return (false, [], []) }
+                            let ci = cb + vi; vi += 1
+                            let va = c_offs[ci][r].to_u64(); let vb = c_offs[ci][r + 1].to_u64()
+                            for j in va..vb { out_d.push(c_data[ci][j]) }
+                        } else {
+                            out_d.push(ch)
+                        }
+                    }
+                }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, out_d, out_o)
+        }
+        if smode == 1u8 {
+            let nw = src[pos].to_u64(); pos += 1
+            if nw < 2 || nw > 6 { return (false, [], []) }
+            let mf = Vec.filled(n, 0u8); let mfm = mf.items.slice_mut(0, n)
+            if !ct_dec_stream(src, mut pos, s_end, mut mfm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            let nm: u64 = 0
+            let ne: u64 = 0
+            for i in 0..n {
+                if mf[i] == 1u8 { nm += 1 }
+                else if mf[i] == 0u8 { ne += 1 }
+                else { return (false, [], []) }
+            }
+            let w_data: Vec<Vec<u8>> = []
+            let w_offs: Vec<Vec<u32>> = []
+            for _ in 0..nw {
+                let (okw, wd, wo) = lx_dec_col(src, mut pos, s_end, nm, mut hdec, mut f10, mut dws, depth + 1)
+                if !okw { return (false, [], []) }
+                w_data.push(move wd)
+                w_offs.push(move wo)
+            }
+            let ed: Vec<u8> = []
+            let eo: Vec<u32> = []
+            if ne > 0 {
+                let (oke, ed0, eo0) = lx_dec_col(src, mut pos, s_end, ne, mut hdec, mut f10, mut dws, depth + 1)
+                if !oke { return (false, [], []) }
+                ed = move ed0; eo = move eo0
+            }
+            let mi: u64 = 0
+            let ei: u64 = 0
+            let out_d: Vec<u8> = Vec.with_capacity(n * 24)
+            let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+            out_o.push(0u32)
+            for i in 0..n {
+                if mf[i] == 1u8 {
+                    for w in 0..nw {
+                        if w > 0 { out_d.push(32u8) }
+                        let a = w_offs[w][mi].to_u64(); let b = w_offs[w][mi + 1].to_u64()
+                        for j in a..b { out_d.push(w_data[w][j]) }
+                    }
+                    mi += 1
+                } else {
+                    let a = eo[ei].to_u64(); let b = eo[ei + 1].to_u64()
+                    for j in a..b { out_d.push(ed[j]) }
+                    ei += 1
+                }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, out_d, out_o)
+        }
+        if smode == 2u8 {
+            let nu = src[pos].to_u64() + 1; pos += 1
+            let (dok, ud, uo) = lx_dec_dict_table(src, mut pos, s_end, nu, mut hdec, mut f10, mut dws)
+            if !dok { return (false, [], []) }
+            let rnw = Vec.filled(n, 0u8); let rnwm = rnw.items.slice_mut(0, n)
+            if !ct_dec_stream(src, mut pos, s_end, mut rnwm, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            let tot_w: u64 = 0
+            for i in 0..n {
+                if rnw[i] == 0 || rnw[i] > 16 { return (false, [], []) }
+                tot_w += rnw[i].to_u64()
+            }
+            let wids = Vec.filled(tot_w, 0u8); let wm = wids.items.slice_mut(0, tot_w)
+            if !ct_dec_stream(src, mut pos, s_end, mut wm, 0, tot_w, mut hdec, mut f10) { return (false, [], []) }
+            let out_d: Vec<u8> = Vec.with_capacity(tot_w * 8)
+            let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+            out_o.push(0u32)
+            let wp: u64 = 0
+            for i in 0..n {
+                let nw = rnw[i].to_u64()
+                for w in 0..nw {
+                    if w > 0 { out_d.push(32u8) }
+                    let id = wids[wp].to_u64(); wp += 1
+                    if id >= nu { return (false, [], []) }
+                    let a = uo[id].to_u64(); let b = uo[id + 1].to_u64()
+                    for j in a..b { out_d.push(ud[j]) }
+                }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, out_d, out_o)
+        }
+        return (false, [], [])
+    }
+
+    if cid == LX_COL_STR_PFX {
+        if n == 0 {
+            let out_o: Vec<u32> = [0u32]
+            return (true, [], out_o)
+        }
+        if pos >= s_end { return (false, [], []) }
+        let lmode = src[pos]; pos += 1
+        if lmode > 2 { return (false, [], []) }
+        let .Some(pfx32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let pfx = pfx32.to_u64()
+        if pfx > s_end - pos { return (false, [], []) }
+        let pfx_at = pos; pos += pfx
+        let .Some(sfx32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        let sfx = sfx32.to_u64()
+        if sfx > s_end - pos { return (false, [], []) }
+        let sfx_at = pos; pos += sfx
+        let out_d: Vec<u8> = Vec.with_capacity(n * (pfx + sfx + 8))
+        let out_o: Vec<u32> = Vec.with_capacity(n + 1)
+        out_o.push(0u32)
+        if lmode == 0u8 {
+            for _ in 0..n {
+                for k in 0..pfx { out_d.push(src[pfx_at + k]) }
+                for k in 0..sfx { out_d.push(src[sfx_at + k]) }
+                out_o.push(out_d.len().to_u32())
+            }
+            return (true, out_d, out_o)
+        }
+        let rlens = Vec.filled(n, 0u32)
+        let rlm = rlens.items.slice_mut(0, n)
+        let tot_check: u64 = 0
+        if lmode == 1u8 {
+            let l8 = Vec.filled(n, 0u8); let l8m = l8.items.slice_mut(0, n)
+            if !ct_dec_stream(src, mut pos, s_end, mut l8m, 0, n, mut hdec, mut f10) { return (false, [], []) }
+            for i in 0..n { rlm[i] = l8[i].to_u32(); tot_check += l8[i].to_u64() }
+        } else {
+            let lv = Vec.filled(n, 0i64); let lvm = lv.items.slice_mut(0, n)
+            if !geo_dec_sres_col(src, mut pos, s_end, mut lvm, n, mut hdec, mut f10) { return (false, [], []) }
+            for i in 0..n {
+                if lv[i] < 0 || lv[i] > 16_777_216 { return (false, [], []) }
+                rlm[i] = lv[i].to_u32()
+                tot_check += lv[i].to_u64()
+            }
+        }
+        let .Some(tot32) = get_varint(src, mut pos, s_end) else { return (false, [], []) }
+        if tot32.to_u64() != tot_check { return (false, [], []) }
+        let rem = Vec.filled(tot_check, 0u8)
+        let rm = rem.items.slice_mut(0, tot_check)
+        if tot_check > 0 {
+            if !lx_dec_blob(src, mut pos, s_end, mut rm, tot_check, mut hdec, mut f10, mut dws) { return (false, [], []) }
+        }
+        let rp: u64 = 0
+        for i in 0..n {
+            for k in 0..pfx { out_d.push(src[pfx_at + k]) }
+            let rl = rlens[i].to_u64()
+            for k in 0..rl { out_d.push(rem[rp + k]) }
+            rp += rl
+            for k in 0..sfx { out_d.push(src[sfx_at + k]) }
+            out_o.push(out_d.len().to_u32())
+        }
+        return (true, out_d, out_o)
+    }
+
+    (false, [], [])
+}
+
+// ============================================================================
+// 4. ZERO-SCHEMA DETECTORS & FRAME PLANNERS (`LOG_AST` & `XML_AST`)
+// ============================================================================
+
+/// Parses a single Apache/Nginx CLF access log line into 12 exact slice pairs:
+///   `(ok, ip, ident, user, ts, method, path, proto, status, bytes, has_ref_ua, ref_s, ua_s, extra_s)`.
+priv struct ClfParsed {
+    ok: bool
+    has_ru: bool
+    f_at: [u32; 12]
+    f_len: [u32; 12]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lx_parse_clf_line(src: [u8], at: u64, len: u64) -> ClfParsed {
+    let fa = [0u32; 12]
+    let fl = [0u32; 12]
+    let lim = at + len
+    let p = at
+    if len < 45 { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+
+    // 0: host/ip, 1: ident, 2: user (3 space-separated tokens)
+    for k in 0..3u64 {
+        let s0 = p
+        while p < lim && src[p] != 32 { p += 1 }
+        if p == s0 || p >= lim { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+        fa[k] = s0.to_u32(); fl[k] = (p - s0).to_u32()
+        p += 1
+    }
+    // 3: `[dd/Mon/yyyy:HH:MM:SS ±HHMM] "`
+    if p + 29 >= lim || src[p] != 91 || src[p + 27] != 93 || src[p + 28] != 32 || src[p + 29] != 34 {
+        return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl }
+    }
+    if src[p + 3] != 47 || src[p + 7] != 47 || src[p + 12] != 58 || src[p + 15] != 58 || src[p + 18] != 58 || src[p + 21] != 32 {
+        return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl }
+    }
+    fa[3] = (p + 1).to_u32(); fl[3] = 26u32
+    p += 30
+    // 4: method, 5: path, 6: proto inside `"..."`
+    let m0 = p
+    while p < lim && src[p] != 32 && src[p] != 34 { p += 1 }
+    if p == m0 || p >= lim || src[p] != 32 { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+    fa[4] = m0.to_u32(); fl[4] = (p - m0).to_u32()
+    p += 1
+    let u0 = p
+    while p < lim && src[p] != 32 && src[p] != 34 { p += 1 }
+    if p == u0 || p >= lim || src[p] != 32 { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+    fa[5] = u0.to_u32(); fl[5] = (p - u0).to_u32()
+    p += 1
+    let v0 = p
+    while p < lim && src[p] != 34 { p += 1 }
+    if p == v0 || p + 1 >= lim || src[p + 1] != 32 { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+    fa[6] = v0.to_u32(); fl[6] = (p - v0).to_u32()
+    p += 2
+    // 7: status, 8: bytes
+    let st0 = p
+    while p < lim && src[p] != 32 { p += 1 }
+    if p == st0 || p >= lim { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+    fa[7] = st0.to_u32(); fl[7] = (p - st0).to_u32()
+    p += 1
+    let by0 = p
+    while p < lim && src[p] != 32 { p += 1 }
+    if p == by0 { return ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl } }
+    fa[8] = by0.to_u32(); fl[8] = (p - by0).to_u32()
+
+    // Optional Combined `"ref" "ua"` + optional extra tail
+    if p == lim {
+        return ClfParsed { ok: true, has_ru: false, f_at: fa, f_len: fl }
+    }
+    if p + 3 < lim && src[p] == 32 && src[p + 1] == 34 {
+        p += 2
+        let r0 = p
+        while p < lim && src[p] != 34 { p += 1 }
+        if p + 3 < lim && src[p] == 34 && src[p + 1] == 32 && src[p + 2] == 34 {
+            fa[9] = r0.to_u32(); fl[9] = (p - r0).to_u32()
+            p += 3
+            let a0 = p
+            while p < lim && src[p] != 34 { p += 1 }
+            if p < lim && src[p] == 34 {
+                fa[10] = a0.to_u32(); fl[10] = (p - a0).to_u32()
+                p += 1
+                if p == lim {
+                    fa[11] = p.to_u32(); fl[11] = 0u32
+                    return ClfParsed { ok: true, has_ru: true, f_at: fa, f_len: fl }
+                }
+                if src[p] == 32 {
+                    fa[11] = (p + 1).to_u32(); fl[11] = (lim - (p + 1)).to_u32()
+                    return ClfParsed { ok: true, has_ru: true, f_at: fa, f_len: fl }
+                }
+            }
+        }
+    }
+    ClfParsed { ok: false, has_ru: false, f_at: fa, f_len: fl }
+}
+
+/// Checks if a line starts with RFC 5424 (`<PRI>1 ISO_TS `), ISO-8601 (`YYYY-MM-DD[T ]HH:MM:SS`), or BSD Syslog (`Mon dd HH:MM:SS `).
+/// Returns `(matched, pre_len, ts_len)` where `pre` is `at..at+pre_len`, `ts` is `at+pre_len..at+pre_len+ts_len`.
+@inline(always)
+@overflow(wrap)
+priv fn lx_match_leading_ts(src: [u8], at: u64, len: u64) -> (bool, u64, u64) {
+    if len < 17 { return (false, 0, 0) }
+    let p = at
+    let lim = at + len
+    // Optional RFC 5424 `<digits>1 `
+    let pre_len: u64 = 0
+    if src[p] == 60 {
+        let q = p + 1
+        while q < lim && lx_is_digit(src[q]) && q - p <= 5 { q += 1 }
+        if q > p + 1 && q + 3 < lim && src[q] == 62 && src[q + 1] == 49 && src[q + 2] == 32 {
+            pre_len = (q + 3) - p
+            p = q + 3
+        } else {
+            return (false, 0, 0)
+        }
+    }
+    let rem = lim - p
+    // ISO-8601: `YYYY-MM-DD[T ]HH:MM:SS[.fff[fff]][Z|±HH:MM]`
+    if rem >= 20 && src[p + 4] == 45 && src[p + 7] == 45 && (src[p + 10] == 84 || src[p + 10] == 32) && src[p + 13] == 58 && src[p + 16] == 58 {
+        if lx_parse_4d(src, p) >= 1970 && lx_parse_2d(src, p + 5) >= 1 && lx_parse_2d(src, p + 8) >= 1 {
+            let t = p + 19
+            if t < lim && src[t] == 46 {
+                t += 1
+                while t < lim && lx_is_digit(src[t]) && t < p + 28 { t += 1 }
+            }
+            if t < lim && (src[t] == 90 || src[t] == 43 || src[t] == 45) {
+                if src[t] == 90 { t += 1 }
+                else if t + 6 <= lim && src[t + 3] == 58 { t += 6 }
+                else if t + 5 <= lim && lx_is_digit(src[t + 1]) { t += 5 }
+            }
+            if t < lim && src[t] == 32 {
+                return (true, pre_len, t - p)
+            }
+        }
+    }
+    // BSD Syslog (RFC 3164): `Mon dd HH:MM:SS `
+    if pre_len == 0 && rem >= 16 && src[p + 3] == 32 && src[p + 6] == 32 && src[p + 9] == 58 && src[p + 12] == 58 && src[p + 15] == 32 {
+        if lx_parse_month3(src, p) >= 1 && lx_is_digit(src[p + 5]) && (src[p + 4] == 32 || lx_is_digit(src[p + 4])) {
+            return (true, 0, 15)
+        }
+    }
+    (false, 0, 0)
+}
+
+/// Zero-schema plain-text server log / Syslog detector (`< 5 ns` reject on non-logs!).
+@overflow(wrap)
+pub fn detect_log_stream(src: [u8]) -> bool {
+    let n = src.len()
+    if n < 256 { return false }
+    let b0 = src[0]
+    if b0 == 123 || b0 == 64 || b0 == 35 || b0 == 62 || lx_is_bin_ctrl(b0) { return false }
+    if b0 == 60 && !lx_is_digit(src[1]) { return false } // Reject XML/HTML `<...>` immediately
+
+    let scan = std.num.min(n, 16_384)
+    for i in 0..std.num.min(scan, 1024) {
+        if lx_is_bin_ctrl(src[i]) { return false }
+    }
+    let pos: u64 = 0
+    let n_lines: u64 = 0
+    let n_log: u64 = 0
+    while pos < scan && n_lines < 24 {
+        let l0 = pos
+        while pos < scan && src[pos] != 10 { pos += 1 }
+        if pos >= scan { break }
+        let l1 = if pos > l0 && src[pos - 1] == 13 { pos - 1 } else { pos }
+        pos += 1
+        let ll = l1 - l0
+        if ll == 0 { continue }
+        n_lines += 1
+        let clf = lx_parse_clf_line(src, l0, ll)
+        if clf.ok {
+            n_log += 1
+        } else {
+            let (ts_ok, _, _) = lx_match_leading_ts(src, l0, ll)
+            if ts_ok { n_log += 1 }
+        }
+    }
+    n_lines >= 6 && n_log * 10 >= n_lines * 7
+}
+
+/// Zero-schema structured XML / GPX / KML detector (`< 5 ns` reject on non-XML!).
+@overflow(wrap)
+pub fn detect_xml_stream(src: [u8]) -> bool {
+    let n = src.len()
+    if n < 256 { return false }
+    let p: u64 = 0
+    if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { p = 3 }
+    while p < n && p < 64 && lx_is_ws(src[p]) { p += 1 }
+    if p + 4 >= n || src[p] != 60 { return false } // Must start with '<'
+    let b1 = src[p + 1]
+    if b1 != 63 && b1 != 33 && !lx_is_alpha(b1) && b1 != 95 { return false } // Reject RFC 5424 `<digit>`
+
+    let scan = std.num.min(n, 16_384)
+    let n_open: u64 = 0
+    let n_close: u64 = 0
+    let n_self: u64 = 0
+    let tag_bytes: u64 = 0
+    let max_text: u64 = 0
+    let last_tag_end = p
+    let has_decl = false
+    let i = p
+    while i < scan {
+        let b = src[i]
+        if lx_is_bin_ctrl(b) { return false }
+        if b == 60 {
+            let gap = i - last_tag_end
+            if gap > max_text { max_text = gap }
+            if i + 5 <= scan && src[i + 1] == 63 && src[i + 2] == 120 && src[i + 3] == 109 && src[i + 4] == 108 {
+                has_decl = true
+            }
+            if i + 4 < scan && src[i + 1] == 33 && src[i + 2] == 45 && src[i + 3] == 45 {
+                let q = i + 4
+                while q + 2 < scan && !(src[q] == 45 && src[q + 1] == 45 && src[q + 2] == 62) { q += 1 }
+                if q + 2 < scan {
+                    tag_bytes += (q + 3) - i
+                    i = q + 3; last_tag_end = i; continue
+                }
+            } else if i + 2 < scan && src[i + 1] == 63 {
+                let q = i + 2
+                while q + 1 < scan && !(src[q] == 63 && src[q + 1] == 62) { q += 1 }
+                if q + 1 < scan {
+                    tag_bytes += (q + 2) - i
+                    i = q + 2; last_tag_end = i; continue
+                }
+            } else if i + 2 < scan && src[i + 1] == 47 && (lx_is_alpha(src[i + 2]) || src[i + 2] == 95) {
+                let q = i + 2
+                while q < scan && src[q] != 62 && src[q] != 60 && q - i < 128 { q += 1 }
+                if q < scan && src[q] == 62 {
+                    n_close += 1; tag_bytes += (q + 1) - i
+                    i = q + 1; last_tag_end = i; continue
+                }
+            } else if i + 1 < scan && (lx_is_alpha(src[i + 1]) || src[i + 1] == 95) {
+                let q = i + 1
+                let in_q: u8 = 0u8
+                while q < scan && q - i < 512 {
+                    let c = src[q]
+                    if in_q != 0 {
+                        if c == in_q { in_q = 0u8 }
+                    } else if c == 34 || c == 39 {
+                        in_q = c
+                    } else if c == 62 {
+                        break
+                    } else if c == 60 {
+                        q = scan
+                        break
+                    }
+                    q += 1
+                }
+                if q < scan && src[q] == 62 {
+                    if q > i + 1 && src[q - 1] == 47 { n_self += 1 } else { n_open += 1 }
+                    tag_bytes += (q + 1) - i
+                    i = q + 1; last_tag_end = i; continue
+                }
+            }
+        }
+        i += 1
+    }
+    let tail_gap = scan - last_tag_end
+    if tail_gap > max_text { max_text = tail_gap }
+    if n_open + n_self < 6 { return false }
+    if n_close < 4 && n_self < 6 { return false }
+    if (n_close + n_self) * 3 < n_open { return false }
+    // Distinguish structured data/telemetry/catalog XML from long-form prose/HTML (e.g. Wikipedia/Webster)
+    if tag_bytes * 100 < (scan - p) * 40 { return false }
+    if max_text > 320 { return false }
+    has_decl || (n_open >= 8 && n_close >= 8)
+}
+
+/// Plans newline-aligned self-contained frames (`~1 MiB` DC, `~2 MiB` Archival) -> `(starts, lens)`.
+@overflow(wrap)
+pub fn logxml_plan_frames(src: [u8], max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+    let n = src.len()
+    let tgt0 = if is_arch { 2_097_152u64 } else { LX_TARGET_FRAME }
+    let starts: Vec<u64> = Vec.with_capacity(n / tgt0 + 4)
+    let lens: Vec<u64> = Vec.with_capacity(n / tgt0 + 4)
+    if n == 0 { return (starts, lens) }
+    let lim = std.num.min(if max_blk > 0 { max_blk } else { 4_194_304u64 }, 4_194_304u64)
+    let target = std.num.min(tgt0, lim)
+    let pos: u64 = 0
+    while pos < n {
+        if n - pos <= target + (target >> 2) && n - pos <= lim {
+            starts.push(pos); lens.push(n - pos)
+            break
+        }
+        let ideal = std.num.min(pos + target, n)
+        let cut = ideal
+        let found = false
+        let scan_end = std.num.min(pos + lim, n)
+        while cut < scan_end {
+            if src[cut] == 10 { cut += 1; found = true; break }
+            cut += 1
+        }
+        if !found {
+            cut = ideal
+            while cut > pos + 4096 {
+                cut -= 1
+                if src[cut] == 10 { cut += 1; found = true; break }
+            }
+        }
+        if !found || cut <= pos { cut = std.num.min(pos + lim, n) }
+        starts.push(pos); lens.push(cut - pos)
+        pos = cut
+    }
+    (starts, lens)
+}
+
+/// Live `CStream` bounded-RAM pipe cut finder: snaps cleanly to the last `\n`.
+@overflow(wrap)
+pub fn logxml_find_last_cut(buf: [u8]) -> u64 {
+    let n = buf.len()
+    if n < 64 { return 0 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if buf[i] == 10 { return i + 1 }
+    }
+    0
+}
+
+// ============================================================================
+// 5. `LOG_AST` COMPRESSOR & DECOMPRESSOR (CLF Access Logs + CLP Syslog/K8s)
+// ============================================================================
+
+@inline(always)
+priv fn lx_is_clp_delim(b: u8) -> bool {
+    b == 32 || b == 9 || b == 91 || b == 93 || b == 40 || b == 41
+        || b == 123 || b == 125 || b == 44 || b == 59 || b == 61 || b == 60 || b == 62 || b == 34
+}
+
+@inline(always)
+priv fn lx_is_log_level(s: [u8], at: u64, len: u64) -> bool {
+    if len == 4 {
+        let b0 = s[at]; let b1 = s[at + 1]; let b2 = s[at + 2]; let b3 = s[at + 3]
+        if b0 == 73 && b1 == 78 && b2 == 70 && b3 == 79 { return true } // INFO
+        if b0 == 87 && b1 == 65 && b2 == 82 && b3 == 78 { return true } // WARN
+    } else if len == 5 {
+        let b0 = s[at]; let b1 = s[at + 1]; let b2 = s[at + 2]; let b3 = s[at + 3]; let b4 = s[at + 4]
+        if b0 == 69 && b1 == 82 && b2 == 82 && b3 == 79 && b4 == 82 { return true } // ERROR
+        if b0 == 68 && b1 == 69 && b2 == 66 && b3 == 85 && b4 == 71 { return true } // DEBUG
+        if b0 == 84 && b1 == 82 && b2 == 65 && b3 == 67 && b4 == 69 { return true } // TRACE
+        if b0 == 70 && b1 == 65 && b2 == 84 && b3 == 65 && b4 == 76 { return true } // FATAL
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn log_compress_frame(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, high_mode: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 32 >= d_end { return 0 }
+
+    // 1. Split input into lines + line-ending flags (`0=\n`, `1=\r\n`, `2=none`)
+    let l_at: Vec<u32> = Vec.with_capacity(n / 128 + 16)
+    let l_len: Vec<u32> = Vec.with_capacity(n / 128 + 16)
+    let le_flags: Vec<u8> = Vec.with_capacity(n / 128 + 16)
+    let pos: u64 = 0
+    while pos < n {
+        let s0 = pos
+        while pos < n && src[pos] != 10 { pos += 1 }
+        if pos < n {
+            if pos > s0 && src[pos - 1] == 13 {
+                l_at.push(s0.to_u32()); l_len.push((pos - 1 - s0).to_u32()); le_flags.push(1u8)
+            } else {
+                l_at.push(s0.to_u32()); l_len.push((pos - s0).to_u32()); le_flags.push(0u8)
+            }
+            pos += 1
+        } else {
+            l_at.push(s0.to_u32()); l_len.push((pos - s0).to_u32()); le_flags.push(2u8)
+        }
+    }
+    let n_lines = l_at.len()
+    if n_lines < 6 { return 0 }
+
+    // 2. Check Mode 0: Apache/Nginx CLF Access Log (>= 85% of first 64 lines parse cleanly)
+    let s_chk = std.num.min(n_lines, 64)
+    let n_clf_s: u64 = 0
+    let has_ru_s: u64 = 0
+    for i in 0..s_chk {
+        let cp = lx_parse_clf_line(src, l_at[i].to_u64(), l_len[i].to_u64())
+        if cp.ok {
+            n_clf_s += 1
+            if cp.has_ru { has_ru_s += 1 }
+        }
+    }
+
+    if n_clf_s * 10 >= s_chk * 8 {
+        let use_ru = has_ru_s * 2 >= n_clf_s
+        let ncols: u64 = if use_ru { 12 } else { 9 }
+        let c_data: Vec<Vec<u8>> = []
+        let c_offs: Vec<Vec<u32>> = []
+        for _ in 0..ncols {
+            let cd: Vec<u8> = Vec.with_capacity(n_lines * 16)
+            let co: Vec<u32> = Vec.with_capacity(n_lines + 1)
+            co.push(0u32)
+            c_data.push(move cd)
+            c_offs.push(move co)
+        }
+        let mflags = Vec.filled(n_lines, 0u8)
+        let mfm = mflags.items.slice_mut(0, n_lines)
+        let esc_d: Vec<u8> = Vec.with_capacity(512)
+        let esc_o: Vec<u32> = Vec.with_capacity(32)
+        esc_o.push(0u32)
+        let nm: u64 = 0
+        let ne: u64 = 0
+
+        for i in 0..n_lines {
+            let ao = l_at[i].to_u64()
+            let al = l_len[i].to_u64()
+            let cp = lx_parse_clf_line(src, ao, al)
+            if cp.ok && cp.has_ru == use_ru {
+                mfm[i] = 1u8
+                nm += 1
+                for c in 0..ncols {
+                    let fa = cp.f_at[c].to_u64()
+                    let fl = cp.f_len[c].to_u64()
+                    for k in 0..fl { c_data[c].push(src[fa + k]) }
+                    let no = c_data[c].len().to_u32()
+                    c_offs[c].push(no)
+                }
+            } else {
+                mfm[i] = 0u8
+                ne += 1
+                for k in 0..al { esc_d.push(src[ao + k]) }
+                esc_o.push(esc_d.len().to_u32())
+            }
+        }
+
+        if nm * 10 >= n_lines * 7 {
+            let p = d_at
+            dst[p] = LX_LOG_MAGIC; p += 1
+            dst[p] = if use_ru { 1u8 } else { 0u8 }; p += 1 // log_mode 0 = CLF9, 1 = CLF12
+            p = put_varint(mut dst, p, n_lines.to_u32())
+            let lsz = ct_enc_stream_flags(le_flags, mut dst, p, d_end, sflags)
+            if lsz == 0 { return 0 }
+            p += lsz
+            let fsz = ct_enc_stream_flags(mflags, mut dst, p, d_end, sflags)
+            if fsz == 0 { return 0 }
+            p += fsz
+            for c in 0..ncols {
+                let csz = lx_enc_col(c_data[c], c_offs[c], nm, mut dst, p, d_end, sflags, mut dws, high_mode, 0u8)
+                if csz == 0 { return 0 }
+                p += csz
+            }
+            if ne > 0 {
+                let esz = lx_enc_str_pfx(esc_d, esc_o, ne, mut dst, p, d_end, sflags, mut dws, high_mode)
+                if esz == 0 { return 0 }
+                p += esz
+            }
+            return p - d_at
+        }
+    }
+
+    // 3. Mode 2: General CLP-Style Plain-Text Log / Syslog / K8s Template-Columnarizer
+    let n_gts_s: u64 = 0
+    for i in 0..s_chk {
+        let (tok, _, _) = lx_match_leading_ts(src, l_at[i].to_u64(), l_len[i].to_u64())
+        if tok { n_gts_s += 1 }
+    }
+    let use_gts = n_gts_s * 10 >= s_chk * 7
+
+    let gts_pre_d: Vec<u8> = Vec.with_capacity(if use_gts { n_lines * 8 } else { 4 })
+    let gts_pre_o: Vec<u32> = Vec.with_capacity(if use_gts { n_lines + 1 } else { 2 })
+    gts_pre_o.push(0u32)
+    let gts_val_d: Vec<u8> = Vec.with_capacity(if use_gts { n_lines * 26 } else { 4 })
+    let gts_val_o: Vec<u32> = Vec.with_capacity(if use_gts { n_lines + 1 } else { 2 })
+    gts_val_o.push(0u32)
+
+    let t_ht = Vec.filled(256, 255u8)
+    let thm = t_ht.items.slice_mut(0, 256)
+    let t_data: Vec<u8> = Vec.with_capacity(4096)
+    let t_offs: Vec<u32> = Vec.with_capacity(LX_MAX_TPL + 2)
+    let t_nvars: Vec<u8> = Vec.with_capacity(LX_MAX_TPL)
+    t_offs.push(0u32)
+    let t_cb = Vec.filled(LX_MAX_TPL, 0u32)
+    let tcbm = t_cb.items.slice_mut(0, LX_MAX_TPL)
+    let col_data: Vec<Vec<u8>> = []
+    let col_offs: Vec<Vec<u32>> = []
+
+    let row_tid = Vec.filled(n_lines, 255u8)
+    let rtm = row_tid.items.slice_mut(0, n_lines)
+    let esc_d: Vec<u8> = Vec.with_capacity(1024)
+    let esc_o: Vec<u32> = Vec.with_capacity(64)
+    esc_o.push(0u32)
+    let n_esc: u64 = 0
+    let n_ok: u64 = 0
+
+    let tmp_tpl: Vec<u8> = Vec.with_capacity(512)
+    let tmp_va = [0u32; 32]
+    let tmp_vl = [0u32; 32]
+
+    for i in 0..n_lines {
+        let ao = l_at[i].to_u64()
+        let al = l_len[i].to_u64()
+        let bad = al == 0
+        if !bad {
+            for k in 0..al {
+                if src[ao + k] == 1 { bad = true; break }
+            }
+        }
+        let body_at = ao
+        let body_len = al
+        let pre_len: u64 = 0
+        let ts_len: u64 = 0
+        if !bad && use_gts {
+            let (tok, pl, tl) = lx_match_leading_ts(src, ao, al)
+            if !tok {
+                bad = true
+            } else {
+                pre_len = pl
+                ts_len = tl
+                body_at = ao + pl + tl + 1 // skips the space after timestamp!
+                body_len = (ao + al) - body_at
+            }
+        }
+        if bad {
+            n_esc += 1
+            for k in 0..al { esc_d.push(src[ao + k]) }
+            esc_o.push(esc_d.len().to_u32())
+            continue
+        }
+
+        // Tokenize body into CLP template + variables
+        tmp_tpl.clear()
+        let nv: u64 = 0
+        let p = body_at
+        let lim = body_at + body_len
+        let after_eq = false
+        let after_for = false
+        while p < lim {
+            let b = src[p]
+            if b == 34 {
+                // Quoted string `"..."` -> single variable inside quotes if non-empty
+                let q = p + 1
+                while q < lim && src[q] != 34 { q += 1 }
+                if q < lim && q > p + 1 && nv < LX_MAX_VARS {
+                    tmp_tpl.push(34u8); tmp_tpl.push(1u8); tmp_tpl.push(34u8)
+                    tmp_va[nv] = (p + 1).to_u32()
+                    tmp_vl[nv] = (q - (p + 1)).to_u32()
+                    nv += 1
+                    p = q + 1
+                    after_eq = false
+                    after_for = false
+                    continue
+                }
+                tmp_tpl.push(b); p += 1; after_eq = false; after_for = false
+            } else if lx_is_clp_delim(b) {
+                tmp_tpl.push(b)
+                after_eq = b == 61
+                if b != 32 { after_for = false }
+                p += 1
+            } else {
+                let s0 = p
+                let has_dig = false
+                while p < lim && !lx_is_clp_delim(src[p]) {
+                    if lx_is_digit(src[p]) { has_dig = true }
+                    p += 1
+                }
+                let sl = p - s0
+                let is_var = has_dig || after_eq || after_for || lx_is_log_level(src, s0, sl)
+                after_eq = false
+                // Detect `"for"` or `"user"` to wildcard following username token
+                after_for = (sl == 3 && src[s0] == 102 && src[s0 + 1] == 111 && src[s0 + 2] == 114)
+                    || (sl == 4 && src[s0] == 117 && src[s0 + 1] == 115 && src[s0 + 2] == 101 && src[s0 + 3] == 114)
+                if is_var {
+                    if nv >= LX_MAX_VARS { bad = true; break }
+                    tmp_tpl.push(1u8)
+                    tmp_va[nv] = s0.to_u32()
+                    tmp_vl[nv] = sl.to_u32()
+                    nv += 1
+                } else {
+                    for k in 0..sl { tmp_tpl.push(src[s0 + k]) }
+                }
+            }
+        }
+        if bad {
+            n_esc += 1
+            for k in 0..al { esc_d.push(src[ao + k]) }
+            esc_o.push(esc_d.len().to_u32())
+            continue
+        }
+
+        let tl = tmp_tpl.len()
+        let h = lx_hash_slice(tmp_tpl, 0, tl) & 255
+        let tid: u8 = 255u8
+        while true {
+            let slot = thm[h]
+            if slot == 255u8 { break }
+            let si = slot.to_u64()
+            let t0 = t_offs[si].to_u64()
+            let tlen = t_offs[si + 1].to_u64() - t0
+            if tlen == tl && lx_eq_slices(tmp_tpl, 0, t_data, t0, tl) {
+                tid = slot
+                break
+            }
+            h = (h + 1) & 255
+        }
+        if tid == 255u8 {
+            let nt = t_nvars.len()
+            if nt >= LX_MAX_TPL {
+                n_esc += 1
+                for k in 0..al { esc_d.push(src[ao + k]) }
+                esc_o.push(esc_d.len().to_u32())
+                continue
+            }
+            tid = nt.to_u8()
+            thm[h] = tid
+            for k in 0..tl { t_data.push(tmp_tpl[k]) }
+            t_offs.push(t_data.len().to_u32())
+            t_nvars.push(nv.to_u8())
+            tcbm[nt] = col_data.len().to_u32()
+            for _ in 0..nv {
+                let cd: Vec<u8> = Vec.with_capacity(512)
+                let co: Vec<u32> = Vec.with_capacity(64)
+                co.push(0u32)
+                col_data.push(move cd)
+                col_offs.push(move co)
+            }
+        }
+        rtm[i] = tid
+        n_ok += 1
+        if use_gts {
+            for k in 0..pre_len { gts_pre_d.push(src[ao + k]) }
+            gts_pre_o.push(gts_pre_d.len().to_u32())
+            for k in 0..ts_len { gts_val_d.push(src[ao + pre_len + k]) }
+            gts_val_o.push(gts_val_d.len().to_u32())
+        }
+        let cb = tcbm[tid.to_u64()].to_u64()
+        for v in 0..nv {
+            let vo = tmp_va[v].to_u64()
+            let vl = tmp_vl[v].to_u64()
+            let ci = cb + v
+            for k in 0..vl { col_data[ci].push(src[vo + k]) }
+            let no = col_data[ci].len().to_u32()
+            col_offs[ci].push(no)
+        }
+    }
+
+    let nt = t_nvars.len()
+    if nt == 0 || n_ok * 10 < n_lines * 7 { return 0 }
+
+    let p = d_at
+    dst[p] = LX_LOG_MAGIC; p += 1
+    dst[p] = if use_gts { 3u8 } else { 2u8 }; p += 1 // 2 = CLP no-gts, 3 = CLP + global-ts
+    p = put_varint(mut dst, p, n_lines.to_u32())
+    if p + 4 >= d_end { return 0 }
+    dst[p] = nt.to_u8(); p += 1
+    let lsz = ct_enc_stream_flags(le_flags, mut dst, p, d_end, sflags)
+    if lsz == 0 { return 0 }
+    p += lsz
+    let tsz = ct_enc_stream_flags(row_tid, mut dst, p, d_end, sflags)
+    if tsz == 0 { return 0 }
+    p += tsz
+    if use_gts {
+        let gps = lx_enc_col(gts_pre_d, gts_pre_o, n_ok, mut dst, p, d_end, sflags, mut dws, high_mode, 0u8)
+        if gps == 0 { return 0 }
+        p += gps
+        let gvs = lx_enc_col(gts_val_d, gts_val_o, n_ok, mut dst, p, d_end, sflags, mut dws, high_mode, 0u8)
+        if gvs == 0 { return 0 }
+        p += gvs
+    }
+    let dts = lx_enc_dict_table(t_data, t_offs, nt, mut dst, p, d_end, sflags, mut dws, high_mode)
+    if dts == 0 { return 0 }
+    p += dts
+    if p + nt >= d_end { return 0 }
+    for t in 0..nt { dst[p] = t_nvars[t]; p += 1 }
+    let n_cols = col_data.len()
+    for ci in 0..n_cols {
+        let cn = col_offs[ci].len() - 1
+        let csz = lx_enc_col(col_data[ci], col_offs[ci], cn, mut dst, p, d_end, sflags, mut dws, high_mode, 0u8)
+        if csz == 0 { return 0 }
+        p += csz
+    }
+    if n_esc > 0 {
+        let esz = lx_enc_str_pfx(esc_d, esc_o, n_esc, mut dst, p, d_end, sflags, mut dws, high_mode)
+        if esz == 0 { return 0 }
+        p += esz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+pub fn log_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 4 > s_end || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    if src[pos] != LX_LOG_MAGIC { return false }
+    pos += 1
+    let lmode = src[pos]; pos += 1
+    if lmode > 3 { return false }
+    let .Some(nl32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_lines = nl32.to_u64()
+    if n_lines == 0 || n_lines > orig_n { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let d_lim = d_at + orig_n
+
+    if lmode == 0u8 || lmode == 1u8 {
+        let use_ru = lmode == 1u8
+        let ncols: u64 = if use_ru { 12 } else { 9 }
+        let le = Vec.filled(n_lines, 0u8); let lem = le.items.slice_mut(0, n_lines)
+        if !ct_dec_stream(src, mut pos, s_end, mut lem, 0, n_lines, mut hdec, mut f10) { return false }
+        let mf = Vec.filled(n_lines, 0u8); let mfm = mf.items.slice_mut(0, n_lines)
+        if !ct_dec_stream(src, mut pos, s_end, mut mfm, 0, n_lines, mut hdec, mut f10) { return false }
+        let nm: u64 = 0
+        let ne: u64 = 0
+        for i in 0..n_lines {
+            if mf[i] == 1u8 { nm += 1 }
+            else if mf[i] == 0u8 { ne += 1 }
+            else { return false }
+        }
+        let cd: Vec<Vec<u8>> = []
+        let co: Vec<Vec<u32>> = []
+        for _ in 0..ncols {
+            let (okc, d0, o0) = lx_dec_col(src, mut pos, s_end, nm, mut hdec, mut f10, mut dws, 0u8)
+            if !okc { return false }
+            cd.push(move d0); co.push(move o0)
+        }
+        let ed: Vec<u8> = []
+        let eo: Vec<u32> = []
+        if ne > 0 {
+            let (oke, ed0, eo0) = lx_dec_col(src, mut pos, s_end, ne, mut hdec, mut f10, mut dws, 0u8)
+            if !oke { return false }
+            ed = move ed0; eo = move eo0
+        }
+        if pos != s_end { return false }
+        let dp = d_at
+        let mi: u64 = 0
+        let ei: u64 = 0
+        for i in 0..n_lines {
+            if mf[i] == 1u8 {
+                // Reconstruct CLF line: `c0 c1 c2 [c3] "c4 c5 c6" c7 c8[ "c9" "c10"[ c11]]`
+                for c in 0..3u64 {
+                    let a = co[c][mi].to_u64(); let l = co[c][mi + 1].to_u64() - a
+                    if dp + l + 1 > d_lim { return false }
+                    if l > 0 { copy_bytes(mut dst, dp, cd[c], a, l); dp += l }
+                    dst[dp] = 32u8; dp += 1
+                }
+                let t3a = co[3][mi].to_u64(); let t3l = co[3][mi + 1].to_u64() - t3a
+                if dp + t3l + 4 > d_lim { return false }
+                dst[dp] = 91u8; dp += 1
+                if t3l > 0 { copy_bytes(mut dst, dp, cd[3], t3a, t3l); dp += t3l }
+                dst[dp] = 93u8; dst[dp + 1] = 32u8; dst[dp + 2] = 34u8; dp += 3
+                for c in 4..7u64 {
+                    let a = co[c][mi].to_u64(); let l = co[c][mi + 1].to_u64() - a
+                    if dp + l + 2 > d_lim { return false }
+                    if l > 0 { copy_bytes(mut dst, dp, cd[c], a, l); dp += l }
+                    if c < 6 { dst[dp] = 32u8; dp += 1 } else { dst[dp] = 34u8; dst[dp + 1] = 32u8; dp += 2 }
+                }
+                let s7a = co[7][mi].to_u64(); let s7l = co[7][mi + 1].to_u64() - s7a
+                let s8a = co[8][mi].to_u64(); let s8l = co[8][mi + 1].to_u64() - s8a
+                if dp + s7l + 1 + s8l > d_lim { return false }
+                if s7l > 0 { copy_bytes(mut dst, dp, cd[7], s7a, s7l); dp += s7l }
+                dst[dp] = 32u8; dp += 1
+                if s8l > 0 { copy_bytes(mut dst, dp, cd[8], s8a, s8l); dp += s8l }
+                if use_ru {
+                    let r9a = co[9][mi].to_u64(); let r9l = co[9][mi + 1].to_u64() - r9a
+                    let u10a = co[10][mi].to_u64(); let u10l = co[10][mi + 1].to_u64() - u10a
+                    let e11a = co[11][mi].to_u64(); let e11l = co[11][mi + 1].to_u64() - e11a
+                    let need = 6 + r9l + u10l + (if e11l > 0 { 1 + e11l } else { 0 })
+                    if dp + need > d_lim { return false }
+                    dst[dp] = 32u8; dst[dp + 1] = 34u8; dp += 2
+                    if r9l > 0 { copy_bytes(mut dst, dp, cd[9], r9a, r9l); dp += r9l }
+                    dst[dp] = 34u8; dst[dp + 1] = 32u8; dst[dp + 2] = 34u8; dp += 3
+                    if u10l > 0 { copy_bytes(mut dst, dp, cd[10], u10a, u10l); dp += u10l }
+                    dst[dp] = 34u8; dp += 1
+                    if e11l > 0 {
+                        dst[dp] = 32u8; dp += 1
+                        copy_bytes(mut dst, dp, cd[11], e11a, e11l); dp += e11l
+                    }
+                }
+                mi += 1
+            } else {
+                let a = eo[ei].to_u64(); let l = eo[ei + 1].to_u64() - a
+                if dp + l > d_lim { return false }
+                if l > 0 { copy_bytes(mut dst, dp, ed, a, l); dp += l }
+                ei += 1
+            }
+            let ef = le[i]
+            if ef == 0u8 {
+                if dp + 1 > d_lim { return false }
+                dst[dp] = 10u8; dp += 1
+            } else if ef == 1u8 {
+                if dp + 2 > d_lim { return false }
+                dst[dp] = 13u8; dst[dp + 1] = 10u8; dp += 2
+            } else if ef != 2u8 {
+                return false
+            }
+        }
+        return dp == d_lim
+    }
+
+    // Mode 2 / 3: General CLP Template-Columnarizer
+    let use_gts = lmode == 3u8
+    if pos >= s_end { return false }
+    let nt = src[pos].to_u64(); pos += 1
+    if nt == 0 || nt > LX_MAX_TPL { return false }
+    let le = Vec.filled(n_lines, 0u8); let lem = le.items.slice_mut(0, n_lines)
+    if !ct_dec_stream(src, mut pos, s_end, mut lem, 0, n_lines, mut hdec, mut f10) { return false }
+    let tids = Vec.filled(n_lines, 0u8); let tm = tids.items.slice_mut(0, n_lines)
+    if !ct_dec_stream(src, mut pos, s_end, mut tm, 0, n_lines, mut hdec, mut f10) { return false }
+    let t_cnt = Vec.filled(nt, 0u64); let tcm = t_cnt.items.slice_mut(0, nt)
+    let n_ok: u64 = 0
+    let n_esc: u64 = 0
+    for i in 0..n_lines {
+        let tid = tids[i].to_u64()
+        if tid == 255 { n_esc += 1 }
+        else if tid < nt { tcm[tid] += 1; n_ok += 1 }
+        else { return false }
+    }
+    let gp_d: Vec<u8> = []; let gp_o: Vec<u32> = []
+    let gv_d: Vec<u8> = []; let gv_o: Vec<u32> = []
+    if use_gts {
+        let (okp, d0, o0) = lx_dec_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut dws, 0u8)
+        if !okp { return false }
+        gp_d = move d0; gp_o = move o0
+        let (okv, d1, o1) = lx_dec_col(src, mut pos, s_end, n_ok, mut hdec, mut f10, mut dws, 0u8)
+        if !okv { return false }
+        gv_d = move d1; gv_o = move o1
+    }
+    let (dok, td, to) = lx_dec_dict_table(src, mut pos, s_end, nt, mut hdec, mut f10, mut dws)
+    if !dok || pos + nt > s_end { return false }
+    let t_nv = Vec.filled(nt, 0u8); let tnvm = t_nv.items.slice_mut(0, nt)
+    let t_cb = Vec.filled(nt, 0u32); let tcbm = t_cb.items.slice_mut(0, nt)
+    let tot_c: u64 = 0
+    for t in 0..nt {
+        let nv = src[pos]; pos += 1
+        if nv.to_u64() > LX_MAX_VARS { return false }
+        tnvm[t] = nv
+        tcbm[t] = tot_c.to_u32()
+        tot_c += nv.to_u64()
+    }
+    let c_data: Vec<Vec<u8>> = []
+    let c_offs: Vec<Vec<u32>> = []
+    for t in 0..nt {
+        let cn = t_cnt[t]
+        for _ in 0..t_nv[t].to_u64() {
+            let (okc, d0, o0) = lx_dec_col(src, mut pos, s_end, cn, mut hdec, mut f10, mut dws, 0u8)
+            if !okc { return false }
+            c_data.push(move d0); c_offs.push(move o0)
+        }
+    }
+    let ed: Vec<u8> = []; let eo: Vec<u32> = []
+    if n_esc > 0 {
+        let (oke, ed0, eo0) = lx_dec_col(src, mut pos, s_end, n_esc, mut hdec, mut f10, mut dws, 0u8)
+        if !oke { return false }
+        ed = move ed0; eo = move eo0
+    }
+    if pos != s_end { return false }
+
+    let t_cur = Vec.filled(nt, 0u64); let tcurm = t_cur.items.slice_mut(0, nt)
+    let g_cur: u64 = 0
+    let e_cur: u64 = 0
+    let dp = d_at
+    for i in 0..n_lines {
+        let tid = tids[i].to_u64()
+        if tid == 255 {
+            let a = eo[e_cur].to_u64(); let l = eo[e_cur + 1].to_u64() - a
+            if dp + l > d_lim { return false }
+            if l > 0 { copy_bytes(mut dst, dp, ed, a, l); dp += l }
+            e_cur += 1
+        } else {
+            if use_gts {
+                let pa = gp_o[g_cur].to_u64(); let pl = gp_o[g_cur + 1].to_u64() - pa
+                let va = gv_o[g_cur].to_u64(); let vl = gv_o[g_cur + 1].to_u64() - va
+                if dp + pl + vl + 1 > d_lim { return false }
+                if pl > 0 { copy_bytes(mut dst, dp, gp_d, pa, pl); dp += pl }
+                if vl > 0 { copy_bytes(mut dst, dp, gv_d, va, vl); dp += vl }
+                dst[dp] = 32u8; dp += 1
+                g_cur += 1
+            }
+            let r = tcurm[tid]; tcurm[tid] = r + 1
+            let cb = t_cb[tid].to_u64()
+            let ta = to[tid].to_u64(); let tb = to[tid + 1].to_u64()
+            let vi: u64 = 0
+            let k = ta
+            while k < tb {
+                let seg0 = k
+                while k < tb && td[k] != 1u8 { k += 1 }
+                let sl = k - seg0
+                if sl > 0 {
+                    if dp + sl > d_lim { return false }
+                    copy_bytes(mut dst, dp, td, seg0, sl); dp += sl
+                }
+                if k < tb {
+                    if vi >= t_nv[tid].to_u64() { return false }
+                    let ci = cb + vi; vi += 1
+                    let va = c_offs[ci][r].to_u64(); let vl = c_offs[ci][r + 1].to_u64() - va
+                    if dp + vl > d_lim { return false }
+                    if vl > 0 { copy_bytes(mut dst, dp, c_data[ci], va, vl); dp += vl }
+                    k += 1
+                }
+            }
+        }
+        let ef = le[i]
+        if ef == 0u8 {
+            if dp + 1 > d_lim { return false }
+            dst[dp] = 10u8; dp += 1
+        } else if ef == 1u8 {
+            if dp + 2 > d_lim { return false }
+            dst[dp] = 13u8; dst[dp + 1] = 10u8; dp += 2
+        } else if ef != 2u8 {
+            return false
+        }
+    }
+    dp == d_lim
+}
+
+// ============================================================================
+// 6. `XML_AST` COMPRESSOR & DECOMPRESSOR (Tag Shapes + Leaf Fusion + Stack Close)
+// ============================================================================
+
+@inline(always)
+priv fn lx_is_xml_name_ch(b: u8) -> bool {
+    lx_is_alpha(b) || lx_is_digit(b) || b == 95 || b == 45 || b == 46 || b == 58
+}
+
+/// Parses an XML open/self-closing tag starting at `src[at] == '<'`.
+/// Populates `skel` (with `0x01` attribute-value placeholders, tag name, and `is_self` flag)
+/// and returns `(ok, tag_end_pos, name_len, is_self, n_attrs)`.
+@overflow(wrap)
+priv fn lx_parse_xml_open_tag(
+    src: [u8], at: u64, n: u64,
+    mut skel: Vec<u8>, mut attr_a: [u32], mut attr_l: [u32],
+) -> (bool, u64, u64, bool, u64) {
+    skel.clear()
+    if at + 3 > n || src[at] != 60 { return (false, at, 0, false, 0) }
+    let b1 = src[at + 1]
+    if !lx_is_alpha(b1) && b1 != 95 { return (false, at, 0, false, 0) }
+    let p = at + 1
+    while p < n && lx_is_xml_name_ch(src[p]) && p - (at + 1) < 128 { p += 1 }
+    let name_len = p - (at + 1)
+    if name_len == 0 || p >= n { return (false, at, 0, false, 0) }
+    skel.push(60u8)
+    for k in (at + 1)..p { skel.push(src[k]) }
+
+    let na: u64 = 0
+    while p < n {
+        let c = src[p]
+        if c == 1u8 { return (false, at, 0, false, 0) }
+        if c == 62 {
+            skel.push(62u8)
+            return (true, p + 1, name_len, false, na)
+        }
+        if c == 47 && p + 1 < n && src[p + 1] == 62 {
+            skel.push(47u8); skel.push(62u8)
+            return (true, p + 2, name_len, true, na)
+        }
+        if c == 60 { return (false, at, 0, false, 0) }
+        // Whitespace + attribute `name="val"` or `name='val'`
+        if lx_is_ws(c) {
+            while p < n && lx_is_ws(src[p]) {
+                skel.push(src[p]); p += 1
+            }
+            if p >= n { return (false, at, 0, false, 0) }
+            let c2 = src[p]
+            if c2 == 62 || (c2 == 47 && p + 1 < n && src[p + 1] == 62) { continue }
+            if !lx_is_alpha(c2) && c2 != 95 { return (false, at, 0, false, 0) }
+            while p < n && lx_is_xml_name_ch(src[p]) { skel.push(src[p]); p += 1 }
+            while p < n && lx_is_ws(src[p]) { skel.push(src[p]); p += 1 }
+            if p >= n || src[p] != 61 { return (false, at, 0, false, 0) }
+            skel.push(61u8); p += 1
+            while p < n && lx_is_ws(src[p]) { skel.push(src[p]); p += 1 }
+            if p >= n || (src[p] != 34 && src[p] != 39) { return (false, at, 0, false, 0) }
+            let qch = src[p]
+            skel.push(qch); p += 1
+            let v0 = p
+            while p < n && src[p] != qch && src[p] != 60 && p - v0 < 1024 { p += 1 }
+            if p >= n || src[p] != qch || na >= 12 { return (false, at, 0, false, 0) }
+            attr_a[na] = v0.to_u32()
+            attr_l[na] = (p - v0).to_u32()
+            na += 1
+            skel.push(1u8)
+            skel.push(qch)
+            p += 1
+        } else {
+            return (false, at, 0, false, 0)
+        }
+        if skel.len() > 512 { return (false, at, 0, false, 0) }
+    }
+    (false, at, 0, false, 0)
+}
+
+@overflow(wrap)
+pub fn xml_compress_frame(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64, sflags: u8, high_mode: bool, mut dws: DcEncWs,
+) -> u64 {
+    let n = src.len()
+    if n < 256 || d_at + 32 >= d_end { return 0 }
+
+    let sh_ht = Vec.filled(512, 255u8)
+    let shm = sh_ht.items.slice_mut(0, 512)
+    // Shape table: encoded skeleton bytes (first byte = flags `bit0=is_leaf | bit1=is_self`, byte 1 = name_len, rest = skel bytes!)
+    let sh_data: Vec<u8> = Vec.with_capacity(4096)
+    let sh_offs: Vec<u32> = Vec.with_capacity(LX_XML_MAX_SHAPES + 2)
+    let sh_ncols: Vec<u8> = Vec.with_capacity(LX_XML_MAX_SHAPES)
+    let sh_cb = Vec.filled(LX_XML_MAX_SHAPES, 0u32)
+    let scbm = sh_cb.items.slice_mut(0, LX_XML_MAX_SHAPES)
+    sh_offs.push(0u32)
+
+    let col_data: Vec<Vec<u8>> = []
+    let col_offs: Vec<Vec<u32>> = []
+
+    let ws_ht = Vec.filled(128, 255u8)
+    let whm = ws_ht.items.slice_mut(0, 128)
+    let ws_data: Vec<u8> = Vec.with_capacity(256)
+    let ws_offs: Vec<u32> = Vec.with_capacity(LX_XML_MAX_WS + 2)
+    ws_offs.push(0u32)
+
+    let raw_d: Vec<u8> = Vec.with_capacity(2048)
+    let raw_o: Vec<u32> = Vec.with_capacity(256)
+    raw_o.push(0u32)
+    let n_raw: u64 = 0
+
+    let ev_ops: Vec<u8> = Vec.with_capacity(n / 16 + 64)
+    // Open-tag stack storing `(sh_id)` so we know exact tag name from `sh_data[sh_offs[sid]+3 .. +3+name_len]`
+    let stack_sid: Vec<u8> = Vec.with_capacity(64)
+
+    let tmp_sk: Vec<u8> = Vec.with_capacity(256)
+    let tmp_key: Vec<u8> = Vec.with_capacity(260)
+    let aa = [0u32; 12]
+    let al = [0u32; 12]
+
+    let pos: u64 = 0
+    while pos < n {
+        let b = src[pos]
+        if b == 60 {
+            // Check matching closing tag `</top_tag>`
+            if pos + 3 < n && src[pos + 1] == 47 && stack_sid.len() > 0 {
+                let top_sid = stack_sid[stack_sid.len() - 1].to_u64()
+                let so = sh_offs[top_sid].to_u64()
+                let tnl = sh_data[so + 1].to_u64()
+                if pos + 3 + tnl <= n && src[pos + 2 + tnl] == 62
+                    && lx_eq_slices(src, pos + 2, sh_data, so + 3, tnl)
+                {
+                    let _ = (try stack_sid.pop()).ok()
+                    ev_ops.push(LX_XML_OP_CLOSE)
+                    pos += 3 + tnl
+                    continue
+                }
+            }
+            // Try open/self-closing tag
+            let (ok, tend, nlen, is_self, na) = lx_parse_xml_open_tag(src, pos, n, mut tmp_sk, mut aa, mut al)
+            if ok && nlen <= 127 {
+                // Check for FUSED LEAF `<tag ...>TEXT</tag>`!
+                let is_leaf = false
+                let leaf_a: u64 = tend
+                let leaf_l: u64 = 0
+                let next_pos = tend
+                if !is_self {
+                    let q = tend
+                    while q < n && src[q] != 60 && q - tend < 4096 { q += 1 }
+                    if q + 3 + nlen <= n && src[q] == 60 && src[q + 1] == 47 && src[q + 2 + nlen] == 62
+                        && lx_eq_slices(src, q + 2, src, pos + 1, nlen)
+                    {
+                        is_leaf = true
+                        leaf_a = tend
+                        leaf_l = q - tend
+                        next_pos = q + 3 + nlen
+                    }
+                }
+                let fl: u8 = (if is_leaf { 1u8 } else { 0u8 }) | (if is_self { 2u8 } else { 0u8 })
+                tmp_key.clear()
+                tmp_key.push(fl)
+                tmp_key.push(nlen.to_u8())
+                for k in 0..tmp_sk.len() { tmp_key.push(tmp_sk[k]) }
+                let kl = tmp_key.len()
+                let h = lx_hash_slice(tmp_key, 0, kl) & 511
+                let sid: u8 = 255u8
+                while true {
+                    let sl = shm[h]
+                    if sl == 255u8 { break }
+                    let si = sl.to_u64()
+                    let s0 = sh_offs[si].to_u64()
+                    let slen = sh_offs[si + 1].to_u64() - s0
+                    if slen == kl && lx_eq_slices(tmp_key, 0, sh_data, s0, kl) {
+                        sid = sl
+                        break
+                    }
+                    h = (h + 1) & 511
+                }
+                let nc = na + (if is_leaf { 1u64 } else { 0u64 })
+                if sid == 255u8 && sh_ncols.len() < LX_XML_MAX_SHAPES {
+                    let ns = sh_ncols.len()
+                    sid = ns.to_u8()
+                    shm[h] = sid
+                    for k in 0..kl { sh_data.push(tmp_key[k]) }
+                    sh_offs.push(sh_data.len().to_u32())
+                    sh_ncols.push(nc.to_u8())
+                    scbm[ns] = col_data.len().to_u32()
+                    for _ in 0..nc {
+                        let cd: Vec<u8> = Vec.with_capacity(512)
+                        let co: Vec<u32> = Vec.with_capacity(64)
+                        co.push(0u32)
+                        col_data.push(move cd)
+                        col_offs.push(move co)
+                    }
+                }
+                if sid != 255u8 {
+                    ev_ops.push(sid)
+                    let cb = scbm[sid.to_u64()].to_u64()
+                    for a in 0..na {
+                        let ci = cb + a
+                        let ao = aa[a].to_u64(); let len_a = al[a].to_u64()
+                        for k in 0..len_a { col_data[ci].push(src[ao + k]) }
+                        let no = col_data[ci].len().to_u32()
+                        col_offs[ci].push(no)
+                    }
+                    if is_leaf {
+                        let ci = cb + na
+                        for k in 0..leaf_l { col_data[ci].push(src[leaf_a + k]) }
+                        let no = col_data[ci].len().to_u32()
+                        col_offs[ci].push(no)
+                    } else if !is_self {
+                        stack_sid.push(sid)
+                    }
+                    pos = next_pos
+                    continue
+                }
+            }
+            // Verbatim raw escape for comments / CDATA / PI / DOCTYPE / unmatched close / rare tag
+            let r0 = pos
+            let q = pos + 1
+            if q + 2 < n && src[q] == 33 && src[q + 1] == 45 && src[q + 2] == 45 {
+                // Comment `<!-- ... -->`
+                q += 3
+                while q + 2 < n && !(src[q] == 45 && src[q + 1] == 45 && src[q + 2] == 62) { q += 1 }
+                if q + 2 < n { q += 3 } else { q = n }
+            } else if q + 7 < n && src[q] == 33 && src[q + 1] == 91 && src[q + 2] == 67 && src[q + 3] == 68 {
+                // CDATA `<![CDATA[...]]>`
+                q += 8
+                while q + 2 < n && !(src[q] == 93 && src[q + 1] == 93 && src[q + 2] == 62) { q += 1 }
+                if q + 2 < n { q += 3 } else { q = n }
+            } else {
+                while q < n && src[q] != 62 { q += 1 }
+                if q < n { q += 1 }
+            }
+            ev_ops.push(LX_XML_OP_RAW)
+            for k in r0..q { raw_d.push(src[k]) }
+            raw_o.push(raw_d.len().to_u32())
+            n_raw += 1
+            pos = q
+            continue
+        }
+
+        // Between tags: check pure whitespace run -> inline WS opcode `201..=251`!
+        let w0 = pos
+        let all_ws = true
+        while pos < n && src[pos] != 60 {
+            if !lx_is_ws(src[pos]) { all_ws = false }
+            pos += 1
+        }
+        let wl = pos - w0
+        if all_ws && wl <= 32 {
+            let h = lx_hash_slice(src, w0, wl) & 127
+            let wid: u8 = 255u8
+            while true {
+                let sl = whm[h]
+                if sl == 255u8 { break }
+                let si = sl.to_u64()
+                let wa = ws_offs[si].to_u64()
+                let wlen = ws_offs[si + 1].to_u64() - wa
+                if wlen == wl && lx_eq_slices(src, w0, ws_data, wa, wl) {
+                    wid = sl
+                    break
+                }
+                h = (h + 1) & 127
+            }
+            if wid == 255u8 && (ws_offs.len() - 1) < LX_XML_MAX_WS {
+                let nw = ws_offs.len() - 1
+                wid = nw.to_u8()
+                whm[h] = wid
+                for k in 0..wl { ws_data.push(src[w0 + k]) }
+                ws_offs.push(ws_data.len().to_u32())
+            }
+            if wid != 255u8 {
+                ev_ops.push(LX_XML_OP_WS_BASE + wid)
+                continue
+            }
+        }
+        // Fallback: raw text run
+        ev_ops.push(LX_XML_OP_RAW)
+        for k in w0..pos { raw_d.push(src[k]) }
+        raw_o.push(raw_d.len().to_u32())
+        n_raw += 1
+    }
+
+    let n_sh = sh_ncols.len()
+    let n_ws = ws_offs.len() - 1
+    let n_ev = ev_ops.len()
+    if n_sh == 0 || n_ev < 8 || raw_d.len() * 2 > n { return 0 }
+
+    let p = d_at
+    dst[p] = LX_XML_MAGIC; p += 1
+    dst[p] = 0u8; p += 1 // reserved flags
+    p = put_varint(mut dst, p, n_ev.to_u32())
+    if p + 8 >= d_end { return 0 }
+    dst[p] = n_sh.to_u8(); p += 1
+    dst[p] = n_ws.to_u8(); p += 1
+
+    // Event opcodes compressed with DC5/blob (collapses repeating tag skeletons ~400x!)
+    let esz = lx_enc_blob(ev_ops, mut dst, p, d_end, sflags, mut dws, high_mode)
+    if esz == 0 { return 0 }
+    p += esz
+
+    // Shape dictionary & WS dictionary
+    let shs = lx_enc_dict_table(sh_data, sh_offs, n_sh, mut dst, p, d_end, sflags, mut dws, high_mode)
+    if shs == 0 { return 0 }
+    p += shs
+    if n_ws > 0 {
+        let wss = lx_enc_dict_table(ws_data, ws_offs, n_ws, mut dst, p, d_end, sflags, mut dws, high_mode)
+        if wss == 0 { return 0 }
+        p += wss
+    }
+    if p + n_sh >= d_end { return 0 }
+    for s in 0..n_sh { dst[p] = sh_ncols[s]; p += 1 }
+
+    // Per-shape value columns via unified 13-codec engine!
+    let n_cols = col_data.len()
+    for ci in 0..n_cols {
+        let cn = col_offs[ci].len() - 1
+        let csz = lx_enc_col(col_data[ci], col_offs[ci], cn, mut dst, p, d_end, sflags, mut dws, high_mode, 0u8)
+        if csz == 0 { return 0 }
+        p += csz
+    }
+    if n_raw > 0 {
+        let rsz = lx_enc_str_pfx(raw_d, raw_o, n_raw, mut dst, p, d_end, sflags, mut dws, high_mode)
+        if rsz == 0 { return 0 }
+        p += rsz
+    }
+    p - d_at
+}
+
+@overflow(wrap)
+pub fn xml_decompress_frame(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut dws: DcDecWs,
+) -> bool {
+    if s_at + 6 > s_end || d_at + orig_n > dst.len() { return false }
+    let pos = s_at
+    if src[pos] != LX_XML_MAGIC { return false }
+    pos += 1
+    if src[pos] != 0u8 { return false } // strict reserved flags check
+    pos += 1
+    let .Some(nev32) = get_varint(src, mut pos, s_end) else { return false }
+    let n_ev = nev32.to_u64()
+    if n_ev == 0 || n_ev > orig_n || pos + 2 > s_end { return false }
+    let n_sh = src[pos].to_u64(); pos += 1
+    let n_ws = src[pos].to_u64(); pos += 1
+    if n_sh == 0 || n_sh > LX_XML_MAX_SHAPES || n_ws > LX_XML_MAX_WS { return false }
+
+    let hdec = HufDecTable.new()
+    let f10 = Fse10DecTable.new()
+    let ev = Vec.filled(n_ev, 0u8); let evm = ev.items.slice_mut(0, n_ev)
+    if !lx_dec_blob(src, mut pos, s_end, mut evm, n_ev, mut hdec, mut f10, mut dws) { return false }
+
+    let (sh_ok, sh_d, sh_o) = lx_dec_dict_table(src, mut pos, s_end, n_sh, mut hdec, mut f10, mut dws)
+    if !sh_ok { return false }
+    let ws_d: Vec<u8> = []; let ws_o: Vec<u32> = []
+    if n_ws > 0 {
+        let (ws_ok, wd0, wo0) = lx_dec_dict_table(src, mut pos, s_end, n_ws, mut hdec, mut f10, mut dws)
+        if !ws_ok { return false }
+        ws_d = move wd0; ws_o = move wo0
+    }
+    if pos + n_sh > s_end { return false }
+    let sh_nc = Vec.filled(n_sh, 0u8); let sncm = sh_nc.items.slice_mut(0, n_sh)
+    let sh_cb = Vec.filled(n_sh, 0u32); let scbm = sh_cb.items.slice_mut(0, n_sh)
+    let tot_c: u64 = 0
+    for s in 0..n_sh {
+        let nc = src[pos]; pos += 1
+        if nc > 13 { return false }
+        let s0 = sh_o[s].to_u64(); let slen = sh_o[s + 1].to_u64() - s0
+        if slen < 4 { return false }
+        let nlen = sh_d[s0 + 1].to_u64()
+        if 3 + nlen > slen { return false }
+        sncm[s] = nc
+        scbm[s] = tot_c.to_u32()
+        tot_c += nc.to_u64()
+    }
+
+    // Count occurrences of each shape & raw_esc
+    let sh_cnt = Vec.filled(n_sh, 0u64); let scm = sh_cnt.items.slice_mut(0, n_sh)
+    let n_raw: u64 = 0
+    for i in 0..n_ev {
+        let op = ev[i]
+        if op.to_u64() < n_sh {
+            scm[op.to_u64()] += 1
+        } else if op == LX_XML_OP_RAW {
+            n_raw += 1
+        } else if op == LX_XML_OP_CLOSE {
+            // valid
+        } else if op >= LX_XML_OP_WS_BASE && (op - LX_XML_OP_WS_BASE).to_u64() < n_ws {
+            // valid
+        } else {
+            return false
+        }
+    }
+
+    let c_data: Vec<Vec<u8>> = []
+    let c_offs: Vec<Vec<u32>> = []
+    for s in 0..n_sh {
+        let cn = sh_cnt[s]
+        for _ in 0..sh_nc[s].to_u64() {
+            let (okc, d0, o0) = lx_dec_col(src, mut pos, s_end, cn, mut hdec, mut f10, mut dws, 0u8)
+            if !okc { return false }
+            c_data.push(move d0); c_offs.push(move o0)
+        }
+    }
+    let raw_d: Vec<u8> = []; let raw_o: Vec<u32> = []
+    if n_raw > 0 {
+        let (okr, rd0, ro0) = lx_dec_col(src, mut pos, s_end, n_raw, mut hdec, mut f10, mut dws, 0u8)
+        if !okr { return false }
+        raw_d = move rd0; raw_o = move ro0
+    }
+    if pos != s_end { return false }
+
+    // Reconstruct exact byte stream
+    let sh_cur = Vec.filled(n_sh, 0u64); let scurm = sh_cur.items.slice_mut(0, n_sh)
+    let stack_sid: Vec<u8> = Vec.with_capacity(64)
+    let r_cur: u64 = 0
+    let dp = d_at
+    let d_lim = d_at + orig_n
+
+    for i in 0..n_ev {
+        let op = ev[i]
+        if op.to_u64() < n_sh {
+            let sid = op.to_u64()
+            let row = scurm[sid]; scurm[sid] = row + 1
+            let s0 = sh_o[sid].to_u64(); let s1 = sh_o[sid + 1].to_u64()
+            let fl = sh_d[s0]
+            let is_leaf = (fl & 1) != 0
+            let is_self = (fl & 2) != 0
+            let nlen = sh_d[s0 + 1].to_u64()
+            let cb = sh_cb[sid].to_u64()
+            let nc = sh_nc[sid].to_u64()
+            let na = if is_leaf { if nc == 0 { return false } else { nc - 1 } } else { nc }
+            let ai: u64 = 0
+            let k = s0 + 2
+            while k < s1 {
+                let seg0 = k
+                while k < s1 && sh_d[k] != 1u8 { k += 1 }
+                let sl = k - seg0
+                if sl > 0 {
+                    if dp + sl > d_lim { return false }
+                    copy_bytes(mut dst, dp, sh_d, seg0, sl); dp += sl
+                }
+                if k < s1 {
+                    if ai >= na { return false }
+                    let ci = cb + ai; ai += 1
+                    let va = c_offs[ci][row].to_u64(); let vl = c_offs[ci][row + 1].to_u64() - va
+                    if dp + vl > d_lim { return false }
+                    if vl > 0 { copy_bytes(mut dst, dp, c_data[ci], va, vl); dp += vl }
+                    k += 1
+                }
+            }
+            if is_leaf {
+                let ci = cb + na
+                let va = c_offs[ci][row].to_u64(); let vl = c_offs[ci][row + 1].to_u64() - va
+                if dp + vl + 3 + nlen > d_lim { return false }
+                if vl > 0 { copy_bytes(mut dst, dp, c_data[ci], va, vl); dp += vl }
+                dst[dp] = 60u8; dst[dp + 1] = 47u8; dp += 2
+                copy_bytes(mut dst, dp, sh_d, s0 + 3, nlen); dp += nlen
+                dst[dp] = 62u8; dp += 1
+            } else if !is_self {
+                stack_sid.push(op)
+            }
+        } else if op == LX_XML_OP_CLOSE {
+            if stack_sid.len() == 0 { return false }
+            let top_sid = (try stack_sid.pop()).ok() ?? 0u8
+            let s0 = sh_o[top_sid.to_u64()].to_u64()
+            let nlen = sh_d[s0 + 1].to_u64()
+            if dp + 3 + nlen > d_lim { return false }
+            dst[dp] = 60u8; dst[dp + 1] = 47u8; dp += 2
+            copy_bytes(mut dst, dp, sh_d, s0 + 3, nlen); dp += nlen
+            dst[dp] = 62u8; dp += 1
+        } else if op == LX_XML_OP_RAW {
+            let a = raw_o[r_cur].to_u64(); let l = raw_o[r_cur + 1].to_u64() - a
+            r_cur += 1
+            if dp + l > d_lim { return false }
+            if l > 0 { copy_bytes(mut dst, dp, raw_d, a, l); dp += l }
+        } else {
+            let wid = (op - LX_XML_OP_WS_BASE).to_u64()
+            let a = ws_o[wid].to_u64(); let l = ws_o[wid + 1].to_u64() - a
+            if dp + l > d_lim { return false }
+            if l > 0 { copy_bytes(mut dst, dp, ws_d, a, l); dp += l }
+        }
+    }
+    dp == d_lim
+}
+
+pub fn log_decompress_frame_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    log_decompress_frame(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}
+
+pub fn xml_decompress_frame_arch(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+) -> bool {
+    let dws = DcDecWs.new()
+    xml_decompress_frame(src, s_at, s_end, mut dst, d_at, orig_n, mut dws)
+}

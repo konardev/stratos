@@ -239,8 +239,10 @@ priv fn stpk_classify_modality(ext: str, fsize: u64, isolate_large: bool) -> (u8
     {
         return (6, fsize >= 4_096)
     }
-    // Group 1: Columnar text (CSV/TSV/NDJSON/GeoJSON >= 8 KiB, JSON >= 32 KiB -> isolated for COL_TEXT_AST / GEOJSON_AST!)
-    if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl" {
+    // Group 1: Columnar text, Logs & Structured XML (CSV/TSV/NDJSON/GeoJSON/LOG/XML/GPX/KML >= 8 KiB, JSON >= 32 KiB)
+    if ext == "csv" || ext == "tsv" || ext == "jsonl" || ext == "ndjson" || ext == "geojson" || ext == "geojsonl"
+        || ext == "log" || ext == "syslog" || ext == "xml" || ext == "gpx" || ext == "kml" || ext == "osm" || ext == "rss"
+    {
         return (1, fsize >= 8_192)
     }
     if ext == "json" && fsize >= 32_768 {
@@ -1426,6 +1428,50 @@ priv fn stpk_plan_med16_fd(
     (mh, lens)
 }
 
+/// Streams exact `\n`-aligned frame boundaries for `LOG_AST` / `XML_AST` in strictly bounded RAM!
+@overflow(wrap)
+priv fn stpk_plan_logxml_fd(
+    fd: std.os.Fd, file_size: u64, max_blk: u64,
+) -> (u8, Vec<u64>) needs { std.sys.Fs } {
+    let empty_l: Vec<u64> = []
+    if file_size < 512 || max_blk < 65_536 { return (0u8, empty_l) }
+    let head_len = std.num.min(file_size, 32_768)
+    let head = match try std.sys.Fs.read_exact_at(fd, 0, head_len) {
+        .Ok(v) => v
+        .Err(_) => return (0u8, empty_l)
+    }
+    let mode: u8 = if detect_log_stream(head) { 1u8 } else if detect_xml_stream(head) { 2u8 } else { 0u8 }
+    if mode == 0u8 { return (0u8, empty_l) }
+    let target = std.num.min(max_blk, 1_048_576u64)
+    let lens: Vec<u64> = []
+    let cur: u64 = 0
+    while cur < file_size {
+        if file_size - cur <= target + (target >> 2) && file_size - cur <= max_blk {
+            lens.push(file_size - cur); cur = file_size; break
+        }
+        let want = cur + target
+        let win_lo = if want > cur + 65_536 { want - 65_536 } else { cur + 1 }
+        let win_len = want - win_lo
+        let wbuf = match try std.sys.Fs.read_exact_at(fd, win_lo, win_len) {
+            .Ok(v) => v
+            .Err(_) => return (0u8, empty_l)
+        }
+        let cut: u64 = 0
+        let i = win_len
+        while i > 0 {
+            i -= 1
+            if wbuf[i] == 10u8 { cut = win_lo + i + 1; break }
+        }
+        if cut <= cur || cut >= file_size {
+            lens.push(file_size - cur); cur = file_size; break
+        }
+        lens.push(cut - cur)
+        cur = cut
+    }
+    if cur != file_size || lens.len() == 0 { return (0u8, empty_l) }
+    (mode, move lens)
+}
+
 /// Streams exact frame boundaries for GeoJSON (`\n`-aligned) or ESRI Shapefile (record-aligned) in bounded RAM!
 @overflow(wrap)
 priv fn stpk_plan_mlsci_fd(
@@ -1797,6 +1843,9 @@ pub fn stpk_pack(
                 } else if it.ext == "safetensors" || it.ext == "nc" || it.ext == "nc3" || it.ext == "cdf" {
                     let (mm, mhe, mhdr, ml) = stpk_plan_mlsci_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mm > 0 && ml.len() > 0 { plan_h.mlsci_mode = mm; plan_h.mlsci_hdr_end = mhe; plan_avro_hdr = move mhdr; plan_lens = move ml }
+                } else if it.ext == "log" || it.ext == "syslog" || it.ext == "xml" || it.ext == "gpx" || it.ext == "kml" || it.ext == "osm" || it.ext == "rss" {
+                    let (lxm, lxl) = stpk_plan_logxml_fd(in_fd, it.file_size, lim_blk)
+                    if lxm > 0 && lxl.len() > 0 { plan_h.logxml_mode = lxm; plan_lens = move lxl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
