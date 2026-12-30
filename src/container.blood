@@ -989,7 +989,7 @@ pub fn WorkerDec.allocated_bytes(w: WorkerDec) -> u64 {
 @overflow(wrap)
 priv fn compress_one_frame_payload(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
-    prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool,
+    prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool, skip_incomp: bool,
 ) -> (u64, u8) needs { std.tasks.Tasks } {
     let n = src.len()
     if n == 0 { return (0, CODEC_RAW) }
@@ -1068,7 +1068,11 @@ priv fn compress_one_frame_payload(
     }
     let lvl = match prof { .Balanced => LzLevel.Balanced, .High => LzLevel.High, _ => LzLevel.Fast }
     let sbias = prof == .Structured
-    let cs = dc_ast_compress_block(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias)
+    let cs = if skip_incomp {
+        dc_ast_compress_block_ext(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias, true)
+    } else {
+        dc_ast_compress_block(src, mut dst, d_at, d_end, mut dws, lvl, f_stride, sbias)
+    }
     w.dc = .Some(move dws)
     if cs > 0 && cs < n { return (cs, CODEC_DC_AST) }
     if d_end - d_at < n { return (0, CODEC_RAW) }
@@ -1362,9 +1366,9 @@ pub fn seek_read_range(
 // ============================================================================
 pub struct Engine {
     pub rpc: RpcCtx
-    pub dc_enc: Vec<WorkerEnc>
-    pub dc_dec: Vec<WorkerDec>
-    pub arch_enc: Vec<WorkerEnc>
+    pub dc_enc: Vec<Box<WorkerEnc>>
+    pub dc_dec: Vec<Box<WorkerDec>>
+    pub arch_enc: Vec<Box<WorkerEnc>>
     pub arch_ent: Vec<ArchEntWs>  // up to 8 x 4.25 MiB = 34 MiB (4-tile parallel QLFC = 32 tiles!)
     pub arch_qpool: Vec<QlfcModel> // up to 32 x 322 KiB = 10.3 MiB shared zero-alloc QLFC tile pool!
     pub arch_bwt: Vec<ArchBwtWs>  // strictly <= 2 x 20.0 MiB = <= 40 MiB (total <= 85 MiB << 128 MiB!)
@@ -1422,7 +1426,7 @@ priv fn s5pk_compress_oneshot(
         let len: u64 = if n == 0 { 0 } else { std.num.min(bsz, n - off) }
         let pm_len = pbuf.len()
         let pm = pbuf.items.slice_mut(0, pm_len)
-        let (csz, ctf) = compress_one_frame_payload(src[off..off + len], mut pm, 0, pm_len, prof, params, dict, mut w, false)
+        let (csz, ctf) = compress_one_frame_payload(src[off..off + len], mut pm, 0, pm_len, prof, params, dict, mut w, false, false)
         if len > 0 && csz == 0 { return .Err(.Internal) }
         let did_b: u64 = if has_dict { 4 } else { 0 }
         let wire_plen = did_b + csz
@@ -1779,7 +1783,7 @@ pub fn Engine.compress(
             if bs0 >= 4 && sg0 >= min_sg0 { pre_hint = bs0 }
         }
     }
-    let req_blk: u32 = if prof == .Turbo && params.block_size == 0 && (force_st || pre_hint >= 4) && n >= 2_097_152 {
+    let req_blk: u32 = if (prof == .Turbo || prof == .Fast) && params.block_size == 0 && (force_st || pre_hint >= 4) && n >= 2_097_152 {
         DC_STD_BLK
     } else {
         params.block_size
@@ -1821,7 +1825,7 @@ pub fn Engine.compress(
     }
     let nt = if nt < 1 { 1 } else { nt }
 
-    let max_dc_w: u64 = if bsz >= 4_194_304 { 64 } else if bsz <= 262_144 { 256 } else { 128 }
+    let max_dc_w: u64 = if bsz >= 4_194_304 { 64 } else if bsz <= 524_288 { 256 } else { 128 }
     let wave_max = if is_arch {
         std.num.min(nb, std.num.max(nt * 2, 32))
     } else if nb <= max_dc_w {
@@ -1835,29 +1839,41 @@ pub fn Engine.compress(
     let stream_hash: u64 = 0
     let shared_hint = std.sync.Atomic.new<u64>(pre_hint.to_u64())
 
-    let pool_vec: Vec<WorkerEnc> = if is_arch {
-        while eng.arch_enc.len() < nt { eng.arch_enc.push(WorkerEnc.new()) }
+    let nslots_e: u64 = if !is_arch && nt > 1 { if hw <= 32 { 32 } else { 64 } } else { nt }
+    let smask_e = nslots_e - 1
+    let pool_vec: Vec<Box<WorkerEnc>> = if is_arch {
+        while eng.arch_enc.len() < nt { eng.arch_enc.push(Box.new(move WorkerEnc.new())) }
         std.mem.take(mut eng.arch_enc)
     } else {
-        while eng.dc_enc.len() < nt { eng.dc_enc.push(WorkerEnc.new()) }
+        while eng.dc_enc.len() < nslots_e { eng.dc_enc.push(Box.new(move WorkerEnc.new())) }
         std.mem.take(mut eng.dc_enc)
     }
     for i in 0..pool_vec.len() {
-        if pool_vec[i].dc is .Some(_) {
-            let d0 = std.mem.take(mut pool_vec[i].dc)
+        let pm = pool_vec.items.slice_mut(i, i + 1)
+        let wm = pm[0].view_of_mut()
+        if wm[0].dc is .Some(_) {
+            let d0 = std.mem.take(mut wm[0].dc)
             if d0 is .Some(d_val) {
                 d_val.hint_stride = 0; d_val.hint_med_w = 0
-                pool_vec[i].dc = .Some(move d_val)
+                wm[0].dc = .Some(move d_val)
             }
         }
-        if pool_vec[i].arch is .Some(_) {
-            let a0 = std.mem.take(mut pool_vec[i].arch)
+        if wm[0].arch is .Some(_) {
+            let a0 = std.mem.take(mut wm[0].arch)
             if a0 is .Some(a_val) {
                 a_val.hint_stride = 0; a_val.hint_med_w = 0
-                pool_vec[i].arch = .Some(move a_val)
+                wm[0].arch = .Some(move a_val)
             }
         }
     }
+    let eshards: Vec<std.sync.CachePadded<std.sync.Mutex<Option<Box<WorkerEnc>>>>> = Vec.new_linear()
+    if !is_arch && nt > 1 {
+        for _ in 0..nslots_e {
+            let wb = pool_vec.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) }
+            eshards.push_linear(std.sync.CachePadded<std.sync.Mutex<Option<Box<WorkerEnc>>>> { value: std.sync.Mutex.new(.Some(move wb)) })
+        }
+    }
+    let esv = eshards.view_linear()
     let pool_mu = std.sync.Mutex.new(move pool_vec)
     let nt_sem = std.sync.Semaphore.new(nt)
     let turbo_lockfree = prof == .Turbo && !force_st && pre_hint == 0
@@ -1898,22 +1914,45 @@ pub fn Engine.compress(
                     if c1 > 0 && c1 < len { csz = c1; ctf = CODEC_TURBO }
                     else { csz = len; ctf = CODEC_RAW }
                 } else {
-                    let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
-                    let sh = shared_hint.load(.Relaxed).to_u32()
-                    if sh >= 4 {
-                        let d0 = match std.mem.take(mut w.dc) { .Some(d_val) => d_val, .None => DcEncWs.new() }
-                        if d0.hint_stride == 0 { d0.hint_stride = sh }
-                        w.dc = .Some(move d0)
-                    }
-                    let (c1, t1) = compress_one_frame_payload(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut w, false)
-                    if w.dc is .Some(_) {
-                        let d1 = std.mem.take(mut w.dc)
-                        if d1 is .Some(d_val) {
-                            if d_val.hint_stride >= 4 { shared_hint.store(d_val.hint_stride.to_u64(), .Relaxed) }
-                            w.dc = .Some(move d_val)
+                    let jid = std.tasks.job_id()
+                    let start = ((jid * 11_400_714_819_323_198_485u64) >> 58) & smask_e
+                    let picked = start
+                    let got: Option<Box<WorkerEnc>> = .None
+                    for k in 0..nslots_e {
+                        let si = (start + k) & smask_e
+                        let taken = esv[si].value.try_with(|mut slot| {
+                            if slot.is_some() { std.mem.take(mut slot) } else { Option.None }
+                        })
+                        match taken {
+                            .Some(.Some(wb)) => { got = .Some(move wb); picked = si; break }
+                            _ => {}
                         }
                     }
-                    pool_mu.with(|mut p| { p.push(move w) })
+                    let from_shard = got.is_some()
+                    let wb = match got {
+                        .Some(x) => x
+                        .None => pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+                    }
+                    let wm = wb.view_of_mut()
+                    let sh = shared_hint.load(.Relaxed).to_u32()
+                    if sh >= 4 {
+                        let d0 = match std.mem.take(mut wm[0].dc) { .Some(d_val) => d_val, .None => DcEncWs.new() }
+                        if d0.hint_stride == 0 { d0.hint_stride = sh }
+                        wm[0].dc = .Some(move d0)
+                    }
+                    let (c1, t1) = compress_one_frame_payload(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !force_st && !is_rpc_profile(prof))
+                    if wm[0].dc is .Some(_) {
+                        let d1 = std.mem.take(mut wm[0].dc)
+                        if d1 is .Some(d_val) {
+                            if d_val.hint_stride >= 4 { shared_hint.store(d_val.hint_stride.to_u64(), .Relaxed) }
+                            wm[0].dc = .Some(move d_val)
+                        }
+                    }
+                    if from_shard {
+                        esv[picked].value.with(|mut slot| { slot = .Some(move wb) })
+                    } else {
+                        pool_mu.with(|mut p| { p.push(move wb) })
+                    }
                     csz = c1; ctf = t1
                 }
                 std.bytes.store_u32_le_slice(mut slot_buf, 0, csz.to_u32())
@@ -2017,35 +2056,37 @@ pub fn Engine.compress(
                 let len = std.num.min(bsz, n - off)
                 let blk = src[off..off + len]
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
-                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                if !force_st && !is_rpc_profile(prof) && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
                     EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 }
                 } else {
-                    let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
-                    let scratch = std.mem.take(mut w.scratch)
+                    let wb = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+                    let wm = wb.view_of_mut()
+                    let scratch = std.mem.take(mut wm[0].scratch)
                     if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
                     let slen = scratch.len()
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut w, inner_par)
+                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof))
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let v = Vec.filled(csz, 0u8)
                         let vm = v.items.slice_mut(0, csz)
                         copy_bytes(mut vm, 0, scratch, 0, csz)
                         v
                     } else { [] }
-                    w.scratch = move scratch
-                    pool_mu.with(|mut p| { p.push(move w) })
+                    wm[0].scratch = move scratch
+                    pool_mu.with(|mut p| { p.push(move wb) })
                     EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 }
                 }
             })
         } else {
             let v: Vec<EncBlkOut> = Vec.with_capacity(wcnt)
-            let w = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => WorkerEnc.new() } })
+            let wb = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+            let wm = wb.view_of_mut()
             if pre_hint >= 4 && !is_arch {
-                let d0 = match std.mem.take(mut w.dc) { .Some(d_val) => d_val, .None => DcEncWs.new() }
+                let d0 = match std.mem.take(mut wm[0].dc) { .Some(d_val) => d_val, .None => DcEncWs.new() }
                 if d0.hint_stride == 0 { d0.hint_stride = pre_hint }
-                w.dc = .Some(move d0)
+                wm[0].dc = .Some(move d0)
             }
-            let scratch = std.mem.take(mut w.scratch)
+            let scratch = std.mem.take(mut wm[0].scratch)
             if scratch.len() < bsz + 65_536 { scratch = Vec.filled(bsz + 65_536, 0u8) }
             let slen = scratch.len()
             for wi in 0..wcnt {
@@ -2054,11 +2095,11 @@ pub fn Engine.compress(
                 let len = std.num.min(bsz, n - off)
                 let blk = src[off..off + len]
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
-                if !force_st && !is_rpc_profile(prof) && is_block_incompressible(blk) {
+                if !force_st && !is_rpc_profile(prof) && (if is_arch { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }) {
                     v.push(EncBlkOut { data: [], csz: len.to_u32(), ctf: CODEC_RAW, fh32: h64.to_u32(), fh64: h64 })
                 } else {
                     let sm = scratch.items.slice_mut(0, slen)
-                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut w, inner_par)
+                    let (csz, ctf) = compress_one_frame_payload(blk, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par, !force_st && !is_rpc_profile(prof))
                     let data: Vec<u8> = if csz > 0 && ctf != CODEC_RAW {
                         let d2 = Vec.filled(csz, 0u8)
                         let vm = d2.items.slice_mut(0, csz)
@@ -2068,11 +2109,15 @@ pub fn Engine.compress(
                     v.push(EncBlkOut { data, csz: csz.to_u32(), ctf, fh32: h64.to_u32(), fh64: h64 })
                 }
             }
-            w.scratch = move scratch
-            pool_mu.with(|mut p| { p.push(move w) })
+            wm[0].scratch = move scratch
+            pool_mu.with(|mut p| { p.push(move wb) })
             v
         }
 
+        let t_off: u64 = 0
+        let f_off = [0u64; 64]
+        let f_csz = [0u64; 64]
+        let f_ctf = [0u8; 64]
         for wi in 0..wcnt {
             let b = base_b + wi
             let off = b * bsz
@@ -2081,32 +2126,92 @@ pub fn Engine.compress(
             let csz = o.csz.to_u64()
             if len > 0 && csz == 0 { failed = true; break }
             let fbytes = STR5_FRAME_HDR + csz
-            if pos + fbytes + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
-                failed = true; break
-            }
+            f_off[wi & 63] = t_off
+            f_csz[wi & 63] = csz
+            f_ctf[wi & 63] = o.ctf
             if write_seek {
-                seek_entries.push(SeekEntry { uncomp_offset: off, comp_offset: pos, uncomp_size: len.to_u32(), comp_size: fbytes.to_u32(), flags: 1 })
+                seek_entries.push(SeekEntry { uncomp_offset: off, comp_offset: pos + t_off, uncomp_size: len.to_u32(), comp_size: fbytes.to_u32(), flags: 1 })
             }
             if stream_dig { stream_hash ^= o.fh64 }
-            std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
-            std.bytes.store_u32_le_slice(mut dst, pos + 4, len.to_u32())
-            dst[pos + 8] = o.ctf
-            dst[pos + 9] = 1 | (if frame_chk { 2 } else { 0 })
-            std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
-            std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { o.fh32 } else { 0 })
-            if csz > 0 {
-                if o.ctf == CODEC_RAW {
-                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, off, csz)
-                } else {
-                    copy_bytes(mut dst, pos + STR5_FRAME_HDR, o.data, 0, csz)
+            t_off += fbytes
+        }
+        if failed || pos + t_off + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() {
+            failed = true; break
+        }
+        let nchunks_a = if nt > 1 && wcnt <= 64 && t_off >= 2_097_152 { std.num.min(nt, std.num.max(1, t_off / 262_144)) } else { 1 }
+        if nchunks_a > 1 {
+            let csz_a = (t_off + nchunks_a - 1) / nchunks_a
+            std.tasks.par_for_chunks_mut(mut dst[pos..pos + t_off], csz_a, |ci, mut dchunk| {
+                let c_lo = ci * csz_a
+                let c_hi = c_lo + dchunk.len()
+                for wi in 0..wcnt {
+                    let f_lo = f_off[wi & 63]
+                    let f_he = f_lo + STR5_FRAME_HDR
+                    let f_hi = f_he + f_csz[wi & 63]
+                    if f_hi <= c_lo { continue }
+                    if f_lo >= c_hi { break }
+                    let b = base_b + wi
+                    let off = b * bsz
+                    let len = std.num.min(bsz, n - off)
+                    let o = outs[wi]
+                    let h_lo = std.num.max(c_lo, f_lo)
+                    let h_hi = std.num.min(c_hi, f_he)
+                    if h_lo < h_hi {
+                        let hdr16 = [0u8; 16]
+                        std.bytes.store_u32_le_slice(mut hdr16, 0, o.csz)
+                        std.bytes.store_u32_le_slice(mut hdr16, 4, len.to_u32())
+                        hdr16[8] = o.ctf
+                        hdr16[9] = 1 | (if frame_chk { 2 } else { 0 })
+                        std.bytes.store_u16_le_slice(mut hdr16, 10, (b & 0xFFFF).to_u16())
+                        std.bytes.store_u32_le_slice(mut hdr16, 12, if frame_chk { o.fh32 } else { 0 })
+                        copy_bytes(mut dchunk, h_lo - c_lo, hdr16, h_lo - f_lo, h_hi - h_lo)
+                    }
+                    let p_lo = std.num.max(c_lo, f_he)
+                    let p_hi = std.num.min(c_hi, f_hi)
+                    if p_lo < p_hi {
+                        let pl_off = p_lo - f_he
+                        if f_ctf[wi & 63] == CODEC_RAW {
+                            copy_bytes(mut dchunk, p_lo - c_lo, src, off + pl_off, p_hi - p_lo)
+                        } else {
+                            copy_bytes(mut dchunk, p_lo - c_lo, o.data, pl_off, p_hi - p_lo)
+                        }
+                    }
                 }
+            })
+            pos += t_off
+        } else {
+            for wi in 0..wcnt {
+                let b = base_b + wi
+                let off = b * bsz
+                let len = std.num.min(bsz, n - off)
+                let o = outs[wi]
+                let csz = o.csz.to_u64()
+                let fbytes = STR5_FRAME_HDR + csz
+                std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
+                std.bytes.store_u32_le_slice(mut dst, pos + 4, len.to_u32())
+                dst[pos + 8] = o.ctf
+                dst[pos + 9] = 1 | (if frame_chk { 2 } else { 0 })
+                std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
+                std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { o.fh32 } else { 0 })
+                if csz > 0 {
+                    if o.ctf == CODEC_RAW {
+                        copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, off, csz)
+                    } else {
+                        copy_bytes(mut dst, pos + STR5_FRAME_HDR, o.data, 0, csz)
+                    }
+                }
+                pos += fbytes
             }
-            pos += fbytes
         }
         base_b += wcnt
     }
 
     let back_pool = std.sync.Mutex.into_inner(move pool_mu)
+    eshards.drain_with(|move cell| {
+        if std.sync.Mutex.into_inner(move cell.value) is .Some(wb) {
+            back_pool.push(move wb)
+        }
+    })
     if is_arch { eng.arch_enc = move back_pool } else { eng.dc_enc = move back_pool }
     if failed { return .Err(.DstTooSmall) }
 
@@ -2127,27 +2232,25 @@ pub fn Engine.compress(
     .Ok(pos)
 }
 
-/// 8-shard cache-padded (`@align(128)`) work-stealing parallel frame decoder for large uniform streams.
-/// Eliminates single-mutex contention AND cross-CCD `WorkerDec` bouncing on 24-32T with zero `% nt` div!
+/// 32-slot L2-pinned cache-padded (`@align(128)`) parallel frame decoder for large uniform streams!
+/// Zero-memcpy, zero-contention boxed-worker sharded parallel decoder!
+/// Each slot holds `Box<WorkerDec>` directly inside a `CachePadded<Mutex<...>>` and borrows in-place via
+/// `view_of_mut()[0]` -> eliminates ALL 25 KiB `WorkerDec` struct memcpys on setup, per-block, and teardown!
 @overflow(wrap)
 priv fn decompress_par_sharded(
     src: [u8], mut dst: [u8], bsz: u64, frefs: Vec<FrameRef>, dict: Dict,
-    mut dc_dec: Vec<WorkerDec>, nt: u64, hw: u64, stream_dig: bool,
+    mut dc_dec: Vec<Box<WorkerDec>>, nt: u64, hw: u64, stream_dig: bool,
 ) -> (bool, bool, u64) needs { std.tasks.Tasks } {
-    while dc_dec.len() < nt { dc_dec.push(WorkerDec.new()) }
-    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<WorkerDec>>>> = Vec.new_linear()
-    let per = (nt + 7) >> 3
-    for _ in 0..8u64 {
-        let v: Vec<WorkerDec> = Vec.with_capacity(per)
-        for _ in 0..per {
-            if dc_dec.len() > 0 {
-                let w = dc_dec.pop() catch { NotFound {} => WorkerDec.new() }
-                v.push(move w)
-            }
-        }
-        shards.push_linear(std.sync.CachePadded<std.sync.Mutex<Vec<WorkerDec>>> { value: std.sync.Mutex.new(move v) })
+    let nslots: u64 = if hw <= 32 { 32 } else { 64 }
+    let smask = nslots - 1
+    while dc_dec.len() < nslots { dc_dec.push(Box.new(move WorkerDec.new())) }
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Option<Box<WorkerDec>>>>> = Vec.new_linear()
+    for _ in 0..nslots {
+        let wb = dc_dec.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) }
+        shards.push_linear(std.sync.CachePadded<std.sync.Mutex<Option<Box<WorkerDec>>>> { value: std.sync.Mutex.new(.Some(move wb)) })
     }
     let sv = shards.view_linear()
+    let ovf_mu = std.sync.Mutex.new(Vec.new<Box<WorkerDec>>())
     let nt_sem = std.sync.Semaphore.new(nt)
     let cap_conc = nt < hw
     let err_a = std.sync.Atomic.new<u64>(0)
@@ -2172,36 +2275,35 @@ priv fn decompress_par_sharded(
             } else if lf < 0 {
                 false
             } else {
-                let jh = std.tasks.job_id() * 0x9E37_79B9_7F4A_7C15u64
-                let home = (jh >> 61) & 7
-                let picked = home
-                let got: Option<WorkerDec> = .None
-                for k in 0..8u64 {
-                    let si = (home + k) & 7
-                    let taken = sv[si].value.try_with(|mut p| {
-                        if p.len() > 0 {
-                            Option.Some(p.pop() catch { NotFound {} => WorkerDec.new() })
-                        } else {
-                            Option.None
-                        }
+                let jid = std.tasks.job_id()
+                let start = ((jid * 11_400_714_819_323_198_485u64) >> 58) & smask
+                let picked = start
+                let got: Option<Box<WorkerDec>> = .None
+                for k in 0..nslots {
+                    let si = (start + k) & smask
+                    let taken = sv[si].value.try_with(|mut slot| {
+                        if slot.is_some() { std.mem.take(mut slot) } else { Option.None }
                     })
                     match taken {
-                        .Some(.Some(w)) => { got = .Some(move w); picked = si; break }
+                        .Some(.Some(wb)) => { got = .Some(move wb); picked = si; break }
                         _ => {}
                     }
                 }
-                let w = match got {
+                let from_shard = got.is_some()
+                let wb = match got {
                     .Some(x) => x
-                    .None => {
-                        picked = home
-                        sv[home].value.with(|mut p| { p.pop() catch { NotFound {} => WorkerDec.new() } })
-                    }
+                    .None => ovf_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) } })
                 }
+                let wm = wb.view_of_mut()
                 let r = decompress_one_frame_payload(
                     fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                    mut out_chunk, 0, fr.ulen.to_u64(), dict, mut w, false,
+                    mut out_chunk, 0, fr.ulen.to_u64(), dict, mut wm[0], false,
                 )
-                sv[picked].value.with(|mut p| { p.push(move w) })
+                if from_shard {
+                    sv[picked].value.with(|mut slot| { slot = .Some(move wb) })
+                } else {
+                    ovf_mu.with(|mut p| { p.push(move wb) })
+                }
                 r
             }
         }
@@ -2221,12 +2323,14 @@ priv fn decompress_par_sharded(
         if cap_conc { nt_sem.release(1) }
     })
     shards.drain_with(|move cell| {
-        let v = std.sync.Mutex.into_inner(move cell.value)
-        while v.len() > 0 {
-            let w = v.pop() catch { NotFound {} => WorkerDec.new() }
-            dc_dec.push(move w)
+        if std.sync.Mutex.into_inner(move cell.value) is .Some(wb) {
+            dc_dec.push(move wb)
         }
     })
+    let ovf_back = std.sync.Mutex.into_inner(move ovf_mu)
+    while ovf_back.len() > 0 {
+        dc_dec.push(move (ovf_back.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) }))
+    }
     (err_a.load(.Acquire) != 0, chk_a.load(.Acquire) != 0, h_xor.load(.Acquire))
 }
 
@@ -2380,58 +2484,11 @@ pub fn Engine.decompress(
                 }
                 if cap_conc { nt_sem.release(1) }
             })
-        } else if total_frames >= 128 && nt >= 16 {
+        } else {
             let (sh_err, sh_chk, sh_hx) = decompress_par_sharded(src, mut dst[0..total_u], bsz, frefs, dict, mut eng.dc_dec, nt, hw, stream_dig)
             if sh_err { err_a.store(1, .Relaxed) }
             if sh_chk { chk_a.store(1, .Relaxed) }
             h_xor.store(sh_hx, .Relaxed)
-        } else {
-            while eng.dc_dec.len() < nt { eng.dc_dec.push(WorkerDec.new()) }
-            let dpool = std.sync.Mutex.new(move std.mem.take(mut eng.dc_dec))
-            std.tasks.par_for_chunks_mut(mut dst[0..total_u], bsz, |b, mut out_chunk| {
-                if cap_conc { nt_sem.acquire(1) }
-                let fr = frefs[b]
-                let ok: bool = if fr.ctf == CODEC_RAW {
-                    if fr.clen != fr.ulen { false }
-                    else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, fr.ulen.to_u64()); true }
-                } else if fr.ctf == CODEC_TURBO {
-                    turbo_lz_decompress(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
-                } else {
-                    let lf: i32 = if fr.ctf == CODEC_DC_AST && fr.clen >= 34 && src[fr.pay_at] == 6 && src[fr.pay_at + 1] == 32 {
-                        strd2_try_decompress_lockfree(src, fr.pay_at + 1, fr.pay_at + fr.clen.to_u64(), mut out_chunk, 0, fr.ulen.to_u64())
-                    } else {
-                        0
-                    }
-                    if lf > 0 {
-                        true
-                    } else if lf < 0 {
-                        false
-                    } else {
-                        let w = dpool.with(|mut p| { p.pop() catch { NotFound {} => WorkerDec.new() } })
-                        let r = decompress_one_frame_payload(
-                            fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                            mut out_chunk, 0, fr.ulen.to_u64(), dict, mut w, false,
-                        )
-                        dpool.with(|mut p| { p.push(move w) })
-                        r
-                    }
-                }
-                if !ok {
-                    err_a.store(1, .Relaxed)
-                } else if (fr.ffl & 2) != 0 || stream_dig {
-                    let h64 = frame_hash64(out_chunk[0..fr.ulen.to_u64()], b.to_u32())
-                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
-                    if stream_dig {
-                        loop {
-                            let cur = h_xor.load(.Relaxed)
-                            let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
-                            if won { break }
-                        }
-                    }
-                }
-                if cap_conc { nt_sem.release(1) }
-            })
-            eng.dc_dec = std.sync.Mutex.into_inner(move dpool)
         }
         if err_a.load(.Acquire) != 0 { return .Err(.CorruptPayload) }
         if chk_a.load(.Acquire) != 0 || (stream_dig && h_xor.load(.Acquire) != exp_stream_hash) {
@@ -2453,7 +2510,7 @@ pub fn Engine.decompress(
         std.num.min(cap_e, std.num.min(req_t, total_frames))
     } else { 1 }
     let max_bwt_w: u64 = if any_arch && req_t > 1 && total_frames >= 2 {
-        if any_arch_max { if big_arch { 1 } else { 2 } } else { std.num.min(4, max_ent_w) }
+        if any_arch_max { if big_arch { 1 } else { 2 } } else { max_ent_w }
     } else { 1 }
     let max_q_w: u64 = if any_arch_max && req_t > 1 {
         let t_per_blk: u64 = if big_arch { 16 } else { 8 }
@@ -2476,7 +2533,7 @@ pub fn Engine.decompress(
         while eng.arch_bwt.len() < max_bwt_w { eng.arch_bwt.push(ArchBwtWs.new()) }
         while eng.arch_qpool.len() < max_q_w { eng.arch_qpool.push(QlfcModel.new()) }
     } else if eng.dc_dec.len() == 0 {
-        eng.dc_dec.push(WorkerDec.new())
+        eng.dc_dec.push(Box.new(move WorkerDec.new()))
     }
 
     while scan_idx < total_frames {
@@ -2504,80 +2561,39 @@ pub fn Engine.decompress(
             let h_xor = std.sync.Atomic.new<u64>(0)
             let wave_start_u = wave[0].out_off
             let inner_p = req_t >= 2
-            if any_arch_max {
-                let esem = std.sync.Semaphore.new(max_ent_w)
-                let cap_ent = max_ent_w < wcnt
-                let cap_bwt = max_bwt_w < wcnt
-                std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bsz, |wi, mut out_chunk| {
-                    let fr = wave[wi]
-                    let ulen = fr.ulen.to_u64()
-                    let ok: bool = if fr.ctf == CODEC_RAW {
-                        if fr.clen != fr.ulen { false }
-                        else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, ulen); true }
-                    } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
-                        if cap_ent { esem.acquire(1) }
-                        let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
-                        let r = arch_decode_block_pooled(
-                            src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                            mut out_chunk, 0, ulen, mut ews, bpool, bsem, cap_bwt, qpool, true, inner_p,
-                        )
-                        epool.with(|mut p| { p.push(move ews) })
-                        if cap_ent { esem.release(1) }
-                        r
-                    } else { false }
-                    if !ok { err_a.store(1, .Relaxed) }
-                    else if (fr.ffl & 2) != 0 || stream_dig {
-                        let h64 = frame_hash64(out_chunk[0..ulen], (base_i + wi).to_u32())
-                        if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
-                        if stream_dig {
-                            loop {
-                                let cur = h_xor.load(.Relaxed)
-                                let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
-                                if won { break }
-                            }
-                        }
-                    }
-                })
-            } else {
-                // ARCH-FAST: 4 zero-starvation disjoint lanes across up to 64 blocks (32-tile rANS + 16-way InvBWT!).
-                let bpl = (wcnt + max_ent_w - 1) / max_ent_w
-                let cap_bwt = max_bwt_w < max_ent_w
-                std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bpl * bsz, |lane, mut lane_out| {
-                    let w_lo = lane * bpl
-                    let w_hi = std.num.min(wcnt, w_lo + bpl)
+            let esem = std.sync.Semaphore.new(max_ent_w)
+            let cap_ent = max_ent_w < wcnt
+            let cap_bwt = max_bwt_w < wcnt
+            std.tasks.par_for_chunks_mut(mut dst[wave_start_u..wave_start_u + wave_u], bsz, |wi, mut out_chunk| {
+                let fr = wave[wi]
+                let ulen = fr.ulen.to_u64()
+                let ok: bool = if fr.ctf == CODEC_RAW {
+                    if fr.clen != fr.ulen { false }
+                    else { copy_bytes(mut out_chunk, 0, src, fr.pay_at, ulen); true }
+                } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
+                    if cap_ent { esem.acquire(1) }
                     let ews = epool.with(|mut p| { p.pop() catch { NotFound {} => ArchEntWs.new() } })
-                    let lane_xor: u64 = 0
-                    for wi in w_lo..w_hi {
-                        if err_a.load(.Relaxed) != 0 { break }
-                        let fr = wave[wi]
-                        let loff = (wi - w_lo) * bsz
-                        let ulen = fr.ulen.to_u64()
-                        let ok: bool = if fr.ctf == CODEC_RAW {
-                            if fr.clen != fr.ulen { false }
-                            else { copy_bytes(mut lane_out, loff, src, fr.pay_at, ulen); true }
-                        } else if fr.ctf == CODEC_ARCH_FAST || fr.ctf == CODEC_ARCH_MAX {
-                            arch_decode_block_pooled(
-                                src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
-                                mut lane_out, loff, ulen, mut ews, bpool, bsem, cap_bwt, qpool, true, inner_p,
-                            )
-                        } else { false }
-                        if !ok { err_a.store(1, .Relaxed) }
-                        else if (fr.ffl & 2) != 0 || stream_dig {
-                            let h64 = frame_hash64(lane_out[loff..loff + ulen], (base_i + wi).to_u32())
-                            if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
-                            if stream_dig { lane_xor ^= h64 }
-                        }
-                    }
+                    let r = arch_decode_block_pooled(
+                        src, fr.pay_at, fr.pay_at + fr.clen.to_u64(),
+                        mut out_chunk, 0, ulen, mut ews, bpool, bsem, cap_bwt, qpool, any_arch_max, inner_p,
+                    )
                     epool.with(|mut p| { p.push(move ews) })
-                    if stream_dig && lane_xor != 0 {
+                    if cap_ent { esem.release(1) }
+                    r
+                } else { false }
+                if !ok { err_a.store(1, .Relaxed) }
+                else if (fr.ffl & 2) != 0 || stream_dig {
+                    let h64 = frame_hash64(out_chunk[0..ulen], (base_i + wi).to_u32())
+                    if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { chk_a.store(1, .Relaxed) }
+                    if stream_dig {
                         loop {
                             let cur = h_xor.load(.Relaxed)
-                            let (_, won) = h_xor.compare_exchange(cur, cur ^ lane_xor, .AcqRel, .Relaxed)
+                            let (_, won) = h_xor.compare_exchange(cur, cur ^ h64, .AcqRel, .Relaxed)
                             if won { break }
                         }
                     }
-                })
-            }
+                }
+            })
             eng.arch_ent = std.sync.Mutex.into_inner(move epool)
             eng.arch_bwt = std.sync.Mutex.into_inner(move bpool)
             eng.arch_qpool = std.sync.Mutex.into_inner(move qpool)
@@ -2601,9 +2617,10 @@ pub fn Engine.decompress(
                     eng.arch_ent.push(move ews)
                     r
                 } else {
-                    let w = eng.dc_dec.pop() catch { NotFound {} => WorkerDec.new() }
-                    let r = decompress_one_frame_payload(fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), dict, mut w, inner_p)
-                    eng.dc_dec.push(move w)
+                    let wb = eng.dc_dec.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) }
+                    let wm = wb.view_of_mut()
+                    let r = decompress_one_frame_payload(fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut dst, fr.out_off, fr.ulen.to_u64(), dict, mut wm[0], inner_p)
+                    eng.dc_dec.push(move wb)
                     r
                 }
                 if !ok {
@@ -2933,7 +2950,7 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
         let om = cs.out_stage.slice_mut(old_sz, need)
         let (csz, ctf) = compress_one_frame_payload(
             cs.in_stage.view_of(), mut om, S5PK_HDR_BYTES + did_b, S5PK_HDR_BYTES + did_b + extra,
-            cs.prof, cs.params, cs.dict, mut cs.worker, false,
+            cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
         )
         if csz == 0 { return .Internal }
         let wire_plen = did_b + csz
@@ -2972,7 +2989,7 @@ priv fn CStream.emit_staged_block(mut cs: CStream, is_keyframe: bool, is_last: b
     let om = cs.out_stage.slice_mut(old_sz, need)
     let (csz, ctf) = compress_one_frame_payload(
         cs.in_stage.view_of(), mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + len + 256,
-        cs.prof, cs.params, cs.dict, mut cs.worker, false,
+        cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
     )
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)

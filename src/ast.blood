@@ -397,6 +397,16 @@ pub fn is_uniform_stride(src: [u8], s_stride: u64, min_gain_q8: u32, check_4q: b
 pub fn detect_x86_bcj(src: [u8]) -> bool {
     let n = src.len()
     if n < 4_096 { return false }
+    // Fast 100 ns 2-point ASCII/text rejection (checks start AND midpoint so header+code blocks are never skipped!)
+    let ascii: u32 = 0
+    let mid = n >> 1
+    for ti in 0..64u64 {
+        let c0 = src[ti]
+        if (c0 >= 32 && c0 <= 126) || c0 == 10 || c0 == 13 || c0 == 9 { ascii += 1 }
+        let c1 = src[mid + ti]
+        if (c1 >= 32 && c1 <= 126) || c1 == 10 || c1 == 13 || c1 == 9 { ascii += 1 }
+    }
+    if ascii >= 116 { return false }
     let slice_sz: u64 = 16_384
     let nslices = if n <= slice_sz { 1 } else { std.num.min(4, n / slice_sz) }
     let step = if nslices > 1 { (n - slice_sz) / (nslices - 1) } else { 0 }
@@ -559,14 +569,17 @@ pub fn bcj_decode_inplace(mut dst: [u8], at: u64, n: u64) {
 pub fn detect_risc_bcj(src: [u8]) -> u8 {
     let n = src.len()
     if n < 8_192 { return 0 }
-    // Fast 50 ns ASCII/text rejection (32-bit RISC instructions always contain non-ASCII high bytes!)
+    // Fast 100 ns 2-point ASCII/text rejection (32-bit RISC code never has >= 116/128 printable ASCII at start & mid!)
     let ascii: u32 = 0
+    let mid = n >> 1
     for ti in 0..64u64 {
-        let c = src[ti]
-        if (c >= 32 && c <= 126) || c == 10 || c == 13 || c == 9 { ascii += 1 }
+        let c0 = src[ti]
+        if (c0 >= 32 && c0 <= 126) || c0 == 10 || c0 == 13 || c0 == 9 { ascii += 1 }
+        let c1 = src[mid + ti]
+        if (c1 >= 32 && c1 <= 126) || c1 == 10 || c1 == 13 || c1 == 9 { ascii += 1 }
     }
-    if ascii >= 58 { return 0 }
-    let slice_sz: u64 = 32_768
+    if ascii >= 116 { return 0 }
+    let slice_sz: u64 = 8_192
     let nslices = if n <= slice_sz { 1 } else { std.num.min(4, n / slice_sz) }
     let step = if nslices > 1 { ((n - slice_sz) / (nslices - 1)) & 0xFFFF_FFFF_FFFF_FFFCu64 } else { 0 }
 
@@ -3034,6 +3047,16 @@ pub fn detect_med16(src: [u8], hint_w: u32, hint_be: bool) -> (u32, bool) {
     let off_b = if off_b + npx * 2 > n { (n - npx * 2) & 0xFFFF_FFFF_FFFF_FFFE } else { off_b }
     if off_a + npx * 2 > n { return (0, true) }
 
+    // Fast 100 ns 2-point ASCII/text rejection before scanning 2 KiB
+    let a128: u32 = 0
+    for ti in 0..64u64 {
+        let c0 = src[off_a + ti]
+        if (c0 >= 32 && c0 <= 126) || c0 == 10 || c0 == 13 || c0 == 9 { a128 += 1 }
+        let c1 = src[off_b + ti]
+        if (c1 >= 32 && c1 <= 126) || c1 == 10 || c1 == 13 || c1 == 9 { a128 += 1 }
+    }
+    if a128 >= 112 { return (0, true) }
+
     let both_ascii: u64 = 0
     let k: u64 = 0
     while k < 2_048 {
@@ -3064,8 +3087,9 @@ pub fn detect_med16(src: [u8], hint_w: u32, hint_be: bool) -> (u32, bool) {
     }
     let be = sad_be <= sad_le
     let h_sum = if be { sad_be } else { sad_le }
-    // h_horiz = h_sum / (2 * 2047) in [0.5 .. 6000.0] -> h_sum in [2047 .. 24_564_000]
-    if h_sum > 24_564_000 || h_sum < 2_047 { return (0, true) }
+    let big_sad = if be { sad_le } else { sad_be }
+    // h_horiz = h_sum / (2 * 2047) in [0.5 .. 6000.0] + 16-bit endianness asymmetry (rejects non-image binary blocks in 2us!)
+    if h_sum > 24_564_000 || h_sum < 2_047 || h_sum * 15 > big_sad * 10 { return (0, true) }
 
     let px_a = [0u16; 8192]
     let px_b = [0u16; 8192]
@@ -3564,7 +3588,7 @@ priv fn med16_fast_reconstruct_8strip_leaf(
     let strip_b = s_px << 1
     if s_px * 8 > total_px || strip_b * 8 > used_b { return false }
     let p = [0i32; 8192]
-    let z8 = [0i32; 8]
+    let zbuf = [0i32; 64]
     let one8 = std.simd.i32x8.splat(1)
     let zero8 = std.simd.i32x8.splat(0)
     let mask16 = std.simd.i32x8.splat(65_535)
@@ -3593,29 +3617,58 @@ priv fn med16_fast_reconstruct_8strip_leaf(
         let h7 = hi[i7..i7 + w]; let l7 = lo[i7..i7 + w]
         let l = zero8
         let ul = zero8
-        for c in 0..w {
-            z8[0] = (h0[c].to_i32() << 8) | l0[c].to_i32()
-            z8[1] = (h1[c].to_i32() << 8) | l1[c].to_i32()
-            z8[2] = (h2[c].to_i32() << 8) | l2[c].to_i32()
-            z8[3] = (h3[c].to_i32() << 8) | l3[c].to_i32()
-            z8[4] = (h4[c].to_i32() << 8) | l4[c].to_i32()
-            z8[5] = (h5[c].to_i32() << 8) | l5[c].to_i32()
-            z8[6] = (h6[c].to_i32() << 8) | l6[c].to_i32()
-            z8[7] = (h7[c].to_i32() << 8) | l7[c].to_i32()
-            let off8 = c << 3
+        let c0: u64 = 0
+        while c0 + 8 <= w {
+            for k in 0..8u64 {
+                let c = c0 + k
+                let kb = k << 3
+                zbuf[kb]     = (h0[c].to_i32() << 8) | l0[c].to_i32()
+                zbuf[kb + 1] = (h1[c].to_i32() << 8) | l1[c].to_i32()
+                zbuf[kb + 2] = (h2[c].to_i32() << 8) | l2[c].to_i32()
+                zbuf[kb + 3] = (h3[c].to_i32() << 8) | l3[c].to_i32()
+                zbuf[kb + 4] = (h4[c].to_i32() << 8) | l4[c].to_i32()
+                zbuf[kb + 5] = (h5[c].to_i32() << 8) | l5[c].to_i32()
+                zbuf[kb + 6] = (h6[c].to_i32() << 8) | l6[c].to_i32()
+                zbuf[kb + 7] = (h7[c].to_i32() << 8) | l7[c].to_i32()
+            }
+            for k in 0..8u64 {
+                let off8 = ((c0 + k) & 1023) << 3
+                let u = std.simd.i32x8.load_slice(p, off8)
+                let mn = std.simd.i32x8.min(l, u)
+                let mx = std.simd.i32x8.max(l, u)
+                let pr = std.simd.i32x8.max(mn, std.simd.i32x8.min(mx, (l + u) - ul))
+                let zv = std.simd.i32x8.load_slice(zbuf, k << 3)
+                let d = (zv >> one8) ^ (zero8 - (zv & one8))
+                let v = (pr + d) & mask16
+                std.simd.i32x8.store_slice(v, mut p, off8)
+                ul = u; l = v
+            }
+            c0 += 8
+        }
+        while c0 < w {
+            zbuf[0] = (h0[c0].to_i32() << 8) | l0[c0].to_i32()
+            zbuf[1] = (h1[c0].to_i32() << 8) | l1[c0].to_i32()
+            zbuf[2] = (h2[c0].to_i32() << 8) | l2[c0].to_i32()
+            zbuf[3] = (h3[c0].to_i32() << 8) | l3[c0].to_i32()
+            zbuf[4] = (h4[c0].to_i32() << 8) | l4[c0].to_i32()
+            zbuf[5] = (h5[c0].to_i32() << 8) | l5[c0].to_i32()
+            zbuf[6] = (h6[c0].to_i32() << 8) | l6[c0].to_i32()
+            zbuf[7] = (h7[c0].to_i32() << 8) | l7[c0].to_i32()
+            let off8 = (c0 & 1023) << 3
             let u = std.simd.i32x8.load_slice(p, off8)
             let mn = std.simd.i32x8.min(l, u)
             let mx = std.simd.i32x8.max(l, u)
             let pr = std.simd.i32x8.max(mn, std.simd.i32x8.min(mx, (l + u) - ul))
-            let zv = std.simd.i32x8.load_slice(z8, 0)
+            let zv = std.simd.i32x8.load_slice(zbuf, 0)
             let d = (zv >> one8) ^ (zero8 - (zv & one8))
             let v = (pr + d) & mask16
             std.simd.i32x8.store_slice(v, mut p, off8)
             ul = u; l = v
+            c0 += 1
         }
         if be {
             for c in 0..w {
-                let b = c << 3
+                let b = (c & 1023) << 3
                 let o = c << 1
                 std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16().swap_bytes())
                 std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16().swap_bytes())
@@ -3628,7 +3681,7 @@ priv fn med16_fast_reconstruct_8strip_leaf(
             }
         } else {
             for c in 0..w {
-                let b = c << 3
+                let b = (c & 1023) << 3
                 let o = c << 1
                 std.bytes.store_u16_le_slice(mut dst_out, rd0 + o, p[b].to_u16())
                 std.bytes.store_u16_le_slice(mut dst_out, rd1 + o, p[b + 1].to_u16())
@@ -4479,10 +4532,17 @@ pub fn rpc_decompress_auto(
 // ============================================================================
 // 7. BLOCK-LEVEL DC5 + AST DISPATCH (FAST / BALANCED / HIGH / STRUCTURED)
 // ============================================================================
-@overflow(wrap)
 pub fn dc_ast_compress_block(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: DcEncWs, lvl: LzLevel, force_stride: u32, structured_bias: bool,
+) -> u64 {
+    dc_ast_compress_block_ext(src, mut dst, d_at, d_end, mut ws, lvl, force_stride, structured_bias, false)
+}
+
+@overflow(wrap)
+priv fn dc_ast_compress_block_ext(
+    src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
+    mut ws: DcEncWs, lvl: LzLevel, force_stride: u32, structured_bias: bool, skip_incomp: bool,
 ) -> u64 {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
@@ -4525,7 +4585,7 @@ pub fn dc_ast_compress_block(
         ws.hint_stride = 0
     }
 
-    if is_block_incompressible(src) {
+    if !skip_incomp && is_block_incompressible(src) {
         dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
     }
 
