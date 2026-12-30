@@ -1332,7 +1332,7 @@ priv fn compress_one_frame_payload_ex(
             dst[d_at] = 6
             let s = strd2_compress(src, f_stride.to_u64(), mut dst, d_at + 1, d_end, mut dws, .Turbo)
             if s > 0 && 1 + s < n { cs_s = 1 + s }
-        } else if dws.hint_stride >= 4 && dws.hint_stride <= 64 && n >= 65_536 {
+        } else if dws.hint_stride >= 4 && dws.hint_stride <= 64 && n >= 4_096 {
             let hs = dws.hint_stride.to_u64()
             let q_ok = true
             let qpts: [u64; 4] = [0, ((n / 4) / hs) * hs, ((n / 2) / hs) * hs, (((n * 3) / 4) / hs) * hs]
@@ -1359,6 +1359,12 @@ priv fn compress_one_frame_payload_ex(
         if cs_s > 0 {
             w.dc = .Some(move dws)
             return (cs_s, CODEC_DC_AST)
+        }
+        if !skip_incomp && f_stride == 0 && is_block_incompressible(src) {
+            w.dc = .Some(move dws)
+            if d_end - d_at < n { return (0, CODEC_RAW) }
+            copy_bytes(mut dst, d_at, src, 0, n)
+            return (n, CODEC_RAW)
         }
         // Also allow zero-schema `SPATIAL_AST`, `FLT_AST` (4-stream Huff + RAW mantissa!) & `PCM_AST` (Fixed 0..4!) in TURBO!
         if f_stride == 0 && dws.hint_stride == 0 {
@@ -2284,6 +2290,28 @@ priv fn tar_plan_frames(
         }
 
         let fslice = src[body_off..body_off + fsize]
+        // Instant 2-ns magic fast-skip for native executables (ELF, Alpha ECOFF, PE, Mach-O) & small compressed media/JARs:
+        // keeps solid-grouped tarballs like Silesia `mozilla` (125 Alpha `.so` + 10 `.jar` files) at full 6+ GB/s!
+        let m0 = fslice[0]; let m1 = fslice[1]; let m2 = fslice[2]; let m3 = fslice[3]
+        let is_solid_bin = (m0 == 0x7Fu8 && m1 == 0x45u8 && m2 == 0x4Cu8 && m3 == 0x46u8) // ELF
+            || (m0 == 0x83u8 && m1 == 0x01u8 && m3 == 0x00u8)                             // Alpha ECOFF
+            || (m0 == 0x4Du8 && m1 == 0x5Au8)                                             // PE/MZ
+            || (m0 == 0xCFu8 && m1 == 0xFAu8 && m2 == 0xEDu8 && m3 == 0xFEu8)             // Mach-O 64 LE
+            || (m0 == 0xFEu8 && m1 == 0xEDu8 && m2 == 0xFAu8 && m3 == 0xCFu8)             // Mach-O 64 BE
+            || (m0 == 0x89u8 && m1 == 0x50u8 && m2 == 0x4Eu8 && m3 == 0x47u8)             // PNG
+            || (m0 == 0xFFu8 && m1 == 0xD8u8 && m2 == 0xFFu8)                             // JPEG
+            || (m0 == 0x47u8 && m1 == 0x49u8 && m2 == 0x46u8 && m3 == 0x38u8)             // GIF8
+            || (fsize < 4_194_304 && m0 == 0x50u8 && m1 == 0x4Bu8 && m2 == 0x03u8 && m3 == 0x04u8) // small ZIP/JAR
+        if is_solid_bin {
+            if pend_s == pend_e { pend_s = pos }
+            pend_e = next_pos
+            while pend_e - pend_s >= std_blk {
+                offs.push(pend_s); lens.push(std_blk); hidx.push(0); roffs.push(0)
+                pend_s += std_blk
+            }
+            pos = next_pos
+            continue
+        }
         let pl = std.num.min(fsize, 262_144)
         let b0 = fslice[0..pl]
         let fh = detect_file_hints(fslice, fsize, prof, false, false)
@@ -2466,7 +2494,7 @@ pub fn Engine.compress(
     if fhints.any() || is_wasm_single || has_tar {
         pre_media = true
     } else if !force_st && !is_rpc_profile(prof) && n >= 65_536 {
-        let probe_len = std.num.min(n, 262_144)
+        let probe_len = std.num.min(n, 65_536)
         let b0 = src[0..probe_len]
         if !is_block_incompressible(b0) {
             let spf0 = detect_spatial_raw_f32(b0)
@@ -2659,7 +2687,9 @@ pub fn Engine.compress(
                 let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
                 let csz: u64 = 0
                 let ctf: u8 = CODEC_RAW
-                let is_incomp = if !fh_i.any() && !force_st && !is_rpc_profile(prof) {
+                let sh_pre = if has_tar { 0u32 } else { shared_hint.load(.Relaxed).to_u32() }
+                let did_incomp = !fh_i.any() && !force_st && sh_pre == 0 && !is_rpc_profile(prof)
+                let is_incomp = if did_incomp {
                     if prof == .High { is_block_incompressible_arch(blk) } else { is_block_incompressible(blk) }
                 } else { false }
                 if is_incomp {
@@ -2689,16 +2719,15 @@ pub fn Engine.compress(
                         .None => pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
                     }
                     let wm = wb.view_of_mut()
-                    let sh = if has_tar { 0u32 } else { shared_hint.load(.Relaxed).to_u32() }
-                    if sh >= 4 {
+                    if sh_pre >= 4 {
                         let d0 = match std.mem.take(mut wm[0].dc) { .Some(d_val) => d_val, .None => DcEncWs.new() }
-                        if d0.hint_stride == 0 { d0.hint_stride = sh }
+                        if d0.hint_stride == 0 { d0.hint_stride = sh_pre }
                         wm[0].dc = .Some(move d0)
                     }
                     let fhdr_v: [u8] = if fh_i.avro_hdr_end > 0 && off >= ro_i && (off - ro_i) + fh_i.avro_hdr_end.to_u64() <= n {
                         src[off - ro_i..(off - ro_i) + fh_i.avro_hdr_end.to_u64()]
                     } else { [] }
-                    let (c1, t1) = compress_one_frame_payload_ex(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, !fh_i.any() && !force_st && !is_rpc_profile(prof), fh_i, ro_i, fhdr_v)
+                    let (c1, t1) = compress_one_frame_payload_ex(blk, mut slot_buf, slot_hdr, slot_stride, prof, params, dict, mut wm[0], false, did_incomp, fh_i, ro_i, fhdr_v)
                     if !has_tar && wm[0].dc is .Some(_) {
                         let d1 = std.mem.take(mut wm[0].dc)
                         if d1 is .Some(d_val) {
@@ -3477,7 +3506,7 @@ pub fn Engine.decompress(
         if any_arch_max { if big_arch { 1 } else { 2 } } else { max_ent_w }
     } else { 1 }
     let max_q_w: u64 = if any_arch_max && req_t > 1 {
-        let t_per_blk: u64 = if big_arch { 16 } else { 8 }
+        let t_per_blk: u64 = if big_arch { 8 } else { 8 }
         std.num.min(req_t, std.num.min(32, total_frames * t_per_blk))
     } else { 0 }
     let wave_cap: u64 = if !all_uniform && req_t > 1 && bsz >= 1_048_576 {

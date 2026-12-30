@@ -1151,9 +1151,9 @@ test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
         let txt_half = gen_text(1_200_000)
         copy_bytes(mut mixed.items.slice_mut(0, n_mix), 0, rnd_half, 0, 1_200_000)
         copy_bytes(mut mixed.items.slice_mut(0, n_mix), 1_200_000, txt_half, 0, 1_200_000)
-        let sp = detect_arch_split(mixed)
+        let sp = detect_arch_split(mixed, false)
         assert sp >= 1_000_000 && sp <= 1_400_000
-        assert detect_arch_split(gen_text(2_400_000)) == 0
+        assert detect_arch_split(gen_text(2_400_000), false) == 0
         for prof in [Profile.ArchivalFast, Profile.ArchivalMax] {
             let p = Params.default_for(prof)
             let cb = Vec.filled(compress_bound(n_mix, p), 0u8)
@@ -1163,8 +1163,16 @@ test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
             let .Ok(dsz) = eng.decompress(cb[0..csz], mut db.items.slice_mut(0, n_mix), Dict.empty(), 0) else { assert false; return }
             assert dsz == n_mix && eq_bytes(mixed, db)
         }
-        // Fail-closed: nested ARCH_TF_SPLIT (tf=7 inside tf=7) MUST be rejected!
-        let bad_split = [7u8, 0, 0, 0, 0, 16, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        // Fail-closed: depth-3 nested ARCH_TF_SPLIT (tf=7 -> tf=7 -> tf=7) MUST be rejected (max depth = 2)!
+        let bad_split = [
+            7u8, 16, 0, 0, 0, 29, 0, 0, 0,
+            7u8, 8, 0, 0, 0, 19, 0, 0, 0,
+            7u8, 4, 0, 0, 0, 5, 0, 0, 0,
+            0u8, 1, 2, 3, 4,
+            0u8, 5, 6, 7, 8,
+            0u8, 9, 10, 11, 12, 13, 14, 15, 16,
+            0u8, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]
         let aws_bad = ArchDecWs.new()
         let bad_out = Vec.filled(32, 0u8)
         assert !arch_decompress_block(bad_split, 0, bad_split.len(), mut bad_out.items.slice_mut(0, 32), 0, 32, mut aws_bad, false)
@@ -5211,5 +5219,80 @@ test "v130_parquet_and_stl_ast_regression" {
         assert !detect_stl_stream(gen_random(16_384, 133), 16_384)
         assert !detect_stl_stream(gen_telemetry(16_384, 32), 16_384)
         assert !detect_stl_stream(gen_text(16_384), 16_384)
+    }
+}
+
+test "v131_core_engine_depth2_split_cold_qlfc_regression" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. Bounded Depth-2 ARCH_TF_SPLIT (3-modality 4.8 MiB block: text + incompressible random + text):
+        //    verifies depth-2 split triggers, stays bit-exact on BOTH parallel & 1T decode, and rejects depth-3!
+        let n3: u64 = 4_800_000
+        let tri = Vec.filled(n3, 0u8)
+        let trim = tri.items.slice_mut(0, n3)
+        let t1 = gen_text(1_200_000)
+        let r2 = gen_random(2_400_000, 9191)
+        let t3 = gen_text(1_200_000)
+        copy_bytes(mut trim, 0, t1, 0, 1_200_000)
+        copy_bytes(mut trim, 1_200_000, r2, 0, 2_400_000)
+        copy_bytes(mut trim, 3_600_000, t3, 0, 1_200_000)
+        for prof in [Profile.ArchivalFast, Profile.ArchivalMax] {
+            let p = Params.default_for(prof)
+            let cb = Vec.filled(compress_bound(n3, p), 0u8)
+            let .Ok(csz) = eng.compress(tri, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            assert cb[STR5_HDR_BYTES + STR5_FRAME_HDR] == ARCH_TF_SPLIT
+            assert csz < 3_100_000 // random 2.4 MB isolated as raw + both 1.2 MB text halves compressed!
+            // Multi-threaded decode
+            let d_par = Vec.filled(n3, 0u8)
+            let .Ok(dpn) = eng.decompress(cb[0..csz], mut d_par.items.slice_mut(0, n3), Dict.empty(), 0) else { assert false; return }
+            assert dpn == n3 && eq_bytes(tri, d_par)
+            // 1T serial decode (exercises 1T ARCH-FAST zero-pass histogram fusion + 8B BWT run LF path!)
+            let d_1t = Vec.filled(n3, 0u8)
+            let .Ok(d1n) = eng.decompress(cb[0..csz], mut d_1t.items.slice_mut(0, n3), Dict.empty(), 1) else { assert false; return }
+            assert d1n == n3 && eq_bytes(tri, d_1t)
+        }
+
+        // 2. Depth-2 synthetic valid split (tf=7 -> tf=7 -> RAW) MUST decode, while depth-3 MUST fail closed!
+        let ok_d2 = [
+            7u8, 16, 0, 0, 0, 27, 0, 0, 0,
+            7u8, 8, 0, 0, 0, 9, 0, 0, 0,
+            0u8, 1, 2, 3, 4, 5, 6, 7, 8,
+            0u8, 9, 10, 11, 12, 13, 14, 15, 16,
+            0u8, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]
+        let aws_d2 = ArchDecWs.new()
+        let out_d2 = Vec.filled(32, 0u8)
+        assert arch_decompress_block(ok_d2, 0, ok_d2.len(), mut out_d2.items.slice_mut(0, 32), 0, 32, mut aws_d2, false)
+        for i in 0..32u64 { assert out_d2[i] == (i + 1).to_u8() }
+
+        // 3. Continuous smooth f32 field MUST NOT be hijacked by ALP-F32 (`pm != 4`)!
+        let nf: u64 = 16_384
+        let fbuf = Vec.filled(nf * 4, 0u8)
+        let fbm = fbuf.items.slice_mut(0, nf * 4)
+        for i in 0..nf {
+            let x = (i.to_f64() * 0.00314159265) + 0.1234567
+            let y = (x - (x * x * x) / 6.0) * 0.37123456 + 1.0198765
+            std.bytes.store_u32_le_slice(mut fbm, i * 4, y.to_f32().to_bits())
+        }
+        let (eb, _, pm) = detect_float_tensor(fbuf)
+        assert eb == 4 && pm != 4u8
+
+        // 4. Trailing <64 KiB telemetry block (e.g. 1 MiB + 36,864 B) MUST validate stride hint in Turbo & Fast!
+        let tsz: u64 = 1_048_576 + 36_864
+        let tel = gen_telemetry(tsz, 32)
+        for prof in [Profile.Turbo, Profile.Fast] {
+            let p = Params.default_for(prof)
+            let cb = Vec.filled(compress_bound(tsz, p), 0u8)
+            let .Ok(csz) = eng.compress(tel, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            let po = Params.default_for(prof)
+            po.flags |= FLAG_FORCE_STRIDE; po.force_stride = 32
+            let cbo = Vec.filled(compress_bound(tsz, po), 0u8)
+            let .Ok(cszo) = eng.compress(tel, mut cbo.items.slice_mut(0, cbo.len()), po, Dict.empty()) else { assert false; return }
+            assert csz == cszo // Auto matches Oracle32 byte-for-byte including the 36,864 B tail frame!
+            let dec = Vec.filled(tsz, 0u8)
+            let .Ok(dsz) = eng.decompress(cb[0..csz], mut dec.items.slice_mut(0, tsz), Dict.empty(), 0) else { assert false; return }
+            assert dsz == tsz && eq_bytes(tel, dec)
+        }
     }
 }

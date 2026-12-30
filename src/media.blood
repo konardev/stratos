@@ -293,15 +293,16 @@ priv fn alp_probe_f32(src: [u8], base: u64, n_bytes: u64, hint_ch: u64, m_ref: u
     if nelem < 128 { return (0, std.u64.MAX) }
     let p_off = base + ((nelem / 4) & 0xFFFF_FFFF_FFFF_FFF8u64) * 4
     let p_off = if p_off + 16 * 4 <= base + n_bytes { p_off } else { base }
-    let h3: u64 = 0; let h6: u64 = 0
+    // Test decimal precisions `se = 2` and `se = 4` (NOT `se = 6`, where `ulp(f32) >= 1e-6` falsely matches continuous floats!)
+    let h2: u64 = 0; let h4: u64 = 0
     for i in 0..16u64 {
         let u = std.bytes.load_u32_le(src, p_off + i * 4)
-        let (ok3, _) = alp_try_round_f32(u, 3)
-        if ok3 { h3 += 1 }
-        let (ok6, _) = alp_try_round_f32(u, 6)
-        if ok6 { h6 += 1 }
+        let (ok2, _) = alp_try_round_f32(u, 2)
+        if ok2 { h2 += 1 }
+        let (ok4, _) = alp_try_round_f32(u, 4)
+        if ok4 { h4 += 1 }
     }
-    if h3 < 10 && h6 < 10 { return (0, std.u64.MAX) }
+    if h2 < 11 && h4 < 12 { return (0, std.u64.MAX) }
 
     let chs: [u64; 6] = [1, 2, 3, 4, 6, 8]
     let best_ch: u64 = 0
@@ -831,7 +832,7 @@ pub fn detect_float_tensor(src: [u8]) -> (u64, u64, u8) {
                 }
             }
             let (alp_ch32, alp_q8_32) = alp_probe_f32(src, 0, n, 0, m)
-            if alp_ch32 > 0 && alp_q8_32 < best_sc {
+            if alp_ch32 > 0 && alp_q8_32 * 100 < best_sc * 90 {
                 best_sc = alp_q8_32; best_ch = alp_ch32; best_pm = 4
             }
             // Require >= 14% predicted compression over 32 bits/float
@@ -2510,6 +2511,8 @@ priv fn pcm_eval_cfg(src: [u8], q_step12: u64, bps: u64, ch: u64, phase: u64) ->
         }
         if qe0 >= min_qe0 && qe2 * 100 <= qe0 * 52 { pass_q += 1 }
         sum_e0 += qe0; sum_e2 += qe2; sum_ms_e2 += qms
+        if qi == 1 && pass_q == 0 { return 10_000 }
+        if qi == 2 && pass_q < 2 { return 10_000 }
     }
     // Require AC-coupled bipolar audio + active LSBs (>= 45% >= 64) -> rejects unsigned & byte-swapped 16-bit images!
     let tot_samps = 4 * 254 * ch

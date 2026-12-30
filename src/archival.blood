@@ -594,7 +594,9 @@ priv fn rc_enc_mix2(
 ) {
     let i = ia & BI_MASK; let j = ib & FP_MASK
     let va = bi[i]; let vb = fp[j]
-    rc.enc_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), bit, mut dst)
+    let pa = bi_prob12(va)
+    let p = if (vb >> 12) != 0 { qlfc_fast_mix2(pa, fp_prob12(vb)) } else { pa }
+    rc.enc_prob(p, bit, mut dst)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update(vb, bit)
 }
@@ -606,7 +608,9 @@ priv fn rc_enc_mix2_sh5(
 ) {
     let i = ia & BI_MASK; let j = ib & FP_MASK
     let va = bi[i]; let vb = fp[j]
-    rc.enc_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), bit, mut dst)
+    let pa = bi_prob12(va)
+    let p = if (vb >> 12) != 0 { qlfc_fast_mix2(pa, fp_prob12(vb)) } else { pa }
+    rc.enc_prob(p, bit, mut dst)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
 }
@@ -618,8 +622,11 @@ priv fn rc_enc_mix3_sh5(
 ) {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 4
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 2
+    let c_has = (vc >> 12) != 0
+    let wa: i32 = if c_has { 4 } else { 5 }
+    let wb: i32 = if c_has { 2 } else { 3 }
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 2) >> 3) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
     rc.enc_prob(LOGIT_SQUASH[ci & 4095].to_u32(), bit, mut dst)
@@ -635,8 +642,12 @@ priv fn rc_enc_mix4_nosse(
 ) {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 7
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 4
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 1 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
@@ -655,8 +666,12 @@ priv fn rc_enc_mix4_sse(
 ) {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 7
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 4
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 1 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
@@ -778,7 +793,9 @@ priv fn rc_dec_mix2(
 ) -> u32 {
     let i = ia & BI_MASK; let j = ib & FP_MASK
     let va = bi[i]; let vb = fp[j]
-    let bit = rc.dec_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), src)
+    let pa = bi_prob12(va)
+    let p = if (vb >> 12) != 0 { qlfc_fast_mix2(pa, fp_prob12(vb)) } else { pa }
+    let bit = rc.dec_prob(p, src)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update(vb, bit)
     bit
@@ -791,7 +808,9 @@ priv fn rc_dec_mix2_sh5(
 ) -> u32 {
     let i = ia & BI_MASK; let j = ib & FP_MASK
     let va = bi[i]; let vb = fp[j]
-    let bit = rc.dec_prob(qlfc_fast_mix2(bi_prob12(va), fp_prob12(vb)), src)
+    let pa = bi_prob12(va)
+    let p = if (vb >> 12) != 0 { qlfc_fast_mix2(pa, fp_prob12(vb)) } else { pa }
+    let bit = rc.dec_prob(p, src)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
     bit
@@ -804,8 +823,11 @@ priv fn rc_dec_mix3_sh5(
 ) -> u32 {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 4
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 2
+    let c_has = (vc >> 12) != 0
+    let wa: i32 = if c_has { 4 } else { 5 }
+    let wb: i32 = if c_has { 2 } else { 3 }
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 2) >> 3) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
     let bit = rc.dec_prob(LOGIT_SQUASH[ci & 4095].to_u32(), src)
@@ -822,8 +844,12 @@ priv fn rc_dec_mix4_nosse(
 ) -> u32 {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 7
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 4
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 1 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
@@ -843,8 +869,12 @@ priv fn rc_dec_mix4_sse(
 ) -> u32 {
     let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK
     let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]
-    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * 7
-        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * 4
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let wa: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 1 })
+    let wb: i32 = 4 + (if c_has { 0 } else { 1 }) + (if d_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
@@ -1687,14 +1717,14 @@ priv fn qlfc_decode_leaf(
     !rc.err && op == orig_n && rc.end - rc.pos <= 5
 }
 
-/// Multi-tile parallel QLFC encoder (`ntiles = 16` for > 4 MiB, `8` for >= 2.5 MiB, `4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
+/// Multi-tile parallel QLFC encoder (`ntiles = 12` for > 5 MiB, `8` for >= 2 MiB, `4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
 /// Uses fixed `tile_len = (n + ntiles - 1) / ntiles` so parallel decode writes ZERO-COPY into `mut bwt_l`!
 @overflow(wrap)
 pub fn qlfc_encode_multi(
     l_col: [u8], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
     mut mdl: QlfcModel, mut rev_ranks: Vec<u8>, parallel: bool,
 ) -> u64 needs { std.tasks.Tasks } {
-    let ntiles: u64 = if n > 4_194_304 { 16 } else if n >= 2_621_440 { 8 } else if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
+    let ntiles: u64 = if n > 5_242_880 { 12 } else if n >= 2_097_152 { 8 } else if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
     if ntiles <= 1 { return qlfc_encode(l_col, n, mut dst, d_at, d_end, mut mdl, mut rev_ranks) }
     let tile_len = (n + ntiles - 1) / ntiles
     let hdr_bytes = 1 + ntiles * 4
@@ -3489,6 +3519,7 @@ priv fn fastdec_decode_v2(
     }
 
     if !use_par {
+        let fuse_h = orig_n >= 131_072 && (orig_n % ntiles) == 0 && thist_ws.len() >= ntiles * 256
         let dummy_h = [0u32; 256]
         for t in 0..ntiles {
             let s0 = (t * orig_n) / ntiles
@@ -3496,17 +3527,33 @@ priv fn fastdec_decode_v2(
             let reg = t / tiles_per_reg
             let r4 = [rst[t * 4], rst[t * 4 + 1], rst[t * 4 + 2], rst[t * 4 + 3]]
             let z4 = [zst[t * 4], zst[t * 4 + 1], zst[t * 4 + 2], zst[t * 4 + 3]]
-            let ok = fastdec_decode_v2_tile_leaf(
-                src, mt[t], tz[t],
-                rw_base + rwoff[t] * 2, rwc[t], r4,
-                zw_base + zwoff[t] * 2, zwc[t], z4,
-                e_base + eoff[t], ec[t],
-                luts_ws, reg * ARCH_FAST2_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
-                mut dst[d_at + s0..d_at + s1], s1 - s0, mut dummy_h, false,
-            )
+            let loc_h = [0u32; 256]
+            let ok = if fuse_h {
+                fastdec_decode_v2_tile_leaf(
+                    src, mt[t], tz[t],
+                    rw_base + rwoff[t] * 2, rwc[t], r4,
+                    zw_base + zwoff[t] * 2, zwc[t], z4,
+                    e_base + eoff[t], ec[t],
+                    luts_ws, reg * ARCH_FAST2_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
+                    mut dst[d_at + s0..d_at + s1], s1 - s0, mut loc_h, true,
+                )
+            } else {
+                fastdec_decode_v2_tile_leaf(
+                    src, mt[t], tz[t],
+                    rw_base + rwoff[t] * 2, rwc[t], r4,
+                    zw_base + zwoff[t] * 2, zwc[t], z4,
+                    e_base + eoff[t], ec[t],
+                    luts_ws, reg * ARCH_FAST2_NCTX * ARCH_FAST_SCALE.to_u64(), seed,
+                    mut dst[d_at + s0..d_at + s1], s1 - s0, mut dummy_h, false,
+                )
+            }
             if !ok { return (false, 0) }
+            if fuse_h {
+                let thm = thist_ws.items.slice_mut(t * 256, (t + 1) * 256)
+                for c in 0..256u64 { thm[c] = loc_h[c] }
+            }
         }
-        return (true, 0)
+        return (true, if fuse_h { orig_n / ntiles } else { 0 })
     }
 
     let err = std.sync.Atomic.new<u64>(0)
@@ -4503,11 +4550,11 @@ pub fn ArchDecWs.allocated_bytes(ws: ArchDecWs) -> u64 {
 /// Returns exact byte-refined split offset `cut` (`512 KiB <= cut <= n - 512 KiB`) or `0` if homogeneous.
 @inline(never)
 @overflow(wrap)
-priv fn detect_arch_split(src: [u8]) -> u64 {
+priv fn detect_arch_split(src: [u8], strict_cliff: bool) -> u64 {
     let n = src.len()
     let min_side: u64 = 524_288
-    if n < 2_097_152 || n > ARCH_MAX_BLK.to_u64() { return 0 }
-    let step: u64 = 262_144
+    if n < 1_572_864 || n > ARCH_MAX_BLK.to_u64() { return 0 }
+    let step: u64 = if n < 4_194_304 { 131_072 } else { 262_144 }
     let k = (n + step - 1) / step
     if k < 8 || k > 32 { return 0 }
     let ch_v = Vec.filled(k * 256, 0u32)
@@ -4574,7 +4621,10 @@ priv fn detect_arch_split(src: [u8]) -> u64 {
     // Trigger ONLY on true cross-modality cliffs (never split homogeneous ASCII/code blocks!):
     //   1. Disjoint alphabets (L1 >= 1.07 & JS >= 0.25 bpb)
     //   2. Binary/compressed half (max H0 >= 6.50 bpb for JS >= 0.25 / L1 >= 0.85; >= 7.19 bpb for entropy cliff)
-    if !((best_js >= 64 && best_l1 >= 275)
+    // Depth-2 sub-splits (`strict_cliff`) require a hard near-incompressible cliff (>= 7.50 bpb & >= 1.25 bpb jump)!
+    if strict_cliff {
+        if !(best_max_h >= 1_920 && best_js >= 38 && best_dh >= 320) { return 0 }
+    } else if !((best_js >= 64 && best_l1 >= 275)
         || (best_max_h >= 1_664 && (best_js >= 64 || (best_js >= 50 && best_l1 >= 218)))
         || (best_max_h >= 1_840 && best_js >= 38 && best_dh >= 280))
     {
@@ -4664,13 +4714,13 @@ pub fn arch_compress_block(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32,
 ) -> u64 needs { std.tasks.Tasks } {
-    arch_compress_block_inner(src, mut dst, d_at, d_end, mut ws, mode, inner_par, force_stride, true)
+    arch_compress_block_inner(src, mut dst, d_at, d_end, mut ws, mode, inner_par, force_stride, 2u8)
 }
 
 @overflow(wrap)
 priv fn arch_compress_block_inner(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
-    mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32, allow_split: bool,
+    mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32, split_depth: u8,
 ) -> u64 needs { std.tasks.Tasks } {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
@@ -4680,7 +4730,7 @@ priv fn arch_compress_block_inner(
     }
     if n > ARCH_MAX_BLK.to_u64() || cap < n + 1 { return 0 }
 
-    if force_stride == 0 && (if allow_split { is_block_incompressible_arch(src) } else { is_block_incompressible(src) }) {
+    if force_stride == 0 && (if split_depth > 0 { is_block_incompressible_arch(src) } else { is_block_incompressible(src) }) {
         dst[d_at] = ARCH_TF_RAW
         copy_bytes(mut dst, d_at + 1, src, 0, n)
         return n + 1
@@ -4862,14 +4912,15 @@ priv fn arch_compress_block_inner(
         }
     }
 
-    if allow_split && force_stride == 0 && n >= 2_097_152 {
-        let cut = detect_arch_split(src)
+    if split_depth > 0 && force_stride == 0 && n >= 1_572_864 {
+        let cut = detect_arch_split(src, split_depth < 2u8)
         if cut >= 524_288 && n - cut >= 524_288 {
             let max_out = d_at + n + 1
             if d_at + 11 < max_out && d_at + 11 < d_end {
-                let csz_l = arch_compress_block_inner(src[0..cut], mut dst, d_at + 9, d_end, mut ws, mode, inner_par, 0, false)
+                let child_d = split_depth - 1
+                let csz_l = arch_compress_block_inner(src[0..cut], mut dst, d_at + 9, d_end, mut ws, mode, inner_par, 0, child_d)
                 if csz_l > 0 && d_at + 9 + csz_l + 1 < d_end {
-                    let csz_r = arch_compress_block_inner(src[cut..n], mut dst, d_at + 9 + csz_l, d_end, mut ws, mode, inner_par, 0, false)
+                    let csz_r = arch_compress_block_inner(src[cut..n], mut dst, d_at + 9 + csz_l, d_end, mut ws, mode, inner_par, 0, child_d)
                     if csz_r > 0 && 9 + csz_l + csz_r < n + 1 {
                         dst[d_at] = ARCH_TF_SPLIT
                         std.bytes.store_u32_le_slice(mut dst, d_at + 1, cut.to_u32())
@@ -5658,29 +5709,36 @@ pub fn arch_decode_phase3_lzp(
     true
 }
 
-@overflow(wrap)
 priv fn arch_decode_block_pooled(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
     qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool,
 ) -> bool needs { std.tasks.Tasks } {
+    arch_decode_block_pooled_rec(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, 2u8)
+}
+
+@overflow(wrap)
+priv fn arch_decode_block_pooled_rec(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
+    qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool, max_depth: u8,
+) -> bool needs { std.tasks.Tasks } {
     if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
         return false
     }
     if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
-        if s_end - s_at < 11 { return false }
+        // Strictly bound recursion depth <= 2 (max 4 leaves, zero extra workspace RAM!)
+        if max_depth == 0 || s_end - s_at < 11 { return false }
         let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
         let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
         let body_len = s_end - (s_at + 9)
         if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
         let l_at = s_at + 9
         let r_at = l_at + csz_l
-        // Strictly reject nested splits (max depth = 1!)
-        if src[l_at] == ARCH_TF_SPLIT || src[r_at] == ARCH_TF_SPLIT { return false }
-        if !arch_decode_single_pooled(src, l_at, r_at, mut dst, d_at, cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par) {
+        if !arch_decode_block_pooled_rec(src, l_at, r_at, mut dst, d_at, cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1) {
             return false
         }
-        return arch_decode_single_pooled(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
+        return arch_decode_block_pooled_rec(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1)
     }
     arch_decode_single_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
 }
@@ -5708,33 +5766,30 @@ pub fn arch_decompress_block(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ws: ArchDecWs, inner_par: bool,
 ) -> bool needs { std.tasks.Tasks } {
+    arch_decompress_block_rec(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, inner_par, 2u8)
+}
+
+@overflow(wrap)
+priv fn arch_decompress_block_rec(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ws: ArchDecWs, inner_par: bool, max_depth: u8,
+) -> bool needs { std.tasks.Tasks } {
     if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
         return false
     }
     if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
-        if s_end - s_at < 11 { return false }
+        if max_depth == 0 || s_end - s_at < 11 { return false }
         let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
         let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
         let body_len = s_end - (s_at + 9)
         if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
         let l_at = s_at + 9
         let r_at = l_at + csz_l
-        if src[l_at] == ARCH_TF_SPLIT || src[r_at] == ARCH_TF_SPLIT { return false }
-        let .Some(hl) = arch_decode_phase1(src, l_at, r_at, mut dst, d_at, cut, mut ws.ent, inner_par) else { return false }
-        if !hl.done {
-            let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, hl.bwt_n)
-            if !arch_decode_phase2_prehist(src, hl, mut bwt_lm, ws.ent.fast_thist.view_of(), mut dst, d_at, cut, mut ws.bwt, inner_par) { return false }
-            if !arch_decode_phase3_lzp(hl, mut dst, d_at, cut, mut ws.ent) { return false }
-        }
-        let .Some(hr) = arch_decode_phase1(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ws.ent, inner_par) else { return false }
-        if !hr.done {
-            let bwt_rm = ws.ent.bwt_l.items.slice_mut(0, hr.bwt_n)
-            if !arch_decode_phase2_prehist(src, hr, mut bwt_rm, ws.ent.fast_thist.view_of(), mut dst, d_at + cut, orig_n - cut, mut ws.bwt, inner_par) { return false }
-            if !arch_decode_phase3_lzp(hr, mut dst, d_at + cut, orig_n - cut, mut ws.ent) { return false }
-        }
-        return true
+        if !arch_decompress_block_rec(src, l_at, r_at, mut dst, d_at, cut, mut ws, inner_par, max_depth - 1) { return false }
+        return arch_decompress_block_rec(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ws, inner_par, max_depth - 1)
     }
     let .Some(h) = arch_decode_phase1(src, s_at, s_end, mut dst, d_at, orig_n, mut ws.ent, inner_par) else { return false }
+    if h.done { return true }
     let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, h.bwt_n)
     if !arch_decode_phase2_prehist(src, h, mut bwt_lm, ws.ent.fast_thist.view_of(), mut dst, d_at, orig_n, mut ws.bwt, inner_par) { return false }
     arch_decode_phase3_lzp(h, mut dst, d_at, orig_n, mut ws.ent)
