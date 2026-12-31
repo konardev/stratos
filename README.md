@@ -475,14 +475,30 @@ Cloud observability pipelines (**InfluxDB Line Protocol `.lp`** and **Prometheus
 
 ## Quickstart
 
-### 1. Download Prebuilt Binaries
+### 1. Install or Download Prebuilt Binaries
 
-Grab ready-to-run binaries (CLI + shared library + `stratos.h`) for **Linux (`x86_64`)**, **macOS (`arm64`)**, and **Windows (`x86_64`)** from [**GitHub Releases**](https://github.com/konardev/stratos/releases/latest).
+STRATOS ships across **4 native platforms** (**Linux `x86_64`**, **Linux `arm64`**, **macOS `arm64`**, and **Windows `x86_64`**) on [**GitHub Releases**](https://github.com/konardev/stratos/releases/latest) — pick whichever install path fits your workflow:
+
+```sh
+# Python 3 (self-contained PEP 427 wheel bundling BOTH libstratos & libstratos_core — zero compile, zero env vars!)
+pip install https://github.com/konardev/stratos/releases/download/v1.49.0/stratos-1.49.0-py3-none-manylinux_2_28_x86_64.whl
+
+# Debian / Ubuntu (amd64 or arm64 — installs stratos, stratos-core, shared libs, headers, CMake & pkg-config)
+sudo apt install ./stratos_1.49.0_amd64.deb
+
+# macOS arm64 / Linux via Homebrew (using the release stratos.rb formula)
+brew install https://github.com/konardev/stratos/releases/download/v1.49.0/stratos.rb
+
+# Windows via Scoop (using the release stratos.json manifest)
+scoop install https://github.com/konardev/stratos/releases/download/v1.49.0/stratos.json
+```
+
+Or download a flat platform archive (`.tar.gz` / `.zip`) containing both `stratos` & `stratos-core` CLIs, C11 ABI v1.3 shared libraries & headers, all 6 language bindings, [`docs/SPEC_STR5_v1.md`](docs/SPEC_STR5_v1.md), and [`benchmarks/reproduce.py`](benchmarks/reproduce.py).
 
 ### 2. CLI in 15 Seconds
 
 ```sh
-# Pack an entire directory into a modality-aware O(1) seekable archive (NEW in v1.21.0!)
+# Pack an entire directory into a modality-aware O(1) seekable archive
 stratos pack project.stpk ./src ./data README.md --profile fast
 stratos list project.stpk                                       # Instant 0.3 ms manifest listing!
 stratos unpack project.stpk ./out --only data/orders.csv        # O(1) single-file random extraction!
@@ -491,14 +507,17 @@ stratos verify project.stpk                                     # Full bounded-R
 # Compress a single file with a random-access seek index
 stratos compress input.bin archive.str5 --profile fast --seek
 
-# Train a FASTCOVER dictionary from samples & compress with it (NEW in v1.18.0!)
+# Enable bounded 32 MiB cross-frame long-range matching (--long, CODEC_LRM — NEW in v1.49.0!)
+stratos compress huge_backup.tar archive.str5 --profile arch-max --long --seek
+
+# Train a FASTCOVER dictionary from samples & compress with it
 stratos train-dict logs.dict sample.jsonl --max-bytes 32768
 stratos compress sample.jsonl logs.str5 --profile fast --dict logs.dict --seek --block-size 16384
 
-# Stream-verify an archive's integrity in constant bounded RAM (zero disk output! — NEW in v1.18.0!)
+# Stream-verify an archive's integrity in constant bounded RAM (zero disk output!)
 stratos verify logs.str5 --dict logs.dict
 
-# Bounded-RAM Unix stdin/stdout streaming pipeline (constant <4 MiB RAM!)
+# Bounded-RAM Unix stdin/stdout streaming pipeline (constant <4 MiB RAM, or <=64 MiB with --long!)
 cat huge.log | stratos compress - - --profile fast | stratos decompress - - > restored.log
 
 # Inspect an archive's metadata without decompressing it
@@ -510,8 +529,8 @@ stratos seek archive.str5 4096 1024 slice.bin
 # Decompress across all CPU cores
 stratos decompress archive.str5 restored.bin
 
-# Benchmark your own CPU against hardware memory bandwidth & Shannon entropy limits
-stratos bench roofline
+# Reproduce verified benchmarks on your own CPU (zero dependencies, SHA-256 bit-exact!)
+python3 benchmarks/reproduce.py
 ```
 
 ### 3. Which Mode Should I Pick?
@@ -519,24 +538,25 @@ stratos bench roofline
 | `--profile` | Best For | Memory Budget | Plain-English Summary |
 |---|---|---|---|
 | `rpc` | Tiny API messages, caches (`<=256 KiB`) | `<256 KiB` | Sub-millisecond single-thread speed (`10 µs` on 64 KiB JSON); beats `LZ4` ratio |
-| `rpc-ratio` | Bandwidth-constrained APIs / WebSockets | `<256 KiB` | Compact 4K `smode=5` (**58.9% @ 725 D / 70.2% @ 1,297 D**, **5.45× @ 939 D** dict JSON!) & beats `Zstd -1` ratio at `1.5–2.3 GB/s` 64K D |
-| `turbo` | Read-bound caches, ultra-fast LAN & telemetry | `<3 MiB` | **3-way sweep over `LZ4` & `C-Blosc2`** (**14.2 / 28.8 GB/s** Silesia; **47.0 GB/s** JSON; **36.1 / 42.6 GB/s** telemetry) |
-| `fast` | Default everyday files, logs, telemetry, images | `<3 MiB` | **5-axis sweep over `Zstd -3`** (**28.3 GB/s** checked / `73.9%` DDR5 bus Silesia; **29.6–44.6 GB/s** Wiki/Code/JSON; **0.90 ms** 16 MiB D) |
-| `balanced` | High-throughput storage & ETL pipelines | `<4 MiB` | Beats `Zstd -12` ratio at `2.9×` compress speed (**26.8 GB/s** Silesia D; **34.9 GB/s** JSON D) |
-| `high` | Smaller than `Zstd -19`, still fast to read | `<4 MiB` stream | Beats `Zstd -19` on all 4 ratios AND 3 of 4 compress speeds (**24.6 GB/s** Silesia D; **33.2 GB/s** JSON D) |
-| `arch-fast` | Cold storage & WAN transfers you read often | `<128 MiB` | High archival compression (**76.10%** Silesia) with **2.45–6.66 GB/s** decompression (**5.8×–8.7×** `libbsc`!) |
-| `arch-max` | Smallest possible long-term archives | `<128 MiB` | **100% (18/18) sweep over `libbsc`** (`77.82% @ 587 MB/s` Silesia!) in both size and decode speed! |
+| `rpc-ratio` | Bandwidth-constrained APIs / WebSockets | `<256 KiB` | Compact 4K `smode=5` (**58.91% @ 731 D / 70.21% @ 1,359 D**, **5.45× @ 978 D** dict JSON!) & beats `Zstd -1` ratio at `1.65–2.47 GB/s` 64K D |
+| `turbo` | Read-bound caches, ultra-fast LAN & telemetry | `<3 MiB` | **3-way sweep over `LZ4` & `C-Blosc2`** (**14.43 / 28.52 GB/s** Silesia; **46.6 GB/s** JSON; **39.15 / 41.77 GB/s** telemetry) |
+| `fast` | Default everyday files, logs, telemetry, images | `<3 MiB` | **5-axis sweep over `Zstd -3`** (**27.03 GB/s** checked / `27.47` raw = `72.3%` DDR5 bus Silesia; **30.5–39.3 GB/s** Wiki/Code/JSON; **1.01 ms** 16 MiB D) |
+| `balanced` | High-throughput storage & ETL pipelines | `<4 MiB` | Beats `Zstd -12` ratio at `3.2×` compress speed (**27.33 GB/s** Silesia D; **41.32 GB/s** JSON D) |
+| `high` | Smaller than `Zstd -19`, still fast to read | `<4 MiB` stream | Strict **4/4** ratio & C sweep over `Zstd -19` (**74.33% @ 24.49 GB/s** Silesia D; **34.76 GB/s** JSON D; `3.44 MiB` RAM) |
+| `arch-fast` | Cold storage & WAN transfers you read often | `<=128 MiB` | High archival compression (**76.26%** Silesia) with **2.47–7.50 GB/s** decompression (**5.83×** `libbsc BWT`!) |
+| `arch-max` | Smallest possible long-term archives | `<=128 MiB` | **100% (18/18) sweep over `libbsc`** (`78.03%` / `1.757 bpb` @ `544 MB/s` Silesia!) in both size and decode speed! |
+| `+ --long` | Multi-MB repeated tarballs, VM images, huge fonts | `<=128 MiB` | Optional `CODEC_LRM` (`32 MiB` window, `STSK` seek & pipe support, inside `stratos-core`) — deduplicates `>4 MiB` repeats (`+25.3 pp` on 32 MiB shifted repeats; beats `Zstd -19` on `parallax_shard0.tar` & `seguiemj.ttf` at `1.5–2.0 GB/s` D!) |
 
-### 3B. Two Clean, Wire-Compatible Build Tiers (`stratos-core` vs. `stratos-full` — NEW in `v1.48.0`)
+### 3B. Two Clean, Wire-Compatible Build Tiers (`stratos-core` vs. `stratos-full`)
 
-STRATOS ships two **100% wire-compatible, zero-`unsafe`, zero-C-dependency** build tiers in every release archive — separated by Blood's native `Workspace` + `DomainDispatch` service boundary:
+STRATOS ships two **100% wire-compatible, zero-`unsafe`, zero-C-dependency** build tiers in every release archive, wheel, and `.deb` — separated by Blood's native `Workspace` + `DomainDispatch` service boundary and governed by the frozen [**STR5 Wire Specification (`docs/SPEC_STR5_v1.md`)**](docs/SPEC_STR5_v1.md) & **15 immutable golden vectors** (`tests/golden_vectors/`):
 
-| Tier | Package / Artifacts | Prod Modules / LOC | Cold Full-LTO Compile | Stripped CLI / `cdylib` Size (`Linux` / `macOS` / `Win`) | What's Included |
+| Tier | Package / Artifacts | Prod Modules / LOC | Cold Full-LTO Compile | Stripped CLI / `cdylib` Size (`Linux x64` / `macOS arm64` / `Win x64`) | What's Included |
 |---|---|---:|---:|---|---|
-| **`stratos-core`** (Tier 1) | `core/package.blood`<br>`stratos-core`, `libstratos_core` (`Stratos::core`) | **11 modules**<br>**33,275 LOC** (`−63.6%`) | **10.1–10.2 s**<br>(`2.7–3.35×` faster) | **`1.57 / 1.33 / 1.65 MiB`** CLI<br>**`1.63 / 1.35 / 1.66 MiB`** lib (`−62%` to `−67%`) | General-purpose engine (`TURBO`..`ARCH-MAX`, `QLFC-v10`, `FASTDEC_V2`, `MED16_V3`), framing (`STR5`/`S5RP`/`S5PK`/`STSK`, `CStream`/`DStream`, `Dict.train`, `XOR`/`RS(K,M)` LCH-FFT+FWHT), & universal primitives (bypass, `STRD_V2`, `MED16_V2`/FITS/PGM16, `FLT_AST`+`ALP`, x86/ARM64/Alpha/RISC-V BCJ) |
-| **`stratos-full`** (Tier 2) | root `package.blood`<br>`stratos`, `libstratos` (`Stratos::stratos`) | **35 modules**<br>**91,317 LOC** | 27.5–34.3 s | `4.75 / 3.98 / 5.04 MiB` CLI<br>`4.29 / 3.60 / 4.46 MiB` lib | Everything in `stratos-core` **PLUS** all **21 hardened zero-schema domain AST modules**, `STPK` multi-file directory archives (`pack`/`list`/`unpack`), and the zero-schema POSIX `.tar` modality splitter |
+| **`stratos-core`** (Tier 1) | `core/package.blood`<br>`stratos-core`, `libstratos_core` (`Stratos::core`) | **12 modules**<br>**34,520 LOC** (`−62.7%`) | **~10.2 s**<br>(`2.7–3.3×` faster) | **`~1.6 / 1.3 / 1.7 MiB`** CLI<br>**`~1.6 / 1.4 / 1.7 MiB`** lib (`−62%` to `−67%`) | General-purpose engine (`TURBO`..`ARCH-MAX`, **`CODEC_LRM` `--long`**, `QLFC-v10`, `FASTDEC_V2`, `MED16_V3`), framing (`STR5`/`S5RP`/`S5PK`/`STSK`, `CStream`/`DStream`, `Dict.train`, `XOR`/`RS(K,M)` LCH-FFT+FWHT), & universal primitives (bypass, `STRD_V2`, `MED16_V2`/FITS/PGM16, `FLT_AST`+`ALP`, x86/ARM64/Alpha/RISC-V BCJ) |
+| **`stratos-full`** (Tier 2) | root `package.blood`<br>`stratos`, `libstratos` (`Stratos::stratos`) | **36 modules**<br>**92,602 LOC** | ~28–34 s | `~4.8 / 4.0 / 5.0 MiB` CLI<br>`~4.3 / 3.6 / 4.5 MiB` lib | Everything in `stratos-core` **PLUS** all **21 hardened zero-schema domain AST modules**, `STPK` multi-file directory archives (`pack`/`list`/`unpack`), and the zero-schema POSIX `.tar` modality splitter |
 
-- **Fail-Closed Cross-Tier Contract:** `stratos-full` decodes 100% of `stratos-core` streams byte-for-byte identically. If `stratos-core` receives a domain-only transform frame from `stratos-full`, it cleanly returns `Status.UnsupportedTransform` (`-18`) — never trapping or misdecoding. Inspect the linked tier at runtime with `stratos_build_tier()` (`1` = Core, `2` = Full) or `stratos tier` / `stratos-core tier`.
+- **Fail-Closed Cross-Tier Contract & Continuous Native Fuzzing:** `stratos-full` decodes 100% of `stratos-core` streams byte-for-byte identically. If `stratos-core` receives a domain-only transform frame from `stratos-full`, it cleanly returns `Status.UnsupportedTransform` (`-18`) — verified on every push across all 4 platforms by [`tests/verify_golden_vectors.py`](tests/verify_golden_vectors.py) and coverage-guided Clang `libFuzzer` + ASan ([`tests/fuzz_c11_abi.c`](tests/fuzz_c11_abi.c), asserting `blood_last_trap_code() == 0` across BOTH `libstratos` and `libstratos_core`). Inspect the linked tier at runtime with `stratos_build_tier()` (`1` = Core, `2` = Full) or `stratos tier` / `stratos-core tier`.
 
 ### 4. Drop-In C11 Libraries (21 Zero-`unsafe` Exports, ABI v1.3 — `libstratos` & `libstratos_core`)
 
@@ -567,7 +587,7 @@ int64_t fdsz = stratos_decompress_file("huge.str5", "restored.log", NULL, 0, &pe
 
 ### 5. C++20, Rust, Go, Python 3, Node.js / TypeScript, CMake (`Stratos::stratos` / `Stratos::core`), and `pkg-config`
 
-Every release archive bundles **zero-dependency** native bindings for **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp)), **Rust** ([`bindings/rust/`](bindings/rust/)), **Go** ([`bindings/go/`](bindings/go/)), **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py)), and **Node.js / TypeScript** ([`bindings/node/`](bindings/node/) — zero `node-gyp`, zero `npm` deps!) — all covering the full **21-export zero-`unsafe` C11 ABI v1.3** (`build_tier()` / `BuildTier` / `UnsupportedTransform`) with `blood_last_trap_code()` diagnostics, plus standard streaming adapters (`StreamEncoder`/`StreamDecoder`, `std::io::Read`/`Write`, `io.Reader`/`io.WriteCloser`, and Node.js `stream.Transform`), a relocatable CMake config ([`packaging/StratosConfig.cmake`](packaging/StratosConfig.cmake)), and `pkg-config` ([`packaging/stratos.pc.in`](packaging/stratos.pc.in), [`packaging/stratos_core.pc.in`](packaging/stratos_core.pc.in)), all verified in 3-OS CI (`Linux`, `macOS arm64`, `Windows`):
+Every release archive bundles **zero-dependency** native bindings for **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp)), **Rust** ([`bindings/rust/`](bindings/rust/) — `--features core` for `libstratos_core`), **Go** ([`bindings/go/`](bindings/go/) — `-tags stratos_core` for `libstratos_core`), **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py) + bundled `.whl` with `stratos.core_library()`), and **Node.js / TypeScript** ([`bindings/node/`](bindings/node/) — `STRATOS_CORE=1`, zero `node-gyp`, zero `npm` deps!) — all covering the full **21-export zero-`unsafe` C11 ABI v1.3** (`build_tier()`, `LONG_RANGE`, `UnsupportedTransform`) with `blood_last_trap_code()` diagnostics, standard streaming adapters, CMake (`Stratos::stratos` / `Stratos::core`), and `pkg-config`, all verified on BOTH tiers across **4 platforms** (`Linux x86_64`, `Linux arm64`, `macOS arm64`, `Windows x86_64`):
 
 ```cpp
 // C++20 (single header bindings/cpp/stratos.hpp — std::span, RAII StreamEncoder/StreamDecoder)
@@ -723,20 +743,21 @@ Measured on AMD Ryzen 9 9950X3D (`--release --opt 3 --lto full`, Med-5, every-ru
 </details>
 
 <details>
-<summary><strong>Code Architecture (Two-Tier Workspace: <code>stratos-core</code> 11 prod modules / 33.3K LOC · <code>stratos-full</code> 35 prod modules / 91.3K LOC · 0 <code>unsafe</code> · 65 Tests + 6 Bindings)</strong></summary>
+<summary><strong>Code Architecture (Two-Tier Workspace: <code>stratos-core</code> 12 prod modules / 34.5K LOC · <code>stratos-full</code> 36 prod modules / 92.6K LOC · 0 <code>unsafe</code> · 66 Tests + 15 Golden Vectors + <code>libFuzzer</code> + 6 Dual-Tier Bindings)</strong></summary>
 
 | Module | What It Does |
 |---|---|
-| [`core/src/core.blood`](core/src/core.blood) | Public types (`Profile.Turbo`, `fec_group_m`), `ABI_VERSION = 1.3`, `BUILD_TIER_CORE/FULL`, `Status.UnsupportedTransform (-18)`, 64-byte stack-owned `StreamStateC`, `hash64`, compile-time LUTs, SIMD primitives |
+| [`core/src/core.blood`](core/src/core.blood) | Public types (`Profile.Turbo`, `FLAG_LONG_RANGE`, `fec_group_m`), `ABI_VERSION = 1.3`, `BUILD_TIER_CORE/FULL`, `Status.UnsupportedTransform (-18)`, 64-byte stack-owned `StreamStateC`, `hash64`, compile-time LUTs, SIMD primitives |
 | [`core/src/entropy.blood`](core/src/entropy.blood) | 1/4-stream 11-bit Huffman (`LZCNT`-sentinel), 3-stream FSE/tANS (`KL_LOG2_STEP` + 1B predefined FSE), 4-stream `FSE10`, analytical `FSE12` (`arXiv:2612.05965`), & zero-header `FAM-KT` (`arXiv:2605.20826`) |
 | [`core/src/lz.blood`](core/src/lz.blood) | `STR5-TURBO`, `RPC` T0/T1 (`smode=5`, cached dict HUF LUT), `DC5` (`fast`, `balanced` L2-hot 512 KiB, `high` L3-lean `256K`-root `BT4` + `hash5` + zero-trap BMI2 sequence leaf + full-SIMD dict) |
+| [`core/src/lrm.blood`](core/src/lrm.blood) | **NEW `v1.49.0`** Bounded Long-Range Matching (`CODEC_LRM = 6`, `--long`): shift-invariant content-defined 12-byte anchor fingerprinting (`8 MiB` 2-way table, `32 MiB` default / `64 MiB` hard-capped window, `<= 128 MiB` receiver RAM, `STSK` seek & `CStream`/`DStream` pipes) |
 | [`core/src/flt.blood`](core/src/flt.blood) | Universal **`FLT_AST`** (`BF16`/`FP16`/`f32`/`f64`, SIGMOD-2024 exact `ALP-F64`/`ALP-F32`, `.npy` float v1–v3, SWAR `rol1`/`ror1`) + shared columnar integer/plane primitives |
 | [`core/src/ast.blood`](core/src/ast.blood) | Universal structural primitives: 4-quarter stride detector, `u8x32` `STRD_V2`, AVX2 `MED16_V2`/`MED16_HDR` (FITS/PGM16), SWAR x86/ARM64/Alpha/RISC-V BCJ, 5-of-6 midpoint bypass, & `DomainDispatch` hook |
 | [`core/src/bwt.blood`](core/src/bwt.blood) | In-place O(n) SA-IS BWT up to 8 MiB (`100%` loop-proved) + pre-adjusted LF & zero-trap 64B-buffered 32×8-way anchored InvBWT |
 | [`core/src/archival.blood`](core/src/archival.blood) | `MED16_V3` (unbiased 16-tap NLMS + KT6), `arch-fast` (`FASTDEC_V2`), & `arch-max` (3-stage JS + depth-2 2B-aligned Neyman–Pearson ML `ARCH_TF_SPLIT` + 256K LZP + BCJ + 16-tile `QLFC-v10`) |
 | [`core/src/rs_wide.blood`](core/src/rs_wide.blood) | Wide-stripe high-rate `RS(K, M)` (`K + M <= 256`): 0-mult 1-drop XOR, Top-$Q$ LCH-FFT Syndrome (`u8x64`), & FWHT (`arXiv:2611.39008`) |
-| [`core/src/container.blood`](core/src/container.blood) | Container framing (`STR5`, `S5RP`, `S5PK`, `STSK`), bounded-RAM `CStream`/`DStream`, 32T wave decoders, FASTCOVER `Dict.train`, `XOR(K,1)` & MDS `RS(K,M)` FEC, & shared ABI v1.3 helpers |
-| [`core/src/domain_dispatch_core.blood`](core/src/domain_dispatch_core.blood), [`core/src/core_cli_entry.blood`](core/src/core_cli_entry.blood), [`core/src/core_tests.blood`](core/src/core_tests.blood) | `DomainDispatch` service, fail-closed `CoreDomainDispatch`, 21 Core C11 ABI v1.3 `@export` entrypoints, lean `stratos-core` CLI, & 5 standalone core/fail-closed tests |
+| [`core/src/container.blood`](core/src/container.blood) | Container framing (`STR5`, `CODEC_LRM`, `S5RP`, `S5PK`, `STSK`), bounded-RAM `CStream`/`DStream`, 32T wave decoders, FASTCOVER `Dict.train`, `XOR(K,1)` & MDS `RS(K,M)` FEC, & shared ABI v1.3 helpers |
+| [`core/src/domain_dispatch_core.blood`](core/src/domain_dispatch_core.blood), [`core/src/core_cli_entry.blood`](core/src/core_cli_entry.blood), [`core/src/core_tests.blood`](core/src/core_tests.blood) | `DomainDispatch` service, fail-closed `CoreDomainDispatch`, 21 Core C11 ABI v1.3 `@export` entrypoints, lean `stratos-core` CLI (`--long` supported), & 6 standalone core/LRM/fail-closed tests |
 | [`src/domain_dispatch_full.blood`](src/domain_dispatch_full.blood) | `FullDomainDispatch` wiring all 21 domain AST modules, zero-schema POSIX `.tar` modality splitter, & 21 Full C11 ABI v1.3 `@export` entrypoints |
 | [`src/media.blood`](src/media.blood) | Zero-schema `PCM_AST` (RIFF/WAV + phase-aware headerless 16/24-bit stereo detection, exact stereo decorrelation, Levinson–Durbin integer LPC-16, Gaussian-optimal `FSE10`-quotient residual coding) |
 | [`src/coltext.blood`](src/coltext.blood) | Zero-schema `COL_TEXT_AST` v2 (`DC_TF_COLTEXT = 13`, `ARCH_TF_COLTEXT = 11`): multi-template NDJSON (up to 8 key skeletons + nested `{}`/`[]` + escaped quotes) & quote-aware CSV/TSV/Pipe/Semicolon with `0xFF` verbatim escape stream, **10 bijective per-column semantic codecs** (`CONST`, `DICT`, `INT_D1`, `UINT16_BIN`, `HEX_PACK`, `ISO_TS`, `DECIMAL`, `IPV4`, `PFX_INT` + 16-plane UUID, `STR_PFX`), monotonic `ZRLE`, and fixed-chunk zero-copy parallel decode |
@@ -762,7 +783,7 @@ Measured on AMD Ryzen 9 9950X3D (`--release --opt 3 --lto full`, Med-5, every-ru
 | [`src/archive.blood`](src/archive.blood) | Bounded-RAM 32-core pooled-wave `STPK` v1 modality-aware seekable multi-file directory archiver (`pack`/`list`/`unpack --only`/`verify`, `O(1)` OS `pread` seek + manifest listing, strict path-traversal/symlink/duplicate protection, per-file `FileHints` & streaming planners across all 32+ structured formats incl. `.lp`/`.prom`/`.mbox`/`.har`) |
 | [`src/cli.blood`](src/cli.blood) | Flagship CLI (`pack`, `list`, `unpack --only`, `compress`, `decompress`, `STPK`-aware `verify` & `inspect`, `train-dict`, `seek`, `tier`, `bench`, `--block-size`, `--fec-k`, `--fec-m`, `--dict`, bounded-RAM `-` stdin/stdout streaming pipes) |
 | [`src/bench.blood`](src/bench.blood) | **29-suite** benchmark harness covering all 4 core regimes, `STR5-TURBO`, `RS(8,2)` & wide-stripe `RS(K,M)`, 18 archival domains, Floats/Audio, Columnar Text, 8-Bit Images/Genomics, RISC-V ELFs, 3D LiDAR/PLY/ECG/Seismic, SQLite/WASM, `ALP` `.npy`/Arrow IPC, Integer `.npy`/Protobuf, MsgPack/CBOR/FITS, BSON/POSIX `.tar`, Avro/PCAP, Parquet/STL, VCF/SAM, GeoJSON/Shapefile/GeoTIFF, `.safetensors`/NetCDF-3, Logs/XML, GGUF/SQL-Dump, DICOM/DEX-JVM, YAML/TOML, HDF5/SSTables, Fonts/SVG, Khronos glTF `.glb`/CNC G-Code, InfluxDB/Prometheus Metrics & Email `mbox`/W3C HAR, hardware DDR5 roofline & Shannon entropy bounds |
-| [`src/stratos_tests.blood`](src/stratos_tests.blood) & [`src/stratos_adv_tests.blood`](src/stratos_adv_tests.blood) | **65 workspace + 5 hermetic standalone core tests** (`--release`, `--guard`, `--guard=underflow`), `@budget(max_heap_allocs: 0)`, cross-tier compatibility & fail-closed `-18` verification, adversarial corruption/DoS/OOM/polyglot/wild-file/FEC/RS/C11-ABI/memory regressions & 21-module VM-shrinking fuzz suite — plus compiled 21-export C11 ABI v1.3 test [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c), header-only **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp), 7/7 tests), zero-dep **Rust** ([`bindings/rust/`](bindings/rust/), 9/9 tests), **Go** ([`bindings/go/`](bindings/go/), 8/8 tests), **Python 3** ([`bindings/python/stratos.py`](bindings/python/stratos.py), 9/9 tests), **Node.js / TypeScript** ([`bindings/node/`](bindings/node/), 8/8 tests), and CMake/`pkg-config` in [`packaging/`](packaging/) |
+| [`src/stratos_tests.blood`](src/stratos_tests.blood) & [`src/stratos_adv_tests.blood`](src/stratos_adv_tests.blood) | **66 workspace + 6 hermetic standalone core tests** (`--release`, `--guard`, `--guard=underflow`), `@budget(max_heap_allocs: 0)`, cross-tier compatibility & fail-closed `-18` verification, **15 immutable golden wire vectors** ([`tests/verify_golden_vectors.py`](tests/verify_golden_vectors.py)), **native Clang `libFuzzer` + ASan C11 ABI harness** ([`tests/fuzz_c11_abi.c`](tests/fuzz_c11_abi.c)), adversarial corruption/DoS/OOM/polyglot/wild-file/FEC/RS/C11-ABI/memory regressions & 21-module VM-shrinking fuzz suite — plus compiled 21-export C11 ABI v1.3 test [`tests/c11_blood_abi_smoke.c`](tests/c11_blood_abi_smoke.c), header-only **C++20 RAII** ([`bindings/cpp/stratos.hpp`](bindings/cpp/stratos.hpp)), zero-dep **Rust** (`--features core`), **Go** (`-tags stratos_core`), **Python 3** (`core_library()` + PEP 427 `.whl`), **Node.js / TypeScript** (`STRATOS_CORE=1`), and `.deb`/Homebrew/Scoop/CMake/`pkg-config` in [`packaging/`](packaging/) |
 
 </details>
 

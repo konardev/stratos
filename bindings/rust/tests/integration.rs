@@ -28,6 +28,16 @@ fn test_01_abi_version_and_bounds() {
     assert_eq!((maj, min), (1, 3));
     let tier = build_tier().expect("build_tier");
     assert!(tier == BuildTier::Core || tier == BuildTier::Full);
+    if let Ok(exp) = std::env::var("STRATOS_EXPECT_TIER") {
+        if exp == "1" {
+            assert_eq!(tier, BuildTier::Core);
+        } else if exp == "2" {
+            assert_eq!(tier, BuildTier::Full);
+        }
+    }
+    let lrm_src = make_ndjson(256);
+    let lrm_wire = compress(&lrm_src, Profile::Fast, Flags::DEFAULT_STORAGE | Flags::LONG_RANGE).expect("lrm compress");
+    assert_eq!(decompress(&lrm_wire).expect("lrm decompress"), lrm_src);
     let b1 = compress_bound(65_536, Profile::Fast, TxMode::Storage, Flags::DEFAULT_STORAGE).unwrap();
     let b2 = compress_bound_ex(
         65_536,

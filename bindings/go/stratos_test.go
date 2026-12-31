@@ -32,6 +32,20 @@ func Test01ABIVersionAndBounds(t *testing.T) {
 	if err != nil || (tier != BuildTierCore && tier != BuildTierFull) {
 		t.Fatalf("GetBuildTier: %d, %v", tier, err)
 	}
+	if exp := os.Getenv("STRATOS_EXPECT_TIER"); exp == "1" && tier != BuildTierCore {
+		t.Fatalf("expected CORE tier (1), got %d", tier)
+	} else if exp == "2" && tier != BuildTierFull {
+		t.Fatalf("expected FULL tier (2), got %d", tier)
+	}
+	lrmSrc := makeNDJSON(256)
+	lrmWire, err := Compress(lrmSrc, ProfileFast, FlagDefaultStorage|FlagLongRange)
+	if err != nil {
+		t.Fatalf("LRM Compress: %v", err)
+	}
+	lrmDec, err := Decompress(lrmWire)
+	if err != nil || !bytes.Equal(lrmDec, lrmSrc) {
+		t.Fatalf("LRM Decompress mismatch: %v", err)
+	}
 	b1, err := CompressBound(65536, ProfileFast, TxStorage, FlagDefaultStorage)
 	if err != nil || b1 < 65536 {
 		t.Fatalf("CompressBound: %d, %v", b1, err)

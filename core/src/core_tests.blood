@@ -374,3 +374,128 @@ test "core_fail_closed_unsupported_transform" {
         }
     }
 }
+
+@overflow(wrap)
+priv fn core_lrm_fill_rand(mut dst: [u8], n: u64) {
+    let st: u64 = 0x51A7_0512_3456_789Au64
+    for i in 0..n {
+        st = st * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+        dst[i] = ((st >> 33) & 255).to_u8()
+    }
+}
+
+test "core_lrm_long_range_cross_frame_stream_seek_and_corrupt" {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        let eng = Engine.new()
+        // Build a 3 MiB payload with two 1.2 MiB pseudo-random chunks repeated 1.5 MiB apart (cross-frame!)
+        let chunk_sz: u64 = 1_200_000
+        let sep_sz: u64 = 300_000
+        let tot_n = chunk_sz * 2 + sep_sz
+        let src = Vec.filled(tot_n, 0u8)
+        let sm = src.items.slice_mut(0, tot_n)
+        core_lrm_fill_rand(mut sm, chunk_sz + sep_sz)
+        // Copy first 1.2 MiB shifted by 13 bytes into the tail (separated by 1.5 MiB across 1 MiB frames!)
+        for i in 0..chunk_sz {
+            sm[chunk_sz + sep_sz + i] = sm[(i + 13) % chunk_sz]
+        }
+
+        // 1. One-shot FAST vs FAST + FLAG_LONG_RANGE: LRM must shrink massively and roundtrip bit-exactly!
+        let p_norm = Params.default_for(.Fast)
+        p_norm.block_size = 1_048_576
+        let b_norm = Vec.filled(compress_bound(tot_n, p_norm), 0u8)
+        let .Ok(sz_norm) = eng.compress(src, mut b_norm.items.slice_mut(0, b_norm.len()), p_norm, Dict.empty()) else { assert false; return }
+
+        let p_lrm = Params.default_for(.Fast)
+        p_lrm.block_size = 1_048_576
+        p_lrm.flags |= FLAG_LONG_RANGE | FLAG_WRITE_SEEK_TBL
+        let b_lrm = Vec.filled(compress_bound(tot_n, p_lrm), 0u8)
+        let .Ok(sz_lrm) = eng.compress(src, mut b_lrm.items.slice_mut(0, b_lrm.len()), p_lrm, Dict.empty()) else { assert false; return }
+        // Cross-frame LRM must save > 1.0 MiB over independent frames!
+        assert sz_lrm + 1_000_000 < sz_norm
+
+        let .Ok(info) = inspect_frame(b_lrm[0..sz_lrm]) else { assert false; return }
+        assert (info.flags & STR5_HFL_LONG_RANGE.to_u32()) != 0
+
+        let dec1 = Vec.filled(tot_n, 0u8)
+        let .Ok(d1) = eng.decompress(b_lrm[0..sz_lrm], mut dec1.items.slice_mut(0, tot_n), Dict.empty(), 0) else { assert false; return }
+        assert d1 == tot_n && core_test_eq(src, dec1)
+        let dec1t = Vec.filled(tot_n, 0u8)
+        let .Ok(d1t) = eng.decompress(b_lrm[0..sz_lrm], mut dec1t.items.slice_mut(0, tot_n), Dict.empty(), 1) else { assert false; return }
+        assert d1t == tot_n && core_test_eq(src, dec1t)
+
+        // 2. STSK random seek into cross-frame LRM stream!
+        let .Ok(sidx) = seek_index_load(b_lrm[0..sz_lrm]) else { assert false; return }
+        let sk_off = chunk_sz + sep_sz + 123_456
+        let sk_len: u64 = 4_096
+        let sk_out = Vec.filled(sk_len, 0u8)
+        let .Ok(got_sk) = seek_read_range(b_lrm[0..sz_lrm], sidx, sk_off, sk_len, mut sk_out.items.slice_mut(0, sk_len), Dict.empty()) else { assert false; return }
+        assert got_sk == sk_len && core_test_eq(src[sk_off..sk_off + sk_len], sk_out)
+
+        // 3. Streaming CStream + DStream with FLAG_LONG_RANGE (strictly <= 64 MiB receiver RAM!)
+        let cs = CStream.new()
+        assert cs.init(p_lrm, tot_n, Dict.empty()) == .Ok
+        let s_comp = std.bytes.Bytes.with_capacity(sz_lrm + 65_536)
+        let o_tmp = Vec.filled(65_536, 0u8)
+        let ip: u64 = 0
+        while ip < tot_n {
+            let step_end = std.num.min(tot_n, ip + 131_072)
+            let sub_p = ip
+            loop {
+                let op: u64 = 0
+                let st_c = cs.step(mut o_tmp.items.slice_mut(0, 65_536), mut op, src[0..step_end], mut sub_p, .Continue)
+                if op > 0 { s_comp.push_bytes(o_tmp[0..op]) }
+                if st_c == .NeedMoreOutput { continue }
+                assert st_c == .Ok || st_c == .NeedMoreInput
+                if sub_p >= step_end { break }
+            }
+            ip = step_end
+        }
+        loop {
+            let op: u64 = 0
+            let ep = tot_n
+            let st_c = cs.step(mut o_tmp.items.slice_mut(0, 65_536), mut op, src, mut ep, .End)
+            if op > 0 { s_comp.push_bytes(o_tmp[0..op]) }
+            if st_c == .StreamEnd { break }
+            assert st_c == .NeedMoreOutput
+        }
+        let s_wire = std.bytes.Bytes.into_vec(move s_comp)
+        assert s_wire.len() + 1_000_000 < sz_norm
+
+        let ds = DStream.new(0)
+        ds.init(Dict.empty())
+        let s_dec = std.bytes.Bytes.with_capacity(tot_n)
+        let dip: u64 = 0
+        loop {
+            let dop: u64 = 0
+            let st_d = ds.update(mut o_tmp.items.slice_mut(0, 65_536), mut dop, s_wire, mut dip)
+            if dop > 0 { s_dec.push_bytes(o_tmp[0..dop]) }
+            if st_d == .StreamEnd { break }
+            assert st_d == .NeedMoreOutput || st_d == .Ok
+        }
+        assert ds.mem_stats().peak_arena_bytes <= 64 * 1024 * 1024 // << 128 MiB cap!
+        let s_dec_v = std.bytes.Bytes.into_vec(move s_dec)
+        assert s_dec_v.len() == tot_n && core_test_eq(src, s_dec_v)
+
+        // 4. Malformed CODEC_LRM payloads must cleanly return CorruptPayload (never trap!)
+        let bad_pay = [0u8; 32]
+        // Case A: w_log > 26 (vw = (9 << 4) => w_log = 27)
+        bad_pay[0] = (9u8 << 4); bad_pay[1] = CODEC_RAW
+        let w_bad1 = core_craft_str5_single_frame(.Fast, CODEC_LRM, bad_pay, 1_024, false)
+        let out_b = Vec.filled(1_024, 0u8)
+        assert eng.decompress(w_bad1, mut out_b.items.slice_mut(0, 1_024), Dict.empty(), 1) == .Err(.CorruptPayload)
+        // Case B: nested CODEC_LRM (inner_ctf = 6)
+        bad_pay[0] = (7u8 << 4); bad_pay[1] = CODEC_LRM
+        let w_bad2 = core_craft_str5_single_frame(.Fast, CODEC_LRM, bad_pay, 1_024, false)
+        assert eng.decompress(w_bad2, mut out_b.items.slice_mut(0, 1_024), Dict.empty(), 1) == .Err(.CorruptPayload)
+        // Case C: OOB match distance (dist = 5000 on 1024B first frame)
+        let bad_c = [0u8; 24]
+        bad_c[0] = (7u8 << 4); bad_c[1] = CODEC_RAW; bad_c[2] = 0; bad_c[3] = 0
+        std.bytes.store_u32_le_slice(mut bad_c, 4, 0u32)   // lit_ulen = 0
+        std.bytes.store_u32_le_slice(mut bad_c, 8, 4u32)   // tok_clen = 4
+        std.bytes.store_u32_le_slice(mut bad_c, 12, 4u32)  // tok_ulen = 4
+        std.bytes.store_u32_le_slice(mut bad_c, 16, 1u32)  // n_toks = 1
+        bad_c[20] = 0u8; bad_c[21] = 0x88u8; bad_c[22] = 0x27u8; bad_c[23] = 0u8 // ll=0, dist=5000, mlen=12
+        let w_bad3 = core_craft_str5_single_frame(.Fast, CODEC_LRM, bad_c, 1_024, false)
+        assert eng.decompress(w_bad3, mut out_b.items.slice_mut(0, 1_024), Dict.empty(), 1) == .Err(.CorruptPayload)
+    }
+}

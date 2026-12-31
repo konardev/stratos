@@ -110,6 +110,7 @@ impl Flags {
     pub const FRAME_CHECK_32: Self = Self(1 << 1);
     pub const STREAM_DIGEST: Self = Self(1 << 2);
     pub const FORCE_STRIDE: Self = Self(1 << 5);
+    pub const LONG_RANGE: Self = Self(1 << 6);
     pub const DEFAULT_STORAGE: Self = Self((1 << 0) | (1 << 1) | (1 << 2));
 
     pub const fn bits(self) -> u32 {

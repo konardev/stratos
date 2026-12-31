@@ -57,6 +57,7 @@ export const Flag = Object.freeze({
   FRAME_CHECK_32: 1 << 1,
   STREAM_DIGEST: 1 << 2,
   FORCE_STRIDE: 1 << 5,
+  LONG_RANGE: 1 << 6,
   DEFAULT_STORAGE: (1 << 0) | (1 << 1) | (1 << 2),
 });
 

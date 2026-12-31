@@ -14,7 +14,9 @@
 
 get_filename_component(_STRATOS_CMAKE_DIR "${CMAKE_CURRENT_LIST_FILE}" PATH)
 get_filename_component(_STRATOS_PREFIX_1 "${_STRATOS_CMAKE_DIR}/.." ABSOLUTE)
+get_filename_component(_STRATOS_PREFIX_2 "${_STRATOS_CMAKE_DIR}/../.." ABSOLUTE)
 get_filename_component(_STRATOS_PREFIX_3 "${_STRATOS_CMAKE_DIR}/../../.." ABSOLUTE)
+get_filename_component(_STRATOS_PREFIX_4 "${_STRATOS_CMAKE_DIR}/../../../.." ABSOLUTE)
 
 find_path(STRATOS_INCLUDE_DIR
     NAMES stratos.h stratos_core.h stratos_blood.h
@@ -24,6 +26,7 @@ find_path(STRATOS_INCLUDE_DIR
         "${_STRATOS_PREFIX_1}"
         "${_STRATOS_PREFIX_1}/include"
         "${_STRATOS_PREFIX_3}/include"
+        "${_STRATOS_PREFIX_4}/include"
     NO_DEFAULT_PATH
 )
 
@@ -84,7 +87,9 @@ else()
             "${_STRATOS_PREFIX_1}"
             "${_STRATOS_PREFIX_1}/lib"
             "${_STRATOS_PREFIX_1}/build"
+            "${_STRATOS_PREFIX_2}"
             "${_STRATOS_PREFIX_3}/lib"
+            "${_STRATOS_PREFIX_4}/lib"
         NO_DEFAULT_PATH
     )
     find_library(STRATOS_CORE_LIBRARY
@@ -95,7 +100,9 @@ else()
             "${_STRATOS_PREFIX_1}"
             "${_STRATOS_PREFIX_1}/lib"
             "${_STRATOS_PREFIX_1}/build"
+            "${_STRATOS_PREFIX_2}"
             "${_STRATOS_PREFIX_3}/lib"
+            "${_STRATOS_PREFIX_4}/lib"
         NO_DEFAULT_PATH
     )
 endif()
@@ -109,6 +116,7 @@ find_program(STRATOS_EXECUTABLE
         "${_STRATOS_PREFIX_1}/bin"
         "${_STRATOS_PREFIX_1}/build"
         "${_STRATOS_PREFIX_3}/bin"
+        "${_STRATOS_PREFIX_4}/bin"
     NO_DEFAULT_PATH
 )
 
@@ -121,6 +129,7 @@ find_program(STRATOS_CORE_EXECUTABLE
         "${_STRATOS_PREFIX_1}/bin"
         "${_STRATOS_PREFIX_1}/build"
         "${_STRATOS_PREFIX_3}/bin"
+        "${_STRATOS_PREFIX_4}/bin"
     NO_DEFAULT_PATH
 )
 
@@ -184,4 +193,6 @@ set(STRATOS_CORE_LIBRARIES "${STRATOS_CORE_LIBRARY}")
 unset(_STRATOS_FOUND_LIB)
 unset(_STRATOS_CMAKE_DIR)
 unset(_STRATOS_PREFIX_1)
+unset(_STRATOS_PREFIX_2)
 unset(_STRATOS_PREFIX_3)
+unset(_STRATOS_PREFIX_4)

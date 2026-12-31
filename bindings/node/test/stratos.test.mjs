@@ -50,6 +50,11 @@ test("01_abi_version_and_bounds", () => {
   assert.equal(abiVersion(), EXPECTED_ABI_VERSION);
   const tier = buildTier();
   assert.ok(tier === BuildTier.CORE || tier === BuildTier.FULL);
+  if (process.env.STRATOS_EXPECT_TIER === "1") assert.equal(tier, BuildTier.CORE);
+  if (process.env.STRATOS_EXPECT_TIER === "2") assert.equal(tier, BuildTier.FULL);
+  const lrmSrc = makeJsonPayload(256);
+  const lrmWire = compress(lrmSrc, { profile: Profile.FAST, flags: Flag.DEFAULT_STORAGE | Flag.LONG_RANGE });
+  assert.deepEqual(Buffer.from(decompress(lrmWire)), lrmSrc);
   const b1 = compressBound(65_536);
   assert.ok(b1 > 65_536);
   const b2 = compressBound(65_536, {

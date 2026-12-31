@@ -40,28 +40,34 @@ const incDirCandidates = [
 ].filter(Boolean);
 
 const incDir = incDirCandidates.find(
-  (d) => fs.existsSync(path.join(d, "stratos.h")) || fs.existsSync(path.join(d, "stratos_blood.h"))
+  (d) =>
+    fs.existsSync(path.join(d, "stratos.h")) ||
+    fs.existsSync(path.join(d, "stratos_blood.h")) ||
+    fs.existsSync(path.join(d, "stratos_core.h"))
 );
 if (!incDir) {
-  console.error("ERROR: Could not find stratos.h or stratos_blood.h. Set STRATOS_INCLUDE_DIR.");
+  console.error("ERROR: Could not find stratos.h, stratos_blood.h, or stratos_core.h. Set STRATOS_INCLUDE_DIR.");
   process.exit(1);
 }
 
+const useCore =
+  process.env.STRATOS_CORE === "1" ||
+  (process.env.STRATOS_TIER || "").toLowerCase() === "core";
 const platform = process.platform;
 let libPath = null;
 let args = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", `-I${incDir}`];
 
 if (platform === "win32") {
-  libPath = findBestLib(libDirCandidates, ["stratos.lib", "stratos_blood.lib"]);
+  libPath = findBestLib(libDirCandidates, useCore ? ["stratos_core.lib"] : ["stratos.lib", "stratos_blood.lib"]);
   if (!libPath) {
-    console.error("ERROR: Could not find stratos.lib or stratos_blood.lib. Set STRATOS_LIB_DIR.");
+    console.error(`ERROR: Could not find ${useCore ? "stratos_core.lib" : "stratos.lib"}. Set STRATOS_LIB_DIR.`);
     process.exit(1);
   }
   args.push("-shared", srcPath, libPath, "-o", outPath);
 } else if (platform === "darwin") {
-  libPath = findBestLib(libDirCandidates, ["libstratos.dylib", "libstratos_blood.dylib"]);
+  libPath = findBestLib(libDirCandidates, useCore ? ["libstratos_core.dylib"] : ["libstratos.dylib", "libstratos_blood.dylib"]);
   if (!libPath) {
-    console.error("ERROR: Could not find libstratos.dylib. Set STRATOS_LIB_DIR.");
+    console.error(`ERROR: Could not find ${useCore ? "libstratos_core.dylib" : "libstratos.dylib"}. Set STRATOS_LIB_DIR.`);
     process.exit(1);
   }
   const libDir = path.dirname(libPath);
@@ -71,9 +77,9 @@ if (platform === "win32") {
     "-o", outPath
   );
 } else {
-  libPath = findBestLib(libDirCandidates, ["libstratos.so", "libstratos_blood.so"]);
+  libPath = findBestLib(libDirCandidates, useCore ? ["libstratos_core.so"] : ["libstratos.so", "libstratos_blood.so"]);
   if (!libPath) {
-    console.error("ERROR: Could not find libstratos.so. Set STRATOS_LIB_DIR.");
+    console.error(`ERROR: Could not find ${useCore ? "libstratos_core.so" : "libstratos.so"}. Set STRATOS_LIB_DIR.`);
     process.exit(1);
   }
   const libDir = path.dirname(libPath);

@@ -19,6 +19,7 @@ pub const CODEC_DC_AST: u8 = 2
 pub const CODEC_ARCH_FAST: u8 = 3
 pub const CODEC_ARCH_MAX: u8 = 4
 pub const CODEC_TURBO: u8 = 5
+pub const CODEC_LRM: u8 = 6
 pub const CODEC_EOS: u8 = 0xFF
 
 priv const HDR_HASH_SEED: u64 = 0x5752_3548_4452_3131
@@ -379,7 +380,7 @@ pub fn inspect_frame(src: [u8]) -> Result<FrameInfo, Status> {
         let b_log = src[7].to_u32()
         if b_log < 12 || b_log > 23 { return .Err(.CorruptHeader) }
         let hfl = std.bytes.load_u16_le(src, 8)
-        if (hfl >> 4) != 0 { return .Err(.CorruptHeader) }
+        if (hfl >> 5) != 0 { return .Err(.CorruptHeader) }
         return .Ok(FrameInfo {
             format: .Str5,
             version: src[4],
@@ -1423,6 +1424,52 @@ pub fn seek_read_range(
     let dec = WorkerDec.new()
     let raw_blk: Vec<u8> = []
     let done: u64 = 0
+    if (idx.hdr_flags & STR5_HFL_LONG_RANGE.to_u32()) != 0 {
+        // Rewind to the nearest preceding sync/keyframe boundary (`flags & 1 != 0`) or frame 0,
+        // then decode forward with a bounded `LrmRing` (`<= 64 MiB`) and slice `[offset..offset+want]`.
+        let start_fi = fi
+        while start_fi > 0 && (idx.entries[start_fi].flags & 1) == 0 {
+            start_fi -= 1
+        }
+        let ring = LrmRing.new(LRM_DEF_WIN_LOG)
+        let cur_fi = start_fi
+        while done < want && cur_fi < idx.entries.len() {
+            let e = idx.entries[cur_fi]
+            let coff = e.comp_offset
+            let ctot = e.comp_size.to_u64()
+            if coff + ctot > archive.len() || ctot < STR5_FRAME_HDR { return .Err(.CorruptHeader) }
+            let clen = std.bytes.load_u32_le(archive, coff).to_u64()
+            let ulen = std.bytes.load_u32_le(archive, coff + 4).to_u64()
+            let ctf = archive[coff + 8]
+            let ffl = archive[coff + 9]
+            let fseq = std.bytes.load_u16_le(archive, coff + 10)
+            let fh32 = std.bytes.load_u32_le(archive, coff + 12)
+            if (ffl >> 2) != 0 || STR5_FRAME_HDR + clen != ctot || ulen != e.uncomp_size.to_u64() { return .Err(.CorruptHeader) }
+            if fseq != (cur_fi & 0xFFFF).to_u16() { return .Err(.CorruptHeader) }
+            if (ffl & 1) != 0 { ring.reset() }
+            if raw_blk.len() < ulen { raw_blk = Vec.filled(ulen, 0u8) }
+            let rm = raw_blk.items.slice_mut(0, ulen)
+            let dst_st: Status = if ctf == CODEC_LRM {
+                lrm_decode_frame_ring_st(archive, coff + STR5_FRAME_HDR, coff + ctot, mut rm, ulen, dict, mut dec, mut ring, false)
+            } else {
+                decompress_one_frame_payload_st(ctf, archive, coff + STR5_FRAME_HDR, coff + ctot, mut rm, 0, ulen, dict, mut dec, false)
+            }
+            if dst_st != .Ok { return .Err(dst_st) }
+            if (ffl & 2) != 0 {
+                if frame_hash32(raw_blk[0..ulen], cur_fi.to_u32()) != fh32 { return .Err(.ChecksumMismatch) }
+            }
+            ring.push_slice(raw_blk[0..ulen])
+            let cur_off = offset + done
+            if cur_off >= e.uncomp_offset && cur_off < e.uncomp_offset + ulen {
+                let in_blk = cur_off - e.uncomp_offset
+                let take = std.num.min(want - done, ulen - in_blk)
+                copy_bytes(mut dst, done, raw_blk, in_blk, take)
+                done += take
+            }
+            cur_fi += 1
+        }
+        return .Ok(done)
+    }
     while done < want && fi < idx.entries.len() {
         let e = idx.entries[fi]
         let coff = e.comp_offset
@@ -1950,6 +1997,412 @@ pub fn plan_var_frames(
     (Vec.new<u64>(), Vec.new<u64>())
 }
 
+/// Compresses an LRM literal buffer (or non-LRM frame in `--long` mode); for `ArchivalMax`,
+/// races `ArchivalMax` against `Profile.High` (BT4 LZ77) when BWT achieves `< 60%` reduction!
+@overflow(wrap)
+priv fn lrm_compress_inner(
+    data: [u8], mut out_buf: [u8], d_at: u64, d_end: u64,
+    prof: Profile, params: Params, dict: Dict, mut w: WorkerEnc, inner_par: bool,
+) -> (u64, u8) needs { std.tasks.Tasks, DomainDispatch } {
+    if data.len() == 0 { return (0, CODEC_RAW) }
+    let (c1, t1) = compress_one_frame_payload_ex(
+        data, mut out_buf, d_at, d_end, prof, params, dict, mut w, inner_par, false,
+        FileHints.none(), 0, [],
+    )
+    if prof == .ArchivalMax && c1 > 0 && c1 * 100 > data.len() * 40 && data.len() <= DC_MAX_BLK.to_u64() {
+        let p_hi = params
+        p_hi.profile = .High
+        let alt = Vec.filled(data.len() + 256, 0u8)
+        let am = alt.items.slice_mut(0, alt.len())
+        let (c2, t2) = compress_one_frame_payload_ex(
+            data, mut am, 0, am.len(), .High, p_hi, dict, mut w, false, false,
+            FileHints.none(), 0, [],
+        )
+        if c2 > 0 && c2 < c1 && d_at + c2 <= d_end {
+            copy_bytes(mut out_buf, d_at, alt, 0, c2)
+            return (c2, t2)
+        }
+    }
+    (c1, t1)
+}
+
+/// Decodes a single `CODEC_LRM` frame into `out_blk[0..ulen]` using a streaming `LrmRing`.
+@overflow(wrap)
+priv fn lrm_decode_frame_ring_st(
+    src: [u8], s_at: u64, s_end: u64, mut out_blk: [u8], ulen: u64,
+    dict: Dict, mut w: WorkerDec, mut ring: LrmRing, inner_par: bool,
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
+    let hdr = match lrm_parse_hdr(src, s_at, s_end, ulen) {
+        .Ok(h) => h
+        .Err(e) => return e
+    }
+    ring.ensure(hdr.w_log)
+    if (hdr.lrm_flags & LRM_FLAG_RESET_HIST) != 0 { ring.reset() }
+    let dws = match std.mem.take(mut w.dc) { .Some(v) => v, .None => Box.new(move DcDecWs.new()) }
+    let dm = dws.view_of_mut()
+    let toks = match lrm_decode_tokens(src, s_at, hdr, mut dm[0]) {
+        .Ok(tv) => tv
+        .Err(e) => { w.dc = .Some(move dws); return e }
+    }
+    w.dc = .Some(move dws)
+    let lit_n = hdr.lit_ulen.to_u64()
+    let lits: Vec<u8> = if lit_n > 0 {
+        let lv = Vec.filled(lit_n, 0u8)
+        let lm = lv.items.slice_mut(0, lit_n)
+        let lit_at = s_at + LRM_HDR_BYTES + hdr.tok_clen.to_u64()
+        let st = decompress_one_frame_payload_st(hdr.inner_ctf, src, lit_at, s_end, mut lm, 0, lit_n, dict, mut w, inner_par)
+        if st != .Ok { return st }
+        lv
+    } else { [] }
+    lrm_stitch_ring(hdr, toks, lits, ring, mut out_blk, ulen)
+}
+
+/// One-shot bounded Long-Range Matching (`FLAG_LONG_RANGE`, `32 MiB` window) parallel encoder.
+@overflow(wrap)
+priv fn compress_str5_long_range(
+    mut eng: Engine, src: [u8], mut dst: [u8], prof: Profile, params: Params, dict: Dict,
+) -> Result<u64, Status> needs { std.tasks.Tasks, DomainDispatch } {
+    let n = src.len()
+    let is_arch = is_arch_profile(prof)
+    let bsz: u64 = if params.block_size > 0 {
+        effective_block_size(prof, params.tx_mode, params.block_size, n, false).to_u64()
+    } else if is_arch {
+        4_194_304
+    } else if prof == .High {
+        2_097_152
+    } else {
+        1_048_576
+    }
+    let b_log = blk_log2(bsz.to_u32())
+    let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
+    let frame_chk = (params.flags & FLAG_FRAME_CHECK_32) != 0
+    let stream_dig = (params.flags & FLAG_STREAM_DIGEST) != 0
+    let has_dict = dict.data.len() > 0 && dict.id != 0
+
+    if dst.len() < STR5_HDR_BYTES + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) {
+        return .Err(.DstTooSmall)
+    }
+    fill_bytes(mut dst, 0, STR5_HDR_BYTES, 0)
+    dst[0] = 0x53; dst[1] = 0x54; dst[2] = 0x52; dst[3] = 0x35
+    dst[4] = STR5_VERSION
+    dst[5] = profile_to_u8(prof)
+    dst[6] = tx_mode_to_u8(params.tx_mode)
+    dst[7] = b_log.to_u8()
+    let hfl: u16 = (if write_seek { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 })
+        | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 }) | STR5_HFL_LONG_RANGE
+    std.bytes.store_u16_le_slice(mut dst, 8, hfl)
+    std.bytes.store_u32_le_slice(mut dst, 12, if has_dict { dict.id } else { 0 })
+    std.bytes.store_u64_le_slice(mut dst, 16, n)
+    std.bytes.store_u64_le_slice(mut dst, 24, params.stream_id)
+    std.bytes.store_u16_le_slice(mut dst, 10, str5_hdr_hash16(dst, 0))
+
+    let nb: u64 = if n == 0 { 0 } else { (n + bsz - 1) / bsz }
+    let hw = std.tasks.Tasks.width()
+    let nt: u64 = if nb <= 1 { 1 } else if params.num_threads > 0 { std.num.min(params.num_threads.to_u64(), nb) } else { std.num.min(hw, nb) }
+    let nt = if nt < 1 { 1 } else { nt }
+
+    let lrm_ctx = LrmEncCtx.new(LRM_DEF_WIN_LOG)
+    let cdp_mask: u64 = if is_arch || prof == .High { 7 } else { 15 }
+    let intra_dist: u64 = if is_arch || prof == .High { bsz } else { 262_144 }
+    let intra_len: u64 = 24
+    let win_sz = lrm_ctx.win_sz
+
+    let pool_vec: Vec<Box<WorkerEnc>> = if is_arch {
+        while eng.arch_enc.len() < nt { eng.arch_enc.push(Box.new(move WorkerEnc.new())) }
+        std.mem.take(mut eng.arch_enc)
+    } else {
+        while eng.dc_enc.len() < nt { eng.dc_enc.push(Box.new(move WorkerEnc.new())) }
+        std.mem.take(mut eng.dc_enc)
+    }
+    let pool_mu = std.sync.Mutex.new(move pool_vec)
+    let nt_sem = std.sync.Semaphore.new(nt)
+    let seek_entries: Vec<SeekEntry> = if write_seek { Vec.with_capacity(nb) } else { [] }
+    let pos = STR5_HDR_BYTES
+    let stream_hash: u64 = 0
+    let last_sync: u64 = 0
+    let wave_max: u64 = std.num.min(nb, std.num.max(nt, 8))
+    let base_b: u64 = 0
+    let failed = false
+
+    while base_b < nb && !failed {
+        let wcnt = std.num.min(wave_max, nb - base_b)
+        // Phase 1: Sequential fast LRM scan across wave (0 extra ring copy, 8 MiB hash table)
+        let scans: Vec<LrmScanOut> = Vec.with_capacity(wcnt)
+        let uoffs: Vec<u64> = Vec.with_capacity(wcnt)
+        let ulens: Vec<u64> = Vec.with_capacity(wcnt)
+        let is_syncs: Vec<bool> = Vec.with_capacity(wcnt)
+        for wi in 0..wcnt {
+            let b = base_b + wi
+            let off = b * bsz
+            let len = std.num.min(bsz, n - off)
+            let do_sync = b == 0 || (write_seek && off - last_sync >= win_sz)
+            if do_sync { last_sync = off }
+            let sc = lrm_scan_oneshot(mut lrm_ctx, src, off, off + len, cdp_mask, intra_dist, intra_len, do_sync)
+            scans.push(move sc)
+            uoffs.push(off); ulens.push(len); is_syncs.push(do_sync)
+        }
+        // Phase 2: Parallel inner compression across all threads in wave!
+        let inner_par = is_arch && wcnt < hw && hw > 1 && params.num_threads != 1
+        let cap_conc = nt < hw
+        let idxs: Vec<u64> = Vec.with_capacity(wcnt)
+        for ii in 0..wcnt { idxs.push(ii) }
+        let outs: Vec<EncBlkOut> = std.tasks.par_map(idxs.view_of(), |wi| {
+            if cap_conc { nt_sem.acquire(1) }
+            let b = base_b + wi
+            let off = uoffs[wi]
+            let len = ulens[wi]
+            let blk = src[off..off + len]
+            let sc_ref = scans[wi]
+            let do_sync = is_syncs[wi]
+            let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk, b.to_u32()) } else { 0 }
+            let wb = pool_mu.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerEnc.new()) } })
+            let wm = wb.view_of_mut()
+
+            let scratch = std.mem.take(mut wm[0].scratch)
+            let need_s = len + 65_536
+            if scratch.len() < need_s { scratch = Vec.filled(need_s, 0u8) }
+            let slen = scratch.len()
+
+            let best_csz: u64 = 0
+            let best_ctf: u8 = CODEC_RAW
+            let best_data: Vec<u8> = []
+
+            // Try CODEC_LRM if scanner found matches
+            if sc_ref.n_toks > 0 && sc_ref.matched_bytes >= 32 {
+                let lit_n = sc_ref.lit_buf.len()
+                let lit_comp: Vec<u8> = if lit_n > 0 {
+                    let sm = scratch.items.slice_mut(0, slen)
+                    let (lc, ltf) = lrm_compress_inner(sc_ref.lit_buf, mut sm, 0, slen, prof, params, dict, mut wm[0], inner_par)
+                    if lc > 0 {
+                        let cv = Vec.filled(lc, 0u8)
+                        let cvm = cv.items.slice_mut(0, lc)
+                        copy_bytes(mut cvm, 0, scratch, 0, lc)
+                        best_ctf = ltf
+                        cv
+                    } else { [] }
+                } else {
+                    best_ctf = CODEC_RAW
+                    []
+                }
+                if lit_n == 0 || lit_comp.len() > 0 {
+                    let dws = match std.mem.take(mut wm[0].dc) { .Some(v) => v, .None => Box.new(move DcEncWs.new()) }
+                    let dm = dws.view_of_mut()
+                    let sm2 = scratch.items.slice_mut(0, slen)
+                    let packed = lrm_pack_payload(
+                        LRM_DEF_WIN_LOG, best_ctf, do_sync,
+                        lit_n, sc_ref.n_toks, sc_ref.tok_raw, lit_comp,
+                        mut sm2, 0, slen, mut dm[0],
+                    )
+                    wm[0].dc = .Some(move dws)
+                    if packed > 0 && packed < len {
+                        best_csz = packed
+                        best_ctf = CODEC_LRM
+                        let dv = Vec.filled(packed, 0u8)
+                        let dvm = dv.items.slice_mut(0, packed)
+                        copy_bytes(mut dvm, 0, scratch, 0, packed)
+                        best_data = move dv
+                    }
+                }
+            }
+            // Monotonic guard: also race normal codec whenever literals remain and either:
+            //  - fast/balanced/turbo profile (sub-ms, guarantees ASTs like COL_TEXT_AST / FLT_AST never regress!)
+            //  - archival/high matched < 25% of block or average match length < 128 B (shattered structured text!)
+            let short_avg = sc_ref.n_toks > 0 && sc_ref.matched_bytes < sc_ref.n_toks.to_u64() * 128
+            if best_csz == 0 || (sc_ref.lit_buf.len() > 0 && ((!is_arch && prof != .High) || sc_ref.matched_bytes * 4 < len || short_avg)) {
+                let sm3 = scratch.items.slice_mut(0, slen)
+                let (pc, ptf) = lrm_compress_inner(blk, mut sm3, 0, slen, prof, params, dict, mut wm[0], inner_par)
+                if pc > 0 && (best_csz == 0 || pc <= best_csz) {
+                    best_csz = pc
+                    best_ctf = ptf
+                    if ptf != CODEC_RAW {
+                        let dv = Vec.filled(pc, 0u8)
+                        let dvm = dv.items.slice_mut(0, pc)
+                        copy_bytes(mut dvm, 0, scratch, 0, pc)
+                        best_data = move dv
+                    } else {
+                        best_data = []
+                    }
+                }
+            }
+            if best_csz == 0 {
+                best_csz = len; best_ctf = CODEC_RAW; best_data = []
+            }
+            wm[0].scratch = move scratch
+            pool_mu.with(|mut p| { p.push(move wb) })
+            if cap_conc { nt_sem.release(1) }
+            EncBlkOut { data: move best_data, uoff: off, ulen: len, csz: best_csz.to_u32(), ctf: best_ctf, fh32: h64.to_u32(), fh64: h64 }
+        })
+
+        // Phase 3: Write wave frames in order (setting keyframe bit 0 on sync frames!)
+        for wi in 0..wcnt {
+            let b = base_b + wi
+            let o = outs[wi]
+            let csz = o.csz.to_u64()
+            if pos + STR5_FRAME_HDR + csz > dst.len() { failed = true; break }
+            let do_sync = is_syncs[wi]
+            std.bytes.store_u32_le_slice(mut dst, pos, o.csz)
+            std.bytes.store_u32_le_slice(mut dst, pos + 4, o.ulen.to_u32())
+            dst[pos + 8] = o.ctf
+            dst[pos + 9] = (if do_sync { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 })
+            std.bytes.store_u16_le_slice(mut dst, pos + 10, (b & 0xFFFF).to_u16())
+            std.bytes.store_u32_le_slice(mut dst, pos + 12, if frame_chk { o.fh32 } else { 0 })
+            if o.ctf == CODEC_RAW {
+                copy_bytes(mut dst, pos + STR5_FRAME_HDR, src, o.uoff, csz)
+            } else {
+                copy_bytes(mut dst, pos + STR5_FRAME_HDR, o.data, 0, csz)
+            }
+            if write_seek {
+                seek_entries.push(SeekEntry {
+                    uncomp_offset: o.uoff,
+                    comp_offset: pos,
+                    uncomp_size: o.ulen.to_u32(),
+                    comp_size: (STR5_FRAME_HDR + csz).to_u32(),
+                    flags: if do_sync { 1 } else { 0 },
+                })
+            }
+            if stream_dig { stream_hash ^= o.fh64 }
+            pos += STR5_FRAME_HDR + csz
+        }
+        base_b += wcnt
+    }
+
+    let back_pool = std.sync.Mutex.into_inner(move pool_mu)
+    if is_arch { eng.arch_enc = move back_pool } else { eng.dc_enc = move back_pool }
+    if failed { return .Err(.DstTooSmall) }
+
+    if pos + STR5_FRAME_HDR + (if stream_dig { 8 } else { 0 }) > dst.len() { return .Err(.DstTooSmall) }
+    fill_bytes(mut dst, pos, STR5_FRAME_HDR, 0)
+    dst[pos + 8] = CODEC_EOS
+    std.bytes.store_u16_le_slice(mut dst, pos + 10, (nb & 0xFFFF).to_u16())
+    pos += STR5_FRAME_HDR
+    if stream_dig {
+        std.bytes.store_u64_le_slice(mut dst, pos, stream_hash)
+        pos += 8
+    }
+    if write_seek {
+        let ssz = write_stsk_footer(seek_entries, n, mut dst, pos)
+        if ssz == 0 { return .Err(.DstTooSmall) }
+        pos += ssz
+    }
+    .Ok(pos)
+}
+
+priv struct LrmDecPrep {
+    st: Status
+    is_lrm: bool
+    hdr: LrmHdr
+    toks: Vec<u8>
+    lits: Vec<u8>
+}
+
+/// Wave-bounded parallel literal+token decoder + zero-ring in-place `dst` stitcher for `CODEC_LRM` streams!
+@overflow(wrap)
+priv fn decompress_str5_lrm(
+    mut eng: Engine, src: [u8], mut dst: [u8], dict: Dict,
+    total_frames: u64, total_u: u64, req_t: u64, stream_dig: bool, exp_stream_hash: u64,
+) -> Result<u64, Status> needs { std.tasks.Tasks, DomainDispatch } {
+    let hw = std.tasks.Tasks.width()
+    let wave = [FrameRef { pay_at: 0, clen: 0, ulen: 0, fh32: 0, out_off: 0, ctf: 0, ffl: 0 }; 16]
+    let scan_pos = STR5_HDR_BYTES
+    let scan_uoff: u64 = 0
+    let scan_idx: u64 = 0
+    let hist_floor: u64 = 0
+    let got_stream_hash: u64 = 0
+
+    let nt = std.num.min(req_t, 8)
+    let nt = if nt < 1 { 1 } else { nt }
+    while eng.dc_dec.len() < nt { eng.dc_dec.push(Box.new(move WorkerDec.new())) }
+    let dpool = std.sync.Mutex.new(move std.mem.take(mut eng.dc_dec))
+    let nt_sem = std.sync.Semaphore.new(nt)
+    let cap_conc = nt < hw
+    let final_err: Status = .Ok
+
+    while scan_idx < total_frames && final_err == .Ok {
+        let base_i = scan_idx
+        let wcnt: u64 = 0
+        let wave_u: u64 = 0
+        // Cap wave decoded literal footprint <= 24 MiB so peak RAM stays strictly <= 128 MiB!
+        while wcnt < 16 && scan_idx < total_frames && (wcnt == 0 || wave_u < 25_165_824) {
+            let cl = std.bytes.load_u32_le(src, scan_pos)
+            let ul = std.bytes.load_u32_le(src, scan_pos + 4)
+            let ct = src[scan_pos + 8]; let ff = src[scan_pos + 9]
+            let fh = std.bytes.load_u32_le(src, scan_pos + 12)
+            scan_pos += STR5_FRAME_HDR
+            wave[wcnt] = FrameRef { pay_at: scan_pos, clen: cl, ulen: ul, fh32: fh, out_off: scan_uoff, ctf: ct, ffl: ff }
+            scan_pos += cl.to_u64(); scan_uoff += ul.to_u64(); wave_u += ul.to_u64()
+            wcnt += 1; scan_idx += 1
+        }
+        let inner_par = req_t > 1 && wcnt <= 2
+        let didxs: Vec<u64> = Vec.with_capacity(wcnt)
+        for ii in 0..wcnt { didxs.push(ii) }
+        let preps: Vec<LrmDecPrep> = std.tasks.par_map(didxs.view_of(), |wi| {
+            if cap_conc { nt_sem.acquire(1) }
+            let fr = wave[wi]
+            let ulen = fr.ulen.to_u64()
+            let wb = dpool.with(|mut p| { p.pop() catch { NotFound {} => Box.new(move WorkerDec.new()) } })
+            let wm = wb.view_of_mut()
+            let res: LrmDecPrep = if fr.ctf == CODEC_LRM {
+                match lrm_parse_hdr(src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), ulen) {
+                    .Err(e) => LrmDecPrep { st: e, is_lrm: true, hdr: LrmHdr { w_log: 0, inner_ctf: 0, tok_codec: 0, lrm_flags: 0, lit_ulen: 0, tok_clen: 0, tok_ulen: 0, n_toks: 0 }, toks: [], lits: [] }
+                    .Ok(hdr) => {
+                        let dws = match std.mem.take(mut wm[0].dc) { .Some(v) => v, .None => Box.new(move DcDecWs.new()) }
+                        let dm = dws.view_of_mut()
+                        let tok_r = lrm_decode_tokens(src, fr.pay_at, hdr, mut dm[0])
+                        wm[0].dc = .Some(move dws)
+                        match tok_r {
+                            .Err(e) => LrmDecPrep { st: e, is_lrm: true, hdr, toks: [], lits: [] }
+                            .Ok(tv) => {
+                                let lit_n = hdr.lit_ulen.to_u64()
+                                if lit_n == 0 {
+                                    LrmDecPrep { st: .Ok, is_lrm: true, hdr, toks: move tv, lits: [] }
+                                } else {
+                                    let lv = Vec.filled(lit_n, 0u8)
+                                    let lm = lv.items.slice_mut(0, lit_n)
+                                    let lit_at = fr.pay_at + LRM_HDR_BYTES + hdr.tok_clen.to_u64()
+                                    let st = decompress_one_frame_payload_st(hdr.inner_ctf, src, lit_at, fr.pay_at + fr.clen.to_u64(), mut lm, 0, lit_n, dict, mut wm[0], inner_par)
+                                    LrmDecPrep { st, is_lrm: true, hdr, toks: move tv, lits: move lv }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let raw = Vec.filled(ulen, 0u8)
+                let rm = raw.items.slice_mut(0, ulen)
+                let st = decompress_one_frame_payload_st(fr.ctf, src, fr.pay_at, fr.pay_at + fr.clen.to_u64(), mut rm, 0, ulen, dict, mut wm[0], inner_par)
+                LrmDecPrep { st, is_lrm: false, hdr: LrmHdr { w_log: 0, inner_ctf: 0, tok_codec: 0, lrm_flags: 0, lit_ulen: 0, tok_clen: 0, tok_ulen: 0, n_toks: 0 }, toks: [], lits: move raw }
+            }
+            dpool.with(|mut p| { p.push(move wb) })
+            if cap_conc { nt_sem.release(1) }
+            res
+        })
+
+        for wi in 0..wcnt {
+            let fr = wave[wi]
+            let p = preps[wi]
+            if p.st != .Ok { final_err = p.st; break }
+            let ulen = fr.ulen.to_u64()
+            if (fr.ffl & 1) != 0 { hist_floor = fr.out_off }
+            if p.is_lrm {
+                if (p.hdr.lrm_flags & LRM_FLAG_RESET_HIST) != 0 { hist_floor = fr.out_off }
+                let sst = lrm_stitch_oneshot(p.hdr, p.toks, p.lits, mut dst, fr.out_off, ulen, hist_floor)
+                if sst != .Ok { final_err = sst; break }
+            } else {
+                copy_bytes(mut dst, fr.out_off, p.lits, 0, ulen)
+            }
+            if (fr.ffl & 2) != 0 || stream_dig {
+                let h64 = frame_hash64(dst[fr.out_off..fr.out_off + ulen], (base_i + wi).to_u32())
+                if (fr.ffl & 2) != 0 && h64.to_u32() != fr.fh32 { final_err = .ChecksumMismatch; break }
+                if stream_dig { got_stream_hash ^= h64 }
+            }
+        }
+    }
+    eng.dc_dec = std.sync.Mutex.into_inner(move dpool)
+    if final_err != .Ok { return .Err(final_err) }
+    if stream_dig && got_stream_hash != exp_stream_hash { return .Err(.ChecksumMismatch) }
+    .Ok(total_u)
+}
+
 @overflow(wrap)
 pub fn Engine.compress(
     mut eng: Engine, src: [u8], mut dst: [u8], params: Params, dict: Dict,
@@ -1968,6 +2421,9 @@ pub fn Engine.compress(
     }
     if params.tx_mode == .PacketResync || params.tx_mode == .FecGroup {
         return s5pk_compress_oneshot(src, mut dst, prof, params, dict)
+    }
+    if (params.flags & FLAG_LONG_RANGE) != 0 && !is_rpc_profile(prof) {
+        return compress_str5_long_range(mut eng, src, mut dst, prof, params, dict)
     }
 
     let force_st = (params.flags & FLAG_FORCE_STRIDE) != 0
@@ -2885,6 +3341,7 @@ pub fn Engine.decompress(
     let saw_eos = false
     let any_arch = false
     let any_arch_max = false
+    let any_lrm = (info.flags & STR5_HFL_LONG_RANGE.to_u32()) != 0
     let all_uniform = true
     let first_ulen: u64 = 0
     let actual_dir_h = Hash64Stream.new(STSK_DIR_SEED)
@@ -2910,6 +3367,7 @@ pub fn Engine.decompress(
         if total_u + ulen.to_u64() > dst.len() { return .Err(.DstTooSmall) }
         if ctf == CODEC_ARCH_FAST || ctf == CODEC_ARCH_MAX { any_arch = true }
         if ctf == CODEC_ARCH_MAX { any_arch_max = true }
+        if ctf == CODEC_LRM { any_lrm = true }
         if total_frames == 0 {
             first_ulen = ulen.to_u64()
             if first_ulen == 0 { all_uniform = false }
@@ -2945,7 +3403,11 @@ pub fn Engine.decompress(
 
     let hw = std.tasks.Tasks.width()
     let req_t: u64 = if num_threads > 0 { num_threads.to_u64() } else { hw }
-    let req_t = if is_rpc_profile(info.profile) || (!any_arch && total_frames <= 1) { 1 } else if req_t < 1 { 1 } else { req_t }
+    let req_t = if is_rpc_profile(info.profile) || (!any_arch && !any_lrm && total_frames <= 1) { 1 } else if req_t < 1 { 1 } else { req_t }
+
+    if any_lrm {
+        return decompress_str5_lrm(mut eng, src, mut dst, dict, total_frames, total_u, req_t, stream_dig, exp_stream_hash)
+    }
 
     // Fast path: uniform-size blocks -> ZERO-COPY direct parallel decode into `mut dst[0..total_u]`!
     if all_uniform && !any_arch && req_t > 1 && total_frames > 1 && total_frames <= 4096 {
@@ -3350,6 +3812,9 @@ pub struct CStream {
     pub tar_file_tot: u64
     pub avro_hdr: Vec<u8>
     pub avro_sync: [u8; 16]
+    pub lrm_ctx: LrmEncCtx
+    pub lrm_ring: LrmRing
+    pub lrm_last_sync: u64
 }
 
 pub fn CStream.new() -> CStream {
@@ -3392,6 +3857,9 @@ pub fn CStream.new() -> CStream {
         tar_file_tot: 0,
         avro_hdr: [],
         avro_sync: [0u8; 16],
+        lrm_ctx: LrmEncCtx.empty(),
+        lrm_ring: LrmRing.empty(),
+        lrm_last_sync: 0,
     }
 }
 
@@ -3400,6 +3868,7 @@ pub fn CStream.current_mem(cs: CStream) -> u64 {
     for i in 0..cs.fec_rs_acc.len() { rs_m += cs.fec_rs_acc[i].len() }
     cs.worker.allocated_bytes() + cs.in_stage.cap() + cs.out_stage.cap()
         + cs.avro_hdr.len() + cs.seek_entries.len() * 24 + cs.fec_xor_acc.len() + rs_m
+        + cs.lrm_ctx.allocated_bytes() + cs.lrm_ring.allocated_bytes()
 }
 
 pub fn CStream.mem_stats(cs: CStream) -> MemStats {
@@ -3448,6 +3917,15 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
     cs.tar_file_tot = 0
     cs.avro_hdr.clear()
     cs.avro_sync = [0u8; 16]
+    cs.lrm_last_sync = 0
+    let long_range = !cs.pkt_mode && (params.flags & FLAG_LONG_RANGE) != 0
+    if long_range {
+        cs.lrm_ctx = LrmEncCtx.new(LRM_DEF_WIN_LOG)
+        cs.lrm_ring = LrmRing.new(LRM_DEF_WIN_LOG)
+    } else {
+        cs.lrm_ctx = LrmEncCtx.empty()
+        cs.lrm_ring = LrmRing.empty()
+    }
 
     if !cs.pkt_mode {
         let write_seek = (params.flags & FLAG_WRITE_SEEK_TBL) != 0
@@ -3460,7 +3938,7 @@ pub fn CStream.init(mut cs: CStream, params: Params, pledged_size: u64, dict: Di
         hdr[5] = profile_to_u8(cs.prof)
         hdr[6] = tx_mode_to_u8(params.tx_mode)
         hdr[7] = blk_log2(cs.blk_sz.to_u32()).to_u8()
-        let hfl: u16 = (if write_seek { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 }) | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 })
+        let hfl: u16 = (if write_seek { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 }) | (if stream_dig { 4 } else { 0 }) | (if has_dict { 8 } else { 0 }) | (if long_range { STR5_HFL_LONG_RANGE } else { 0 })
         std.bytes.store_u16_le_slice(mut hdr, 8, hfl)
         std.bytes.store_u32_le_slice(mut hdr, 12, if has_dict { dict.id } else { 0 })
         std.bytes.store_u64_le_slice(mut hdr, 16, pledged_size)
@@ -3628,23 +4106,82 @@ priv fn CStream.emit_str5_prefix(
     cs.out_stage.resize(need, 0)
     let om = cs.out_stage.slice_mut(old_sz, need)
     let blk_v = cs.in_stage.view_of()[0..cut]
-    let (csz, ctf) = compress_one_frame_payload_ex(
-        blk_v, mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + cut + 256,
-        cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
-        hints_use, blk_off_use, cs.avro_hdr.view_of(),
-    )
+    let use_lrm = !cs.pkt_mode && (cs.params.flags & FLAG_LONG_RANGE) != 0 && cs.lrm_ctx.allocated_bytes() > 0
+    let write_seek = (cs.params.flags & FLAG_WRITE_SEEK_TBL) != 0
+    let eff_kf = if use_lrm {
+        cs.frame_seq == 0 || (write_seek && cs.total_in - cs.lrm_last_sync >= cs.lrm_ctx.win_sz)
+    } else {
+        is_keyframe
+    }
+    let (csz, ctf): (u64, u8) = if use_lrm {
+        if eff_kf {
+            cs.lrm_last_sync = cs.total_in
+            cs.lrm_ring.reset()
+        }
+        let cdp_mask: u64 = if is_arch_profile(cs.prof) || cs.prof == .High { 7 } else { 15 }
+        let intra_d: u64 = if is_arch_profile(cs.prof) || cs.prof == .High { cs.blk_sz } else { 262_144 }
+        let sc = lrm_scan_ring(mut cs.lrm_ctx, cs.lrm_ring, blk_v, cs.total_in, cdp_mask, intra_d, 24, eff_kf)
+        let lrm_sz: u64 = 0
+        if sc.n_toks > 0 && sc.matched_bytes >= 32 {
+            let lit_n = sc.lit_buf.len()
+            let lit_comp: Vec<u8> = []
+            let lit_ctf: u8 = CODEC_RAW
+            if lit_n > 0 {
+                let tmp = Vec.filled(lit_n + 256, 0u8)
+                let tm = tmp.items.slice_mut(0, tmp.len())
+                let (lc, ltf) = lrm_compress_inner(sc.lit_buf, mut tm, 0, tm.len(), cs.prof, cs.params, cs.dict, mut cs.worker, false)
+                if lc > 0 {
+                    lit_comp = tmp.slice(0, lc)
+                    lit_ctf = ltf
+                }
+            }
+            if lit_n == 0 || lit_comp.len() > 0 {
+                let dws = match std.mem.take(mut cs.worker.dc) { .Some(v) => v, .None => Box.new(move DcEncWs.new()) }
+                let dm = dws.view_of_mut()
+                let pk = lrm_pack_payload(
+                    LRM_DEF_WIN_LOG, lit_ctf, eff_kf,
+                    lit_n, sc.n_toks, sc.tok_raw, lit_comp,
+                    mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + cut + 256, mut dm[0],
+                )
+                cs.worker.dc = .Some(move dws)
+                if pk > 0 && pk < cut { lrm_sz = pk }
+            }
+        }
+        let short_avg_s = sc.n_toks > 0 && sc.matched_bytes < sc.n_toks.to_u64() * 128
+        let try_alt = lrm_sz == 0 || (sc.lit_buf.len() > 0 && ((!is_arch_profile(cs.prof) && cs.prof != .High) || sc.matched_bytes * 4 < cut || short_avg_s))
+        let chosen = if !try_alt {
+            (lrm_sz, CODEC_LRM)
+        } else {
+            let alt = Vec.filled(cut + 256, 0u8)
+            let am = alt.items.slice_mut(0, alt.len())
+            let (pc, ptf) = lrm_compress_inner(blk_v, mut am, 0, am.len(), cs.prof, cs.params, cs.dict, mut cs.worker, false)
+            if lrm_sz > 0 && (pc == 0 || lrm_sz < pc) {
+                (lrm_sz, CODEC_LRM)
+            } else if pc > 0 {
+                copy_bytes(mut om, STR5_FRAME_HDR, alt, 0, pc)
+                (pc, ptf)
+            } else { (0u64, CODEC_RAW) }
+        }
+        cs.lrm_ring.push_slice(blk_v)
+        chosen
+    } else {
+        compress_one_frame_payload_ex(
+            blk_v, mut om, STR5_FRAME_HDR, STR5_FRAME_HDR + cut + 256,
+            cs.prof, cs.params, cs.dict, mut cs.worker, false, false,
+            hints_use, blk_off_use, cs.avro_hdr.view_of(),
+        )
+    }
     if csz == 0 { return .Internal }
     cs.out_stage.truncate(old_sz + STR5_FRAME_HDR + csz)
     let frame_chk = (cs.params.flags & FLAG_FRAME_CHECK_32) != 0
     let stream_dig = (cs.params.flags & FLAG_STREAM_DIGEST) != 0
-    let write_seek = (cs.params.flags & FLAG_WRITE_SEEK_TBL) != 0
     let h64: u64 = if frame_chk || stream_dig { frame_hash64(blk_v, cs.frame_seq) } else { 0 }
     if stream_dig { cs.stream_hash ^= h64 }
     let fh = cs.out_stage.slice_mut(old_sz, old_sz + STR5_FRAME_HDR)
     std.bytes.store_u32_le_slice(mut fh, 0, csz.to_u32())
     std.bytes.store_u32_le_slice(mut fh, 4, cut.to_u32())
     fh[8] = ctf
-    fh[9] = (if is_keyframe { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 })
+    fh[9] = (if eff_kf { 1 } else { 0 }) | (if frame_chk { 2 } else { 0 })
     std.bytes.store_u16_le_slice(mut fh, 10, (cs.frame_seq & 0xFFFF).to_u16())
     std.bytes.store_u32_le_slice(mut fh, 12, if frame_chk { h64.to_u32() } else { 0 })
     if write_seek {
@@ -3653,7 +4190,7 @@ priv fn CStream.emit_str5_prefix(
             comp_offset: cs.total_out_comp,
             uncomp_size: cut.to_u32(),
             comp_size: (STR5_FRAME_HDR + csz).to_u32(),
-            flags: if is_keyframe { 1 } else { 0 },
+            flags: if eff_kf { 1 } else { 0 },
         })
     }
     cs.total_in += cut; cs.total_out_comp += STR5_FRAME_HDR + csz; cs.frame_seq += 1
@@ -4013,6 +4550,7 @@ pub struct DStream {
     in_acc: std.bytes.Bytes
     out_stage: std.bytes.Bytes
     out_rd: u64
+    lrm_ring: LrmRing
     pub peak_bytes: u64
 }
 
@@ -4038,7 +4576,7 @@ pub fn DStream.new(max_out: u64) -> DStream {
         pkt_sid_lo: 0, pkt_exp_seq: 0, fec_active_gid: 0, fec_mode_k: 0, fec_rs_m: 0, fec_rs_par_mask: 0,
         fec_recv_mask: 0, fec_emitted: 0, fec_drain_end: 0, fec_xor_len: 0,
         fec_xor_acc: [], fec_held: held, fec_rs_par: [],
-        in_acc: std.bytes.Bytes.new(), out_stage: std.bytes.Bytes.new(), out_rd: 0, peak_bytes: 0,
+        in_acc: std.bytes.Bytes.new(), out_stage: std.bytes.Bytes.new(), out_rd: 0, lrm_ring: LrmRing.empty(), peak_bytes: 0,
     }
 }
 
@@ -4046,7 +4584,7 @@ pub fn DStream.current_mem(ds: DStream) -> u64 {
     let fm = ds.fec_xor_acc.len()
     for i in 0..ds.fec_held.len() { fm += ds.fec_held[i].len() }
     for i in 0..ds.fec_rs_par.len() { fm += ds.fec_rs_par[i].len() }
-    ds.worker.allocated_bytes() + ds.in_acc.cap() + ds.out_stage.cap() + fm
+    ds.worker.allocated_bytes() + ds.in_acc.cap() + ds.out_stage.cap() + fm + ds.lrm_ring.allocated_bytes()
 }
 
 pub fn DStream.mem_stats(ds: DStream) -> MemStats {
@@ -4078,6 +4616,7 @@ pub fn DStream.init(mut ds: DStream, dict: Dict) {
     ds.pkt_sid_lo = 0; ds.pkt_exp_seq = 0; ds.fec_mode_k = 0
     ds.reset_fec_group(0)
     ds.in_acc.clear(); ds.out_stage.clear(); ds.out_rd = 0
+    ds.lrm_ring = LrmRing.empty()
 }
 
 priv fn DStream.drain_out(mut ds: DStream, mut out: [u8], mut out_pos: u64) -> bool {
@@ -4477,10 +5016,20 @@ pub fn DStream.update(
             if !ds.feed_bytes(src, mut in_pos, cl) { return .NeedMoreInput }
             ds.out_stage.resize(ul, 0); ds.out_rd = 0
             let om = ds.out_stage.slice_mut(0, ul)
-            let dst_st = decompress_one_frame_payload_st(ds.cur_ctf, ds.in_acc.view_of(), 0, cl, mut om, 0, ul, ds.dict, mut ds.worker, false)
+            let is_lrm_stream = (ds.hdr_flags & STR5_HFL_LONG_RANGE) != 0 || ds.cur_ctf == CODEC_LRM
+            if is_lrm_stream {
+                if ds.lrm_ring.allocated_bytes() == 0 { ds.lrm_ring.ensure(LRM_DEF_WIN_LOG) }
+                if (ds.cur_ffl & 1) != 0 { ds.lrm_ring.reset() }
+            }
+            let dst_st: Status = if ds.cur_ctf == CODEC_LRM {
+                lrm_decode_frame_ring_st(ds.in_acc.view_of(), 0, cl, mut om, ul, ds.dict, mut ds.worker, mut ds.lrm_ring, false)
+            } else {
+                decompress_one_frame_payload_st(ds.cur_ctf, ds.in_acc.view_of(), 0, cl, mut om, 0, ul, ds.dict, mut ds.worker, false)
+            }
             if dst_st != .Ok {
                 return dst_st
             }
+            if is_lrm_stream { ds.lrm_ring.push_slice(ds.out_stage.view_of()[0..ul]) }
             if (ds.cur_ffl & 2) != 0 || (ds.hdr_flags & 4) != 0 {
                 let h64 = frame_hash64(ds.out_stage.view_of(), ds.exp_seq)
                 if (ds.cur_ffl & 2) != 0 && h64.to_u32() != ds.cur_fh32 { return .ChecksumMismatch }
@@ -4857,7 +5406,7 @@ pub fn abi_stream_enc_init(
     profile_id: u8, flags: u32, block_size: u32, pledged_size: u64,
 ) -> i64 {
     if dst_hdr.len() < STR5_HDR_BYTES { return status_code(.DstTooSmall).to_i64() }
-    if (flags & FLAG_WRITE_SEEK_TBL) != 0 { return status_code(.InvalidArg).to_i64() }
+    if (flags & (FLAG_WRITE_SEEK_TBL | FLAG_LONG_RANGE)) != 0 { return status_code(.InvalidArg).to_i64() }
     let .Some(prof0) = profile_from_u8(profile_id) else { return status_code(.InvalidArg).to_i64() }
     let prof = if prof0 == .Auto { Profile.Fast } else { prof0 }
     let dict_id: u32 = if dict_bytes.len() == 0 {
@@ -5008,6 +5557,7 @@ pub fn abi_stream_dec_init(mut st: StreamStateC, hdr32: [u8], dict_bytes: [u8]) 
         .Err(e) => return status_code(e)
     }
     if info.format != .Str5 { return status_code(.CorruptHeader) }
+    if (info.flags & STR5_HFL_LONG_RANGE.to_u32()) != 0 { return status_code(.UnsupportedTransform) }
     if info.dict_id != 0 {
         if dict_bytes.len() == 0 { return status_code(.MissingDict) }
         let .Some(d) = Dict.from_bytes(dict_bytes) else { return status_code(.InvalidArg) }

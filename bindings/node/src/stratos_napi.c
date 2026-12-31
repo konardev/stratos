@@ -26,8 +26,10 @@
 #    include "stratos.h"
 #  elif __has_include("stratos_blood.h")
 #    include "stratos_blood.h"
+#  elif __has_include("stratos_core.h")
+#    include "stratos_core.h"
 #  else
-#    error "stratos_napi.c requires stratos.h or stratos_blood.h in the include path"
+#    error "stratos_napi.c requires stratos.h, stratos_blood.h, or stratos_core.h in the include path"
 #  endif
 #else
 #  include "stratos.h"

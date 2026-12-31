@@ -87,6 +87,7 @@ enum class Flags : std::uint32_t {
     FrameCheck32 = 1u << 1,
     StreamDigest = 1u << 2,
     ForceStride = 1u << 5,
+    LongRange = 1u << 6,
     DefaultStorage = (1u << 0) | (1u << 1) | (1u << 2),
 };
 

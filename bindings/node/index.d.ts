@@ -53,6 +53,7 @@ export declare const Flag: Readonly<{
   FRAME_CHECK_32: 2;
   STREAM_DIGEST: 4;
   FORCE_STRIDE: 32;
+  LONG_RANGE: 64;
   DEFAULT_STORAGE: 7;
 }>;
 

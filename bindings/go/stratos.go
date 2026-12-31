@@ -14,7 +14,8 @@
 package stratos
 
 /*
-#cgo !stratos_custom_ldflags LDFLAGS: -lstratos
+#cgo !stratos_custom_ldflags,!stratos_core LDFLAGS: -lstratos
+#cgo !stratos_custom_ldflags,stratos_core LDFLAGS: -lstratos_core
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -159,6 +160,7 @@ const (
 	FlagFrameCheck32   Flags = 1 << 1
 	FlagStreamDigest   Flags = 1 << 2
 	FlagForceStride    Flags = 1 << 5
+	FlagLongRange      Flags = 1 << 6
 	FlagDefaultStorage Flags = FlagWriteSeekTbl | FlagFrameCheck32 | FlagStreamDigest
 )
 

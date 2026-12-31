@@ -72,6 +72,7 @@ class Flag(IntFlag):
     FRAME_CHECK_32 = 1 << 1
     STREAM_DIGEST = 1 << 2
     FORCE_STRIDE = 1 << 5
+    LONG_RANGE = 1 << 6
     DEFAULT_STORAGE = WRITE_SEEK_TBL | FRAME_CHECK_32 | STREAM_DIGEST
 
 

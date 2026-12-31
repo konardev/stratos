@@ -1,0 +1,676 @@
+/// Universal Bounded Long-Range Matching (`CODEC_LRM = 6`, `FLAG_LONG_RANGE`, `<= 32 MiB` default / `<= 64 MiB` max window).
+/// Pure-Blood, zero `unsafe`, strictly bounded receiver memory (`<= 128 MiB` total), 100% inside `stratos-core`.
+namespace stratos
+
+pub const LRM_DEF_WIN_LOG: u8 = 25          // 32 MiB default history window
+pub const LRM_MIN_WIN_LOG: u8 = 18          // 256 KiB min
+pub const LRM_MAX_WIN_LOG: u8 = 26          // 64 MiB hard ceiling (keeps receiver RAM strictly <= 128 MiB)
+pub const LRM_FLAG_RESET_HIST: u8 = 1       // Resets sliding history before this frame (STSK seek sync boundary)
+pub const LRM_HDR_BYTES: u64 = 20
+pub const LRM_MIN_MATCH: u64 = 12
+pub const LRM_HTAB_BUCKETS: u64 = 1_048_576 // 2^20 buckets x 2-way u32 = 8 MiB encoder table
+pub const LRM_HTAB_MASK: u64 = 1_048_575
+pub const LRM_POS_REBASE_LIM: u64 = 0x7FFF_0000
+pub const LRM_POS_REBASE_SHIFT: u64 = 0x4000_0000
+
+@derive(Copy)
+pub struct LrmHdr {
+    pub w_log: u8
+    pub inner_ctf: u8
+    pub tok_codec: u8
+    pub lrm_flags: u8
+    pub lit_ulen: u32
+    pub tok_clen: u32
+    pub tok_ulen: u32
+    pub n_toks: u32
+}
+
+pub struct LrmRing {
+    pub buf: Vec<u8>
+    pub w_log: u8
+    pub mask: u64
+    pub pos: u64
+    pub avail: u64
+}
+
+pub fn LrmRing.new(w_log: u8) -> LrmRing {
+    let wl = if w_log < LRM_MIN_WIN_LOG { LRM_MIN_WIN_LOG } else if w_log > LRM_MAX_WIN_LOG { LRM_MAX_WIN_LOG } else { w_log }
+    let cap = 1u64 << wl.to_u64()
+    LrmRing { buf: Vec.filled(cap, 0u8), w_log: wl, mask: cap - 1, pos: 0, avail: 0 }
+}
+
+pub fn LrmRing.empty() -> LrmRing {
+    LrmRing { buf: [], w_log: 0, mask: 0, pos: 0, avail: 0 }
+}
+
+pub fn LrmRing.allocated_bytes(r: LrmRing) -> u64 { r.buf.len() }
+
+pub fn LrmRing.reset(mut r: LrmRing) {
+    r.pos = 0
+    r.avail = 0
+}
+
+@overflow(wrap)
+pub fn LrmRing.ensure(mut r: LrmRing, w_log: u8) {
+    let wl = if w_log < LRM_MIN_WIN_LOG { LRM_MIN_WIN_LOG } else if w_log > LRM_MAX_WIN_LOG { LRM_MAX_WIN_LOG } else { w_log }
+    let need = 1u64 << wl.to_u64()
+    if r.buf.len() < need {
+        r.buf = Vec.filled(need, 0u8)
+        r.w_log = wl
+        r.mask = need - 1
+        r.pos = 0
+        r.avail = 0
+    }
+}
+
+@overflow(wrap)
+pub fn LrmRing.push_slice(mut r: LrmRing, data: [u8]) {
+    let cap = r.buf.len()
+    if cap == 0 || data.len() == 0 { return }
+    let n = data.len()
+    if n >= cap {
+        let bm = r.buf.items.slice_mut(0, cap)
+        copy_bytes(mut bm, 0, data, n - cap, cap)
+        r.pos = 0
+        r.avail = cap
+        return
+    }
+    let first = std.num.min(n, cap - r.pos)
+    let bm = r.buf.items.slice_mut(0, cap)
+    copy_bytes(mut bm, r.pos, data, 0, first)
+    if first < n {
+        copy_bytes(mut bm, 0, data, first, n - first)
+    }
+    r.pos = (r.pos + n) & r.mask
+    let na = r.avail + n
+    r.avail = if na > cap { cap } else { na }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lrm_put_uvarint(mut b: std.bytes.Bytes, v_in: u64) {
+    let v = v_in
+    while v >= 128 {
+        b.push_byte(((v & 127) | 128).to_u8())
+        v >>= 7
+    }
+    b.push_byte(v.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lrm_get_uvarint(src: [u8], mut pos: u64, lim: u64) -> Option<u64> {
+    let res: u64 = 0
+    let sh: u64 = 0
+    while pos < lim {
+        let byte = src[pos].to_u64()
+        pos += 1
+        res |= (byte & 127) << sh
+        if (byte & 128) == 0 { return .Some(res) }
+        sh += 7
+        if sh >= 63 { return .None }
+    }
+    .None
+}
+
+pub struct LrmEncCtx {
+    pub htab: Vec<u32>
+    pub win_log: u8
+    pub win_sz: u64
+    pub base_shift: u64
+    pub sync_floor: u64
+}
+
+pub fn LrmEncCtx.new(w_log: u8) -> LrmEncCtx {
+    let wl = if w_log < LRM_MIN_WIN_LOG { LRM_MIN_WIN_LOG } else if w_log > LRM_MAX_WIN_LOG { LRM_MAX_WIN_LOG } else { w_log }
+    LrmEncCtx {
+        htab: Vec.filled(LRM_HTAB_BUCKETS * 2, 0u32),
+        win_log: wl,
+        win_sz: 1u64 << wl.to_u64(),
+        base_shift: 0,
+        sync_floor: 0,
+    }
+}
+
+pub fn LrmEncCtx.empty() -> LrmEncCtx {
+    LrmEncCtx { htab: [], win_log: 0, win_sz: 0, base_shift: 0, sync_floor: 0 }
+}
+
+pub fn LrmEncCtx.allocated_bytes(c: LrmEncCtx) -> u64 { c.htab.len() * 4 }
+
+pub fn LrmEncCtx.reset_at(mut c: LrmEncCtx, abs_pos: u64) {
+    c.sync_floor = abs_pos
+    c.base_shift = abs_pos
+    if c.htab.len() > 0 {
+        let hm = c.htab.items.slice_mut(0, c.htab.len())
+        for i in 0..hm.len() { hm[i] = 0u32 }
+    }
+}
+
+@overflow(wrap)
+priv fn LrmEncCtx.maybe_rebase(mut c: LrmEncCtx, cur_abs: u64) {
+    if cur_abs < c.base_shift || cur_abs - c.base_shift < LRM_POS_REBASE_LIM { return }
+    let shift = LRM_POS_REBASE_SHIFT.to_u32()
+    let hm = c.htab.items.slice_mut(0, c.htab.len())
+    for i in 0..hm.len() {
+        let v = hm[i]
+        hm[i] = if v > shift { v - shift } else { 0u32 }
+    }
+    c.base_shift += LRM_POS_REBASE_SHIFT
+}
+
+pub struct LrmScanOut {
+    pub lit_buf: Vec<u8>
+    pub tok_raw: Vec<u8>
+    pub n_toks: u32
+    pub matched_bytes: u64
+    pub reset_hist: bool
+}
+
+/// Fast 8-byte vectorized match-length extension inside contiguous `src[0..f_end]`.
+@inline(always)
+@overflow(wrap)
+priv fn lrm_match_fwd_contig(src: [u8], a: u64, b: u64, lim: u64) -> u64 {
+    let l: u64 = 12
+    while b + l + 8 <= lim {
+        let diff = std.bytes.load_u64_le(src, a + l) ^ std.bytes.load_u64_le(src, b + l)
+        if diff != 0 {
+            return l + (diff.trailing_zeros() >> 3)
+        }
+        l += 8
+    }
+    while b + l < lim && src[a + l] == src[b + l] { l += 1 }
+    l
+}
+
+/// Scans frame `src[f_start..f_end]` against history `[hist_floor..f_end]` using shift-invariant
+/// content-defined `(h & cdp_mask) == 0` fingerprinting (`0` extra ring copy, `8 MiB` table!).
+/// Updates `ctx.htab` so subsequent frames can match into this frame at ANY byte alignment.
+@overflow(wrap)
+pub fn lrm_scan_oneshot(
+    mut ctx: LrmEncCtx, src: [u8], f_start: u64, f_end: u64,
+    cdp_mask: u64, intra_min_dist: u64, intra_min_len: u64, reset_hist: bool,
+) -> LrmScanOut {
+    let flen = f_end - f_start
+    if reset_hist { ctx.reset_at(f_start) }
+    ctx.maybe_rebase(f_end)
+    if flen < 64 || ctx.htab.len() < LRM_HTAB_BUCKETS * 2 {
+        return LrmScanOut { lit_buf: [], tok_raw: [], n_toks: 0, matched_bytes: 0, reset_hist }
+    }
+    let hist_floor = if f_start > ctx.win_sz {
+        std.num.max(ctx.sync_floor, f_start - ctx.win_sz)
+    } else {
+        ctx.sync_floor
+    }
+    let lit_b = std.bytes.Bytes.with_capacity(flen)
+    let tok_b = std.bytes.Bytes.with_capacity(std.num.min(flen / 4 + 64, 65_536))
+    let hm = ctx.htab.items.slice_mut(0, LRM_HTAB_BUCKETS * 2)
+    let lit_start = f_start
+    let last_dist: u64 = 0
+    let n_toks: u32 = 0
+    let matched_bytes: u64 = 0
+    let pos = f_start
+    let scan_lim = f_end - 12
+
+    while pos <= scan_lim {
+        let w0 = std.bytes.load_u64_le(src, pos)
+        let w1 = std.bytes.load_u32_le(src, pos + 8)
+        let raw_h = ((w0 ^ (w1.to_u64() * 0x9E37_79B9_7F4A_7C15)) * 0xBF58_476D_1CE4_E5B9) >> 32
+        if (raw_h & cdp_mask) != 0 {
+            pos += 1
+            continue
+        }
+        let bkt = ((raw_h >> 12) & LRM_HTAB_MASK) * 2
+        let s0 = hm[bkt]
+        let s1 = hm[bkt + 1]
+        let enc_cur = (pos - ctx.base_shift + 1).to_u32()
+        hm[bkt + 1] = s0
+        hm[bkt] = enc_cur
+
+        let best_len: u64 = 0
+        let best_cand: u64 = 0
+        let best_back: u64 = 0
+        let slots = [s0, s1]
+        for si in 0..2u64 {
+            let sv = slots[si]
+            if sv == 0 { continue }
+            let cand = ctx.base_shift + (sv - 1).to_u64()
+            if cand >= pos || cand < hist_floor { continue }
+            let dist = pos - cand
+            if dist > ctx.win_sz { continue }
+            if cand >= f_start && dist < intra_min_dist { continue }
+            if std.bytes.load_u64_le(src, cand) != w0 || std.bytes.load_u32_le(src, cand + 8) != w1 { continue }
+            let back: u64 = 0
+            while pos - back > lit_start && cand - back > hist_floor && src[cand - back - 1] == src[pos - back - 1] {
+                back += 1
+            }
+            let fwd = lrm_match_fwd_contig(src, cand, pos, f_end)
+            let tot = back + fwd
+            let m_cand = cand - back
+            let ok_len = if m_cand < f_start {
+                tot >= 16
+            } else {
+                dist >= intra_min_dist && tot >= intra_min_len
+            }
+            if ok_len && tot > best_len {
+                best_len = tot
+                best_cand = m_cand
+                best_back = back
+            }
+        }
+        if best_len > 0 {
+            let m_start = pos - best_back
+            let dist = m_start - best_cand
+            let lit_len = m_start - lit_start
+            if lit_len > 0 { lit_b.push_bytes(src[lit_start..m_start]) }
+            lrm_put_uvarint(mut tok_b, lit_len)
+            lrm_put_uvarint(mut tok_b, if dist == last_dist { 0 } else { dist })
+            lrm_put_uvarint(mut tok_b, best_len - LRM_MIN_MATCH)
+            last_dist = dist
+            n_toks += 1
+            matched_bytes += best_len
+            let m_end = m_start + best_len
+            // Sparse content-defined indexing inside long matches so future frames match shifted sub-blocks too!
+            let idx_p = pos + 32
+            let idx_step: u64 = if best_len > 4_096 { 16 } else { 4 }
+            while idx_p + 12 <= m_end {
+                let iw0 = std.bytes.load_u64_le(src, idx_p)
+                let iw1 = std.bytes.load_u32_le(src, idx_p + 8)
+                let irh = ((iw0 ^ (iw1.to_u64() * 0x9E37_79B9_7F4A_7C15)) * 0xBF58_476D_1CE4_E5B9) >> 32
+                if (irh & cdp_mask) == 0 {
+                    let ib = ((irh >> 12) & LRM_HTAB_MASK) * 2
+                    hm[ib + 1] = hm[ib]
+                    hm[ib] = (idx_p - ctx.base_shift + 1).to_u32()
+                }
+                idx_p += idx_step
+            }
+            lit_start = m_end
+            pos = m_end
+        } else {
+            pos += 1
+        }
+    }
+    if n_toks > 0 && lit_start < f_end {
+        lit_b.push_bytes(src[lit_start..f_end])
+    }
+    LrmScanOut {
+        lit_buf: std.bytes.Bytes.into_vec(move lit_b),
+        tok_raw: std.bytes.Bytes.into_vec(move tok_b),
+        n_toks,
+        matched_bytes,
+        reset_hist,
+    }
+}
+
+/// Reads a byte at virtual stream coordinate `abs_p` across `[ring | blk]`.
+@inline(always)
+@overflow(wrap)
+priv fn lrm_ring_byte(ring: LrmRing, blk: [u8], f_start: u64, abs_p: u64) -> u8 {
+    if abs_p >= f_start {
+        blk[abs_p - f_start]
+    } else {
+        let back = f_start - abs_p
+        ring.buf[(ring.pos + ring.buf.len() - back) & ring.mask]
+    }
+}
+
+/// Streaming shift-invariant LRM scanner over `LrmRing` (`<= 32 MiB`) + current frame `blk[0..flen]`.
+@overflow(wrap)
+pub fn lrm_scan_ring(
+    mut ctx: LrmEncCtx, ring: LrmRing, blk: [u8], f_start: u64,
+    cdp_mask: u64, intra_min_dist: u64, intra_min_len: u64, reset_hist: bool,
+) -> LrmScanOut {
+    let flen = blk.len()
+    let f_end = f_start + flen
+    if reset_hist { ctx.reset_at(f_start) }
+    ctx.maybe_rebase(f_end)
+    if flen < 64 || ctx.htab.len() < LRM_HTAB_BUCKETS * 2 {
+        return LrmScanOut { lit_buf: [], tok_raw: [], n_toks: 0, matched_bytes: 0, reset_hist }
+    }
+    let ring_avail = if reset_hist { 0u64 } else { ring.avail }
+    let hist_floor = std.num.max(ctx.sync_floor, if f_start > ring_avail { f_start - ring_avail } else { 0 })
+    let lit_b = std.bytes.Bytes.with_capacity(flen)
+    let tok_b = std.bytes.Bytes.with_capacity(std.num.min(flen / 4 + 64, 65_536))
+    let hm = ctx.htab.items.slice_mut(0, LRM_HTAB_BUCKETS * 2)
+    let lit_start = f_start
+    let last_dist: u64 = 0
+    let n_toks: u32 = 0
+    let matched_bytes: u64 = 0
+    let rel: u64 = 0
+    let scan_lim = flen - 12
+
+    while rel <= scan_lim {
+        let pos = f_start + rel
+        let w0 = std.bytes.load_u64_le(blk, rel)
+        let w1 = std.bytes.load_u32_le(blk, rel + 8)
+        let raw_h = ((w0 ^ (w1.to_u64() * 0x9E37_79B9_7F4A_7C15)) * 0xBF58_476D_1CE4_E5B9) >> 32
+        if (raw_h & cdp_mask) != 0 {
+            rel += 1
+            continue
+        }
+        let bkt = ((raw_h >> 12) & LRM_HTAB_MASK) * 2
+        let s0 = hm[bkt]
+        let s1 = hm[bkt + 1]
+        hm[bkt + 1] = s0
+        hm[bkt] = (pos - ctx.base_shift + 1).to_u32()
+
+        let best_len: u64 = 0
+        let best_cand: u64 = 0
+        let best_back: u64 = 0
+        let slots = [s0, s1]
+        for si in 0..2u64 {
+            let sv = slots[si]
+            if sv == 0 { continue }
+            let cand = ctx.base_shift + (sv - 1).to_u64()
+            if cand >= pos || cand < hist_floor { continue }
+            let dist = pos - cand
+            if dist > ctx.win_sz { continue }
+            if cand >= f_start && dist < intra_min_dist { continue }
+            let m12 = true
+            for k in 0..12u64 {
+                if lrm_ring_byte(ring, blk, f_start, cand + k) != blk[rel + k] { m12 = false; break }
+            }
+            if !m12 { continue }
+            let back: u64 = 0
+            while pos - back > lit_start && cand - back > hist_floor
+                && lrm_ring_byte(ring, blk, f_start, cand - back - 1) == blk[rel - back - 1]
+            {
+                back += 1
+            }
+            let fwd: u64 = 12
+            while rel + fwd < flen && lrm_ring_byte(ring, blk, f_start, cand + fwd) == blk[rel + fwd] {
+                fwd += 1
+            }
+            let tot = back + fwd
+            let m_cand = cand - back
+            let ok_len = if m_cand < f_start {
+                tot >= 16
+            } else {
+                dist >= intra_min_dist && tot >= intra_min_len
+            }
+            if ok_len && tot > best_len {
+                best_len = tot
+                best_cand = m_cand
+                best_back = back
+            }
+        }
+        if best_len > 0 {
+            let m_start = pos - best_back
+            let dist = m_start - best_cand
+            let lit_len = m_start - lit_start
+            if lit_len > 0 { lit_b.push_bytes(blk[lit_start - f_start..m_start - f_start]) }
+            lrm_put_uvarint(mut tok_b, lit_len)
+            lrm_put_uvarint(mut tok_b, if dist == last_dist { 0 } else { dist })
+            lrm_put_uvarint(mut tok_b, best_len - LRM_MIN_MATCH)
+            last_dist = dist
+            n_toks += 1
+            matched_bytes += best_len
+            let m_end_rel = (m_start - f_start) + best_len
+            let idx_r = rel + 32
+            let idx_step: u64 = if best_len > 4_096 { 16 } else { 4 }
+            while idx_r + 12 <= m_end_rel {
+                let iw0 = std.bytes.load_u64_le(blk, idx_r)
+                let iw1 = std.bytes.load_u32_le(blk, idx_r + 8)
+                let irh = ((iw0 ^ (iw1.to_u64() * 0x9E37_79B9_7F4A_7C15)) * 0xBF58_476D_1CE4_E5B9) >> 32
+                if (irh & cdp_mask) == 0 {
+                    let ib = ((irh >> 12) & LRM_HTAB_MASK) * 2
+                    hm[ib + 1] = hm[ib]
+                    hm[ib] = (f_start + idx_r - ctx.base_shift + 1).to_u32()
+                }
+                idx_r += idx_step
+            }
+            lit_start = f_start + m_end_rel
+            rel = m_end_rel
+        } else {
+            rel += 1
+        }
+    }
+    if n_toks > 0 && lit_start < f_end {
+        lit_b.push_bytes(blk[lit_start - f_start..flen])
+    }
+    LrmScanOut {
+        lit_buf: std.bytes.Bytes.into_vec(move lit_b),
+        tok_raw: std.bytes.Bytes.into_vec(move tok_b),
+        n_toks,
+        matched_bytes,
+        reset_hist,
+    }
+}
+
+/// Packs a `CODEC_LRM` (`ctf = 6`) frame payload into `dst[d_at..d_end]`.
+/// Returns total payload bytes written, or `0` if destination is too small.
+@overflow(wrap)
+pub fn lrm_pack_payload(
+    w_log: u8, inner_ctf: u8, reset_hist: bool,
+    lit_ulen: u64, n_toks: u32, tok_raw: [u8],
+    lit_comp: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut dws: DcEncWs,
+) -> u64 {
+    let tok_ulen = tok_raw.len()
+    let tok_codec: u8 = 0
+    let tok_buf = Vec.filled(tok_ulen + 64, 0u8)
+    let tok_clen = tok_ulen
+    if tok_ulen >= 64 {
+        let tm = tok_buf.items.slice_mut(0, tok_ulen + 64)
+        let dc = dc_compress(tok_raw, mut tm, 0, tok_ulen, mut dws, .Fast)
+        if dc > 0 && dc < tok_ulen {
+            tok_codec = 1
+            tok_clen = dc
+        }
+    }
+    let tot = LRM_HDR_BYTES + tok_clen + lit_comp.len()
+    if d_at + tot > d_end || d_end > dst.len() { return 0 }
+    dst[d_at] = ((w_log - LRM_MIN_WIN_LOG) << 4)
+    dst[d_at + 1] = inner_ctf
+    dst[d_at + 2] = tok_codec
+    dst[d_at + 3] = if reset_hist { LRM_FLAG_RESET_HIST } else { 0u8 }
+    std.bytes.store_u32_le_slice(mut dst, d_at + 4, lit_ulen.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 8, tok_clen.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 12, tok_ulen.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, d_at + 16, n_toks)
+    if tok_clen > 0 {
+        if tok_codec == 1 {
+            copy_bytes(mut dst, d_at + LRM_HDR_BYTES, tok_buf, 0, tok_clen)
+        } else {
+            copy_bytes(mut dst, d_at + LRM_HDR_BYTES, tok_raw, 0, tok_clen)
+        }
+    }
+    if lit_comp.len() > 0 {
+        copy_bytes(mut dst, d_at + LRM_HDR_BYTES + tok_clen, lit_comp, 0, lit_comp.len())
+    }
+    tot
+}
+
+/// Strictly validates the 20-byte `CODEC_LRM` payload header (100% fuzz-proof, OOM-safe).
+@overflow(wrap)
+pub fn lrm_parse_hdr(src: [u8], s_at: u64, s_end: u64, frame_ulen: u64) -> Result<LrmHdr, Status> {
+    if s_end < s_at || s_end > src.len() || s_end - s_at < LRM_HDR_BYTES { return .Err(.CorruptPayload) }
+    let pay_len = s_end - s_at
+    let vw = src[s_at]
+    if (vw & 0x0F) != 0 { return .Err(.CorruptPayload) }
+    let w_log = LRM_MIN_WIN_LOG + (vw >> 4)
+    if w_log > LRM_MAX_WIN_LOG { return .Err(.CorruptPayload) }
+    let inner_ctf = src[s_at + 1]
+    if inner_ctf > CODEC_TURBO { return .Err(.CorruptPayload) }
+    let tok_codec = src[s_at + 2]
+    let lrm_flags = src[s_at + 3]
+    if tok_codec > 1 || (lrm_flags & 0xFE) != 0 { return .Err(.CorruptPayload) }
+    let lit_ulen = std.bytes.load_u32_le(src, s_at + 4)
+    let tok_clen = std.bytes.load_u32_le(src, s_at + 8)
+    let tok_ulen = std.bytes.load_u32_le(src, s_at + 12)
+    let n_toks = std.bytes.load_u32_le(src, s_at + 16)
+    if lit_ulen.to_u64() > frame_ulen { return .Err(.CorruptPayload) }
+    if n_toks.to_u64() > frame_ulen / LRM_MIN_MATCH { return .Err(.CorruptPayload) }
+    if tok_ulen.to_u64() > n_toks.to_u64() * 16 + 16 { return .Err(.CorruptPayload) }
+    if tok_codec == 0 && tok_clen != tok_ulen { return .Err(.CorruptPayload) }
+    if LRM_HDR_BYTES + tok_clen.to_u64() > pay_len { return .Err(.CorruptPayload) }
+    if lit_ulen == 0 && LRM_HDR_BYTES + tok_clen.to_u64() != pay_len { return .Err(.CorruptPayload) }
+    .Ok(LrmHdr { w_log, inner_ctf, tok_codec, lrm_flags, lit_ulen, tok_clen, tok_ulen, n_toks })
+}
+
+/// Decodes the token stream from a validated `CODEC_LRM` payload.
+@overflow(wrap)
+pub fn lrm_decode_tokens(src: [u8], s_at: u64, hdr: LrmHdr, mut dws: DcDecWs) -> Result<Vec<u8>, Status> {
+    let tu = hdr.tok_ulen.to_u64()
+    if tu == 0 { return .Ok([]) }
+    let t_start = s_at + LRM_HDR_BYTES
+    let t_end = t_start + hdr.tok_clen.to_u64()
+    let out = Vec.filled(tu, 0u8)
+    let om = out.items.slice_mut(0, tu)
+    if hdr.tok_codec == 0 {
+        copy_bytes(mut om, 0, src, t_start, tu)
+        return .Ok(move out)
+    }
+    if !dc_decompress(src, t_start, t_end, mut om, 0, tu, mut dws) {
+        return .Err(.CorruptPayload)
+    }
+    .Ok(move out)
+}
+
+/// Stitches a decoded LRM frame directly into contiguous `dst[out_off .. out_off + frame_ulen]`,
+/// reading long-range matches directly from `dst[hist_floor .. out_off + cur]` (ZERO extra ring allocation!).
+@overflow(wrap)
+pub fn lrm_stitch_oneshot(
+    hdr: LrmHdr, tok_bytes: [u8], lit_bytes: [u8],
+    mut dst: [u8], out_off: u64, frame_ulen: u64, hist_floor: u64,
+) -> Status {
+    let win_sz = 1u64 << hdr.w_log.to_u64()
+    let eff_floor = if (hdr.lrm_flags & LRM_FLAG_RESET_HIST) != 0 {
+        out_off
+    } else if out_off > win_sz {
+        std.num.max(hist_floor, out_off - win_sz)
+    } else {
+        hist_floor
+    }
+    let lit_n = hdr.lit_ulen.to_u64()
+    let tok_n = hdr.tok_ulen.to_u64()
+    if lit_bytes.len() < lit_n || tok_bytes.len() < tok_n || out_off + frame_ulen > dst.len() {
+        return .CorruptPayload
+    }
+    let tpos: u64 = 0
+    let lpos: u64 = 0
+    let opos: u64 = 0
+    let last_dist: u64 = 0
+    for _ in 0..hdr.n_toks.to_u64() {
+        let .Some(ll) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let .Some(dc) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let .Some(ml_m12) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let dist = if dc == 0 { last_dist } else { dc }
+        let mlen = ml_m12 + LRM_MIN_MATCH
+        if dist == 0 || dist > win_sz || mlen < LRM_MIN_MATCH { return .CorruptPayload }
+        if ll > lit_n - lpos || ll > frame_ulen - opos { return .CorruptPayload }
+        if ll > 0 {
+            copy_bytes(mut dst, out_off + opos, lit_bytes, lpos, ll)
+            lpos += ll; opos += ll
+        }
+        let abs_cur = out_off + opos
+        if mlen > frame_ulen - opos || abs_cur < eff_floor || dist > abs_cur - eff_floor {
+            return .CorruptPayload
+        }
+        let src_at = abs_cur - dist
+        if dist >= mlen {
+            // Non-overlapping in-buffer copy via tiny stack bounce if needed — wait: dst aliases itself, so use copy_overlap!
+            let k: u64 = 0
+            while k + 8 <= mlen {
+                let w = std.bytes.load_u64_le(dst, src_at + k)
+                std.bytes.store_u64_le_slice(mut dst, abs_cur + k, w)
+                k += 8
+            }
+            while k < mlen { dst[abs_cur + k] = dst[src_at + k]; k += 1 }
+        } else {
+            for k in 0..mlen { dst[abs_cur + k] = dst[src_at + k] }
+        }
+        opos += mlen
+        last_dist = dist
+    }
+    if tpos != tok_n { return .CorruptPayload }
+    let lrem = lit_n - lpos
+    if opos + lrem != frame_ulen { return .CorruptPayload }
+    if lrem > 0 { copy_bytes(mut dst, out_off + opos, lit_bytes, lpos, lrem) }
+    .Ok
+}
+
+/// Stitches a decoded LRM frame into `out_blk[0..frame_ulen]` using streaming `LrmRing` history!
+@overflow(wrap)
+pub fn lrm_stitch_ring(
+    hdr: LrmHdr, tok_bytes: [u8], lit_bytes: [u8],
+    ring: LrmRing, mut out_blk: [u8], frame_ulen: u64,
+) -> Status {
+    let win_sz = 1u64 << hdr.w_log.to_u64()
+    let ring_avail = if (hdr.lrm_flags & LRM_FLAG_RESET_HIST) != 0 { 0u64 } else { std.num.min(ring.avail, win_sz) }
+    let ring_cap = ring.buf.len()
+    let lit_n = hdr.lit_ulen.to_u64()
+    let tok_n = hdr.tok_ulen.to_u64()
+    if lit_bytes.len() < lit_n || tok_bytes.len() < tok_n || frame_ulen > out_blk.len() {
+        return .CorruptPayload
+    }
+    let tpos: u64 = 0
+    let lpos: u64 = 0
+    let opos: u64 = 0
+    let last_dist: u64 = 0
+    for _ in 0..hdr.n_toks.to_u64() {
+        let .Some(ll) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let .Some(dc) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let .Some(ml_m12) = lrm_get_uvarint(tok_bytes, mut tpos, tok_n) else { return .CorruptPayload }
+        let dist = if dc == 0 { last_dist } else { dc }
+        let mlen = ml_m12 + LRM_MIN_MATCH
+        if dist == 0 || dist > win_sz || mlen < LRM_MIN_MATCH { return .CorruptPayload }
+        if ll > lit_n - lpos || ll > frame_ulen - opos { return .CorruptPayload }
+        if ll > 0 {
+            copy_bytes(mut out_blk, opos, lit_bytes, lpos, ll)
+            lpos += ll; opos += ll
+        }
+        if mlen > frame_ulen - opos || dist > ring_avail + opos { return .CorruptPayload }
+        if dist <= opos {
+            let src_at = opos - dist
+            if dist >= mlen {
+                let k: u64 = 0
+                while k + 8 <= mlen {
+                    let w = std.bytes.load_u64_le(out_blk, src_at + k)
+                    std.bytes.store_u64_le_slice(mut out_blk, opos + k, w)
+                    k += 8
+                }
+                while k < mlen { out_blk[opos + k] = out_blk[src_at + k]; k += 1 }
+            } else {
+                for k in 0..mlen { out_blk[opos + k] = out_blk[src_at + k] }
+            }
+            opos += mlen
+        } else {
+            // Starts in `ring`, may wrap ring and continue into `out_blk[0..]`!
+            if ring_cap == 0 { return .CorruptPayload }
+            let rem = mlen
+            let d_rem = dist
+            while rem > 0 {
+                if d_rem > opos {
+                    let from_ring = d_rem - opos
+                    let take = std.num.min(rem, from_ring)
+                    let r_start = (ring.pos + ring_cap - from_ring) & ring.mask
+                    let p1 = std.num.min(take, ring_cap - r_start)
+                    copy_bytes(mut out_blk, opos, ring.buf, r_start, p1)
+                    if p1 < take { copy_bytes(mut out_blk, opos + p1, ring.buf, 0, take - p1) }
+                    opos += take; rem -= take
+                } else {
+                    let s_at = opos - d_rem
+                    let step_c = std.num.min(rem, d_rem)
+                    if step_c >= 8 && d_rem >= step_c {
+                        let k: u64 = 0
+                        while k + 8 <= step_c {
+                            let w = std.bytes.load_u64_le(out_blk, s_at + k)
+                            std.bytes.store_u64_le_slice(mut out_blk, opos + k, w)
+                            k += 8
+                        }
+                        while k < step_c { out_blk[opos + k] = out_blk[s_at + k]; k += 1 }
+                    } else {
+                        for k in 0..step_c { out_blk[opos + k] = out_blk[s_at + k] }
+                    }
+                    opos += step_c; rem -= step_c
+                }
+            }
+        }
+        last_dist = dist
+    }
+    if tpos != tok_n { return .CorruptPayload }
+    let lrem = lit_n - lpos
+    if opos + lrem != frame_ulen { return .CorruptPayload }
+    if lrem > 0 { copy_bytes(mut out_blk, opos, lit_bytes, lpos, lrem) }
+    .Ok
+}
