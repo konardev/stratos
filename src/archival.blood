@@ -89,19 +89,6 @@ priv fn arch_lzp_encode_raw(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u6
     (op, esc, n_matches)
 }
 
-@overflow(wrap)
-priv fn arch_lzp_encode(src: [u8], mut dst: [u8], mut ht: [u32], min_len: u64) -> (u64, u8) {
-    let n = src.len()
-    let (op, esc, n_matches) = arch_lzp_encode_raw(src, mut dst, mut ht, min_len)
-    if op == 0 || op >= n { return (0, esc) }
-    let saved = n - op
-    if op * 100 <= n * 94 || (n_matches > 0 && op * 1000 <= n * 990 && saved >= n_matches * 84) {
-        (op, esc)
-    } else {
-        (0, esc)
-    }
-}
-
 /// Adaptive LZP selector: prevents short-tag BWT fragmentation on XML/ChemDB/Samba (`xml` +0.23pp, `nci` +0.11pp, `samba` +0.04pp!)
 /// while preserving all long-match gains on `dickens`, `enwik8`, `ndjson`, `mozilla`, `ood1`!
 @overflow(wrap)
@@ -262,54 +249,57 @@ priv const LOGIT_STRETCH: [i16; 4096] = build_logit_tables().stretch
 priv const LOGIT_SQUASH: [u16; 4096] = build_logit_tables().squash
 
 // ============================================================================
-// 3. STRICTLY BOUNDED FUTURE-RANK QLFC-v8 (ARCHIVAL_MAX, 4/8-TILE PARALLEL)
-//    - 32 KiB L1D-hot `bi` + 196 KiB L2-hot `fp` + 4 KiB L1D-hot linearly interpolated 32-bin `sse`!
-//    - True 2-input logit mixing on `R_EXP`, `R_MANT_TOP`, `R_MANT3_LO`, `RUN_EXP`, `RUN_MANT`!
-//    - `mtf[4]` context on `R_EXP2`/`R_MANT2`, per-symbol `FP_R_MANT_LO_SYM`, & lower-variance `KT_SH_FP`!
+// 3. STRICTLY BOUNDED FUTURE-RANK QLFC-v10 (ARCHIVAL_MAX, 12-TILE PARALLEL)
+//    - 64 KiB `bi` (adds `is_alt`+`run1_streak` to `RUN_IS1`, 4-bit `r1_hist` to `R_IS1`, `is_alt` to `R23`)
+//    - 512 KiB L2-hot `fp` (zero-collision 14-bit ASCII bigrams on ALL hot pair/trans/exp/r23 tables +
+//      `(crc>0)`-conditioned `R_IS1_PAIR` & `(prev_r_cls2==0)`-conditioned `RUN_IS1_PAIR`!)
+//    - 5 KiB L1D-hot linearly interpolated bilinear dual-knot 32-bin `sse`!
 // ============================================================================
-priv const BI_LEN: u64 = 8_192            // 8192 x 4B = 32 KiB (100% L1D-resident!)
-priv const BI_MASK: u64 = 8_191
-priv const BI_R_IS1_LOC: u64 = 0          // 1024
-priv const BI_R_EXP_LOC: u64 = 1_024      // 1792  (256 x 7, includes prev_r_cls2!)
-priv const BI_R23_LOC: u64 = 2_816        // 512
-priv const BI_RUN_IS1_LOC: u64 = 3_328    // 1024
-priv const BI_RUN_EXP_LOC: u64 = 4_352    // 1408  (64 x 22)
-priv const BI_RUN_MANT_T: u64 = 5_760     // 512
-priv const BI_RUN_MANT: u64 = 6_272       // 484
-priv const BI_R_MANT: u64 = 7_168         // 1024  (crc>0:1 | el:2 | exp:3 | m_ctx:4)
+priv const BI_LEN: u64 = 16_384           // 16384 x 4B = 64 KiB
+priv const BI_MASK: u64 = 16_383
+priv const BI_R_IS1_LOC: u64 = 0          // 2048  (4-bit r1_hist!)
+priv const BI_R_EXP_LOC: u64 = 2_048      // 1792  (256 x 7, includes prev_r_cls2!)
+priv const BI_R23_LOC: u64 = 3_840        // 1024  (includes is_alt!)
+priv const BI_RUN_IS1_LOC: u64 = 4_864    // 2048  (includes is_alt!)
+priv const BI_RUN_EXP_LOC: u64 = 6_912    // 1408  (64 x 22)
+priv const BI_RUN_MANT_T: u64 = 8_320     // 512
+priv const BI_RUN_MANT: u64 = 8_832       // 484
+priv const BI_R_MANT: u64 = 10_240        // 1024  (crc>0:1 | el:2 | exp:3 | m_ctx:4)
 
-priv const FP_LEN: u64 = 131_072          // power-of-2 mask (1-cycle AND!); only 0..FP_USED touched & reset!
-priv const FP_MASK: u64 = 131_071
-priv const FP_USED: u64 = 126_976         // 126976 x 2B = 248 KiB active L2-hot footprint (0 extra alloc!)
-priv const FP_R_IS1_PAIR: u64 = 0         // 16384 (sym, next_s)
-priv const FP_R_IS1_TRANS: u64 = 16_384   // 8192  (prev_sym, sym)
-priv const FP_RUN_IS1_PAIR: u64 = 24_576  // 16384 (sym, next_s)
-priv const FP_RUN_IS1_TRANS: u64 = 40_960 // 8192  (prev_sym, sym)
-priv const FP_R_IS1_SYM: u64 = 49_152     // 1024  (su << 2 | crc)
-priv const FP_RUN_IS1_SYM: u64 = 50_176   // 1024  (su << 2 | lrl)
-priv const FP_R_EXP_SYM: u64 = 51_200     // 1792  (su * 7 + e)
-priv const FP_R23_SYM: u64 = 52_992       // 1024  (su << 2 | crc)
-priv const FP_R_EXP0_PAIR: u64 = 54_016   // 4096  (sym, mtf[3])
-priv const FP_R23_PAIR2: u64 = 58_112     // 4096  (sym, mtf[2])
-priv const FP_RUN_E0_PAIR: u64 = 62_208   // 2048  (unused legacy slot; RUN_E0 uses 8192 slot below)
-priv const FP_RUN_EXP_SYM: u64 = 64_256   // 2048  (su << 3 | min(e, 7))
-priv const FP_RUN_MANT1_SYM: u64 = 66_304 // 256   (su)
-priv const FP_R_EXP0_PAIR2: u64 = 66_560  // 4096  (sym, mtf[2])
-priv const FP_R23_PAIR3: u64 = 70_656     // 4096  (sym, mtf[3])
-priv const FP_R_MANT_TOP: u64 = 74_752    // 6144  (((exp-2) * 256 + su) << 2 | (m_ctx & 3))
-priv const FP_R_MANT3_LO: u64 = 80_896    // 1024  (su << 2 | (m_ctx - 4))
-priv const FP_RUN_MANT_SYM: u64 = 81_920  // 2048  (su << 3 | m_ctx)
-priv const FP_R_MANT_LO: u64 = 83_968     // 2048  (el:2 | (exp-4):2 | m_ctx:7)
-priv const FP_R_MANT2_P4: u64 = 86_016    // 4096  (sym, mtf[4]) for exp==2 b0!
-priv const FP_R_MANT_LO_SYM: u64 = 90_112 // 4096  (su << 4 | (exp-4):2 | b:2) per-symbol exp>=4!
-priv const FP_R_EXP2_P4: u64 = 94_208     // 4096  (sym, mtf[4]) for R_EXP e==2!
-priv const FP_RUN_E0_PAIR8: u64 = 98_304  // 8192  (sym, next_s) high-res for RUN_EXP e==0!
-priv const FP_RUN_E0_TRANS: u64 = 106_496 // 4096  (prev_sym, sym) for RUN_EXP e==0!
-priv const FP_RUN_E1_PAIR: u64 = 110_592  // 4096  (sym, next_s) for RUN_EXP e==1!
-priv const FP_R_MANT2_LO: u64 = 114_688   // 4096  (sym, mtf[4+2*b0]) for exp==2 b1!
-priv const FP_R_MANT2_HI: u64 = 118_784   // 4096  (sym, mtf[5+2*b0]) for exp==2 b1!
-priv const FP_R_MANT3_CAND: u64 = 122_880 // 4096  (sym, mtf[8+4*b0+2*b1]) for exp==3 b2!
-// Total FP used: 126,976 <= FP_LEN (0 extra heap!)
+priv const FP_LEN: u64 = 262_144          // power-of-2 mask (1-cycle AND!); 512 KiB L2-resident
+priv const FP_MASK: u64 = 262_143
+priv const FP_USED: u64 = 260_096
+priv const FP_R_IS1_PAIR: u64 = 0         // 16384 (UNSPLIT zero-collision pair14(sym, next_s)!)
+priv const FP_R_IS1_P2: u64 = 16_384      // 16384 (NEW 5th orthogonal predictor: pair14(sym, mtf[2])!)
+priv const FP_R_IS1_TRANS: u64 = 32_768   // 16384 (pair14(prev_sym, sym) - 0 ASCII collisions!)
+priv const FP_RUN_IS1_PAIR: u64 = 49_152  // 16384 (UNSPLIT zero-collision pair14(sym, next_s)!)
+priv const FP_RUN_IS1_PN: u64 = 65_536    // 16384 (NEW 5th orthogonal predictor: pair14(prev_sym, next_s)!)
+priv const FP_RUN_IS1_TRANS: u64 = 81_920 // 16384 (pair14(prev_sym, sym) - 0 ASCII collisions!)
+priv const FP_R_IS1_SYM: u64 = 98_304     // 1024  (su << 2 | crc)
+priv const FP_RUN_IS1_SYM: u64 = 99_328   // 1024  (su << 2 | lrl)
+priv const FP_R_EXP_SYM: u64 = 100_352    // 1792  (su * 7 + e)
+priv const FP_R23_SYM: u64 = 102_144      // 1024  (su << 2 | crc)
+priv const FP_R_EXP0_PAIR: u64 = 103_168  // 16384 (pair14(sym, mtf[3]) - 0 ASCII collisions!)
+priv const FP_R23_PAIR2: u64 = 119_552    // 16384 (pair14(sym, mtf[2]) - 0 ASCII collisions!)
+priv const FP_RUN_EXP_SYM: u64 = 135_936  // 2048  (su << 3 | min(e, 7))
+priv const FP_RUN_MANT1_SYM: u64 = 137_984// 256   (su)
+priv const FP_R_EXP0_PAIR2: u64 = 138_240 // 16384 (pair14(sym, mtf[2]) - 0 ASCII collisions!)
+priv const FP_R23_PAIR3: u64 = 154_624    // 16384 (pair14(sym, mtf[3]) - 0 ASCII collisions!)
+priv const FP_R_MANT_TOP: u64 = 171_008   // 6144  (((exp-2) * 256 + su) << 2 | (m_ctx & 3))
+priv const FP_R_MANT3_LO: u64 = 177_152   // 1024  (su << 2 | (m_ctx - 4))
+priv const FP_RUN_MANT_SYM: u64 = 178_176 // 2048  (su << 3 | m_ctx)
+priv const FP_R_MANT_LO: u64 = 180_224    // 2048  (el:2 | (exp-4):2 | m_ctx:7)
+priv const FP_R_MANT_LO_SYM: u64 = 182_272// 4096  (su << 4 | (exp-4):2 | b:2) per-symbol exp>=4!
+priv const FP_RUN_E0_PAIR8: u64 = 186_368 // 16384 (pair14(sym, next_s) - 0 ASCII collisions!)
+priv const FP_RUN_E0_TRANS: u64 = 202_752 // 8192  (pair13(prev_sym, sym))
+priv const FP_RUN_E1_PAIR: u64 = 210_944  // 8192  (pair13(sym, next_s))
+priv const FP_R_MANT2_P4: u64 = 219_136   // 8192  (pair13(sym, mtf[4]) for exp==2 b0!)
+priv const FP_R_EXP2_P4: u64 = 227_328    // 8192  (pair13(sym, mtf[4]) for R_EXP e==2!)
+priv const FP_R_MANT2_LO: u64 = 235_520   // 8192  (pair13(sym, mtf[4+2*b0]) for exp==2 b1!)
+priv const FP_R_MANT2_HI: u64 = 243_712   // 8192  (pair13(sym, mtf[5+2*b0]) for exp==2 b1!)
+priv const FP_R_MANT3_CAND: u64 = 251_904 // 4096 (& 4095 -> 256,000)
+priv const FP_R_EXP0_P4: u64 = 256_000    // 4096 (pair13(sym, mtf[4]) & 4095 for R_EXP0 5-way! -> 260,096 <= 262,144!)
+// Total FP used: 260,096 <= FP_LEN!
 
 priv const MIX_SSE_CTXS: u64 = 80         // 80 contexts x 32 bins = 2560 u16 = 5 KiB (1 cache line/ctx!)
 priv const SSE_LEN: u64 = 2_560
@@ -321,9 +311,9 @@ priv const KT_SH_BI1: [u8; 32] = [1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3
 priv const KT_SH_BI2: [u8; 32] = [1, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6]
 
 pub struct QlfcModel {
-    pub bi: Vec<u32>   // lazy-allocated 32 KiB ([cnt:5 | p_slow:12 | p_fast:12])
-    pub fp: Vec<u16>   // lazy-allocated 256 KiB (192 KiB active, 1-cycle & mask!)
-    pub sse: Vec<u16>  // lazy-allocated 4 KiB (64x32 L1D-hot linearly interpolated APM!)
+    pub bi: Vec<u32>   // lazy-allocated 64 KiB ([cnt:5 | p_slow:12 | p_fast:12])
+    pub fp: Vec<u16>   // lazy-allocated 512 KiB (L2-hot 1-cycle & mask!)
+    pub sse: Vec<u16>  // lazy-allocated 5 KiB (80x32 L1D-hot linearly interpolated APM!)
 }
 
 priv const BI_INIT: u32 = (2_048 << 12) | 2_048
@@ -341,8 +331,8 @@ pub fn QlfcModel.ensure(mut m: QlfcModel) {
 
 pub fn QlfcModel.reset(mut m: QlfcModel) {
     m.ensure()
-    let bs = m.bi.items.slice_mut(0, BI_LEN)
-    for i in 0..BI_LEN { bs[i] = BI_INIT }
+    let bs = m.bi.items.slice_mut(0, 11_264)
+    for i in 0..11_264u64 { bs[i] = BI_INIT }
     let fs = m.fp.items.slice_mut(0, FP_USED)
     for i in 0..FP_USED { fs[i] = FP_INIT }
     let ss = m.sse.items.slice_mut(0, SSE_LEN)
@@ -439,10 +429,10 @@ priv fn fp_update_slow(packed: u16, bit: u32) -> u16 {
     ((ncnt << 12) | cp).to_u16()
 }
 
-/// 1-cache-line 32-bin linearly interpolated L1D APM evaluation & nearest-knot commit!
+/// 1-cache-line 32-bin linearly interpolated L1D APM evaluation & bilinear dual-knot commit!
 @inline(always)
 @overflow(wrap)
-priv fn sse_eval_fast(sse: [u16], sctx: u64, ci: u64, p_raw: u32) -> (u32, u64) {
+priv fn sse_eval_fast(sse: [u16], sctx: u64, ci: u64, p_raw: u32) -> (u32, u64, u64, u32) {
     let cb = (if sctx < MIX_SSE_CTXS { sctx } else { 0 }) << 5
     let q = (ci >> 7) & 31
     let w = (ci & 127).to_u32()
@@ -453,16 +443,22 @@ priv fn sse_eval_fast(sse: [u16], sctx: u64, ci: u64, p_raw: u32) -> (u32, u64) 
     let p_sse = (p0 * (128 - w) + p1 * w) >> 11
     let p_out = (p_raw + p_sse * 3) >> 2
     let cp = if p_out < 1 { 1 } else if p_out > 4095 { 4095 } else { p_out }
-    let cidx = if w >= 64 { idx1 } else { idx0 }
-    (cp, cidx)
+    (cp, idx0, idx1, w)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn sse_commit_fast(mut sse: [u16], idx: u64, bit: u32) {
-    let a = if idx < SSE_LEN { idx } else { 0 }
+priv fn sse_commit_fast(mut sse: [u16], idx0: u64, idx1: u64, w: u32, bit: u32) {
+    let a = if idx0 < SSE_LEN { idx0 } else { 0 }
+    let b = if idx1 < SSE_LEN { idx1 } else { 0 }
     let v0 = sse[a].to_u32()
-    sse[a] = (if bit == 0 { v0 + ((65_535 - v0) >> 5) } else { v0 - (v0 >> 5) }).to_u16()
+    let v1 = sse[b].to_u32()
+    let sh0: u32 = if w < 64 { 5 } else { 6 }
+    let sh1: u32 = if w >= 64 { 5 } else { 6 }
+    sse[a] = (if bit == 0 { v0 + ((65_535 - v0) >> sh0) } else { v0 - (v0 >> sh0) }).to_u16()
+    if b != a {
+        sse[b] = (if bit == 0 { v1 + ((65_535 - v1) >> sh1) } else { v1 - (v1 >> sh1) }).to_u16()
+    }
 }
 
 /// True 2-input logit probability mixer (5/8 local + 3/8 symbol — zero linear-averaging Jensen loss!).
@@ -660,6 +656,35 @@ priv fn rc_enc_mix4_nosse(
 
 @inline(always)
 @overflow(wrap)
+priv fn rc_enc_mix5_sse(
+    mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64, ie: u64,
+    mut sse: [u16], sctx: u64, bit: u32, mut dst: [u8],
+) {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK; let m = ie & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]; let ve = fp[m]
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let e_has = (ve >> 12) != 0
+    let wa: i32 = 13 + (if c_has { 0 } else { 4 }) + (if d_has { 0 } else { 2 }) + (if e_has { 0 } else { 2 })
+    let wb: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 2 }) + (if e_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 6
+        + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 4
+        + LOGIT_STRETCH[fp_prob12(ve).to_u64() & 4095].to_i32() * 3) >> 5) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    rc.enc_prob(p_fin, bit, mut dst)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update_sh5(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+    fp[m] = fp_update(ve, bit)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn rc_enc_mix4_sse(
     mut rc: RangeEnc, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
     mut sse: [u16], sctx: u64, bit: u32, mut dst: [u8],
@@ -675,9 +700,9 @@ priv fn rc_enc_mix4_sse(
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
-    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
     rc.enc_prob(p_fin, bit, mut dst)
-    sse_commit_fast(mut sse, sidx, bit)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
     fp[k] = fp_update(vc, bit)
@@ -701,9 +726,9 @@ priv fn rc_enc_mix4_sse_sym(
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 3) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
-    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
     rc.enc_prob(p_fin, bit, mut dst)
-    sse_commit_fast(mut sse, sidx, bit)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
     fp[k] = fp_update(vc, bit)
@@ -889,6 +914,36 @@ priv fn rc_dec_mix4_nosse(
 
 @inline(always)
 @overflow(wrap)
+priv fn rc_dec_mix5_sse(
+    mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64, ie: u64,
+    mut sse: [u16], sctx: u64, src: [u8],
+) -> u32 {
+    let i = ia & BI_MASK; let j = ib & FP_MASK; let k = ic & FP_MASK; let l = id & FP_MASK; let m = ie & FP_MASK
+    let va = bi[i]; let vb = fp[j]; let vc = fp[k]; let vd = fp[l]; let ve = fp[m]
+    let c_has = (vc >> 12) != 0
+    let d_has = (vd >> 12) != 0
+    let e_has = (ve >> 12) != 0
+    let wa: i32 = 13 + (if c_has { 0 } else { 4 }) + (if d_has { 0 } else { 2 }) + (if e_has { 0 } else { 2 })
+    let wb: i32 = 7 + (if c_has { 0 } else { 2 }) + (if d_has { 0 } else { 2 }) + (if e_has { 0 } else { 1 })
+    let x = ((LOGIT_STRETCH[bi_prob12(va).to_u64() & 4095].to_i32() * wa
+        + LOGIT_STRETCH[fp_prob12(vb).to_u64() & 4095].to_i32() * wb
+        + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 6
+        + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 4
+        + LOGIT_STRETCH[fp_prob12(ve).to_u64() & 4095].to_i32() * 3) >> 5) + 2048
+    let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let bit = rc.dec_prob(p_fin, src)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
+    bi[i] = bi_update(va, bit)
+    fp[j] = fp_update_sh5(vb, bit)
+    fp[k] = fp_update(vc, bit)
+    fp[l] = fp_update(vd, bit)
+    fp[m] = fp_update(ve, bit)
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn rc_dec_mix4_sse(
     mut rc: RangeDec, mut bi: [u32], ia: u64, mut fp: [u16], ib: u64, ic: u64, id: u64,
     mut sse: [u16], sctx: u64, src: [u8],
@@ -904,9 +959,9 @@ priv fn rc_dec_mix4_sse(
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 2) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
-    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
     let bit = rc.dec_prob(p_fin, src)
-    sse_commit_fast(mut sse, sidx, bit)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
     fp[k] = fp_update(vc, bit)
@@ -931,9 +986,9 @@ priv fn rc_dec_mix4_sse_sym(
         + LOGIT_STRETCH[fp_prob12(vc).to_u64() & 4095].to_i32() * 3
         + LOGIT_STRETCH[fp_prob12(vd).to_u64() & 4095].to_i32() * 3) >> 4) + 2048
     let ci = if x < 0 { 0u64 } else if x > 4095 { 4095u64 } else { x.to_u64() }
-    let (p_fin, sidx) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
+    let (p_fin, s0, s1, sw) = sse_eval_fast(sse, sctx, ci, LOGIT_SQUASH[ci & 4095].to_u32())
     let bit = rc.dec_prob(p_fin, src)
-    sse_commit_fast(mut sse, sidx, bit)
+    sse_commit_fast(mut sse, s0, s1, sw, bit)
     bi[i] = bi_update(va, bit)
     fp[j] = fp_update_sh5(vb, bit)
     fp[k] = fp_update(vc, bit)
@@ -981,13 +1036,16 @@ priv fn qlfc_ema_lvl(ema: u32) -> u64 {
 @inline(always)
 @overflow(wrap)
 priv fn qlfc_pair14(a: u8, b: u8) -> u64 {
-    ((((a.to_u32() * 257) ^ (b.to_u32() * 37)) ^ (a.to_u32() << 6)) & 16_383).to_u64()
+    // 0 collisions across ALL 16,384 7-bit ASCII bigrams (eliminates 2,240 collisions vs legacy hash!)
+    let au = a.to_u32(); let bu = b.to_u32()
+    ((((au & 127) << 7) | (bu & 127)) ^ ((au >> 7) * 6_997) ^ ((bu >> 7) * 11_113) & 16_383).to_u64() & 16_383
 }
 
 @inline(always)
 @overflow(wrap)
 priv fn qlfc_pair13(a: u8, b: u8) -> u64 {
-    ((((a.to_u32() * 257) ^ (b.to_u32() * 37)) ^ (a.to_u32() << 5)) & 8_191).to_u64()
+    let ab = (a.to_u32() << 8) | b.to_u32()
+    (((ab * 2_654_435_761u32) >> 19) & 8_191).to_u64()
 }
 
 /// SIMD 32-byte MTF search across `mtf[0..m]`.
@@ -1297,27 +1355,28 @@ priv fn qlfc_encode_leaf(
         k_rev -= 1
 
         let su = sym.to_u64()
-        let nu = next_s.to_u64()
         let lrc = (sym_r_ema[su] >> 5).to_u64()
         let lrl = (sym_run_ema[su] >> 6).to_u64()
-        let n_hot: u64 = if sym_r_ema[nu] < 64 { 0 } else { 1 }
         let is_alt: u64 = if prev_sym == next_s { 1 } else { 0 }
         let el = qlfc_ema_lvl(ema)
-        let ctx1 = (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
+        let rs1_b: u64 = if run1_streak > 0 { 1 } else { 0 }
+        let ctx1 = (is_alt << 10) | (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
         let sctx = (su << 2) | lrl
         let pctx14 = qlfc_pair14(sym, next_s)
-        let tctx13 = qlfc_pair13(prev_sym, sym)
-        let pctx12 = pctx14 & 4_095
-        let sse_run = (el << 2) | ((if prev_r_cls2 == 0 { 0u64 } else { 1u64 }) << 1) | (if run1_streak > 0 { 1u64 } else { 0u64 })
+        let tctx14 = qlfc_pair14(prev_sym, sym)
+        let pnctx14 = qlfc_pair14(prev_sym, next_s)
+        let sse_run = (el << 2) | ((if prev_r_cls2 == 0 { 0u64 } else { 1u64 }) << 1) | rs1_b
         let run_gt1: u32 = if run > 1 { 1 } else { 0 }
 
-        rc_enc_mix4_sse(
+        rc_enc_mix5_sse(
             mut rc, mut bi_a, BI_RUN_IS1_LOC + ctx1, mut fp_a,
-            FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx13,
+            FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx14, FP_RUN_IS1_PN + pnctx14,
             mut sse_a, sse_run, run_gt1, mut dst,
         )
 
         if run > 1 {
+            let tctx13 = qlfc_pair13(prev_sym, sym)
+            let pctx13 = qlfc_pair13(sym, next_s)
             let v = run - 1
             let rexp = 31 - v.leading_zeros()
             let ectx = ((lrc >> 1) << 4) | (lrl << 2) | prev_run_cls
@@ -1325,14 +1384,14 @@ priv fn qlfc_encode_leaf(
             let rexp_gt0: u32 = if rexp > 0 { 1 } else { 0 }
             rc_enc_mix4_sse(
                 mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22, mut fp_a,
-                FP_RUN_EXP_SYM + (su << 3), FP_RUN_E0_PAIR8 + (pctx14 & 8_191), FP_RUN_E0_TRANS + (tctx13 & 4_095),
+                FP_RUN_EXP_SYM + (su << 3), FP_RUN_E0_PAIR8 + pctx14, FP_RUN_E0_TRANS + tctx13,
                 mut sse_a, sse_re0, rexp_gt0, mut dst,
             )
             if rexp > 0 {
                 for e in 1..rexp.to_u64() {
                     let se = if e < 7 { e } else { 7 }
                     if e == 1 {
-                        rc_enc_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx12, 1, mut dst)
+                        rc_enc_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx13, 1, mut dst)
                     } else {
                         rc_enc_mix2_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + e, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + se, 1, mut dst)
                     }
@@ -1341,7 +1400,7 @@ priv fn qlfc_encode_leaf(
                     let eu = rexp.to_u64()
                     let se = if eu < 7 { eu } else { 7 }
                     if eu == 1 {
-                        rc_enc_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx12, 0, mut dst)
+                        rc_enc_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx13, 0, mut dst)
                     } else {
                         rc_enc_mix2_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + eu, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + se, 0, mut dst)
                     }
@@ -1379,33 +1438,36 @@ priv fn qlfc_encode_leaf(
         let crc = qlfc_run_cls(run)
 
         if m > 2 {
-            let rctx1 = (crc << 8) | (is_alt << 7) | ((lrc >> 2) << 6) | (n_hot << 5) | (el << 3) | (r1_hist & 7)
+            let crc_gt0: u64 = if crc > 0 { 1 } else { 0 }
+            let p2_hot: u64 = if sym_r_ema[mtf[2].to_u64()] < sym_r_ema[su] { 1 } else { 0 }
+            let rctx1 = (crc << 9) | (is_alt << 8) | ((lrc >> 2) << 7) | (p2_hot << 6) | (el << 4) | (r1_hist & 15)
             let rsctx = (su << 2) | crc
-            let sse_rk = 16 + ((crc << 2) | (is_alt << 1) | n_hot)
+            let sse_rk = 16 + ((crc << 2) | (is_alt << 1) | p2_hot)
             let r_gt1: u32 = if r > 1 { 1 } else { 0 }
+            let p2 = qlfc_pair14(sym, mtf[2])
 
-            rc_enc_mix4_sse(
+            rc_enc_mix5_sse(
                 mut rc, mut bi_a, BI_R_IS1_LOC + rctx1, mut fp_a,
-                FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx13,
+                FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx14, FP_R_IS1_P2 + p2,
                 mut sse_a, sse_rk, r_gt1, mut dst,
             )
 
             if r > 1 {
                 let exp = 31 - r.leading_zeros()
-                let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
-                let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
+                let p3 = qlfc_pair14(sym, mtf[3])
                 let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
 
                 if max_exp > 1 {
                     let exp_gt1: u32 = if exp > 1 { 1 } else { 0 }
                     let sse_e0 = 32 + ((crc << 2) | el)
-                    rc_enc_mix4_sse_sym(
+                    let p4_e0 = qlfc_pair13(sym, mtf[4]) & 4_095
+                    rc_enc_mix5_sse(
                         mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a,
-                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2,
+                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2, FP_R_EXP0_P4 + p4_e0,
                         mut sse_a, sse_e0, exp_gt1, mut dst,
                     )
                     if exp > 1 {
-                        let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                        let p4 = qlfc_pair13(sym, mtf[4])
                         for e in 2..exp.to_u64() {
                             if e == 2 {
                                 rc_enc_mix3_sh5(mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7 + 1, mut fp_a, FP_R_EXP_SYM + su * 7 + 1, FP_R_EXP2_P4 + p4, 1, mut dst)
@@ -1426,7 +1488,7 @@ priv fn qlfc_encode_leaf(
 
                 if exp == 1 {
                     if m > 3 {
-                        let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
+                        let rctx_23 = (is_alt << 9) | (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
                         let sse_23 = 48 + ((crc << 2) | el)
                         rc_enc_mix4_sse_sym(
                             mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a,
@@ -1436,13 +1498,12 @@ priv fn qlfc_encode_leaf(
                     }
                 } else {
                     let eu = exp.to_u64()
-                    let crc_gt0: u64 = if crc > 0 { 1 } else { 0 }
                     let mb = BI_R_MANT + (crc_gt0 << 9) + (el << 7) + (eu << 4)
                     let sym_top_base = FP_R_MANT_TOP + (((eu - 2) * 256 + su) << 2)
                     if exp < max_exp || (1u64 << (eu + 1)) <= m {
                         let b0 = (r >> (exp - 1)) & 1
                         if exp == 2 {
-                            let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                            let p4 = qlfc_pair13(sym, mtf[4])
                             rc_enc_mix3_sh5(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, FP_R_MANT2_P4 + p4, b0, mut dst)
                         } else {
                             rc_enc_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, b0, mut dst)
@@ -1450,8 +1511,8 @@ priv fn qlfc_encode_leaf(
                         let m2 = 2u64 | b0.to_u64()
                         let b1 = (r >> (exp - 2)) & 1
                         if exp == 2 {
-                            let c_lo = qlfc_pair13(sym, mtf[4 + (b0.to_u64() << 1)]) & 4_095
-                            let c_hi = qlfc_pair13(sym, mtf[5 + (b0.to_u64() << 1)]) & 4_095
+                            let c_lo = qlfc_pair13(sym, mtf[4 + (b0.to_u64() << 1)])
+                            let c_hi = qlfc_pair13(sym, mtf[5 + (b0.to_u64() << 1)])
                             rc_enc_mix4_nosse(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, FP_R_MANT2_LO + c_lo, FP_R_MANT2_HI + c_hi, b1, mut dst)
                         } else {
                             rc_enc_mix2(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, b1, mut dst)
@@ -1469,7 +1530,7 @@ priv fn qlfc_encode_leaf(
                             while b > 0 {
                                 b -= 1
                                 let bit = (r >> b) & 1
-                                rc_enc_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (m_ctx & 3), bit, mut dst)
+                                rc_enc_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (b.to_u64() & 3), bit, mut dst)
                                 m_ctx = (m_ctx << 1) | bit.to_u64()
                             }
                         }
@@ -1494,7 +1555,7 @@ priv fn qlfc_encode_leaf(
         sym_run_ema[su] = ((sym_run_ema[su].to_u32() * 3 + run_obs + 2) >> 2).to_u8()
         prev_run_cls = crc
         prev_r_cls2 = if r == 1 { 0 } else if r <= 3 { 1 } else if r <= 9 { 2 } else { 3 }
-        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 7
+        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 15
         let r_log: u32 = if r == 1 { if run >= 3 { 0 } else { 12 } } else { (31 - r.leading_zeros()) << 5 }
         ema = (ema * 7 + r_log) >> 3
         if rc.overflow { return 0 }
@@ -1561,33 +1622,34 @@ priv fn qlfc_decode_leaf(
         let sym = mtf[0]
         let next_s = mtf[1]
         let su = sym.to_u64()
-        let nu = next_s.to_u64()
         let lrc = (sym_r_ema[su] >> 5).to_u64()
         let lrl = (sym_run_ema[su] >> 6).to_u64()
-        let n_hot: u64 = if sym_r_ema[nu] < 64 { 0 } else { 1 }
         let is_alt: u64 = if prev_sym == next_s { 1 } else { 0 }
         let el = qlfc_ema_lvl(ema)
-        let ctx1 = (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
+        let rs1_b: u64 = if run1_streak > 0 { 1 } else { 0 }
+        let ctx1 = (is_alt << 10) | (prev_r_cls2 << 8) | ((lrc >> 1) << 6) | (lrl << 4) | (prev_run_cls << 2) | el
         let sctx = (su << 2) | lrl
         let pctx14 = qlfc_pair14(sym, next_s)
-        let tctx13 = qlfc_pair13(prev_sym, sym)
-        let pctx12 = pctx14 & 4_095
-        let sse_run = (el << 2) | ((if prev_r_cls2 == 0 { 0u64 } else { 1u64 }) << 1) | (if run1_streak > 0 { 1u64 } else { 0u64 })
+        let tctx14 = qlfc_pair14(prev_sym, sym)
+        let pnctx14 = qlfc_pair14(prev_sym, next_s)
+        let sse_run = (el << 2) | ((if prev_r_cls2 == 0 { 0u64 } else { 1u64 }) << 1) | rs1_b
 
-        let run: u32 = if rc_dec_mix4_sse(
+        let run: u32 = if rc_dec_mix5_sse(
             mut rc, mut bi_a, BI_RUN_IS1_LOC + ctx1, mut fp_a,
-            FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx13,
+            FP_RUN_IS1_SYM + sctx, FP_RUN_IS1_PAIR + pctx14, FP_RUN_IS1_TRANS + tctx14, FP_RUN_IS1_PN + pnctx14,
             mut sse_a, sse_run, sv,
         ) == 0 {
             if rc.err { return false }
             1
         } else {
+            let tctx13 = qlfc_pair13(prev_sym, sym)
+            let pctx13 = qlfc_pair13(sym, next_s)
             let ectx = ((lrc >> 1) << 4) | (lrl << 2) | prev_run_cls
             let sse_re0 = 64 + ((el << 2) | lrl)
             let rexp: u32 = 0
             if rc_dec_mix4_sse(
                 mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22, mut fp_a,
-                FP_RUN_EXP_SYM + (su << 3), FP_RUN_E0_PAIR8 + (pctx14 & 8_191), FP_RUN_E0_TRANS + (tctx13 & 4_095),
+                FP_RUN_EXP_SYM + (su << 3), FP_RUN_E0_PAIR8 + pctx14, FP_RUN_E0_TRANS + tctx13,
                 mut sse_a, sse_re0, sv,
             ) == 1 {
                 rexp = 1
@@ -1595,7 +1657,7 @@ priv fn qlfc_decode_leaf(
                     let eu = rexp.to_u64()
                     let se = if eu < 7 { eu } else { 7 }
                     let cont = if eu == 1 {
-                        rc_dec_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx12, sv)
+                        rc_dec_mix3_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + 1, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + 1, FP_RUN_E1_PAIR + pctx13, sv)
                     } else {
                         rc_dec_mix2_sh5(mut rc, mut bi_a, BI_RUN_EXP_LOC + ectx * 22 + eu, mut fp_a, FP_RUN_EXP_SYM + (su << 3) + se, sv)
                     }
@@ -1654,30 +1716,33 @@ priv fn qlfc_decode_leaf(
         let r: u32 = if m == 2 {
             1
         } else {
-            let rctx1 = (crc << 8) | (is_alt << 7) | ((lrc >> 2) << 6) | (n_hot << 5) | (el << 3) | (r1_hist & 7)
+            let crc_gt0: u64 = if crc > 0 { 1 } else { 0 }
+            let p2_hot: u64 = if sym_r_ema[mtf[2].to_u64()] < sym_r_ema[su] { 1 } else { 0 }
+            let rctx1 = (crc << 9) | (is_alt << 8) | ((lrc >> 2) << 7) | (p2_hot << 6) | (el << 4) | (r1_hist & 15)
             let rsctx = (su << 2) | crc
-            let sse_rk = 16 + ((crc << 2) | (is_alt << 1) | n_hot)
+            let sse_rk = 16 + ((crc << 2) | (is_alt << 1) | p2_hot)
+            let p2 = qlfc_pair14(sym, mtf[2])
 
-            if rc_dec_mix4_sse(
+            if rc_dec_mix5_sse(
                 mut rc, mut bi_a, BI_R_IS1_LOC + rctx1, mut fp_a,
-                FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx13,
+                FP_R_IS1_SYM + rsctx, FP_R_IS1_PAIR + pctx14, FP_R_IS1_TRANS + tctx14, FP_R_IS1_P2 + p2,
                 mut sse_a, sse_rk, sv,
             ) == 0 {
                 if rc.err { return false }
                 1
             } else {
-                let p2 = qlfc_pair13(sym, mtf[2]) & 4_095
-                let p3 = qlfc_pair13(sym, mtf[3]) & 4_095
+                let p3 = qlfc_pair14(sym, mtf[3])
                 let rctx_exp = (prev_r_cls2 << 6) | (crc << 4) | ((lrc >> 1) << 2) | el
                 let exp: u32 = 1
                 if max_exp > 1 {
                     let sse_e0 = 32 + ((crc << 2) | el)
-                    if rc_dec_mix4_sse_sym(
+                    let p4_e0 = qlfc_pair13(sym, mtf[4]) & 4_095
+                    if rc_dec_mix5_sse(
                         mut rc, mut bi_a, BI_R_EXP_LOC + rctx_exp * 7, mut fp_a,
-                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2,
+                        FP_R_EXP_SYM + su * 7, FP_R_EXP0_PAIR + p3, FP_R_EXP0_PAIR2 + p2, FP_R_EXP0_P4 + p4_e0,
                         mut sse_a, sse_e0, sv,
                     ) == 1 {
-                        let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                        let p4 = qlfc_pair13(sym, mtf[4])
                         exp = 2
                         while exp < max_exp {
                             let em1 = (exp - 1).to_u64()
@@ -1697,7 +1762,7 @@ priv fn qlfc_decode_leaf(
                     if m <= 3 {
                         2
                     } else {
-                        let rctx_23 = (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
+                        let rctx_23 = (is_alt << 9) | (prev_r_cls2 << 7) | (crc << 5) | (lrc << 2) | el
                         let sse_23 = 48 + ((crc << 2) | el)
                         2 | rc_dec_mix4_sse_sym(
                             mut rc, mut bi_a, BI_R23_LOC + rctx_23, mut fp_a,
@@ -1707,20 +1772,19 @@ priv fn qlfc_decode_leaf(
                     }
                 } else {
                     let eu = exp.to_u64()
-                    let crc_gt0: u64 = if crc > 0 { 1 } else { 0 }
                     let mb = BI_R_MANT + (crc_gt0 << 9) + (el << 7) + (eu << 4)
                     let sym_top_base = FP_R_MANT_TOP + (((eu - 2) * 256 + su) << 2)
                     if exp < max_exp || (1u64 << (eu + 1)) <= m {
                         let b0 = if exp == 2 {
-                            let p4 = qlfc_pair13(sym, mtf[4]) & 4_095
+                            let p4 = qlfc_pair13(sym, mtf[4])
                             rc_dec_mix3_sh5(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, FP_R_MANT2_P4 + p4, sv)
                         } else {
                             rc_dec_mix2(mut rc, mut bi_a, mb + 1, mut fp_a, sym_top_base + 1, sv)
                         }
                         let m2 = 2u64 | b0.to_u64()
                         let b1 = if exp == 2 {
-                            let c_lo = qlfc_pair13(sym, mtf[4 + (b0.to_u64() << 1)]) & 4_095
-                            let c_hi = qlfc_pair13(sym, mtf[5 + (b0.to_u64() << 1)]) & 4_095
+                            let c_lo = qlfc_pair13(sym, mtf[4 + (b0.to_u64() << 1)])
+                            let c_hi = qlfc_pair13(sym, mtf[5 + (b0.to_u64() << 1)])
                             rc_dec_mix4_nosse(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, FP_R_MANT2_LO + c_lo, FP_R_MANT2_HI + c_hi, sv)
                         } else {
                             rc_dec_mix2(mut rc, mut bi_a, mb + m2, mut fp_a, sym_top_base + m2, sv)
@@ -1738,7 +1802,7 @@ priv fn qlfc_decode_leaf(
                             let b = exp - 2
                             while b > 0 {
                                 b -= 1
-                                let bit = rc_dec_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (m_ctx & 3), sv)
+                                let bit = rc_dec_fp_mix2_slow(mut rc, mut fp_a, mlo + (m_ctx & 127), mlo_s + (b.to_u64() & 3), sv)
                                 rv0 |= bit << b
                                 m_ctx = (m_ctx << 1) | bit.to_u64()
                             }
@@ -1767,27 +1831,26 @@ priv fn qlfc_decode_leaf(
         sym_run_ema[su] = ((sym_run_ema[su].to_u32() * 3 + run_obs + 2) >> 2).to_u8()
         prev_run_cls = crc
         prev_r_cls2 = if r == 1 { 0 } else if r <= 3 { 1 } else if r <= 9 { 2 } else { 3 }
-        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 7
+        r1_hist = ((r1_hist << 1) | (if r == 1 { 1 } else { 0 })) & 15
         let r_log: u32 = if r == 1 { if run >= 3 { 0 } else { 12 } } else { (31 - r.leading_zeros()) << 5 }
         ema = (ema * 7 + r_log) >> 3
     }
     !rc.err && op == orig_n && rc.end - rc.pos <= 5
 }
 
-/// Multi-tile parallel QLFC encoder (`ntiles = 12` for > 5 MiB, `8` for >= 2 MiB, `4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
+/// Multi-tile parallel QLFC encoder (`ntiles = 16` for > 5 MiB, `8` for >= 2 MiB, `4` for >= 256 KiB, `2` for >= 64 KiB, `flags = 3`!).
 /// Uses fixed `tile_len = (n + ntiles - 1) / ntiles` so parallel decode writes ZERO-COPY into `mut bwt_l`!
 @overflow(wrap)
 pub fn qlfc_encode_multi(
     l_col: [u8], n: u64, mut dst: [u8], d_at: u64, d_end: u64,
     mut mdl: QlfcModel, mut rev_ranks: Vec<u8>, parallel: bool,
 ) -> u64 needs { std.tasks.Tasks } {
-    let ntiles: u64 = if n > 5_242_880 { 12 } else if n >= 2_097_152 { 8 } else if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
-    if ntiles <= 1 { return qlfc_encode(l_col, n, mut dst, d_at, d_end, mut mdl, mut rev_ranks) }
+    let ntiles: u64 = if n > 5_242_880 { 16 } else if n >= 2_097_152 { 8 } else if n >= 262_144 { 4 } else if n >= 65_536 { 2 } else { 1 }
     let tile_len = (n + ntiles - 1) / ntiles
     let hdr_bytes = 1 + ntiles * 4
     if d_end <= d_at || d_end - d_at <= hdr_bytes + 64 { return 0 }
 
-    let use_par = parallel && std.tasks.Tasks.width() > 1
+    let use_par = parallel && ntiles > 1 && std.tasks.Tasks.width() > 1
     if !use_par {
         let p = d_at + hdr_bytes
         dst[d_at] = ntiles.to_u8()
@@ -4220,6 +4283,625 @@ priv fn med16_v3_strip_decode_leaf(
     !rc.err && rc.end - rc.pos <= 5
 }
 
+/// Division-free 16-tap Pure-Integer Causal 2D NLMS (`Q14`, zero floats, zero `c_arr` jitter!) strip encoder (`flags |= 0x02`).
+@inline(never)
+@overflow(wrap)
+priv fn med16_v3_strip_encode_nlms12(
+    src_strip: [u8], rows: u64, w: u64, be: bool, avg_d: i32, mut dst: [u8], d_at: u64, d_end: u64,
+) -> u64 {
+    let row_b = w << 1
+    if w == 0 || w > 4_096 || rows == 0 || rows * row_b > src_strip.len() || d_at >= d_end || d_end > dst.len() {
+        return 0
+    }
+    let t1 = if avg_d / 3 < 3 { 3 } else { avg_d / 3 }
+    let t2 = if avg_d < 7 { 7 } else { avg_d }
+    let t3 = if avg_d * 3 < 21 { 21 } else { avg_d * 3 }
+    let a_init = if avg_d > 2 { avg_d } else { 4 }
+
+    let a_arr = [a_init; 512]
+    let n_arr = [1i32; 512]
+    let b_arr = [0i32; 512]
+
+    let p_zero = [2_048u16; 256]
+    let p_sign = [2_048u16; 128]
+    let p_exp = [2_048u16; 512]
+    let p_mant = [2_048u16; 1024]
+    let p_mant3 = [2_048u16; 256]
+
+    let prev_row = [0u16; 4096]
+    let prev2_row = [0u16; 4096]
+    let prev3_row = [0u16; 4096]
+    let ae_row = [0u16; 4096]
+    let wt: [i32; 16] = [8_192, -4_096, 2_048, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    let rc = RangeEnc.init(d_at, d_end)
+    let zrun: u32 = 0
+    let prev2_c0: i32 = 0
+
+    for r in 0..rows {
+        let rs = r * row_b
+        let old_b0 = prev_row[0].to_i32()
+        let left_px: i32 = if r > 0 { old_b0 } else { 0 }
+        let left2_px = left_px
+        let left3_px = left_px
+        let nw_px: i32 = if r > 1 { prev2_c0 } else { 0 }
+        let r1_w2 = nw_px
+        let r2_w1: i32 = if r > 1 { prev2_row[0].to_i32() } else { old_b0 }
+        let r2_w2 = r2_w1
+        let r3_w1: i32 = if r > 2 { prev3_row[0].to_i32() } else { r2_w1 }
+        let prev_e: i32 = 0
+        let ae_w: i32 = 0
+        let ae_nw: i32 = 0
+
+        for c_col in 0..w {
+            let cu = c_col & 4095
+            let a = left_px
+            let b_u16 = prev_row[cu]
+            let b: i32 = if r > 0 { b_u16.to_i32() } else { 0 }
+            let cc = nw_px
+            let d: i32 = if r > 0 {
+                if c_col + 1 < w { prev_row[(c_col + 1) & 4095].to_i32() } else { b }
+            } else { 0 }
+            let nee: i32 = if r > 0 {
+                if c_col + 2 < w { prev_row[(c_col + 2) & 4095].to_i32() } else { d }
+            } else { 0 }
+            let neee: i32 = if r > 0 {
+                if c_col + 3 < w { prev_row[(c_col + 3) & 4095].to_i32() } else { nee }
+            } else { 0 }
+            let nww: i32 = if r > 0 { if c_col >= 2 { r1_w2 } else { cc } } else { 0 }
+            let ww = if c_col >= 2 { left2_px } else { a }
+            let www = if c_col >= 3 { left3_px } else { ww }
+
+            let nn_u16 = prev2_row[cu]
+            let nn_raw = nn_u16.to_i32()
+            let nn: i32 = if r > 1 { nn_raw } else { b }
+            let nnw: i32 = if r > 1 { if c_col >= 1 { r2_w1 } else { nn } } else { cc }
+            let nnww: i32 = if r > 1 { if c_col >= 2 { r2_w2 } else { nnw } } else { nww }
+            let nne: i32 = if r > 1 {
+                if c_col + 1 < w { prev2_row[(c_col + 1) & 4095].to_i32() } else { nn }
+            } else { d }
+            let nnee: i32 = if r > 1 {
+                if c_col + 2 < w { prev2_row[(c_col + 2) & 4095].to_i32() } else { nne }
+            } else { nee }
+
+            let nnn_raw = prev3_row[cu].to_i32()
+            let nnn: i32 = if r > 2 { nnn_raw } else { nn }
+            let nnnw: i32 = if r > 2 { if c_col >= 1 { r3_w1 } else { nnn } } else { nnw }
+            let nnne: i32 = if r > 2 {
+                if c_col + 1 < w { prev3_row[(c_col + 1) & 4095].to_i32() } else { nnn }
+            } else { nne }
+
+            let e_n = ae_row[cu].to_i32()
+            let e_nw = ae_nw
+            let e_ne = if c_col + 1 < w { ae_row[(c_col + 1) & 4095].to_i32() } else { e_n }
+
+            let g1 = d - b
+            let g2 = b - cc
+            let g3 = cc - a
+            let is_flat = g1 == 0 && g2 == 0 && g3 == 0
+            let q: u64 = 0
+            let sign: i32 = 1
+            let pred = a
+            let x0 = b - a; let x1 = cc - a; let x2 = d - a; let x3 = ww - a
+            let x4 = nn - a; let x5 = nww - a; let x6 = nne - a; let x7 = nnw - a
+            let x8 = nee - a; let x9 = www - a; let x10 = nnww - a; let x11 = nnee - a
+            let x12 = nnn - a; let x13 = nnnw - a; let x14 = nnne - a; let x15 = neee - a
+
+            if !is_flat {
+                pred = if r >= 2 {
+                    let dot: i64 = 8_192i64
+                        + wt[0].to_i64() * x0.to_i64() + wt[1].to_i64() * x1.to_i64()
+                        + wt[2].to_i64() * x2.to_i64() + wt[3].to_i64() * x3.to_i64()
+                        + wt[4].to_i64() * x4.to_i64() + wt[5].to_i64() * x5.to_i64()
+                        + wt[6].to_i64() * x6.to_i64() + wt[7].to_i64() * x7.to_i64()
+                        + wt[8].to_i64() * x8.to_i64() + wt[9].to_i64() * x9.to_i64()
+                        + wt[10].to_i64() * x10.to_i64() + wt[11].to_i64() * x11.to_i64()
+                        + wt[12].to_i64() * x12.to_i64() + wt[13].to_i64() * x13.to_i64()
+                        + wt[14].to_i64() * x14.to_i64() + wt[15].to_i64() * x15.to_i64()
+                    let pv = a + (dot >> 14).to_i32()
+                    if pv < 0 { 0 } else if pv > 65_535 { 65_535 } else { pv }
+                } else {
+                    med_predict(a, b, cc)
+                }
+
+                let q1 = med16_v3_quant(g1, t1, t2, t3)
+                let q2 = med16_v3_quant(g2, t1, t2, t3)
+                let q3 = med16_v3_quant(g3, t1, t2, t3)
+                if q1 < 0 || (q1 == 0 && q2 < 0) || (q1 == 0 && q2 == 0 && q3 < 0) {
+                    q1 = -q1; q2 = -q2; q3 = -q3; sign = -1
+                }
+                q = (q1 * 81 + q2 * 9 + q3).to_u64() & 511
+            }
+
+            let cur_u16 = std.bytes.load_u16_le(src_strip, rs + (c_col << 1))
+            let cur = (if be { cur_u16.swap_bytes() } else { cur_u16 }).to_i32()
+            let raw_err = (cur - pred).to_i16().to_i32()
+            let err = if sign < 0 { -raw_err } else { raw_err }
+            let abs_e = if err < 0 { -err } else { err }
+
+            let nq = n_arr[q].to_u64()
+            let mean_e = ((a_arr[q].to_u64() * MED16_RECIP_N[if nq > 65 { 65 } else { nq }].to_u64() + 32_768) >> 16).to_i32()
+            let e2d = (ae_w * 3 + e_n * 3 + e_nw + e_ne) >> 3
+            let energy = ((mean_e + (e2d << 1)) * 21_846) >> 16
+            let ec = med16_v3_half_log(energy)
+            let zb: u64 = if is_flat {
+                if zrun == 0 { 4 } else if zrun <= 3 { 5 } else if zrun <= 15 { 6 } else { 7 }
+            } else {
+                if zrun == 0 { 0 } else if zrun == 1 { 1 } else if zrun <= 3 { 2 } else { 3 }
+            }
+
+            if err == 0 {
+                med16_rc_enc_kt(mut rc, mut p_zero, (ec << 3) | zb, 0, mut dst)
+                zrun += 1
+            } else {
+                med16_rc_enc_kt(mut rc, mut p_zero, (ec << 3) | zb, 1, mut dst)
+                zrun = 0
+                let sbit: u32 = if err < 0 { 1 } else { 0 }
+                let scx: u64 = (if b_arr[q] < 0 { 2u64 } else { 0u64 }) | (if prev_e < 0 { 1u64 } else { 0u64 })
+                med16_rc_enc_kt(mut rc, mut p_sign, (ec << 2) | scx, sbit, mut dst)
+                let m = (abs_e - 1).to_u32()
+                let exp: u32 = if m > 0 { 32 - m.leading_zeros() } else { 0 }
+                let eb = ec << 4
+                for e in 0..15u64 {
+                    if exp.to_u64() == e {
+                        med16_rc_enc_kt(mut rc, mut p_exp, eb | e, 0, mut dst)
+                        break
+                    }
+                    med16_rc_enc_kt(mut rc, mut p_exp, eb | e, 1, mut dst)
+                }
+                if exp >= 2 {
+                    let nb = exp - 1
+                    let top_b = (m >> (nb - 1)) & 1
+                    let mb = ((ec >> 1) << 6) | ((exp.to_u64() & 15) << 2)
+                    med16_rc_enc_kt(mut rc, mut p_mant, mb, top_b, mut dst)
+                    if nb >= 2 {
+                        let b2 = (m >> (nb - 2)) & 1
+                        med16_rc_enc_kt(mut rc, mut p_mant, mb + 1 + top_b.to_u64(), b2, mut dst)
+                        if nb >= 3 {
+                            let b3 = (m >> (nb - 3)) & 1
+                            let m3 = ((ec >> 2) << 5) | ((exp.to_u64() & 7) << 2) | (top_b.to_u64() << 1) | b2.to_u64()
+                            med16_rc_enc_kt(mut rc, mut p_mant3, m3, b3, mut dst)
+                            if nb > 3 { rc.enc_bypass(m, nb - 3, mut dst) }
+                        }
+                    }
+                }
+            }
+            if rc.overflow { return 0 }
+
+            if !is_flat && r >= 2 {
+                let eu_raw = cur - pred
+                let eu = if eu_raw > 512 { 512i64 } else if eu_raw < -512 { -512i64 } else { eu_raw.to_i64() }
+                let norm: u64 = 256u64
+                    + (x0.to_i64() * x0.to_i64()).to_u64() + (x1.to_i64() * x1.to_i64()).to_u64()
+                    + (x2.to_i64() * x2.to_i64()).to_u64() + (x3.to_i64() * x3.to_i64()).to_u64()
+                    + (x4.to_i64() * x4.to_i64()).to_u64() + (x5.to_i64() * x5.to_i64()).to_u64()
+                    + (x6.to_i64() * x6.to_i64()).to_u64() + (x7.to_i64() * x7.to_i64()).to_u64()
+                    + (x8.to_i64() * x8.to_i64()).to_u64() + (x9.to_i64() * x9.to_i64()).to_u64()
+                    + (x10.to_i64() * x10.to_i64()).to_u64() + (x11.to_i64() * x11.to_i64()).to_u64()
+                    + (x12.to_i64() * x12.to_i64()).to_u64() + (x13.to_i64() * x13.to_i64()).to_u64()
+                    + (x14.to_i64() * x14.to_i64()).to_u64() + (x15.to_i64() * x15.to_i64()).to_u64()
+                let (inv_n, sh): (u32, i64) = if norm < 1024 {
+                    (MED16_RECIP1024[norm & 1023], 19)
+                } else {
+                    let dsh = (63 - norm.leading_zeros()) - 9
+                    (MED16_RECIP1024[(norm >> dsh) & 1023], 19 + dsh.to_i64())
+                }
+                let step = eu * inv_n.to_i64()
+                let rnd = 1i64 << (sh - 1)
+                let xs: [i32; 16] = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15]
+                for k in 0..16u64 {
+                    let nv = wt[k] + ((step * xs[k].to_i64() + rnd) >> sh).to_i32()
+                    wt[k] = if nv > 24_576 { 24_576 } else if nv < -24_576 { -24_576 } else { nv }
+                }
+            }
+
+            let ae_c = if abs_e > 32_767 { 32_767 } else { abs_e }
+            ae_nw = e_n
+            ae_row[cu] = ae_c.to_u16()
+            ae_w = ae_c
+            r3_w1 = nnn_raw
+            prev3_row[cu] = nn_u16
+            r2_w2 = r2_w1
+            r2_w1 = nn_raw
+            prev2_row[cu] = b_u16
+            r1_w2 = nw_px
+            nw_px = b
+            prev_row[cu] = cur.to_u16()
+            left3_px = left2_px
+            left2_px = left_px
+            left_px = cur
+            prev_e = err
+
+            if !is_flat {
+                let bv = b_arr[q] + err
+                let av = a_arr[q] + abs_e
+                let nv = n_arr[q]
+                if nv == 64 { av >>= 1; bv >>= 1; nv >>= 1 }
+                a_arr[q] = av; b_arr[q] = bv; n_arr[q] = nv + 1
+            } else {
+                let av = a_arr[0] + abs_e
+                let nv = n_arr[0]
+                if nv == 64 { av >>= 1; nv >>= 1 }
+                a_arr[0] = av; n_arr[0] = nv + 1
+            }
+        }
+        prev2_c0 = old_b0
+    }
+    for _ in 0..5u64 { rc.shift_low(mut dst) }
+    if rc.overflow { 0 } else { rc.pos - d_at }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn med16_v3_strip_decode_nlms12(
+    sv: [u8], rows: u64, w: u64, be: bool, avg_d: i32, mut dst_strip: [u8],
+) -> bool {
+    let row_b = w << 1
+    if w == 0 || w > 4_096 || rows == 0 || rows * row_b != dst_strip.len() { return false }
+    let .Some(rc_init) = RangeDec.init(sv, 0, sv.len()) else { return false }
+    let rc = rc_init
+
+    let t1 = if avg_d / 3 < 3 { 3 } else { avg_d / 3 }
+    let t2 = if avg_d < 7 { 7 } else { avg_d }
+    let t3 = if avg_d * 3 < 21 { 21 } else { avg_d * 3 }
+    let a_init = if avg_d > 2 { avg_d } else { 4 }
+
+    let a_arr = [a_init; 512]
+    let n_arr = [1i32; 512]
+    let b_arr = [0i32; 512]
+
+    let p_zero = [2_048u16; 256]
+    let p_sign = [2_048u16; 128]
+    let p_exp = [2_048u16; 512]
+    let p_mant = [2_048u16; 1024]
+    let p_mant3 = [2_048u16; 256]
+
+    let prev_row = [0u16; 4096]
+    let prev2_row = [0u16; 4096]
+    let prev3_row = [0u16; 4096]
+    let ae_row = [0u16; 4096]
+    let wt: [i32; 16] = [8_192, -4_096, 2_048, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    let zrun: u32 = 0
+    let prev2_c0: i32 = 0
+
+    for r in 0..rows {
+        let rd = r * row_b
+        let old_b0 = prev_row[0].to_i32()
+        let left_px: i32 = if r > 0 { old_b0 } else { 0 }
+        let left2_px = left_px
+        let left3_px = left_px
+        let nw_px: i32 = if r > 1 { prev2_c0 } else { 0 }
+        let r1_w2 = nw_px
+        let r2_w1: i32 = if r > 1 { prev2_row[0].to_i32() } else { old_b0 }
+        let r2_w2 = r2_w1
+        let r3_w1: i32 = if r > 2 { prev3_row[0].to_i32() } else { r2_w1 }
+        let prev_e: i32 = 0
+        let ae_w: i32 = 0
+        let ae_nw: i32 = 0
+
+        for c_col in 0..w {
+            let cu = c_col & 4095
+            let a = left_px
+            let b_u16 = prev_row[cu]
+            let b: i32 = if r > 0 { b_u16.to_i32() } else { 0 }
+            let cc = nw_px
+            let d: i32 = if r > 0 {
+                if c_col + 1 < w { prev_row[(c_col + 1) & 4095].to_i32() } else { b }
+            } else { 0 }
+            let nee: i32 = if r > 0 {
+                if c_col + 2 < w { prev_row[(c_col + 2) & 4095].to_i32() } else { d }
+            } else { 0 }
+            let neee: i32 = if r > 0 {
+                if c_col + 3 < w { prev_row[(c_col + 3) & 4095].to_i32() } else { nee }
+            } else { 0 }
+            let nww: i32 = if r > 0 { if c_col >= 2 { r1_w2 } else { cc } } else { 0 }
+            let ww = if c_col >= 2 { left2_px } else { a }
+            let www = if c_col >= 3 { left3_px } else { ww }
+
+            let nn_u16 = prev2_row[cu]
+            let nn_raw = nn_u16.to_i32()
+            let nn: i32 = if r > 1 { nn_raw } else { b }
+            let nnw: i32 = if r > 1 { if c_col >= 1 { r2_w1 } else { nn } } else { cc }
+            let nnww: i32 = if r > 1 { if c_col >= 2 { r2_w2 } else { nnw } } else { nww }
+            let nne: i32 = if r > 1 {
+                if c_col + 1 < w { prev2_row[(c_col + 1) & 4095].to_i32() } else { nn }
+            } else { d }
+            let nnee: i32 = if r > 1 {
+                if c_col + 2 < w { prev2_row[(c_col + 2) & 4095].to_i32() } else { nne }
+            } else { nee }
+
+            let nnn_raw = prev3_row[cu].to_i32()
+            let nnn: i32 = if r > 2 { nnn_raw } else { nn }
+            let nnnw: i32 = if r > 2 { if c_col >= 1 { r3_w1 } else { nnn } } else { nnw }
+            let nnne: i32 = if r > 2 {
+                if c_col + 1 < w { prev3_row[(c_col + 1) & 4095].to_i32() } else { nnn }
+            } else { nne }
+
+            let e_n = ae_row[cu].to_i32()
+            let e_nw = ae_nw
+            let e_ne = if c_col + 1 < w { ae_row[(c_col + 1) & 4095].to_i32() } else { e_n }
+
+            let g1 = d - b
+            let g2 = b - cc
+            let g3 = cc - a
+            let is_flat = g1 == 0 && g2 == 0 && g3 == 0
+            let q: u64 = 0
+            let sign: i32 = 1
+            let pred = a
+            let x0 = b - a; let x1 = cc - a; let x2 = d - a; let x3 = ww - a
+            let x4 = nn - a; let x5 = nww - a; let x6 = nne - a; let x7 = nnw - a
+            let x8 = nee - a; let x9 = www - a; let x10 = nnww - a; let x11 = nnee - a
+            let x12 = nnn - a; let x13 = nnnw - a; let x14 = nnne - a; let x15 = neee - a
+
+            if !is_flat {
+                pred = if r >= 2 {
+                    let dot: i64 = 8_192i64
+                        + wt[0].to_i64() * x0.to_i64() + wt[1].to_i64() * x1.to_i64()
+                        + wt[2].to_i64() * x2.to_i64() + wt[3].to_i64() * x3.to_i64()
+                        + wt[4].to_i64() * x4.to_i64() + wt[5].to_i64() * x5.to_i64()
+                        + wt[6].to_i64() * x6.to_i64() + wt[7].to_i64() * x7.to_i64()
+                        + wt[8].to_i64() * x8.to_i64() + wt[9].to_i64() * x9.to_i64()
+                        + wt[10].to_i64() * x10.to_i64() + wt[11].to_i64() * x11.to_i64()
+                        + wt[12].to_i64() * x12.to_i64() + wt[13].to_i64() * x13.to_i64()
+                        + wt[14].to_i64() * x14.to_i64() + wt[15].to_i64() * x15.to_i64()
+                    let pv = a + (dot >> 14).to_i32()
+                    if pv < 0 { 0 } else if pv > 65_535 { 65_535 } else { pv }
+                } else {
+                    med_predict(a, b, cc)
+                }
+
+                let q1 = med16_v3_quant(g1, t1, t2, t3)
+                let q2 = med16_v3_quant(g2, t1, t2, t3)
+                let q3 = med16_v3_quant(g3, t1, t2, t3)
+                if q1 < 0 || (q1 == 0 && q2 < 0) || (q1 == 0 && q2 == 0 && q3 < 0) {
+                    q1 = -q1; q2 = -q2; q3 = -q3; sign = -1
+                }
+                q = (q1 * 81 + q2 * 9 + q3).to_u64() & 511
+            }
+
+            let nq = n_arr[q].to_u64()
+            let mean_e = ((a_arr[q].to_u64() * MED16_RECIP_N[if nq > 65 { 65 } else { nq }].to_u64() + 32_768) >> 16).to_i32()
+            let e2d = (ae_w * 3 + e_n * 3 + e_nw + e_ne) >> 3
+            let energy = ((mean_e + (e2d << 1)) * 21_846) >> 16
+            let ec = med16_v3_half_log(energy)
+            let zb: u64 = if is_flat {
+                if zrun == 0 { 4 } else if zrun <= 3 { 5 } else if zrun <= 15 { 6 } else { 7 }
+            } else {
+                if zrun == 0 { 0 } else if zrun == 1 { 1 } else if zrun <= 3 { 2 } else { 3 }
+            }
+
+            let err: i32 = if med16_rc_dec_kt(mut rc, mut p_zero, (ec << 3) | zb, sv) == 0 {
+                zrun += 1
+                0
+            } else {
+                zrun = 0
+                let scx: u64 = (if b_arr[q] < 0 { 2u64 } else { 0u64 }) | (if prev_e < 0 { 1u64 } else { 0u64 })
+                let sbit = med16_rc_dec_kt(mut rc, mut p_sign, (ec << 2) | scx, sv)
+                let exp: u32 = 0
+                let eb = ec << 4
+                while exp < 15 && med16_rc_dec_kt(mut rc, mut p_exp, eb | exp.to_u64(), sv) == 1 {
+                    exp += 1
+                }
+                let m: u32 = if exp == 0 {
+                    0
+                } else if exp == 1 {
+                    1
+                } else {
+                    let nb = exp - 1
+                    let mb = ((ec >> 1) << 6) | ((exp.to_u64() & 15) << 2)
+                    let top_b = med16_rc_dec_kt(mut rc, mut p_mant, mb, sv)
+                    let mv = (1u32 << nb) | (top_b << (nb - 1))
+                    if nb >= 2 {
+                        let b2 = med16_rc_dec_kt(mut rc, mut p_mant, mb + 1 + top_b.to_u64(), sv)
+                        mv |= b2 << (nb - 2)
+                        if nb >= 3 {
+                            let m3 = ((ec >> 2) << 5) | ((exp.to_u64() & 7) << 2) | (top_b.to_u64() << 1) | b2.to_u64()
+                            let b3 = med16_rc_dec_kt(mut rc, mut p_mant3, m3, sv)
+                            mv |= b3 << (nb - 3)
+                            if nb > 3 { mv |= rc.dec_bypass(nb - 3, sv) }
+                        }
+                    }
+                    mv
+                }
+                let mag = (m + 1).to_i32()
+                if sbit != 0 { -mag } else { mag }
+            }
+            if rc.err { return false }
+
+            let raw_err = if sign < 0 { -err } else { err }
+            let cur = (pred + raw_err) & 65_535
+            let cur_u16 = cur.to_u16()
+            std.bytes.store_u16_le_slice(mut dst_strip, rd + (c_col << 1), if be { cur_u16.swap_bytes() } else { cur_u16 })
+
+            let abs_e = if err < 0 { -err } else { err }
+            if !is_flat && r >= 2 {
+                let eu_raw = cur - pred
+                let eu = if eu_raw > 512 { 512i64 } else if eu_raw < -512 { -512i64 } else { eu_raw.to_i64() }
+                let norm: u64 = 256u64
+                    + (x0.to_i64() * x0.to_i64()).to_u64() + (x1.to_i64() * x1.to_i64()).to_u64()
+                    + (x2.to_i64() * x2.to_i64()).to_u64() + (x3.to_i64() * x3.to_i64()).to_u64()
+                    + (x4.to_i64() * x4.to_i64()).to_u64() + (x5.to_i64() * x5.to_i64()).to_u64()
+                    + (x6.to_i64() * x6.to_i64()).to_u64() + (x7.to_i64() * x7.to_i64()).to_u64()
+                    + (x8.to_i64() * x8.to_i64()).to_u64() + (x9.to_i64() * x9.to_i64()).to_u64()
+                    + (x10.to_i64() * x10.to_i64()).to_u64() + (x11.to_i64() * x11.to_i64()).to_u64()
+                    + (x12.to_i64() * x12.to_i64()).to_u64() + (x13.to_i64() * x13.to_i64()).to_u64()
+                    + (x14.to_i64() * x14.to_i64()).to_u64() + (x15.to_i64() * x15.to_i64()).to_u64()
+                let (inv_n, sh): (u32, i64) = if norm < 1024 {
+                    (MED16_RECIP1024[norm & 1023], 19)
+                } else {
+                    let dsh = (63 - norm.leading_zeros()) - 9
+                    (MED16_RECIP1024[(norm >> dsh) & 1023], 19 + dsh.to_i64())
+                }
+                let step = eu * inv_n.to_i64()
+                let rnd = 1i64 << (sh - 1)
+                let xs: [i32; 16] = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15]
+                for k in 0..16u64 {
+                    let nv = wt[k] + ((step * xs[k].to_i64() + rnd) >> sh).to_i32()
+                    wt[k] = if nv > 24_576 { 24_576 } else if nv < -24_576 { -24_576 } else { nv }
+                }
+            }
+
+            let ae_c = if abs_e > 32_767 { 32_767 } else { abs_e }
+            ae_nw = e_n
+            ae_row[cu] = ae_c.to_u16()
+            ae_w = ae_c
+            r3_w1 = nnn_raw
+            prev3_row[cu] = nn_u16
+            r2_w2 = r2_w1
+            r2_w1 = nn_raw
+            prev2_row[cu] = b_u16
+            r1_w2 = nw_px
+            nw_px = b
+            prev_row[cu] = cur_u16
+            left3_px = left2_px
+            left2_px = left_px
+            left_px = cur
+            prev_e = err
+
+            if !is_flat {
+                let bv = b_arr[q] + err
+                let av = a_arr[q] + abs_e
+                let nv = n_arr[q]
+                if nv == 64 { av >>= 1; bv >>= 1; nv >>= 1 }
+                a_arr[q] = av; b_arr[q] = bv; n_arr[q] = nv + 1
+            } else {
+                let av = a_arr[0] + abs_e
+                let nv = n_arr[0]
+                if nv == 64 { av >>= 1; nv >>= 1 }
+                a_arr[0] = av; n_arr[0] = nv + 1
+            }
+        }
+        prev2_c0 = old_b0
+    }
+    !rc.err && rc.end - rc.pos <= 5
+}
+
+/// ~0.04 ms 24-row probe comparing 12-tap NLMS vs 4-pred MED blend; enables NLMS ONLY when it strictly wins!
+@overflow(wrap)
+priv fn med16_v3_probe_nlms(src: [u8], rows: u64, w: u64, be: bool) -> bool {
+    if rows < 32 || w < 16 || w > 4_096 { return false }
+    let pr0 = rows / 3
+    let prows = std.num.min(24u64, rows - pr0)
+    if prows < 16 { return false }
+    let row_b = w << 1
+    let pcol_lim = std.num.min(w, 512u64)
+    let wt: [i32; 12] = [8_192, -4_096, 2_048, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let pe_row = [0u16; 2056]
+    let prev_row = [0u16; 516]
+    let prev2_row = [0u16; 516]
+    let sc_4p: u64 = 0
+    let sc_nlms: u64 = 0
+
+    for r in 0..prows {
+        let rs = (pr0 + r) * row_b
+        let old_b0 = prev_row[0].to_i32()
+        let left_px: i32 = if r > 0 { old_b0 } else { 0 }
+        let left2_px = left_px
+        let left3_px = left_px
+        let nw_px = left_px
+        let r1_w2 = nw_px
+        let r2_w1 = prev2_row[0].to_i32()
+        let r2_w2 = r2_w1
+        let pe_w0: u32 = 0; let pe_w1: u32 = 0; let pe_w2: u32 = 0; let pe_w3: u32 = 0
+
+        for c_col in 0..pcol_lim {
+            let cu = c_col & 511
+            let a = left_px
+            let b_u16 = prev_row[cu]
+            let b: i32 = if r > 0 { b_u16.to_i32() } else { 0 }
+            let cc = nw_px
+            let d: i32 = if r > 0 { if c_col + 1 < pcol_lim { prev_row[(c_col + 1) & 511].to_i32() } else { b } } else { 0 }
+            let nee: i32 = if r > 0 { if c_col + 2 < pcol_lim { prev_row[(c_col + 2) & 511].to_i32() } else { d } } else { 0 }
+            let nww: i32 = if r > 0 { if c_col >= 2 { r1_w2 } else { cc } } else { 0 }
+            let ww = if c_col >= 2 { left2_px } else { a }
+            let www = if c_col >= 3 { left3_px } else { ww }
+            let nn_raw = prev2_row[cu].to_i32()
+            let nn: i32 = if r > 1 { nn_raw } else { b }
+            let nnw: i32 = if r > 1 { if c_col >= 1 { r2_w1 } else { nn } } else { cc }
+            let nnww: i32 = if r > 1 { if c_col >= 2 { r2_w2 } else { nnw } } else { nww }
+            let nne: i32 = if r > 1 { if c_col + 1 < pcol_lim { prev2_row[(c_col + 1) & 511].to_i32() } else { nn } } else { d }
+            let nnee: i32 = if r > 1 { if c_col + 2 < pcol_lim { prev2_row[(c_col + 2) & 511].to_i32() } else { nne } } else { nee }
+
+            let cur_u16 = std.bytes.load_u16_le(src, rs + (c_col << 1))
+            let cur = (if be { cur_u16.swap_bytes() } else { cur_u16 }).to_i32()
+
+            let pb = cu << 2
+            let p0 = a + ((d - b) >> 1)
+            let p1 = b + ((a - cc) >> 1)
+            let p2 = ((a + b) >> 1) + ((d - cc) >> 2)
+            let p3 = med_predict(a, b, cc)
+            let w0 = med16_v3_fast_weight(pe_w0 + pe_row[pb].to_u32() + pe_row[pb + 4].to_u32() + 2)
+            let w1 = med16_v3_fast_weight(pe_w1 + pe_row[pb + 1].to_u32() + pe_row[pb + 5].to_u32() + 2)
+            let w2 = med16_v3_fast_weight(pe_w2 + pe_row[pb + 2].to_u32() + pe_row[pb + 6].to_u32() + 2)
+            let w3 = med16_v3_fast_weight(pe_w3 + pe_row[pb + 3].to_u32() + pe_row[pb + 7].to_u32() + 2)
+            let p_4 = med16_v3_blend(p0, p1, p2, p3, w0, w1, w2, w3)
+
+            let x0 = b - a; let x1 = cc - a; let x2 = d - a; let x3 = ww - a
+            let x4 = nn - a; let x5 = nww - a; let x6 = nne - a; let x7 = nnw - a
+            let x8 = nee - a; let x9 = www - a; let x10 = nnww - a; let x11 = nnee - a
+            let p_n = if r >= 2 {
+                let dot: i64 = 8_192i64
+                    + wt[0].to_i64() * x0.to_i64() + wt[1].to_i64() * x1.to_i64()
+                    + wt[2].to_i64() * x2.to_i64() + wt[3].to_i64() * x3.to_i64()
+                    + wt[4].to_i64() * x4.to_i64() + wt[5].to_i64() * x5.to_i64()
+                    + wt[6].to_i64() * x6.to_i64() + wt[7].to_i64() * x7.to_i64()
+                    + wt[8].to_i64() * x8.to_i64() + wt[9].to_i64() * x9.to_i64()
+                    + wt[10].to_i64() * x10.to_i64() + wt[11].to_i64() * x11.to_i64()
+                let pv = a + (dot >> 14).to_i32()
+                if pv < 0 { 0 } else if pv > 65_535 { 65_535 } else { pv }
+            } else { p3 }
+
+            if r >= 6 {
+                let e4 = (cur - p_4).to_i16().to_i32()
+                let en = (cur - p_n).to_i16().to_i32()
+                sc_4p += med16_v3_half_log(if e4 < 0 { -e4 } else { e4 })
+                sc_nlms += med16_v3_half_log(if en < 0 { -en } else { en })
+            }
+
+            if r >= 2 && !(d == b && b == cc && cc == a) {
+                let eu_raw = cur - p_n
+                let eu = if eu_raw > 512 { 512i64 } else if eu_raw < -512 { -512i64 } else { eu_raw.to_i64() }
+                let norm: u64 = 256u64
+                    + (x0.to_i64() * x0.to_i64()).to_u64() + (x1.to_i64() * x1.to_i64()).to_u64()
+                    + (x2.to_i64() * x2.to_i64()).to_u64() + (x3.to_i64() * x3.to_i64()).to_u64()
+                    + (x4.to_i64() * x4.to_i64()).to_u64() + (x5.to_i64() * x5.to_i64()).to_u64()
+                    + (x6.to_i64() * x6.to_i64()).to_u64() + (x7.to_i64() * x7.to_i64()).to_u64()
+                    + (x8.to_i64() * x8.to_i64()).to_u64() + (x9.to_i64() * x9.to_i64()).to_u64()
+                    + (x10.to_i64() * x10.to_i64()).to_u64() + (x11.to_i64() * x11.to_i64()).to_u64()
+                let (inv_n, sh): (u32, i64) = if norm < 1024 {
+                    (MED16_RECIP1024[norm & 1023], 19)
+                } else {
+                    let dsh = (63 - norm.leading_zeros()) - 9
+                    (MED16_RECIP1024[(norm >> dsh) & 1023], 19 + dsh.to_i64())
+                }
+                let step = eu * inv_n.to_i64()
+                let rnd = 1i64 << (sh - 1)
+                let xs: [i32; 12] = [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11]
+                for k in 0..12u64 {
+                    let nv = wt[k] + ((step * xs[k].to_i64() + rnd) >> sh).to_i32()
+                    wt[k] = if nv > 24_576 { 24_576 } else if nv < -24_576 { -24_576 } else { nv }
+                }
+            }
+            let d0 = cur - p0; let e0 = std.num.min(8_192u32, (if d0 < 0 { -d0 } else { d0 }).to_u32())
+            let d1 = cur - p1; let e1 = std.num.min(8_192u32, (if d1 < 0 { -d1 } else { d1 }).to_u32())
+            let d2 = cur - p2; let e2 = std.num.min(8_192u32, (if d2 < 0 { -d2 } else { d2 }).to_u32())
+            let d3 = cur - p3; let e3 = std.num.min(8_192u32, (if d3 < 0 { -d3 } else { d3 }).to_u32())
+            pe_w0 = (pe_w0 + pe_row[pb].to_u32() + (e0 << 1)) >> 2
+            pe_w1 = (pe_w1 + pe_row[pb + 1].to_u32() + (e1 << 1)) >> 2
+            pe_w2 = (pe_w2 + pe_row[pb + 2].to_u32() + (e2 << 1)) >> 2
+            pe_w3 = (pe_w3 + pe_row[pb + 3].to_u32() + (e3 << 1)) >> 2
+            pe_row[pb] = pe_w0.to_u16(); pe_row[pb + 1] = pe_w1.to_u16()
+            pe_row[pb + 2] = pe_w2.to_u16(); pe_row[pb + 3] = pe_w3.to_u16()
+
+            r2_w2 = r2_w1; r2_w1 = nn_raw; prev2_row[cu] = b_u16
+            r1_w2 = nw_px; nw_px = b; prev_row[cu] = cur.to_u16()
+            left3_px = left2_px; left2_px = left_px; left_px = cur
+        }
+    }
+    sc_nlms * 1000 < sc_4p * 995
+}
+
 @overflow(wrap)
 priv fn med16_v3_compress(
     src: [u8], w: u64, be: bool, mut dst: [u8], d_at: u64, d_end: u64, parallel: bool, max_strips: u64,
@@ -4274,19 +4956,25 @@ priv fn med16_v3_compress(
     let hdr_bytes = 6 + nstrips * 4
     if d_end - d_at <= hdr_bytes + tail + nstrips * 5 { return 0 }
     let max_body = d_end - d_at - hdr_bytes - tail
+    let use_nlms = max_strips <= 16 && med16_v3_probe_nlms(src, rows, w, be)
+    let fl_byte: u8 = (if be { 1u8 } else { 0u8 }) | (if use_nlms { 2u8 } else { 0u8 })
 
     let use_par = parallel && nstrips > 1 && std.tasks.Tasks.width() > 1
     if !use_par {
         let p = d_at + hdr_bytes
         std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
-        dst[d_at + 2] = if be { 1u8 } else { 0u8 }
+        dst[d_at + 2] = fl_byte
         dst[d_at + 3] = nstrips.to_u8()
         std.bytes.store_u16_le_slice(mut dst, d_at + 4, avg_d.to_u16())
         for st in 0..nstrips {
             let r0 = st * rs
             let r1 = std.num.min(rows, r0 + rs)
             let srows = r1 - r0
-            let csz = med16_v3_strip_encode_leaf(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut dst, p, d_end - tail)
+            let csz = if use_nlms {
+                med16_v3_strip_encode_nlms12(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut dst, p, d_end - tail)
+            } else {
+                med16_v3_strip_encode_leaf(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut dst, p, d_end - tail)
+            }
             if csz < 5 { return 0 }
             std.bytes.store_u32_le_slice(mut dst, d_at + 6 + st * 4, csz.to_u32())
             p += csz
@@ -4302,7 +4990,11 @@ priv fn med16_v3_compress(
         let cap = srows * row_b + 1_024
         let sbuf = Vec.filled(cap, 0u8)
         let sm = sbuf.items.slice_mut(0, cap)
-        let csz = med16_v3_strip_encode_leaf(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut sm, 0, cap)
+        let csz = if use_nlms {
+            med16_v3_strip_encode_nlms12(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut sm, 0, cap)
+        } else {
+            med16_v3_strip_encode_leaf(src[r0 * row_b..r1 * row_b], srows, w, be, avg_d.to_i32(), mut sm, 0, cap)
+        }
         if csz < 5 { [] } else { sbuf.slice(0, csz) }
     })
     let tot_body: u64 = 0
@@ -4313,7 +5005,7 @@ priv fn med16_v3_compress(
     }
     if tot_body > max_body { return 0 }
     std.bytes.store_u16_le_slice(mut dst, d_at, w.to_u16())
-    dst[d_at + 2] = if be { 1u8 } else { 0u8 }
+    dst[d_at + 2] = fl_byte
     dst[d_at + 3] = nstrips.to_u8()
     std.bytes.store_u16_le_slice(mut dst, d_at + 4, avg_d.to_u16())
     let p = d_at + hdr_bytes
@@ -4425,7 +5117,8 @@ pub fn med16_v3_decompress(
         return true
     }
     let avg_d = std.bytes.load_u16_le(src, s_at + 4).to_i32()
-    if ((flags & 0x0Eu8) != 0) || nstrips == 0 || nstrips > 32 { return false }
+    if ((flags & 0x0Cu8) != 0) || nstrips == 0 || nstrips > 32 { return false }
+    let use_nlms = (flags & 0x02u8) != 0
     let rows = (orig_n >> 1) / w
     if rows < nstrips { return false }
     let rs = (rows + nstrips - 1) / nstrips
@@ -4454,10 +5147,17 @@ pub fn med16_v3_decompress(
             let r0 = st * rs
             let r1 = std.num.min(rows, r0 + rs)
             let srows = r1 - r0
-            let ok = med16_v3_strip_decode_leaf(
-                src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d,
-                mut dst[d_at + r0 * row_b..d_at + r1 * row_b],
-            )
+            let ok = if use_nlms {
+                med16_v3_strip_decode_nlms12(
+                    src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d,
+                    mut dst[d_at + r0 * row_b..d_at + r1 * row_b],
+                )
+            } else {
+                med16_v3_strip_decode_leaf(
+                    src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d,
+                    mut dst[d_at + r0 * row_b..d_at + r1 * row_b],
+                )
+            }
             if !ok { return false }
         }
     } else {
@@ -4465,9 +5165,15 @@ pub fn med16_v3_decompress(
         let chunk_b = rs * row_b
         std.tasks.par_for_chunks_mut(mut dst[d_at..d_at + used_b], chunk_b, |st, mut chunk| {
             let srows = chunk.len() / row_b
-            let ok = med16_v3_strip_decode_leaf(
-                src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d, mut chunk,
-            )
+            let ok = if use_nlms {
+                med16_v3_strip_decode_nlms12(
+                    src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d, mut chunk,
+                )
+            } else {
+                med16_v3_strip_decode_leaf(
+                    src[soff[st]..soff[st] + ssz[st]], srows, w, be, avg_d, mut chunk,
+                )
+            }
             if !ok { err.store(1, .Relaxed) }
         })
         if err.load(.Acquire) != 0 { return false }
@@ -4552,7 +5258,11 @@ pub fn ArchEntWs.new() -> ArchEntWs {
 }
 
 pub fn ArchEntWs.ensure(mut ws: ArchEntWs, bwt_n: u64, is_max: bool) {
-    if ws.bwt_l.len() < bwt_n { ws.bwt_l = Vec.filled(bwt_n, 0u8) }
+    if ws.bwt_l.len() < bwt_n {
+        ws.bwt_l = []
+        let cap: u64 = if bwt_n > 4_194_304 { 8_388_608 } else if bwt_n > 1_048_576 { 4_194_304 } else { bwt_n }
+        ws.bwt_l = Vec.filled(cap, 0u8)
+    }
     if !is_max {
         let need_lut = ARCH_FAST_SREG * ARCH_FAST2_NCTX * ARCH_FAST_SCALE.to_u64()
         if ws.fast_luts.len() < need_lut { ws.fast_luts = Vec.filled(need_lut, 0u32) }
@@ -4581,25 +5291,30 @@ pub struct ArchBwtWs {
     pub thist: Vec<u32>
     pub tbase: Vec<u32>
     pub hdec: HufDecTable
+    pub fdec: Fse10DecTable
 }
 
 pub fn ArchBwtWs.new() -> ArchBwtWs {
-    ArchBwtWs { lf_buf: [], tf_buf: [], thist: [], tbase: [], hdec: HufDecTable.new() }
+    ArchBwtWs { lf_buf: [], tf_buf: [], thist: [], tbase: [], hdec: HufDecTable.new(), fdec: Fse10DecTable.new() }
 }
 
 pub fn ArchBwtWs.ensure_lf(mut ws: ArchBwtWs, bwt_n: u64) {
-    if ws.lf_buf.len() < bwt_n { ws.lf_buf = Vec.filled(bwt_n, 0u32) }
+    if ws.lf_buf.len() < bwt_n {
+        ws.lf_buf = []
+        let cap: u64 = if bwt_n > 4_194_304 { 8_388_608 } else if bwt_n > 1_048_576 { 4_194_304 } else { bwt_n }
+        ws.lf_buf = Vec.filled(cap, 0u32)
+    }
     let need_t = std.num.max(ARCH_FAST_TILES, (bwt_n + 65_535) / 65_536) * 256
-    if ws.thist.len() < need_t { ws.thist = Vec.filled(need_t, 0u32) }
-    if ws.tbase.len() < need_t { ws.tbase = Vec.filled(need_t, 0u32) }
+    if ws.thist.len() < need_t { ws.thist = []; ws.thist = Vec.filled(need_t, 0u32) }
+    if ws.tbase.len() < need_t { ws.tbase = []; ws.tbase = Vec.filled(need_t, 0u32) }
 }
 
 pub fn ArchBwtWs.ensure_tf(mut ws: ArchBwtWs, need: u64) {
-    if ws.tf_buf.len() < need { ws.tf_buf = Vec.filled(need, 0u8) }
+    if ws.tf_buf.len() < need { ws.tf_buf = []; ws.tf_buf = Vec.filled(need, 0u8) }
 }
 
 pub fn ArchBwtWs.allocated_bytes(ws: ArchBwtWs) -> u64 {
-    ws.lf_buf.len() * 4 + ws.tf_buf.len() + (ws.thist.len() + ws.tbase.len()) * 4
+    ws.lf_buf.len() * 4 + ws.tf_buf.len() + (ws.thist.len() + ws.tbase.len() + ws.fdec.dt.len()) * 4
 }
 
 pub struct ArchDecWs {
@@ -5406,7 +6121,12 @@ priv fn arch_compress_block_inner(
                 if mode == .Max && n >= 131_072 {
                     let lzp_dst = ws.bwt_l.items.slice_mut(0, n)
                     let ht = ws.lzp_ht.items.slice_mut(0, LZP_HT_SIZE)
-                    let (ln, esc, ml_used) = arch_lzp_select(ws.tf_buf[0..n], mut lzp_dst, mut ht)
+                    let (op48, esc48, nm48) = arch_lzp_encode_raw(ws.tf_buf[0..n], mut lzp_dst, mut ht, 48)
+                    let (ln, esc, ml_used): (u64, u8, u8) = if op48 > 0 && op48 < n && nm48 > 0 && op48 * 100 <= n * 98 {
+                        (op48, esc48, 48u8)
+                    } else {
+                        arch_lzp_select(ws.tf_buf[0..n], mut lzp_dst, mut ht)
+                    }
                     if ln > 0 && ln < n {
                         let tf2 = ws.tf_buf.items.slice_mut(0, ln)
                         copy_bytes(mut tf2, 0, ws.bwt_l, 0, ln)
@@ -5457,19 +6177,38 @@ priv fn arch_compress_block_inner(
                 copy_bytes(mut dst, p, ws.tf_buf, c * plane_stride, stride_rows); p += stride_rows
             } else if pm == 3 {
                 let off = c * plane_stride
-                // Stage through ws.bwt_l (guaranteed >= stride_rows + 16 capacity!) since huf_encode requires cap >= n + 1
+                // Stage through ws.bwt_l (guaranteed >= stride_rows + 16 capacity!): in ARCH-MAX race FSE10 vs 11-bit Huffman
+                // (10-bit FSE10 wins skewed planes; 11-bit Huffman wins flat 256-sym planes where M=1024 quantization hurts!).
                 let htmp_cap = ws.bwt_l.len()
                 let hcsz: u64 = if stride_rows >= 64 && htmp_cap >= stride_rows + 16 {
                     let htmp = ws.bwt_l.items.slice_mut(0, stride_rows + 16)
                     huf_encode(ws.tf_buf[off..off + stride_rows], mut htmp, 0, stride_rows + 16, mut ws.henc, false)
                 } else { 0 }
-                if hcsz > 0 && hcsz + 4 < stride_rows && p + 4 + hcsz <= d_end {
-                    std.bytes.store_u32_le_slice(mut dst, p, hcsz.to_u32())
-                    copy_bytes(mut dst, p + 4, ws.bwt_l, 0, hcsz)
-                    p += 4 + hcsz
-                } else {
-                    dst[d_at + 7 + c] = (stride_desc[c] & 3) | (1 << 2)
-                    copy_bytes(mut dst, p, ws.tf_buf, off, stride_rows); p += stride_rows
+                let use_fse = false
+                if mode == .Max && stride_rows >= 2_048 && htmp_cap >= stride_rows + 16 {
+                    let hcnt = [0u32; 256]
+                    histogram256(ws.tf_buf[off..off + stride_rows], mut hcnt)
+                    let fbuf = Vec.filled(stride_rows + 16, 0u8)
+                    let fm = fbuf.items.slice_mut(0, stride_rows + 16)
+                    let fcsz = fse10_encode_with_counts(ws.tf_buf[off..off + stride_rows], hcnt, mut fm, 0, stride_rows + 16)
+                    if fcsz > 0 && (hcsz == 0 || fcsz < hcsz) && fcsz + 4 < stride_rows && p + 4 + fcsz <= d_end {
+                        use_fse = true
+                        hcsz = fcsz
+                        dst[d_at + 7 + c] = (stride_desc[c] & 15) | 0x10u8
+                        std.bytes.store_u32_le_slice(mut dst, p, fcsz.to_u32())
+                        copy_bytes(mut dst, p + 4, fbuf, 0, fcsz)
+                        p += 4 + fcsz
+                    }
+                }
+                if !use_fse {
+                    if hcsz > 0 && hcsz + 4 < stride_rows && p + 4 + hcsz <= d_end {
+                        std.bytes.store_u32_le_slice(mut dst, p, hcsz.to_u32())
+                        copy_bytes(mut dst, p + 4, ws.bwt_l, 0, hcsz)
+                        p += 4 + hcsz
+                    } else {
+                        dst[d_at + 7 + c] = (stride_desc[c] & 3) | (1 << 2)
+                        copy_bytes(mut dst, p, ws.tf_buf, off, stride_rows); p += stride_rows
+                    }
                 }
             }
         }
@@ -5885,10 +6624,10 @@ priv fn arch_decode_phase1_pooled(
         let bwt_planes: u64 = 0
         for c in 0..h.stride_s {
             let d = src[p + c]
-            if (d >> 4) != 0 { return .None }
-            let m = d & 3; let pm = (d >> 2) & 3
-            if m > 2 { return .None }
-            h.s_modes[c] = m; h.s_pm[c] = pm
+            if (d >> 5) != 0 { return .None }
+            let m = d & 3; let pm = (d >> 2) & 3; let is_fse = (d & 0x10) != 0
+            if m > 2 || (is_fse && pm != 3) { return .None }
+            h.s_modes[c] = m; h.s_pm[c] = if is_fse { 7u8 } else { pm }
             if pm == 2 { bwt_planes += 1 }
         }
         p += h.stride_s
@@ -5898,7 +6637,7 @@ priv fn arch_decode_phase1_pooled(
             let pm = h.s_pm[c]
             if pm == 0 { if p >= s_end { return .None }; p += 1 }
             else if pm == 1 { if h.stride_rows > s_end - p { return .None }; p += h.stride_rows }
-            else if pm == 3 {
+            else if pm == 3 || pm == 7 {
                 if s_end - p < 4 { return .None }
                 let hcsz = std.bytes.load_u32_le(src, p).to_u64()
                 p += 4
@@ -5999,6 +6738,12 @@ priv fn arch_decode_phase2_prehist(
                 let .Some(used) = huf_decode(src, p, p + hcsz, mut planes, c * plane_stride, h.stride_rows, mut bws.hdec) else { return false }
                 if used != hcsz { return false }
                 p += hcsz
+            } else if pm == 7 {
+                let hcsz = std.bytes.load_u32_le(src, p).to_u64()
+                p += 4
+                let .Some(used) = fse10_decode(src, p, p + hcsz, mut planes, c * plane_stride, h.stride_rows, mut bws.fdec) else { return false }
+                if used != hcsz { return false }
+                p += hcsz
             }
         }
         strd_fused_decode_planes(bws.tf_buf, plane_stride, orig_n, h.stride_s, h.s_modes, s_const_m, s_const_v, mut dst, d_at)
@@ -6089,6 +6834,12 @@ priv fn arch_decode_phase2_prehist(
                 let hcsz = std.bytes.load_u32_le(src, p).to_u64()
                 p += 4
                 let .Some(used) = huf_decode(src, p, p + hcsz, mut planes, c * plane_stride, h.stride_rows, mut bws.hdec) else { return false }
+                if used != hcsz { return false }
+                p += hcsz
+            } else if pm == 7 {
+                let hcsz = std.bytes.load_u32_le(src, p).to_u64()
+                p += 4
+                let .Some(used) = fse10_decode(src, p, p + hcsz, mut planes, c * plane_stride, h.stride_rows, mut bws.fdec) else { return false }
                 if used != hcsz { return false }
                 p += hcsz
             } else {

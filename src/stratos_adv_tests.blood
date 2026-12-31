@@ -1127,3 +1127,253 @@ test "adv_p2_wild_file_hardening_regressions" {
         assert dsz == bgg_v.len() && eq_bytes(bgg_v, out_d)
     }
 }
+
+@overflow(wrap)
+priv fn adv_p3_lcg(x: u64) -> u64 {
+    x * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+}
+
+priv fn adv_arch_receiver_bytes(eng: Engine) -> u64 {
+    let tot: u64 = eng.wave_flat.len()
+    for i in 0..eng.arch_ent.len() { tot += eng.arch_ent[i].allocated_bytes() }
+    for i in 0..eng.arch_bwt.len() { tot += eng.arch_bwt[i].allocated_bytes() }
+    for i in 0..eng.arch_qpool.len() {
+        tot += eng.arch_qpool[i].bi.len() * 4 + eng.arch_qpool[i].fp.len() * 2 + eng.arch_qpool[i].sse.len() * 2
+    }
+    tot
+}
+
+/// Priority 3 Core-Engine Regressions:
+///   1. MED16_V3 16-tap causal 2D NLMS (`flags |= 0x02`) LE/BE seq+par round-trip & fail-closed corruption
+///   2. FSE12 (`mode = 5`, M = 4096, arXiv:2612.05965) + `FSE10 -> FSE12 -> FSE10` `prev_tab` lockstep & fail-closed
+///   3. FAM-KT (`mode = 6`, arXiv:2605.20826) zero-header KT range coder beats Huffman on small high-alphabet + fail-closed
+///   4. ARCH_TF_STRIDE FSE12 (`pm = 7`, `stride_desc |= 0x10`) round-trip & malformed flag rejection
+///   5. Sub-microsecond `fast_sad_preprobe` (harmonic snap `64 -> 32`, OOD 24B/44B, 0 false positives on random/ASCII)
+///   6. Strict `<= 128 MiB` archival receiver RAM across reused `Engine` switching 8 MiB MAX -> 4 MiB MAX -> 4 MiB FAST!
+test "adv_p3_core_engine_regressions" {
+    provide { std.tasks.PoolTasks } {
+        let eng = Engine.new()
+
+        // 1. MED16_V3 16-tap NLMS (`flags |= 0x02`): smooth 16-bit LE & BE image + odd 3-byte tail
+        let w: u64 = 256
+        let rows: u64 = 64
+        let img_n = w * rows * 2 + 3
+        for bi in 0..2u64 {
+            let be = bi == 1
+            let img = Vec.filled(img_n, 0u8)
+            let im = img.items.slice_mut(0, img_n)
+            for r in 0..rows {
+                for c in 0..w {
+                    // Smooth 2D radial + anisotropic wave (strongly favors 16-tap NLMS over 4-pred MED!)
+                    let dr = r.to_i32() - 32
+                    let dc = c.to_i32() - 128
+                    let wave = ((r * 3 + c * 2) & 63).to_i32()
+                    let v_i = 16_000 + (dr * dr * 3 + dc * dc) / 4 + wave * 12 + ((r ^ c) & 3).to_i32()
+                    let v = (v_i & 0xFFFF).to_u16()
+                    let off = (r * w + c) * 2
+                    let sv = if be { v.swap_bytes() } else { v }
+                    std.bytes.store_u16_le_slice(mut im, off, sv)
+                }
+            }
+            im[img_n - 3] = 0xAAu8; im[img_n - 2] = 0x55u8; im[img_n - 1] = 0x33u8
+            let ccap = img_n + 4_096
+            let cbuf = Vec.filled(ccap, 0u8)
+            let csz = med16_v3_compress(img, w, be, mut cbuf.items.slice_mut(0, ccap), 0, ccap, true, 16)
+            assert csz > 10 && csz < img_n
+            assert (cbuf[2] & 2u8) != 0u8 // confirms NLMS-16 was selected!
+            let dbuf = Vec.filled(img_n, 0u8)
+            assert med16_v3_decompress(cbuf, 0, csz, mut dbuf.items.slice_mut(0, img_n), 0, img_n, false)
+            assert eq_bytes(img, dbuf)
+            fill_bytes(mut dbuf.items.slice_mut(0, img_n), 0, img_n, 0u8)
+            assert med16_v3_decompress(cbuf, 0, csz, mut dbuf.items.slice_mut(0, img_n), 0, img_n, true)
+            assert eq_bytes(img, dbuf)
+            // Fail-closed: reserved flag bit 0x04 MUST fail!
+            let bad = cbuf.slice(0, csz)
+            bad[2] |= 4u8
+            assert !med16_v3_decompress(bad, 0, csz, mut dbuf.items.slice_mut(0, img_n), 0, img_n, false)
+            // Fail-closed: truncated payload MUST fail!
+            assert !med16_v3_decompress(cbuf, 0, csz - 1, mut dbuf.items.slice_mut(0, img_n), 0, img_n, false)
+            assert !med16_v3_decompress(cbuf, 0, 10, mut dbuf.items.slice_mut(0, img_n), 0, img_n, false)
+        }
+
+        // 2. FSE12 (`mode = 5`, M = 4096) standalone + `FSE10 -> FSE12 -> FSE10` prev_tab lockstep!
+        let hi_n: u64 = 16_384
+        let hi_src = Vec.filled(hi_n, 0u8)
+        let hm = hi_src.items.slice_mut(0, hi_n)
+        let st_r: u64 = 0x517C_C1B7_2722_0A95u64
+        for i in 0..hi_n {
+            st_r = adv_p3_lcg(st_r)
+            let u = (st_r >> 48) & 1023
+            // 180-symbol Zipf-like skewed distribution (ideal for 12-bit FSE12!)
+            let sym: u64 = if u < 420 { u % 16 } else if u < 760 { 16 + (u % 48) } else { 64 + (u % 116) }
+            hm[i] = sym.to_u8()
+        }
+        let hcnt = [0u32; 256]
+        histogram256(hi_src, mut hcnt)
+        let f12_cap = hi_n + 1_024
+        let f12_buf = Vec.filled(f12_cap, 0u8)
+        let f12_sz = fse12_encode_body(hi_src, hcnt, mut f12_buf.items.slice_mut(0, f12_cap), 0, f12_cap)
+        assert f12_sz > 20 && f12_sz < hi_n && f12_buf[0] == 5u8
+        let dtab = Fse10DecTable.new()
+        let f12_out = Vec.filled(hi_n, 0u8)
+        let .Some(cons12) = fse10_decode(f12_buf, 0, f12_sz, mut f12_out.items.slice_mut(0, hi_n), 0, hi_n, mut dtab) else { assert false }
+        assert cons12 == f12_sz && eq_bytes(hi_src, f12_out)
+        assert !dtab.valid // FSE12 MUST leave `dtab.valid == false`!
+        // Fail-closed FSE12 truncations & corrupt header (`min_s >= max_s`)
+        assert fse10_decode(f12_buf, 0, f12_sz - 1, mut f12_out.items.slice_mut(0, hi_n), 0, hi_n, mut dtab).is_none()
+        assert fse10_decode(f12_buf, 0, 12, mut f12_out.items.slice_mut(0, hi_n), 0, hi_n, mut dtab).is_none()
+        let bad12 = f12_buf.slice(0, f12_sz)
+        bad12[1] = 200u8; bad12[2] = 100u8
+        assert fse10_decode(bad12, 0, f12_sz, mut f12_out.items.slice_mut(0, hi_n), 0, hi_n, mut dtab).is_none()
+
+        // Lockstep sequence: FSE10 (4 KiB, |S|=32) -> FSE12 (16 KiB, |S|=180) -> FSE10 (4 KiB, |S|=32)
+        let lo_n: u64 = 4_096
+        let lo_src = Vec.filled(lo_n, 0u8)
+        let lm = lo_src.items.slice_mut(0, lo_n)
+        for i in 0..lo_n { lm[i] = ((i * 7 + (i >> 3)) & 31).to_u8() }
+        let lcnt = [0u32; 256]
+        histogram256(lo_src, mut lcnt)
+        let etab = Fse10EncTable.new()
+        let dtab_seq = Fse10DecTable.new()
+        let b1 = Vec.filled(lo_n + 256, 0u8)
+        let s1 = fse10_encode_lit(lo_src, lcnt, mut b1.items.slice_mut(0, b1.len()), 0, lo_n, mut etab, true)
+        assert s1 > 0 && b1[0] == 3u8 && etab.valid
+        let b2 = Vec.filled(hi_n + 256, 0u8)
+        let s2 = fse10_encode_lit(hi_src, hcnt, mut b2.items.slice_mut(0, b2.len()), 0, hi_n, mut etab, true)
+        assert s2 > 0 && b2[0] == 5u8 && !etab.valid // FSE12 MUST invalidate encoder prev_tab!
+        let b3 = Vec.filled(lo_n + 256, 0u8)
+        let s3 = fse10_encode_lit(lo_src, lcnt, mut b3.items.slice_mut(0, b3.len()), 0, lo_n, mut etab, true)
+        assert s3 > 0 && b3[0] == 3u8 // MUST NOT emit mode=4 REPEAT after FSE12!
+        let dec_lo = Vec.filled(lo_n, 0u8)
+        let .Some(c1) = fse10_decode(b1, 0, s1, mut dec_lo.items.slice_mut(0, lo_n), 0, lo_n, mut dtab_seq) else { assert false }
+        assert c1 == s1 && eq_bytes(lo_src, dec_lo)
+        let .Some(c2) = fse10_decode(b2, 0, s2, mut f12_out.items.slice_mut(0, hi_n), 0, hi_n, mut dtab_seq) else { assert false }
+        assert c2 == s2 && eq_bytes(hi_src, f12_out)
+        let .Some(c3) = fse10_decode(b3, 0, s3, mut dec_lo.items.slice_mut(0, lo_n), 0, lo_n, mut dtab_seq) else { assert false }
+        assert c3 == s3 && eq_bytes(lo_src, dec_lo)
+
+        // 3. FAM-KT (`mode = 6`, zero-header KT range coder): strictly beats Huffman on small high-alphabet!
+        let fam_lens: [u64; 3] = [512, 2_048, 4_096]
+        let henc = HufEncTable.new()
+        for fi in 0..3u64 {
+            let fn_len = fam_lens[fi]
+            let fsrc = hi_src.slice(0, fn_len)
+            let fcap = fn_len + 256
+            let fbuf = Vec.filled(fcap, 0u8)
+            let fsz = fam_kt_encode(fsrc, mut fbuf.items.slice_mut(0, fcap), 0, fcap)
+            assert fsz > 8 && fsz < fn_len && fbuf[0] == 6u8
+            let hbuf = Vec.filled(fcap, 0u8)
+            let hsz = huf_encode(fsrc, mut hbuf.items.slice_mut(0, fcap), 0, fcap, mut henc, false)
+            if fn_len <= 2_048 { assert hsz == 0 || fsz < hsz } // zero-header FAM-KT strictly beats static Huffman!
+            let fout = Vec.filled(fn_len, 0u8)
+            let .Some(fc) = fse10_decode(fbuf, 0, fsz, mut fout.items.slice_mut(0, fn_len), 0, fn_len, mut dtab) else { assert false }
+            assert fc == fsz && eq_bytes(fsrc, fout)
+            // Fail-closed FAM-KT truncation & bad pay_len < 5
+            assert fse10_decode(fbuf, 0, fsz - 1, mut fout.items.slice_mut(0, fn_len), 0, fn_len, mut dtab).is_none()
+            let bad_fam = fbuf.slice(0, fsz)
+            bad_fam[1] = 3u8; bad_fam[2] = 0u8
+            assert fse10_decode(bad_fam, 0, fsz, mut fout.items.slice_mut(0, fn_len), 0, fn_len, mut dtab).is_none()
+        }
+
+        // 4. ARCH_TF_STRIDE FSE12 (`pm = 7`) end-to-end round-trip (high-alphabet column in 16B-stride table)
+        let tab_rows: u64 = 16_384
+        let tab_n = tab_rows * 16
+        let tab_src = Vec.filled(tab_n, 0u8)
+        let tm = tab_src.items.slice_mut(0, tab_n)
+        for r in 0..tab_rows {
+            let b = r * 16
+            std.bytes.store_u32_le_slice(mut tm, b, (r * 100).to_u32())
+            tm[b + 4] = hi_src[r] // 180-symbol skewed plane -> triggers ARCH_TF_STRIDE FSE12 (`pm = 7`)!
+            tm[b + 5] = hi_src[(r * 3) & 16_383]
+            tm[b + 6] = 0x42u8 // constant plane
+            tm[b + 7] = ((r >> 6) & 255).to_u8()
+            std.bytes.store_u64_le_slice(mut tm, b + 8, 0x0102_0304_0000_0000u64 | (r & 0xFFFF))
+        }
+        assert adv_roundtrip_exact(mut eng, tab_src, .ArchivalMax)
+
+        // 5. Sub-microsecond `fast_sad_preprobe` & `validate_stride_hint_4q`
+        let tel_n: u64 = 65_536
+        let tel = Vec.filled(tel_n, 0u8)
+        let tlm = tel.items.slice_mut(0, tel_n)
+        for r in 0..(tel_n / 32) {
+            let b = r * 32
+            std.bytes.store_u64_le_slice(mut tlm, b, 1_700_000_000_000u64 + r * 1_000)
+            std.bytes.store_u32_le_slice(mut tlm, b + 8, 0x3F80_0000u32 + ((r & 1) << 8).to_u32()) // 2-record toggle!
+            std.bytes.store_u32_le_slice(mut tlm, b + 12, 100_000u32 + (r * 7).to_u32())
+            std.bytes.store_u64_le_slice(mut tlm, b + 16, 0x4049_0FDB_0000_0000u64 + (r & 255))
+            std.bytes.store_u64_le_slice(mut tlm, b + 24, 0x0001_0002_0003_0000u64 + ((r * 3) & 65_535))
+        }
+        let (ts32, _) = fast_sad_preprobe(tel)
+        assert ts32 == 32u32
+        assert validate_stride_hint_4q(tel, 32)
+        // OOD 24B & 44B structs (distinct non-zero multi-field records like real OOD-3/OOD-4)
+        let ood24 = Vec.filled(65_536, 0u8)
+        let o24 = ood24.items.slice_mut(0, 65_536)
+        for r in 0..(65_536 / 24) {
+            let b = r * 24
+            std.bytes.store_u64_le_slice(mut o24, b, 0x17A3_59C2_8B4E_1020u64 + r * 37)
+            std.bytes.store_u64_le_slice(mut o24, b + 8, 0x4059_21FB_5444_2D18u64 ^ ((r & 511) << 2))
+            std.bytes.store_u64_le_slice(mut o24, b + 16, 0xC1E4_729A_36D1_8842u64 + ((r * 13) & 4_095))
+        }
+        assert fast_sad_preprobe(ood24).0 == 24u32
+        let ood44 = Vec.filled(65_536, 0u8)
+        let o44 = ood44.items.slice_mut(0, 65_536)
+        for r in 0..(65_536 / 44) {
+            let b = r * 44
+            std.bytes.store_u64_le_slice(mut o44, b, 0x17A3_59C2_8B4E_1020u64 + r * 17)
+            std.bytes.store_u64_le_slice(mut o44, b + 8, 0x42F1_19A7_22E3_6511u64 + (r & 255))
+            std.bytes.store_u64_le_slice(mut o44, b + 16, 0x7788_99AA_BBCC_DDEEu64 ^ ((r * 3) & 1_023))
+            std.bytes.store_u64_le_slice(mut o44, b + 24, 0x1020_3040_5060_7080u64 + ((r * 9) & 2_047))
+            std.bytes.store_u64_le_slice(mut o44, b + 32, 0xCAFE_BABE_DEAD_BEEFu64 ^ (r & 127))
+            std.bytes.store_u32_le_slice(mut o44, b + 40, 0x93F1_47A2u32 + (r & 63).to_u32())
+        }
+        assert fast_sad_preprobe(ood44).0 == 44u32
+        // Zero false positives on pseudorandom & ASCII text!
+        let rnd64 = Vec.filled(65_536, 0u8)
+        let rm = rnd64.items.slice_mut(0, 65_536)
+        for i in 0..65_536u64 {
+            st_r = adv_p3_lcg(st_r)
+            rm[i] = (st_r >> 56).to_u8()
+        }
+        assert fast_sad_preprobe(rnd64).0 == 0u32
+        let txt64 = Vec.filled(65_536, 0u8)
+        let txm = txt64.items.slice_mut(0, 65_536)
+        let sample = "The quick brown fox jumps over the lazy dog while compressing general text streams!\n"
+        for i in 0..65_536u64 { txm[i] = sample.byte((i + (i / 173)) % sample.len()) }
+        assert fast_sad_preprobe(txt64).0 == 0u32
+
+        // 6. Strict <= 128 MiB archival receiver RAM on reused `Engine` switching 8 MiB MAX -> 4 MiB MAX -> 4 MiB FAST!
+        let big_n: u64 = 16_777_216 // 16 MiB = 2 x 8 MiB = 4 x 4 MiB!
+        let big_src = Vec.filled(big_n, 0u8)
+        let bm = big_src.items.slice_mut(0, big_n)
+        for i in 0..big_n {
+            let wv = (i / 71) ^ (i / 13)
+            bm[i] = sample.byte((i + (wv & 31)) % sample.len())
+        }
+        let max_cap = compress_bound(big_n, Params.default_for(.ArchivalMax))
+        let cmp_buf = Vec.filled(max_cap, 0u8)
+        let dec_buf = Vec.filled(big_n, 0u8)
+        let dec_eng = Engine.new()
+
+        // (a) ARCH-MAX default (8 MiB frames)
+        let .Ok(cs_8m) = eng.compress(big_src, mut cmp_buf.items.slice_mut(0, max_cap), Params.default_for(.ArchivalMax), Dict.empty()) else { assert false }
+        let .Ok(ds_8m) = dec_eng.decompress(cmp_buf[0..cs_8m], mut dec_buf.items.slice_mut(0, big_n), Dict.empty(), 0) else { assert false }
+        assert ds_8m == big_n && eq_bytes(big_src, dec_buf)
+        assert adv_arch_receiver_bytes(dec_eng) <= 134_217_728
+
+        // (b) ARCH-MAX 4 MiB frames on THE SAME `dec_eng`!
+        let p4m = Params.default_for(.ArchivalMax)
+        p4m.block_size = 4_194_304
+        let .Ok(cs_4m) = eng.compress(big_src, mut cmp_buf.items.slice_mut(0, max_cap), p4m, Dict.empty()) else { assert false }
+        let .Ok(ds_4m) = dec_eng.decompress(cmp_buf[0..cs_4m], mut dec_buf.items.slice_mut(0, big_n), Dict.empty(), 0) else { assert false }
+        assert ds_4m == big_n && eq_bytes(big_src, dec_buf)
+        assert adv_arch_receiver_bytes(dec_eng) <= 134_217_728
+
+        // (c) ARCH-FAST 4 MiB frames on THE SAME `dec_eng`!
+        let .Ok(cs_4f) = eng.compress(big_src, mut cmp_buf.items.slice_mut(0, max_cap), Params.default_for(.ArchivalFast), Dict.empty()) else { assert false }
+        let .Ok(ds_4f) = dec_eng.decompress(cmp_buf[0..cs_4f], mut dec_buf.items.slice_mut(0, big_n), Dict.empty(), 0) else { assert false }
+        assert ds_4f == big_n && eq_bytes(big_src, dec_buf)
+        assert adv_arch_receiver_bytes(dec_eng) <= 134_217_728
+        assert dec_eng.wave_flat.len() == 0
+    }
+}

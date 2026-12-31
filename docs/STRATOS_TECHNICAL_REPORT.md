@@ -1,10 +1,10 @@
-# STRATOS Technical Report — State of the Project & 27-Hour Campaign Review (`v1.4.0` → `v1.44.0`)
+# STRATOS Technical Report — Post-Hardening State & Full Campaign Review (`v1.4.0` → `v1.47.0`)
 
-- **Report Timestamp:** `2026-12-30 16:48 EST` (**`+27h 02m`** elapsed in 48-hour autonomous campaign; **`~20h 58m`** remaining until `2026-12-31 13:45 EST`)
-- **Current Release:** **`v1.44.0`** (commit [`33dcee8`](https://github.com/konardev/stratos/commit/33dcee8), Release #41 since `v1.4.0`)
-- **Implementation:** **100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`)** — **33 modules**, **99,033 LOC** (`4.31 MB` source), **0 lines of executable `unsafe`**, **0 external C dependencies**, **0 `blood lint` warnings**
+- **Report Timestamp:** `2026-12-30 20:20 EST` (Post-Hardening Freeze — all 4 Campaign Redirect priorities complete!)
+- **Current Release:** **`v1.47.0`** (Release #44 since `v1.4.0`; `v1.45.0` adversarial hardening `5b220cc` -> `v1.46.0` wild-file audit `90edef6` -> `v1.47.0` core-engine roofline/density freeze)
+- **Implementation:** **100% Pure [Blood](https://github.com/anomalyco/blood) (`v0.0.25`)** — **34 source files** (`33` core/domain modules + `src/stratos_adv_tests.blood`), **97,629 LOC** (`4.48 MB` source), **0 lines of executable `unsafe`**, **0 external C dependencies**, **0 `blood lint` warnings**
 - **Reference Hardware:** AMD Ryzen 9 9950X3D (32 hardware threads, DDR5), compiled with `blood build --release --opt 3 --lto full` (default `x86-64-v3`)
-- **Verification Standard:** All benchmark figures are **Med-5** with **every run verified byte-for-byte exact** against original inputs (`docs/results_blood/84_blood_v1_44_all.txt`: **`485/485` `EXACT=YES`, `EXACT_NO=0`**; `docs/results_blood/85_blood_v1_44_roofline.txt`).
+- **Verification Standard:** All benchmark figures are **Med-5** with **every run verified byte-for-byte exact** against original inputs (`docs/results_blood/88_blood_v1_47_all.txt`: **`485/485` `EXACT=YES`, `EXACT_NO=0`**; `docs/results_blood/89_blood_v1_47_roofline.txt`; plus 33 real-world unmodified files in `docs/results_blood/wild_files_audit.txt`: `ALL_EXACT=True`, `STPK SHA=33/33`).
 
 ---
 
@@ -14,20 +14,21 @@ At campaign start (`2026-12-29 13:45 EST`, **`v1.4.0`**), STRATOS was a clean 10
 
 Over the past **27 hours**, **41 incremental verified GitHub releases (`v1.4.0` → `v1.44.0`)** closed every core general-purpose gap, expanded STRATOS into a **6-language drop-in ecosystem** with a **seekable multi-file archiver (`STPK`)** and **zero-schema POSIX `.tar` modality splitter**, and built **35+ zero-schema, 100%-bijective AST codecs** — all without adding a single `unsafe` block, C dependency, or memory-budget violation:
 
-| Dimension | Start (`v1.4.0`, T+0h) | Current (`v1.44.0`, T+27h) | 27-Hour Delta |
+| Dimension | Start (`v1.4.0`, T+0h) | Post-Hardening (`v1.47.0`) | Full-Campaign Delta |
 |---|---:|---:|---|
-| **Pure-Blood Modules / LOC** | `10` modules / `19,179` LOC | **`33` modules / `99,033` LOC** | **+23 modules / +79,854 LOC** (`0` `unsafe`, `0` C deps, `0` lint warnings) |
-| **GitHub Releases Shipped** | `v1.4.0` | **`v1.44.0`** (3-OS Linux/macOS/Win) | **41 verified releases** |
-| **Automated Test & Fuzz Coverage** | `17` tests, `6` bench suites | **`52` release tests**, VM shrinking fuzz, **`29` bench suites (`485/485` `EXACT=YES`)** | **+35 tests, +23 suites, `EXACT_NO=0`** |
+| **Pure-Blood Files / LOC** | `10` modules / `19,179` LOC | **`34` files / `97,629` LOC** | **+24 files / +78,450 LOC** (`0` `unsafe`, `0` C deps, `0` lint warnings) |
+| **GitHub Releases Shipped** | `v1.4.0` | **`v1.47.0`** (3-OS Linux/macOS/Win) | **44 verified releases** |
+| **Automated Test & Fuzz Coverage** | `17` tests, `6` bench suites | **`59` release + `--guard` + `--guard=underflow` tests**, 21-AST VM shrinking fuzz (`19,716` edges), **`29` bench suites (`485/485` `EXACT=YES`)** + 33 wild files | **+42 tests, +23 suites, 28 hardening/misfire fixes, `EXACT_NO=0`** |
 | **C11 ABI & Language Ecosystem** | `4` one-shot C11 exports | **`20` zero-`unsafe` C11 ABI v1.2 exports** + **C++20, Rust, Go, Python 3, Node.js/TS N-API v8**, CMake, `pkg-config` | **6 verified zero-dep language bindings** |
 | **Visual Documentation** | `4` charts | **`27` retina benchmark charts** | **+23 verified charts** |
-| **`STR5-TURBO` vs. `LZ4` (Silesia 212 MB)** | `52.89% @ 12.31 C / 28.43 D` | **`52.89% @ 14.43 C / 28.66 GB/s D`** (`1T 4.84 D`, `Source 49.37 D`) | **3-way sweep over native C `LZ4`** |
-| **`STR5-FAST` vs. `Zstd -3` (Silesia 212 MB)** | `68.52% @ 6.5 C / 20.44 D` (`1T 1.70`) | **`68.52% @ 6.88–7.63 C / 27.16–28.57 D`** (`1T 2.33`, `16T 21.78–22.25`, `70–75%` DDR5!) | **5-axis sweep over native C `Zstd -3`** |
-| **`STR5-BALANCED` vs. `Zstd -12` (Silesia)** | `71.36% @ 2.2 C / 20.94 D` | **`71.18% @ 2.71–2.80 C / 27.43–28.61 D`** | **3-way sweep over native C `Zstd -12`** (`3.2×` C) |
-| **`STR5-HIGH` vs. `Zstd -19` (4 Core Corpora)** | `74.06% @ 78 C / 11.18 D` | **`74.11% @ 161.6 C / 24.64 D`**, `enwik8 69.48%`, `source 83.75%`, `ndjson 92.56%` | **Strict 4/4 ratio & 4/4 C speed sweep** (`2.1×` C, `2.2×` D, `3.94 MiB` RAM) |
-| **`ARCH-FAST` (Silesia 212 MB)** | `75.78% @ 310 C / 2.02 GB/s D` | **`76.14% (1.909 bpb) @ 385 C / 2.45 GB/s D`** (`Wiki 2.55`, `Source 2.89`, `JSON 28.2`, `Tel 7.26`) | **`+0.36 pp` & `5.8×` `libbsc BWT` D** |
-| **`ARCH-MAX` vs. `libbsc BWT` (18 Domains)** | `17/18` (`mozilla` lost; Silesia `77.35%`) | **`18/18` (100% sweep!) — Silesia `77.89% (1.768 bpb) @ 567.3 D`** (`mozilla 68.66% @ 354 D`) | **100% sweep BOTH smaller AND faster D** (`<=105 MiB` RAM) |
-| **Telemetry 64 MB vs. `C-Blosc2` (Zero Schema)** | `33.89 C / 31.02 D` (lost D) | **`79.71% @ 34.45–36.98 C / 41.93 GB/s D`** (`fast 81.08% @ 38.35 D`, `1 GiB 30.21 D`) | **3-way sweep over schema-known `C-Blosc2` with zero schema** |
+| **`STR5-TURBO` vs. `LZ4` (Silesia 212 MB)** | `52.89% @ 12.31 C / 28.43 D` | **`52.89% @ 14.43 C / 28.52 GB/s D`** (`1T 4.75 D`, `Source 48.18 D`) | **3-way sweep over native C `LZ4`** |
+| **`STR5-FAST` vs. `Zstd -3` (Silesia 212 MB)** | `68.52% @ 6.5 C / 20.44 D` (`1T 1.70`) | **`68.52% @ 6.79 C / 27.03 D`** (`27.47` raw = `72.3%` DDR5, `1T 2.30`, `16T 22.46`, `1.84 MiB` stream RAM) | **5-axis sweep over native C `Zstd -3`** |
+| **`STR5-BALANCED` vs. `Zstd -12` (Silesia)** | `71.36% @ 2.2 C / 20.94 D` | **`71.20% @ 2.72 C / 27.33 D`** | **Beats `Zstd -12` ratio at `3.2×` C** |
+| **`STR5-HIGH` vs. `Zstd -19` (4 Core Corpora)** | `74.06% @ 78 C / 11.18 D` | **`74.33% @ 159.9 C / 24.49 D`**, `enwik8 69.48%`, `source 83.75%`, `ndjson 92.56%` (`3.44 MiB` RAM) | **Strict 4/4 ratio & 4/4 C sweep** (`FSE12` + `FAM-KT`, `+0.44 pp > Zstd -19 73.89%`) |
+| **`ARCH-FAST` (Silesia 212 MB)** | `75.78% @ 310 C / 2.02 GB/s D` | **`76.26% (1.899 bpb) @ 389 C / 2.47 GB/s D`** (`Wiki 2.71`, `Source 2.81`, `JSON 27.7`, `Tel 7.50`) | **`+0.48 pp` & `5.83×` `libbsc BWT` D** |
+| **`ARCH-MAX` vs. `libbsc BWT` (18 Domains)** | `17/18` (`mozilla` lost; Silesia `77.35%`) | **`18/18` (100% sweep!) — Silesia `78.03% (1.757 bpb) @ 260 C / 544 D`**, `enwik8 76.07% @ 447 D`, **`mr 83.10%`**, **`ood5 70.41%`** | **`> 78.00%` (`< 1.76 bpb`), 18/18 smaller & faster D, strictly `<= 128 MiB` RAM** |
+| **Telemetry 64 MB vs. `C-Blosc2` (Zero Schema)** | `33.89 C / 31.02 D` (lost D) | **`79.71% @ 39.15 C / 41.77 GB/s D`** (`fast 81.08% @ 29.98 / 39.05 D`, **`Auto vs Oracle32 = 0.33%`!**) | **3-way sweep over `C-Blosc2` w/ zero schema & `<1%` auto overhead** |
+| **Real-World Wild Files (33 Files, 431.99 MB)** | Untested | **`ARCH-MAX 303.01 MB (29.86%)`**, **`FAST 311.25 MB (27.95%)`**, `STPK 302.99 MB` (`SHA=33/33`, `ALL_EXACT=True`) | **`-15.99 MB < Zstd -19` & `-13.64 MB < libbsc -b4`** |
 | **1T 4 KiB `RPC-T1` + Dict (`<256 KiB` RAM)** | `54.2% / 65.5% @ 95–151 D` | **`58.91% @ 756 D (5 µs)` / `70.21% @ 1,351 D (3 µs)` / Dict JSON `81.66% (5.45×) @ 1,001 D`** | **`7.7–8.6×` faster 4K D, `+4.7 pp`, `5.45×` dict JSON** |
 | **Wide-Stripe Erasure Coding (`RS(K, M)`)** | `K<=32, M<=8` only | **`RS(240,16)` `32–58 GB/s`, `RS(224,32)` `139 GB/s` 1-drop, `RS(192,64)` FWHT+LCH** | **Full `K+M <= 256` Pure-Blood SIMD LCH-FFT/FWHT** |
 | **`STSK` 212 MB 4 KiB Random Seek (`p50`)** | `0.684 ms` | **`0.274–0.331 ms`** (`0.019 ms` index load) | **`2.1–2.5×` lower seek latency** |
@@ -85,54 +86,56 @@ Every module below is **100% pure Blood, zero `unsafe`, zero lint warnings, zero
 
 ---
 
-## 3. Core Engine & Transmission Benchmarks (`v1.44.0` Verbatim Full-LTO)
+## 3. Core Engine & Transmission Benchmarks (`v1.47.0` Verbatim Full-LTO)
 
-All numbers below are verbatim from [`docs/results_blood/84_blood_v1_44_all.txt`](results_blood/84_blood_v1_44_all.txt) and [`docs/results_blood/85_blood_v1_44_roofline.txt`](results_blood/85_blood_v1_44_roofline.txt) (AMD Ryzen 9 9950X3D, Med-5, every run byte-exact).
+All numbers below are verbatim from [`docs/results_blood/88_blood_v1_47_all.txt`](results_blood/88_blood_v1_47_all.txt) and [`docs/results_blood/89_blood_v1_47_roofline.txt`](results_blood/89_blood_v1_47_roofline.txt) (AMD Ryzen 9 9950X3D, Med-5, every run byte-exact).
 
 ### 3.1 Regime 1 — 1T RPC, Micro-Messages, Dictionaries & FEC (`<256 KiB` RAM)
 
 - **`silesia.bin` 4 KiB / 16 KiB / 64 KiB / 256 KiB:**
-  - `RPC-T0`: `42.28%` (`3,499 D`, `1 µs`) · `47.21%` (`3,907 D`, `4 µs`) · `52.10%` (`4,412 D`, `14 µs`) · `53.69%` (`4,837 D`, `59 µs`)
-  - `RPC-T1` (`smode=5` + predefined FSE): **`58.91%` (`755.5 D`, `5 µs`)** · `61.61%` (`1,302 D`) · **`65.42%` (`1,655 D`)** · `66.80%` (`1,761 D`)
-- **`ndjson_logs` 4 KiB / 64 KiB:** `RPC-T0` `55.34%` (`5,214 D`, `1 µs`) / `71.95%` (`6,564 D`, `10 µs`); `RPC-T1` **`70.21%` (`1,351 D`, `3 µs`)** / **`82.55%` (`2,713 D`, `23 µs`)**
-- **FASTCOVER 30 KiB Trained Dictionary on 4 KiB NDJSON:** `RPC-T0` `55.21% → 72.74%` (`+17.53 pp` @ `458.5 C / 2,747.8 D MB/s`); `RPC-T1` **`70.17% → 81.66%` (`5.45×`!) @ `139.9 C / 1,001.3 D MB/s`**
-- **MDS `RS(8,2)` SIMD FEC (64 KiB):** `0.002 ms` parity, `0.025 ms` 2-drop recovery+decode, **`148.7 KiB` Enc / `169.3 KiB` Dec** (`<256 KiB`)
+  - `RPC-T0`: `42.28%` (`3,616 D`, `1 µs`) · `47.21%` (`3,932 D`, `4 µs`) · `52.10%` (`4,391 D`, `15 µs`) · `53.69%` (`4,796 D`, `59 µs`)
+  - `RPC-T1` (`smode=5` + predefined FSE): **`58.91%` (`731 D`, `6 µs`)** · `61.61%` (`1,300 D`) · **`65.42%` (`1,654 D`)** · `66.80%` (`1,734 D`)
+- **`ndjson_logs` 4 KiB / 64 KiB:** `RPC-T0` `55.34%` (`5,456 D`, `1 µs`) / `71.95%` (`6,578 D`, `10 µs`); `RPC-T1` **`70.21%` (`1,359 D`, `3 µs`)** / **`82.55%` (`2,472 D`, `24 µs`)**
+- **FASTCOVER 30 KiB Trained Dictionary on 4 KiB NDJSON:** `RPC-T0` `55.21% → 72.74%` (`+17.53 pp` @ `442.7 C / 2,742.1 D MB/s`); `RPC-T1` **`70.17% → 81.66%` (`5.45×`!) @ `136.8 C / 977.8 D MB/s`**
+- **MDS `RS(8,2)` SIMD FEC (64 KiB):** `0.002 ms` parity, `0.023 ms` 2-drop recovery+decode, **`148.7 KiB` Enc / `169.3 KiB` Dec** (`<256 KiB`)
 - **Wide-Stripe LCH-FFT + FWHT `RS(K, M)` (`K + M <= 256`):**
-  - `RS(240, 16)` (15 MiB): **`32.44 GB/s` Enc (`0.48 ms`) / `36.13 GB/s` 16-Drop (`0.44 ms`)**
-  - `RS(224, 32)` (14 MiB): **`31.58 GB/s` Enc (`0.46 ms`) / `139.02 GB/s` 1-Drop (`0.11 ms`) / `19.46 GB/s` 32-Drop (`0.75 ms`)**
-  - `RS(192, 64)` (12 MiB, FWHT `arXiv:2611.39008`): **`19.67 GB/s` Enc (`0.64 ms`) / `10.94 GB/s` 64-Drop (`1.15 ms`)**
+  - `RS(240, 16)` (15 MiB): **`48.28 GB/s` Enc (`0.33 ms`) / `37.48 GB/s` 16-Drop (`0.42 ms`)**
+  - `RS(224, 32)` (14 MiB): **`30.70 GB/s` Enc (`0.48 ms`) / `96.45 GB/s` 1-Drop (`0.15 ms`) / `23.69 GB/s` 32-Drop (`0.62 ms`)**
+  - `RS(192, 64)` (12 MiB, FWHT `arXiv:2611.39008`): **`20.37 GB/s` Enc (`0.62 ms`) / `12.49 GB/s` 64-Drop (`1.01 ms`)**
 
 ### 3.2 Regimes 2, 3 & 4 — Datacenter, Structured Telemetry, Bypass & Archival (32T)
 
 | Workload | `turbo` (R / C / D) | `fast` (R / C / D) | `balanced` (R / C / D) | `high` (R / C / D) | `arch-fast` (R / C / D) | `arch-max` (R / C / D) |
 |---|---|---|---|---|---|---|
-| **`silesia.bin`** (212 MB) | **52.89%** · `14.43 / 28.66 G` (`1T 4.84 G`) | **68.52%** · `6.88 / 27.16 G` (`1T 2.33 G`, `16T 21.78 G`, `16M 1.01 ms`) | **71.18%** · `2.71 / 27.43 G` | **74.11%** · `161.6 M / 24.64 G` | **76.14%** · `385 M / 2.45 G` | **77.89%** (`1.768 bpb`) · `249 M / 567 M` |
-| **`enwik8`** (100 MB) | **45.35%** · `10.80 / 33.17 G` | **61.88%** · `5.38 / 29.48 G` | **64.94%** · `1.95 / 28.39 G` | **69.48%** · `115.3 M / 20.36 G` | **73.32%** · `259 M / 2.55 G` | **76.06%** (`1.915 bpb`) · `108 M / 459 M` |
-| **`real_source_code`** (41 MB) | **66.76%** · `16.64 / 49.37 G` | **78.06%** · `6.87 / 29.71 G` | **80.48%** · `2.65 / 29.40 G` | **83.75%** · `130.5 M / 23.15 G` | **84.25%** · `177 M / 2.89 G` | **85.75%** (`1.140 bpb`) · `92 M / 655 M` |
-| **`ndjson_logs`** (68 MB) | **73.52%** · `20.10 / 45.07 G` | **92.56%** · `7.55 / 38.42 G` | **92.56%** · `7.48 / 40.80 G` | **92.56%** · `6.57 G / 35.87 G` | **92.56%** · `8.33 G / 28.17 G` | **92.56%** (`0.595 bpb`) · `8.31 G / 41.70 G` |
-| **`binary_telemetry`** (64 MB) | **79.71%** · `34.45 / 41.93 G` | **81.08%** · `27.25 / 38.35 G` (`1T 7.22 G`) | — | — | **82.37%** · `1.89 G / 7.26 G` | **82.52%** · `1.02 G / 2.76 G` |
-| **`telemetry_1gib`** (1 GiB) | **80.90%** · `26.85 / 30.21 G` | **81.95%** · `25.54 / 27.23 G` (`-0.63%` vs Oracle32) | — | — | — | — |
-| **`random_incomp`** (16 MB) | — | **0.00%** · `40.84 / 43.86 G` (`45.05 G` raw) | — | — | **0.00%** · `35.54 / 40.18 G` | **0.00%** · `38.76 / 38.68 G` |
+| **`silesia.bin`** (212 MB) | **52.89%** · `14.43 / 28.52 G` (`1T 4.75 G`) | **68.52%** · `6.79 / 27.03 G` (`1T 2.30 G`, `16T 22.46 G`, `16M 1.01 ms`) | **71.20%** · `2.72 / 27.33 G` | **74.33%** · `159.9 M / 24.49 G` | **76.26%** · `389 M / 2.47 G` | **78.03%** (`1.757 bpb`) · `260 M / 544 M` |
+| **`enwik8`** (100 MB) | **45.35%** · `10.42 / 33.70 G` | **61.88%** · `5.37 / 30.50 G` | **64.94%** · `1.95 / 27.56 G` | **69.48%** · `115.6 M / 20.82 G` | **73.32%** · `267 M / 2.71 G` | **76.07%** (`1.915 bpb`) · `112 M / 447 M` |
+| **`real_source_code`** (41 MB) | **66.76%** · `15.50 / 48.18 G` | **78.06%** · `6.71 / 33.32 G` | **80.48%** · `2.65 / 28.88 G` | **83.75%** · `131.4 M / 22.04 G` | **84.25%** · `184 M / 2.81 G` | **85.75%** (`1.140 bpb`) · `98 M / 648 M` |
+| **`ndjson_logs`** (68 MB) | **73.52%** · `20.35 / 46.60 G` | **92.56%** · `7.23 / 39.30 G` | **92.56%** · `7.66 / 41.32 G` | **92.56%** · `6.53 G / 34.76 G` | **92.56%** · `8.76 G / 27.67 G` | **92.56%** (`0.595 bpb`) · `8.36 G / 41.74 G` |
+| **`binary_telemetry`** (64 MB) | **79.71%** · `39.15 / 41.77 G` | **81.08%** · `29.98 / 39.05 G` (`0.33%` oh, `1T 7.19 G`) | — | — | **82.37%** · `1.98 G / 7.50 G` | **82.60%** · `951 M / 2.21 G` |
+| **`telemetry_1gib`** (1 GiB) | **80.90%** · `26.59 / 28.38 G` | **81.95%** · `24.89 / 26.69 G` (`2.27%` vs Oracle32) | — | — | — | — |
+| **`random_incomp`** (16 MB) | — | **0.00%** · `45.89 / 44.08 G` (`45.17 G` raw) | — | — | **0.00%** · `40.14 / 44.92 G` | **0.00%** · `43.11 / 41.83 G` |
 
-- **18/18 Archival Domain Sweep Over Native C `libbsc BWT`:** Preserved 100% — including `mr` **80.49%** (`713.6 D`, `9.9× libbsc`), `x-ray` **58.02%** (`367.3 D`, `10.2×`), `ood5` **68.21%** (`869.9 D`, `9.9×`), `ooffice` **64.85%** (`+6.39 pp`, `4.5×`), `mozilla` **68.66%** (`354.0 D`, `2.85×`), `ood1` **72.83%** (`386.9 D`), `webster` **82.94%** (`608.6 D`), `nci` **95.99%** (`880.7 D`), and `ood6` ZIPs (`17.2–22.5 GB/s` bypass).
-- **`STSK` Random Seek (212 MB Archive, 405 entries):** Index load **`0.019 ms`**, 4 KiB range read **`0.331 ms p50`**.
-- **Verified Streaming Memory Ceilings (`v1.44.0`):**
-  - `RPC / FEC`: **`0.20 MiB` Enc / `0.17 MiB` Dec** (`< 256 KiB` ceiling)
-  - `FAST`: **`2.84 MiB` Enc / `0.90 MiB` Dec**
-  - `HIGH`: **`3.94 MiB` Enc / `0.90 MiB` Dec** (`< 4.00 MiB` ceiling)
-  - `ARCHIVAL_MAX`: **`11.28 MiB` Enc / `3.60 MiB` Dec** (`<= 128 MiB` receiver ceiling)
+- **18/18 Archival Domain Sweep Over Native C `libbsc BWT`:** Preserved 100% (BOTH smaller AND faster decode!) — including `mr` **83.10%** (`1.352 bpb`, `+2.61 pp`, `670.3 D`, `9.31× libbsc`), `ood5` **70.41%** (`+2.20 pp`, `819.4 D`, `9.31×`), `x-ray` **58.20%** (`3.344 bpb`, `348.9 D`, `9.69×`), `sao` **37.38%** (`5.010 bpb`, `185.6 D`), `ooffice` **64.90%** (`+6.44 pp`, `4.04×`), `mozilla` **68.65%** (`255.3 D`, `2.06×`), `ood1` **72.91%** (`356.8 D`), `enwik8` **76.07%** (`446.6 D`, `1.04×`), `webster` **82.94%** (`590.6 D`), `nci` **95.99%** (`859.5 D`), and `ood6` ZIPs (`17.3–18.8 GB/s` bypass).
+- **`STSK` Random Seek (212 MB Archive, 405 entries):** Index load **`0.012 ms`**, 4 KiB range read **`0.327 ms p50`**.
+- **Verified Streaming & Fresh-Process Archival Receiver Memory Ceilings (`v1.47.0`):**
+  - `RPC / FEC`: **`0.17 MiB` Enc / `0.17 MiB` Dec** (`< 256 KiB` ceiling)
+  - `FAST`: **`1.84 MiB` Enc / `0.90 MiB` Dec**
+  - `HIGH`: **`3.44 MiB` Enc / `0.90 MiB` Dec** (`< 4.00 MiB` ceiling)
+  - `ARCHIVAL_MAX` Streaming: **`14.28 MiB` Enc / `3.88 MiB` Dec**
+  - **Fresh-Process One-Shot Archival Receiver (`<= 128 MiB` Ceiling):** `1,000,000`-frame `ARCH-FAST` (`32T`) **`62.30 MiB` WS / `99.30 MiB` Priv** (`4T` `62.02 / 99.07`); `1,000,000`-frame `ARCH-MAX` (`32T`) **`80.63 MiB` WS / `115.91 MiB` Priv** (`4T` `75.33 / 110.50`); `8 MiB` uniform `enwik8` `ARCH-MAX` (`32T`) **`116.14 MiB` WS / `112.66 MiB` live heap**.
 
-### 3.3 Hardware Roofline & Shannon Entropy Bounds (`85_blood_v1_44_roofline.txt`)
+### 3.3 Hardware Roofline & Shannon Entropy Bounds (`89_blood_v1_47_roofline.txt`)
 
-- **Physical DDR5 `memcpy` (256 MiB, 32T):** `25.78 GB/s` stream (`51.56 GB/s` R+W bus). Full Silesia `STR5-FAST` checked decompression achieves **`27.43 GB/s` = `70.0%` of the physical DDR5 copy bus**!
+- **Physical DDR5 `memcpy` (256 MiB, 32T):** `24.98 GB/s` stream (`49.96 GB/s` R+W bus). Full Silesia `STR5-FAST` decompression achieves **`27.47 GB/s` raw (`27.06 GB/s` checked) = `72.3%` of the physical DDR5 copy bus**!
 - **Shannon Entropy ($H_0$ / Order-1 $H_1$ → `ARCH-MAX` actual bpb):**
-  - `silesia.bin`: `6.362 / 4.701` → **`1.768 bpb`** (`-2.933 bpb` below $H_1$)
+  - `silesia.bin`: `6.362 / 4.701` → **`1.757 bpb`** (`-2.944 bpb` below $H_1$)
   - `enwik8`: `5.080 / 3.886` → **`1.915 bpb`** (`-1.971 bpb`)
   - `real_source_code.bin`: `4.775 / 3.469` → **`1.140 bpb`** (`-2.329 bpb`)
   - `ndjson_logs.jsonl`: `5.097 / 3.111` → **`0.595 bpb`** (`-2.516 bpb`)
-  - `binary_telemetry.bin`: `5.762 / 4.405` → **`1.398 bpb`** (`-3.007 bpb`)
-  - `mr` (16b MRI): `3.684 / 3.217` → **`1.560 bpb`** (`-1.657 bpb`)
-  - `x-ray` (16b XR): `6.605 / 5.579` → **`3.359 bpb`** (`-2.221 bpb`)
+  - `binary_telemetry.bin`: `5.762 / 4.405` → **`1.392 bpb`** (`-3.013 bpb`)
+  - `sao` (StarCat): `7.525 / 5.835` → **`5.010 bpb`** (`-0.826 bpb`)
+  - `mr` (16b MRI): `3.684 / 3.217` → **`1.352 bpb`** (`-1.865 bpb`)
+  - `x-ray` (16b XR): `6.605 / 5.579` → **`3.344 bpb`** (`-2.236 bpb`)
   - `random_incompressible.bin`: `8.000 / 7.997` → **`8.000 bpb`** (`+0.003 bpb` from Pigeonhole floor)
 
 ---
@@ -214,16 +217,20 @@ Every release passes **7 mandatory verification gates** prior to tagging: (1) `U
 | 39 | `v1.42.0` | `74deea9` | Dec 30 15:54 | **31st module `src/vecfont.blood`**: Bit-exact TrueType `.ttf` (`FONT_AST`, WOFF2-class triplet split) & 100% BWT-free `SVG_AST` (45° coupling, `10.2×`) |
 | 40 | `v1.43.0` | `efc6598` | Dec 30 16:18 | **32nd module `src/gltfgcode.blood`**: Khronos glTF 2.0 `.glb` (`10.8–12.2×`, `4×` < `Zstd -19`) & CNC/FDM G-Code (`28–34.5×`, pure-integer `isqrt` `E` predictor) |
 | 41 | `v1.44.0` | `33dcee8` | Dec 30 16:41 | **33rd module `src/tsdbhttp.blood`**: InfluxDB/Prometheus `METRICS_AST` (`45–91×`, `99.5×` live pipe!) & `mbox`/MIME/HAR `MBOX_AST` (exact Base64 decode) |
+| 42 | `v1.45.0` | `5b220cc` | Dec 30 17:23 | **Priority 1 Adversarial Hardening (`src/stratos_adv_tests.blood`)**: Strict format freeze (reverted `objmidi`); audited all 21 AST modules (`50/50` transforms), fixed **17 parser traps, $O(N^2)$ DoS loops, & OOM bombs** across 12 modules; CI 21-AST VM fuzzer |
+| 43 | `v1.46.0` | `90edef6` | Dec 30 18:05 | **Priority 2 Real-World Wild-File Audit (`wild_files_audit.txt`)**: 33 unmodified real files (`431.99 MB`, 13 families), **7 AST misfire fixes** (`-20.07 MB` saved, beating `Zstd -19` & `libbsc -b4` across one-shot, pipes, & `STPK`) |
+| 44 | `v1.47.0` | `HEAD` | Dec 30 20:20 | **Priority 3 + 4 Core Engine Sprint III & Final Freeze**: `ARCH-MAX` Silesia **`78.03%` (`1.757 bpb`)** + `18/18` `libbsc` sweep (`enwik8 447 D`) + `mr 83.10%` / `ood5 70.41%` (unbiased NLMS-16); **`STR5-HIGH 74.33%`** (`FSE12` + `FAM-KT`, `3.44 MiB`); **`Auto vs Oracle32 0.33%`**; `<= 128 MiB` verified on 1M-frame & 8 MiB uniform; 59/59 tests (`--release`/`--guard`/`--guard=underflow`) + all 6 bindings |
 
 ---
 
-## 7. Honest Boundaries & Active Roadmap for the Remaining ~21 Hours
+## 7. Post-Hardening Summary & Honest Boundaries (`v1.45.0` → `v1.47.0`)
 
 STRATOS stays strictly honest about its architectural scope:
-- Multi-GB offline neural/context-mixing archivers (PAQ/CMIX/LZMA2 `-9e`) trade gigabytes of RAM and 1–5 MB/s decode for maximum ratio; STRATOS intentionally caps archival receiver memory strictly `<= 128 MiB` (`<= 105 MiB` measured) while decoding at `0.57–2.89 GB/s` (general BWT) and `2–42 GB/s` (BWT-free domain ASTs).
-- Pre-compressed/encrypted streams (JPEG, H.264, ZIP, Parquet ZSTD) cannot shrink further without re-encoding; STRATOS detects and passes them through at `18–45 GB/s` with `0.00%` expansion.
+- Multi-GB offline neural/context-mixing archivers (PAQ/CMIX/LZMA2 `-9e`) trade gigabytes of RAM and 1–5 MB/s decode for maximum ratio; STRATOS intentionally caps archival receiver memory strictly `<= 128 MiB` (verified on fresh-process 1M-frame & 8 MiB uniform archives) while decoding at `0.45–2.81 GB/s` (general BWT) and `2–42 GB/s` (BWT-free domain ASTs).
+- Pre-compressed/encrypted streams (JPEG, H.264, ZIP, Snappy Parquet) cannot shrink further without re-encoding; STRATOS detects and passes them through at `17–46 GB/s` with `0.00%` expansion.
 
-**Active Work & Remaining ~21-Hour Campaign Queue (`v1.45.0+` through `2026-12-31 13:45 EST`):**
-1. **`v1.45.0` (In Progress — `src/objmidi.blood` written):** 34th pure-Blood module adding zero-schema **Wavefront `.obj` ASCII 3D Meshes (`OBJ_AST` w/ 2D grid/lathe stride `W` + 2-phase triangle strip indices)** & **Standard MIDI Files (`MIDI_AST` w/ event-conditioned delta-time bucketing + active-note LRU + CC `D2` + 14-bit PitchBend `D3`)**.
-2. **Core Engine Roofline & Density Sprint III (`v1.46.0`):** Push `ARCH-MAX` Silesia past **`78.00%+`** (`< 1.76 bpb` inside `<= 128 MiB`), slash the one-time `~150–200 µs` serial pre-probe on `binary_telemetry.bin` so `Auto vs Oracle32` stays permanently `< 4%`, and evaluate analytical rANS (`arXiv:2612.05965`) / FAM small-block gains (`arXiv:2605.20826`).
-3. **Remaining Practical Format Gaps (`v1.47.0+`):** AutoCAD ASCII `.dxf`, uncompressed PDF/PostScript content streams, unified Git `.diff`/`.patch` files, ELF/PE DWARF `.debug_*` / OpenType CFF `.otf`, Apache ORC / Zarr / BibTeX / Markdown / Source ASTs, and final end-to-end campaign verification.
+**Completed Campaign Redirect Deliverables (`v1.45.0` → `v1.47.0`):**
+1. **Priority 1 — Adversarial Fuzzing & Trap-Free Audit (`v1.45.0`):** Fixed **17 confirmed parser overflow traps, quadratic $O(N^2)$ DoS loops, and small-`orig_n` OOM amplification bugs** across 12 AST modules, locked into `src/stratos_adv_tests.blood` (`50/50` transforms, `--guard` + `--guard=underflow` + `--asan` + 60s VM shrinking fuzzers reaching `19,716` edges on `fuzz_all_21_ast_modules`).
+2. **Priority 2 — Real-World "Wild File" Validation (`v1.46.0`–`v1.47.0`):** Validated 33 unmodified real-world files (`431.99 MB`, 13 families) across one-shot, bounded-RAM pipes, and `STPK`, fixing **7 real-world AST misfires** plus `STPK`/Parquet bypass speed (`303.01 MB [29.86%]` aggregate vs `Zstd -19` `319.00 MB` & `libbsc -b4` `316.65 MB`, `ALL_EXACT=True`, `SHA=33/33`). Full per-file results and honest remaining trade-offs are logged in [`docs/results_blood/wild_files_audit.txt`](results_blood/wild_files_audit.txt).
+3. **Priority 3 — Core Engine Roofline & Density Sprint (`v1.47.0`):** Broke `78.00%` on `ARCH-MAX` Silesia (**`78.03%` / `1.757 bpb`**, `mr 83.10%`, `ood5 70.41%`, `18/18` `libbsc` sweep intact, `<= 128 MiB` fresh-process RAM verified across 1M-frame `ARCH-FAST`/`ARCH-MAX` & 8 MiB uniform `enwik8`), slashed `Auto vs Oracle32` telemetry overhead from **`11.53% → 0.33%`**, and merged proven Med-5 wins from `arXiv:2612.05965` (`FSE12`) & `arXiv:2605.20826` (`FAM-KT`) lifting `STR5-HIGH` Silesia to **`74.33%`** inside `3.44 MiB` stream RAM.
+4. **Priority 4 — Final Release Freeze & Hygiene (`v1.47.0`):** Strictly **0 `unsafe`**, **0 C dependencies**, **0 `blood lint` warnings**, `59/59` release/`--guard`/`--guard=underflow` tests, all 6 language bindings verified, and `485/485` `EXACT=YES` (`EXACT_NO=0`).

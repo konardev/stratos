@@ -552,6 +552,20 @@ pub fn detect_spatial_raw_int(src: [u8]) -> SpatialHint {
             let ch = cands32[ci]
             let n_rec = total_i32 / ch
             if n_rec < 512 { continue }
+            // Fast 16-point strided bipolar AC sign check (~50 ns reject on unsigned/monotonic telemetry structs!)
+            let p_neg = [0u8; 8]
+            let p_pos = [0u8; 8]
+            let rstep = n_rec >> 4
+            for sk in 0..16u64 {
+                let rb = (sk * rstep * ch) << 2
+                for c in 0..ch {
+                    let sv = std.bytes.load_u32_le(src, rb + c * 4).to_i32()
+                    if sv < 0 { p_neg[c] = 1u8 } else if sv > 0 { p_pos[c] = 1u8 }
+                }
+            }
+            let pbip: u64 = 0
+            for c in 0..ch { if p_neg[c] != 0 && p_pos[c] != 0 { pbip += 1 } }
+            if pbip * 4 < ch * 2 { continue }
             // Fast 2-quarter x 12-record pre-screen (~12x faster rejection on non-waveform binary!)
             let pre_abs: u64 = 0
             let pre_d1: u64 = 0
@@ -654,6 +668,21 @@ pub fn detect_spatial_raw_int(src: [u8]) -> SpatialHint {
         let ch = cands16[ci]
         let n_rec = total_i16 / ch
         if n_rec < 512 { continue }
+        // Fast 16-point strided bipolar AC sign check (~50 ns reject on unsigned/monotonic telemetry structs!)
+        let p_neg = [0u8; 16]
+        let p_pos = [0u8; 16]
+        let rstep = n_rec >> 4
+        for sk in 0..16u64 {
+            let rb = (sk * rstep * ch) << 1
+            for c in 0..ch {
+                let uv = std.bytes.load_u16_le(src, rb + c * 2)
+                let sv = (uv.to_i32() << 16) >> 16
+                if sv < 0 { p_neg[c] = 1u8 } else if sv > 0 { p_pos[c] = 1u8 }
+            }
+        }
+        let pbip: u64 = 0
+        for c in 0..ch { if p_neg[c] != 0 && p_pos[c] != 0 { pbip += 1 } }
+        if pbip * 4 < ch * 2 { continue }
         // Fast 2-quarter x 12-record pre-screen (~12x faster rejection on non-waveform binary!)
         let pre_abs: u64 = 0
         let pre_d1: u64 = 0

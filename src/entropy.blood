@@ -1847,6 +1847,14 @@ pub fn fse_encode_sym(mut state: u32, ct: FseEncTable, sym: u8, mut bw: BitWrite
 // ============================================================================
 pub const FSE10_LOG: u32 = 10
 pub const FSE10_TBL: u64 = 1_024
+pub const FSE12_LOG: u32 = 12
+pub const FSE12_TBL: u64 = 4_096
+
+@inline(always)
+@overflow(wrap)
+priv fn kl_log2_step_ext(q: u64) -> u64 {
+    if q <= 1_024 { KL_LOG2_STEP[q].to_u64() } else { 48_408_812u64 / (2 * q + 1) }
+}
 
 /// Compile-time exact `round(2^24 * log2((q + 1) / q))` for globally optimal KL-divergence frequency quantization!
 priv fn build_kl_log2_step() -> [u32; 1025] {
@@ -1978,9 +1986,9 @@ priv fn fse10_build_enc_from_counts(counts: [u32; 256], n: u64, mut ct: Fse10Enc
     active
 }
 
-/// Compact remaining-budget bit-packed 256-symbol FSE10 table writer (`mode = 3`, ~2x smaller than 12-bit bitmap!).
+/// Compact remaining-budget bit-packed 256-symbol FSE table writer (`rem = 1024` for FSE10, `4096` for FSE12).
 @overflow(wrap)
-priv fn fse10_write_header_compact(norm: [u16; 256], mut dst: [u8], at: u64, end: u64) -> u64 {
+priv fn fse_write_header_compact_m(norm: [u16; 256], tbl_sz: u32, mut dst: [u8], at: u64, end: u64) -> u64 {
     let min_s: u64 = 256
     let max_s: u64 = 0
     for s in 0..256u64 {
@@ -1995,7 +2003,7 @@ priv fn fse10_write_header_compact(norm: [u16; 256], mut dst: [u8], at: u64, end
     let pos = at + 2
     let acc: u64 = 0
     let bits: u64 = 0
-    let rem: u32 = 1024
+    let rem: u32 = tbl_sz
     for s in min_s..max_s {
         let f = norm[s].to_u32()
         if f == 0 {
@@ -2039,6 +2047,274 @@ priv fn fse10_write_header_compact(norm: [u16; 256], mut dst: [u8], at: u64, end
     pos - at
 }
 
+priv fn fse10_write_header_compact(norm: [u16; 256], mut dst: [u8], at: u64, end: u64) -> u64 {
+    fse_write_header_compact_m(norm, 1_024, mut dst, at, end)
+}
+
+/// 4-Stream 12-bit Byte FSE12 encoder (`mode = 5`, `M = 4096`, arXiv:2612.05965 high-alphabet quantization win!).
+/// Returns encoded byte length `< max_out - d_at` or `0` if it cannot fit.
+@overflow(wrap)
+pub fn fse12_encode_body(src: [u8], counts: [u32; 256], mut dst: [u8], d_at: u64, max_out: u64) -> u64 {
+    let n = src.len()
+    if n < 4_096 || max_out <= d_at + 32 || max_out > dst.len() { return 0 }
+    let norm = [0u16; 256]
+    let sum: u32 = 0
+    let active: u32 = 0
+    for s in 0..256u64 {
+        let c = counts[s]
+        if c > 0 {
+            active += 1
+            let v = ((c.to_u64() * FSE12_TBL) / n).to_u32()
+            let v = if v < 1 { 1 } else { v }
+            norm[s] = v.to_u16()
+            sum += v
+        }
+    }
+    if active < 2 { return 0 }
+    while sum < 4_096 {
+        let bi: u64 = 256
+        let best_g: u64 = 0
+        for s in 0..256u64 {
+            let q = norm[s].to_u64()
+            if q > 0 && q < 4_096 {
+                let g = counts[s].to_u64() * kl_log2_step_ext(q)
+                if bi == 256 || g > best_g { bi = s; best_g = g }
+            }
+        }
+        if bi == 256 { break }
+        norm[bi] += 1; sum += 1
+    }
+    while sum > 4_096 {
+        let bi: u64 = 256
+        let best_l: u64 = std.u64.MAX
+        for s in 0..256u64 {
+            let q = norm[s].to_u64()
+            if q > 1 {
+                let l = counts[s].to_u64() * kl_log2_step_ext(q - 1)
+                if bi == 256 || l < best_l { bi = s; best_l = l }
+            }
+        }
+        if bi == 256 { break }
+        norm[bi] -= 1; sum -= 1
+    }
+
+    let hdr_tmp = [0u8; 400]
+    let hdr_sz = fse_write_header_compact_m(norm, 4_096, mut hdr_tmp, 0, 400)
+    if hdr_sz == 0 || d_at + 1 + hdr_sz + 16 >= max_out { return 0 }
+
+    let step: u64 = 2_563
+    let table_sym = [0u8; 4096]
+    let sp: u64 = 0
+    for s in 0..256u64 {
+        let f = norm[s].to_u64()
+        for _ in 0..f {
+            table_sym[sp & 4095] = s.to_u8()
+            sp = (sp + step) & 4095
+        }
+    }
+    let cur = [0u32; 256]
+    let cum: u32 = 0
+    for s in 0..256u64 { cur[s] = cum; cum += norm[s].to_u32() }
+    let state_table = [0u16; 4096]
+    for u in 0..4096u64 {
+        let s = table_sym[u].to_u64()
+        let idx = cur[s].to_u64() & 4095
+        cur[s] += 1
+        state_table[idx] = (4_096 + u).to_u16()
+    }
+    let d_nb = [0u32; 256]
+    let d_fs = [0i32; 256]
+    let total: i32 = 0
+    for s in 0..256u64 {
+        let f = norm[s].to_u32()
+        if f == 0 { continue }
+        let max_b = FSE12_LOG - (31 - f.leading_zeros())
+        d_nb[s] = (max_b << 16) - (f << max_b)
+        d_fs[s] = total - f.to_i32()
+        total += f.to_i32()
+    }
+
+    let pos = d_at
+    dst[pos] = 5
+    pos += 1
+    copy_bytes(mut dst, pos, hdr_tmp, 0, hdr_sz)
+    pos += hdr_sz
+    let sz_off = pos
+    pos += 16
+
+    let q = (n + 3) >> 2
+    let l0 = std.num.min(q, n)
+    let l1 = if n > q { std.num.min(q, n - q) } else { 0 }
+    let l2 = if n > 2 * q { std.num.min(q, n - 2 * q) } else { 0 }
+    let l3 = if n > 3 * q { n - 3 * q } else { 0 }
+    let lens4: [u64; 4] = [l0, l1, l2, l3]
+    let offs4: [u64; 4] = [0, l0, l0 + l1, l0 + l1 + l2]
+    let csz = [0u32; 4]
+
+    for s_idx in 0..4u64 {
+        let lk = lens4[s_idx]
+        if lk == 0 { continue }
+        if pos + 4 >= max_out { return 0 }
+        let s_base = offs4[s_idx]
+        let bw = BitWriter.init(pos, max_out)
+        let last_sym = src[s_base + lk - 1].to_u64()
+        let nb0 = (d_nb[last_sym] + 32_768) >> 16
+        let st0 = ((nb0 << 16) - d_nb[last_sym]).to_i32()
+        let st = state_table[((st0 >> nb0.to_i32()) + d_fs[last_sym]).to_u64() & 4095].to_u32()
+
+        let idx = lk - 1
+        while idx >= 4 {
+            let y3 = src[s_base + idx - 1].to_u64()
+            let n3 = (st + d_nb[y3]) >> 16; bw.put(st, n3.to_u64()); st = state_table[((st >> n3).to_i32() + d_fs[y3]).to_u64() & 4095].to_u32()
+            let y2 = src[s_base + idx - 2].to_u64()
+            let n2 = (st + d_nb[y2]) >> 16; bw.put(st, n2.to_u64()); st = state_table[((st >> n2).to_i32() + d_fs[y2]).to_u64() & 4095].to_u32()
+            let y1 = src[s_base + idx - 3].to_u64()
+            let n1 = (st + d_nb[y1]) >> 16; bw.put(st, n1.to_u64()); st = state_table[((st >> n1).to_i32() + d_fs[y1]).to_u64() & 4095].to_u32()
+            let y0 = src[s_base + idx - 4].to_u64()
+            let n0 = (st + d_nb[y0]) >> 16; bw.put(st, n0.to_u64()); st = state_table[((st >> n0).to_i32() + d_fs[y0]).to_u64() & 4095].to_u32()
+            bw.flush(mut dst)
+            idx -= 4
+        }
+        while idx > 0 {
+            idx -= 1
+            let y = src[s_base + idx].to_u64()
+            let nb = (st + d_nb[y]) >> 16
+            bw.put(st, nb.to_u64())
+            st = state_table[((st >> nb).to_i32() + d_fs[y]).to_u64() & 4095].to_u32()
+            bw.flush(mut dst)
+        }
+        bw.put(st, FSE12_LOG.to_u64())
+        let ssz = bw.close(mut dst)
+        if ssz == 0 || pos + ssz >= max_out { return 0 }
+        csz[s_idx] = ssz.to_u32()
+        pos += ssz
+    }
+    if pos >= max_out { return 0 }
+    std.bytes.store_u32_le_slice(mut dst, sz_off, csz[0])
+    std.bytes.store_u32_le_slice(mut dst, sz_off + 4, csz[1])
+    std.bytes.store_u32_le_slice(mut dst, sz_off + 8, csz[2])
+    std.bytes.store_u32_le_slice(mut dst, sz_off + 12, csz[3])
+    pos - d_at
+}
+
+/// Zero-header Krichevsky-Trofimov Forward Adaptive Range Coder (`mode = 6`, arXiv:2605.20826-inspired):
+///   - Eliminates 130..200 B static frequency headers on small high-alphabet blocks (`256..4096 B`, `|S| >= 96`)!
+///   - 16-group 2-level prefix sum (`grp[16]` + `freq[256]`), exact integer KT prior (init=1, step=2).
+@inline(never)
+@overflow(wrap)
+pub fn fam_kt_encode(src: [u8], mut dst: [u8], d_at: u64, max_out: u64) -> u64 {
+    let n = src.len()
+    if n == 0 || n > 16_384 || max_out <= d_at + 10 || max_out > dst.len() { return 0 }
+    let freq = [1u16; 256]
+    let grp = [16u16; 16]
+    let tot: u32 = 256
+    let rc = RangeEnc.init(d_at + 3, max_out)
+    for i in 0..n {
+        let s = src[i].to_u64()
+        let g = s >> 4
+        let cum: u32 = 0
+        for gi in 0..g { cum += grp[gi].to_u32() }
+        let base = g << 4
+        for si in base..s { cum += freq[si].to_u32() }
+        let f = freq[s].to_u32()
+        let r = rc.range / tot
+        rc.low += (r * cum).to_u64()
+        rc.range = r * f
+        while rc.range < 0x0100_0000 {
+            rc.range <<= 8
+            rc.shift_low(mut dst)
+        }
+        if rc.overflow { return 0 }
+        freq[s] += 2
+        grp[g] += 2
+        tot += 2
+        if tot >= 32_768 {
+            tot = 0
+            for gi in 0..16u64 {
+                let gs: u16 = 0
+                let gb = gi << 4
+                for k in 0..16u64 {
+                    let nv = ((freq[gb + k] + 1) >> 1)
+                    freq[gb + k] = nv
+                    gs += nv
+                }
+                grp[gi] = gs
+                tot += gs.to_u32()
+            }
+        }
+    }
+    for _ in 0..5u64 { rc.shift_low(mut dst) }
+    if rc.overflow { return 0 }
+    let pay_len = rc.pos - (d_at + 3)
+    if pay_len < 5 || pay_len > 65_535 { return 0 }
+    dst[d_at] = 6
+    std.bytes.store_u16_le_slice(mut dst, d_at + 1, pay_len.to_u16())
+    3 + pay_len
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fam_kt_decode(sv: [u8], mut dst: [u8], d_at: u64, n: u64) -> bool {
+    if n == 0 || n > 16_384 || d_at + n > dst.len() { return false }
+    let .Some(rc_init) = RangeDec.init(sv, 0, sv.len()) else { return false }
+    let rc = rc_init
+    let freq = [1u16; 256]
+    let grp = [16u16; 16]
+    let tot: u32 = 256
+    let slen = sv.len()
+    for i in 0..n {
+        let r = rc.range / tot
+        if r == 0 { return false }
+        let slot = rc.code / r
+        if slot >= tot { return false }
+        let cum: u32 = 0
+        let g: u64 = 0
+        while g < 15 && cum + grp[g].to_u32() <= slot {
+            cum += grp[g].to_u32()
+            g += 1
+        }
+        let s = g << 4
+        let s_lim = s + 15
+        while s < s_lim && cum + freq[s].to_u32() <= slot {
+            cum += freq[s].to_u32()
+            s += 1
+        }
+        let f = freq[s].to_u32()
+        rc.code -= r * cum
+        rc.range = r * f
+        while rc.range < 0x0100_0000 {
+            rc.range <<= 8
+            if rc.pos < slen {
+                rc.code = (rc.code << 8) | sv[rc.pos].to_u32()
+                rc.pos += 1
+            } else {
+                rc.overread += 1
+                if rc.overread > 4 { return false }
+                rc.code <<= 8
+            }
+        }
+        dst[d_at + i] = s.to_u8()
+        freq[s] += 2
+        grp[g] += 2
+        tot += 2
+        if tot >= 32_768 {
+            tot = 0
+            for gi in 0..16u64 {
+                let gs: u16 = 0
+                let gb = gi << 4
+                for k in 0..16u64 {
+                    let nv = ((freq[gb + k] + 1) >> 1)
+                    freq[gb + k] = nv
+                    gs += nv
+                }
+                grp[gi] = gs
+                tot += gs.to_u32()
+            }
+        }
+    }
+    !rc.err && rc.end - rc.pos <= 5
+}
+
 /// Compact/Repeat 4-stream FSE10 literal encoder (`mode = 3 COMPACT`, `mode = 4 REPEAT`, 8B stream sizes).
 /// Fast-rejects BEFORE 4-stream encoding if estimated bytes cannot beat `max_out` (~0.3 us reject!).
 @overflow(wrap)
@@ -2050,7 +2326,12 @@ pub fn fse10_encode_lit(
     if n < 256 || n > 262_140 || max_out <= d_at + 16 || max_out > dst.len() { return 0 }
     let budget = max_out - d_at
     let can_rep = allow_repeat && prev_tab.valid
-    if n < 2_048 && !can_rep { return 0 }
+    if n < 2_048 && !can_rep {
+        let act_s: u32 = 0
+        for s in 0..256u64 { if counts[s] > 0 { act_s += 1 } }
+        if act_s >= 96 && max_out > d_at + 32 { return fam_kt_encode(src, mut dst, d_at, max_out - 24) }
+        return 0
+    }
     let rep_cost_q8: u64 = 0
     if can_rep {
         for s in 0..256u64 {
@@ -2084,6 +2365,14 @@ pub fn fse10_encode_lit(
         }
     }
     let use_rep = can_rep && ((rep_cost_q8 >> 11) <= (new_cost_q8 >> 11) + hdr_sz)
+    if !use_rep && n <= 4_096 && active >= 96 && max_out > d_at + 32 {
+        let famsz = fam_kt_encode(src, mut dst, d_at, max_out - 24)
+        if famsz > 0 { return famsz }
+    }
+    if !use_rep && n >= 8_192 && active >= 96 {
+        let f12sz = fse12_encode_body(src, counts, mut dst, d_at, max_out)
+        if f12sz > 0 { prev_tab.valid = false; return f12sz }
+    }
     let est_tot = (if use_rep { rep_cost_q8 >> 11 } else { (new_cost_q8 >> 11) + hdr_sz }) + 9
     if est_tot >= budget + (budget >> 3) + 24 { return 0 }
     let pos = d_at
@@ -2185,6 +2474,12 @@ pub fn fse10_encode_with_counts(src: [u8], counts: [u32; 256], mut dst: [u8], d_
         dst[d_at] = 0
         copy_bytes(mut dst, d_at + 1, src, 0, n)
         return n + 1
+    }
+    // Analytical arXiv:2612.05965 table-sizing switch: for high-alphabet (|S| >= 96) streams >= 8 KiB,
+    // 12-bit FSE12 (M = 4096) cuts frequency quantization redundancy 16x vs 10-bit FSE10 (M = 1024)!
+    if n >= 8_192 && active >= 96 {
+        let f12 = fse12_encode_body(src, counts, mut dst, d_at, d_at + n + 1)
+        if f12 > 0 { return f12 }
     }
 
     // Exact globally optimal KL-divergence frequency quantization (`min -sum c_s * log2(norm_s)`!)
@@ -2488,6 +2783,120 @@ priv fn fse10_finish_stream(
     true
 }
 
+/// Zero-trap, call-free 4-stream x 4-symbol unrolled FSE12 decode leaf (`M = 4096`, 16B/iter!).
+@inline(never)
+@overflow(wrap)
+priv fn fse12_decode_4x4_leaf(
+    src: [u8], dt_in: [u32], mut dst: [u8],
+    o0: u64, o1: u64, o2: u64, o3: u64, min_l: u64,
+    s0_in: u64, s1_in: u64, s2_in: u64, s3_in: u64,
+    br0_in: BitReader, br1_in: BitReader, br2_in: BitReader, br3_in: BitReader,
+) -> Fse10FastOut {
+    let s0 = s0_in; let s1 = s1_in; let s2 = s2_in; let s3 = s3_in
+    let p0 = br0_in.ptr; let p1 = br1_in.ptr; let p2 = br2_in.ptr; let p3 = br3_in.ptr
+    let a0 = br0_in.acc; let a1 = br1_in.acc; let a2 = br2_in.acc; let a3 = br3_in.acc
+    let c0 = br0_in.bits_consumed; let c1 = br1_in.bits_consumed; let c2 = br2_in.bits_consumed; let c3 = br3_in.bits_consumed
+    let i: u64 = 0
+    let slen = src.len()
+    let dlen = dst.len()
+    if dt_in.len() >= 4_096
+        && min_l >= 5 && o0 <= dlen && o1 <= dlen && o2 <= dlen && o3 <= dlen
+        && min_l <= dlen - o0 && min_l <= dlen - o1 && min_l <= dlen - o2 && min_l <= dlen - o3
+        && slen >= 16
+        && br0_in.start <= slen - 16 && br1_in.start <= slen - 16 && br2_in.start <= slen - 16 && br3_in.start <= slen - 16
+    {
+        let dt = dt_in[0..4_096]
+        let i_lim = min_l - 5
+        let slen_m8 = slen - 8
+        let lim0 = br0_in.start + 16; let lim1 = br1_in.start + 16; let lim2 = br2_in.start + 16; let lim3 = br3_in.start + 16
+        while i <= i_lim
+            && p0 >= lim0 && p0 <= slen_m8 && p1 >= lim1 && p1 <= slen_m8
+            && p2 >= lim2 && p2 <= slen_m8 && p3 >= lim3 && p3 <= slen_m8
+        {
+            p0 -= (c0 >> 3) & 7; c0 &= 7; a0 = std.bytes.load_u64_le(src, p0) << c0
+            p1 -= (c1 >> 3) & 7; c1 &= 7; a1 = std.bytes.load_u64_le(src, p1) << c1
+            p2 -= (c2 >> 3) & 7; c2 &= 7; a2 = std.bytes.load_u64_le(src, p2) << c2
+            p3 -= (c3 >> 3) & 7; c3 &= 7; a3 = std.bytes.load_u64_le(src, p3) << c3
+
+            let e0 = dt[s0 & 4095]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            let w0 = e0 & 255; s0 = (e0 >> 16).to_u64() + ((a0 >> 1) >> (n0 ^ 63)); a0 <<= n0
+            let e1 = dt[s1 & 4095]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            let w1 = e1 & 255; s1 = (e1 >> 16).to_u64() + ((a1 >> 1) >> (n1 ^ 63)); a1 <<= n1
+            let e2 = dt[s2 & 4095]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            let w2 = e2 & 255; s2 = (e2 >> 16).to_u64() + ((a2 >> 1) >> (n2 ^ 63)); a2 <<= n2
+            let e3 = dt[s3 & 4095]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            let w3 = e3 & 255; s3 = (e3 >> 16).to_u64() + ((a3 >> 1) >> (n3 ^ 63)); a3 <<= n3
+
+            let e0 = dt[s0 & 4095]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 8; s0 = (e0 >> 16).to_u64() + ((a0 >> 1) >> (n0 ^ 63)); a0 <<= n0
+            let e1 = dt[s1 & 4095]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 8; s1 = (e1 >> 16).to_u64() + ((a1 >> 1) >> (n1 ^ 63)); a1 <<= n1
+            let e2 = dt[s2 & 4095]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 8; s2 = (e2 >> 16).to_u64() + ((a2 >> 1) >> (n2 ^ 63)); a2 <<= n2
+            let e3 = dt[s3 & 4095]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 8; s3 = (e3 >> 16).to_u64() + ((a3 >> 1) >> (n3 ^ 63)); a3 <<= n3
+
+            let e0 = dt[s0 & 4095]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 16; s0 = (e0 >> 16).to_u64() + ((a0 >> 1) >> (n0 ^ 63)); a0 <<= n0
+            let e1 = dt[s1 & 4095]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 16; s1 = (e1 >> 16).to_u64() + ((a1 >> 1) >> (n1 ^ 63)); a1 <<= n1
+            let e2 = dt[s2 & 4095]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 16; s2 = (e2 >> 16).to_u64() + ((a2 >> 1) >> (n2 ^ 63)); a2 <<= n2
+            let e3 = dt[s3 & 4095]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 16; s3 = (e3 >> 16).to_u64() + ((a3 >> 1) >> (n3 ^ 63)); a3 <<= n3
+
+            let e0 = dt[s0 & 4095]; let n0 = ((e0 >> 8) & 15).to_u64(); c0 += n0
+            w0 |= (e0 & 255) << 24; s0 = (e0 >> 16).to_u64() + ((a0 >> 1) >> (n0 ^ 63)); a0 <<= n0
+            let e1 = dt[s1 & 4095]; let n1 = ((e1 >> 8) & 15).to_u64(); c1 += n1
+            w1 |= (e1 & 255) << 24; s1 = (e1 >> 16).to_u64() + ((a1 >> 1) >> (n1 ^ 63)); a1 <<= n1
+            let e2 = dt[s2 & 4095]; let n2 = ((e2 >> 8) & 15).to_u64(); c2 += n2
+            w2 |= (e2 & 255) << 24; s2 = (e2 >> 16).to_u64() + ((a2 >> 1) >> (n2 ^ 63)); a2 <<= n2
+            let e3 = dt[s3 & 4095]; let n3 = ((e3 >> 8) & 15).to_u64(); c3 += n3
+            w3 |= (e3 & 255) << 24; s3 = (e3 >> 16).to_u64() + ((a3 >> 1) >> (n3 ^ 63)); a3 <<= n3
+
+            std.bytes.store_u32_le_slice(mut dst, o0 + i, w0)
+            std.bytes.store_u32_le_slice(mut dst, o1 + i, w1)
+            std.bytes.store_u32_le_slice(mut dst, o2 + i, w2)
+            std.bytes.store_u32_le_slice(mut dst, o3 + i, w3)
+            i += 4
+        }
+        if i > 0 {
+            a0 = std.bytes.load_u64_le(src, p0)
+            a1 = std.bytes.load_u64_le(src, p1)
+            a2 = std.bytes.load_u64_le(src, p2)
+            a3 = std.bytes.load_u64_le(src, p3)
+        }
+    }
+    let br0 = BitReader { start: br0_in.start, ptr: p0, acc: a0, bits_consumed: c0, done: p0 == br0_in.start }
+    let br1 = BitReader { start: br1_in.start, ptr: p1, acc: a1, bits_consumed: c1, done: p1 == br1_in.start }
+    let br2 = BitReader { start: br2_in.start, ptr: p2, acc: a2, bits_consumed: c2, done: p2 == br2_in.start }
+    let br3 = BitReader { start: br3_in.start, ptr: p3, acc: a3, bits_consumed: c3, done: p3 == br3_in.start }
+    Fse10FastOut { i, s0, s1, s2, s3, br0, br1, br2, br3 }
+}
+
+@overflow(wrap)
+priv fn fse12_finish_stream(
+    src: [u8], mut br: BitReader, st_in: u64, dt_in: [u32],
+    mut dst: [u8], out_base: u64, start: u64, len: u64,
+) -> bool {
+    if len == 0 { return true }
+    if dt_in.len() < 4_096 { return false }
+    let dt = dt_in[0..4_096]
+    let st = st_in
+    let k = start
+    while k + 1 < len {
+        if !br.reload_safe(src) { return false }
+        let e = dt[st & 4095]
+        dst[out_base + k] = e.to_u8()
+        st = (e >> 16).to_u64() + br.read_bits_safe(((e >> 8) & 255).to_u64()).to_u64()
+        if br.bits_consumed > 64 { return false }
+        k += 1
+    }
+    if !br.reload_safe(src) || !br.is_empty_exact() { return false }
+    dst[out_base + len - 1] = dt[st & 4095].to_u8()
+    true
+}
+
 @inline(never)
 @overflow(wrap)
 pub fn fse10_decode(
@@ -2507,6 +2916,140 @@ pub fn fse10_decode(
         if s_end - s_at < 2 { return .None }
         fill_bytes(mut dst, d_at, n, src[s_at + 1])
         return .Some(2)
+    }
+    if mode == 6 {
+        if s_end - s_at < 8 { return .None }
+        let pay_len = std.bytes.load_u16_le(src, s_at + 1).to_u64()
+        if pay_len < 5 || 3 + pay_len > s_end - s_at { return .None }
+        if !fam_kt_decode(src[s_at + 3..s_at + 3 + pay_len], mut dst, d_at, n) { return .None }
+        return .Some(3 + pay_len)
+    }
+    if mode == 5 {
+        let pos = s_at + 1
+        if s_end - pos < 2 { return .None }
+        let min_s = src[pos].to_u64()
+        let max_s = src[pos + 1].to_u64()
+        if min_s >= max_s { return .None }
+        pos += 2
+        let norm = [0u16; 256]
+        let rem: u32 = 4_096
+        let acc: u64 = 0
+        let avail: u64 = 0
+        for s in min_s..max_s {
+            while avail <= 56 && pos < s_end {
+                acc |= src[pos].to_u64() << avail
+                pos += 1
+                avail += 8
+            }
+            if avail < 1 { return .None }
+            let nz = acc & 1
+            acc >>= 1
+            avail -= 1
+            if nz != 0 {
+                if rem < 2 { return .None }
+                let max_v = rem - 2
+                let v: u32 = 0
+                if max_v == 0 {
+                    v = 0
+                } else if max_v < 8 {
+                    let w = (32 - max_v.leading_zeros()).to_u64()
+                    if avail < w { return .None }
+                    v = (acc & ((1u64 << w) - 1)).to_u32()
+                    acc >>= w
+                    avail -= w
+                } else {
+                    if avail < 1 { return .None }
+                    let big = acc & 1
+                    acc >>= 1
+                    avail -= 1
+                    if big == 0 {
+                        if avail < 3 { return .None }
+                        v = (acc & 7).to_u32()
+                        acc >>= 3
+                        avail -= 3
+                    } else {
+                        let w = (32 - max_v.leading_zeros()).to_u64()
+                        if avail < w { return .None }
+                        v = (acc & ((1u64 << w) - 1)).to_u32()
+                        acc >>= w
+                        avail -= w
+                        if v < 8 { return .None }
+                    }
+                }
+                if v > max_v { return .None }
+                let f = v + 1
+                norm[s & 255] = f.to_u16()
+                rem -= f
+            }
+        }
+        if rem == 0 { return .None }
+        norm[max_s & 255] = rem.to_u16()
+        let unread_bytes = avail >> 3
+        pos -= unread_bytes
+        let pad_bits = avail & 7
+        if pad_bits > 0 && (acc & ((1u64 << pad_bits) - 1)) != 0 { return .None }
+        let step: u64 = 2_563
+        let sym_next = [0u16; 256]
+        for s in 0..256u64 { sym_next[s] = norm[s] }
+        let table_sym = [0u8; 4096]
+        let sp: u64 = 0
+        for s in 0..256u64 {
+            let f = norm[s].to_u64()
+            for _ in 0..f {
+                table_sym[sp & 4095] = s.to_u8()
+                sp = (sp + step) & 4095
+            }
+        }
+        if tab.dt.len() < 4_096 { tab.dt = Vec.filled(4_096, 0u32) }
+        for u in 0..4_096u64 {
+            let s = table_sym[u].to_u64()
+            let ns = sym_next[s].to_u32()
+            sym_next[s] = (ns + 1).to_u16()
+            let nb = FSE12_LOG - (31 - ns.leading_zeros())
+            let new_st = (ns << nb) - 4_096
+            tab.dt[u] = s.to_u32() | (nb << 8) | (new_st << 16)
+        }
+        tab.valid = false
+        if s_end - pos < 16 { return .None }
+        let c0 = std.bytes.load_u32_le(src, pos).to_u64()
+        let c1 = std.bytes.load_u32_le(src, pos + 4).to_u64()
+        let c2 = std.bytes.load_u32_le(src, pos + 8).to_u64()
+        let c3 = std.bytes.load_u32_le(src, pos + 12).to_u64()
+        pos += 16
+        let total_c = c0 + c1 + c2 + c3
+        if total_c > s_end - pos { return .None }
+        let q = (n + 3) >> 2
+        let l0 = std.num.min(q, n)
+        let l1 = if n > q { std.num.min(q, n - q) } else { 0 }
+        let l2 = if n > 2 * q { std.num.min(q, n - 2 * q) } else { 0 }
+        let l3 = if n > 3 * q { n - 3 * q } else { 0 }
+        let p0 = pos; let p1 = p0 + c0; let p2 = p1 + c1; let p3 = p2 + c2
+        let dummy_br = BitReader { start: pos, ptr: pos, acc: 0, bits_consumed: 64, done: true }
+        let br0 = dummy_br; let br1 = dummy_br; let br2 = dummy_br; let br3 = dummy_br
+        let s0: u64 = 0; let s1: u64 = 0; let s2: u64 = 0; let s3: u64 = 0
+        if l0 > 0 {
+            let .Some(b) = BitReader.init(src, p0, c0) else { return .None }
+            br0 = b; s0 = br0.read_bits_safe(12).to_u64(); if !br0.reload_safe(src) { return .None }
+        } else if c0 > 0 { return .None }
+        if l1 > 0 {
+            let .Some(b) = BitReader.init(src, p1, c1) else { return .None }
+            br1 = b; s1 = br1.read_bits_safe(12).to_u64(); if !br1.reload_safe(src) { return .None }
+        } else if c1 > 0 { return .None }
+        if l2 > 0 {
+            let .Some(b) = BitReader.init(src, p2, c2) else { return .None }
+            br2 = b; s2 = br2.read_bits_safe(12).to_u64(); if !br2.reload_safe(src) { return .None }
+        } else if c2 > 0 { return .None }
+        if l3 > 0 {
+            let .Some(b) = BitReader.init(src, p3, c3) else { return .None }
+            br3 = b; s3 = br3.read_bits_safe(12).to_u64(); if !br3.reload_safe(src) { return .None }
+        } else if c3 > 0 { return .None }
+        let o0 = d_at; let o1 = o0 + l0; let o2 = o1 + l1; let o3 = o2 + l2
+        let f = fse12_decode_4x4_leaf(src, tab.dt, mut dst, o0, o1, o2, o3, l3, s0, s1, s2, s3, br0, br1, br2, br3)
+        if !fse12_finish_stream(src, mut f.br0, f.s0, tab.dt, mut dst, o0, f.i, l0) { return .None }
+        if !fse12_finish_stream(src, mut f.br1, f.s1, tab.dt, mut dst, o1, f.i, l1) { return .None }
+        if !fse12_finish_stream(src, mut f.br2, f.s2, tab.dt, mut dst, o2, f.i, l2) { return .None }
+        if !fse12_finish_stream(src, mut f.br3, f.s3, tab.dt, mut dst, o3, f.i, l3) { return .None }
+        return .Some((pos + total_c) - s_at)
     }
     let pos = s_at + 1
     let compact_sz = mode == 3 || mode == 4
