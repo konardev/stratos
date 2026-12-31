@@ -1,5 +1,5 @@
-// STRATOS — Zero-Dependency Node.js / TypeScript Bindings (Pure-Blood C11 ABI v1.2)
-// Exposes all 20 zero-`unsafe` C11 exports + Node.js `stream.Transform` pipelines.
+// STRATOS — Zero-Dependency Node.js / TypeScript Bindings (Pure-Blood C11 ABI v1.3)
+// Exposes all 21 zero-`unsafe` C11 exports + Node.js `stream.Transform` pipelines.
 
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -16,7 +16,12 @@ export const STR5_TAIL_BYTES = 24;
 export const STR5_MAX_BLK = 8_388_608;
 export const S5RP_MAX_LEN = 262_144;
 export const UNKNOWN_CONTENT_SIZE = 0xffff_ffff_ffff_ffffn;
-export const EXPECTED_ABI_VERSION = 0x0001_0002;
+export const EXPECTED_ABI_VERSION = 0x0001_0003;
+
+export const BuildTier = Object.freeze({
+  CORE: 1,
+  FULL: 2,
+});
 
 export const Profile = Object.freeze({
   AUTO: 0,
@@ -75,6 +80,7 @@ export const Status = Object.freeze({
   SEEK_OUT_OF_RANGE: -13,
   FEC_UNRECOVERABLE: -16,
   IO_ERROR: -17,
+  UNSUPPORTED_TRANSFORM: -18,
   INTERNAL: -99,
 });
 
@@ -129,6 +135,12 @@ export function abiVersion() {
   const v = native.abiVersion();
   checkTrapIfZero(v === 0, "stratos_abi_version");
   return v;
+}
+
+export function buildTier() {
+  const t = native.buildTier();
+  checkTrapIfZero(t === 0, "stratos_build_tier");
+  return t;
 }
 
 export function compressBound(srcLen, opts = {}) {

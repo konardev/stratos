@@ -1,4 +1,4 @@
-// End-to-end C++20 verification suite for `bindings/cpp/stratos.hpp` (all 20 C11 ABI v1.2 exports).
+// End-to-end C++20 verification suite for `bindings/cpp/stratos.hpp` (all 21 C11 ABI v1.3 exports).
 #include "stratos.hpp"
 
 #include <cassert>
@@ -28,7 +28,10 @@ std::vector<std::uint8_t> make_json_payload(std::size_t n_rows) {
 void test_01_abi_and_bounds() {
     assert(stratos::abi_version() == stratos::EXPECTED_ABI_VERSION);
     assert(stratos::abi_version_major() == 1);
-    assert(stratos::abi_version_minor() == 2);
+    assert(stratos::abi_version_minor() == 3);
+    const auto tier = stratos::build_tier();
+    assert(tier == stratos::BuildTier::Core || tier == stratos::BuildTier::Full);
+    assert(stratos::status_name(static_cast<std::int32_t>(stratos::Status::UnsupportedTransform)) == "UNSUPPORTED_TRANSFORM");
     const auto b1 = stratos::compress_bound(65536);
     assert(b1 > 65536);
     stratos::CompressOptions fec;
@@ -316,6 +319,6 @@ int main() {
     test_05_incremental_raii_streaming();
     test_06_bounded_ram_file_streaming();
     test_07_rs_wide_erasure_coding();
-    std::cout << "C++20 RAII binding test suite PASSED (7/7 tests, all 20 ABI v1.2 exports verified)!\n";
+    std::cout << "C++20 RAII binding test suite PASSED (7/7 tests, all 21 ABI v1.3 exports verified)!\n";
     return 0;
 }

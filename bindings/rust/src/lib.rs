@@ -1,6 +1,6 @@
-//! Safe, zero-dependency Rust bindings for **STRATOS** (Pure-Blood C11 ABI v1.2).
+//! Safe, zero-dependency Rust bindings for **STRATOS** (Pure-Blood C11 ABI v1.3).
 //!
-//! Exposes all 20 zero-`unsafe` C11 exports from `stratos.dll` / `libstratos.so` / `libstratos.dylib`:
+//! Exposes all 21 zero-`unsafe` C11 exports from `stratos.dll` / `stratos_core.dll` / `libstratos.so` / `libstratos.dylib`:
 //! - One-shot buffer compression/decompression (`compress`, `compress_ex`, `decompress`, `decompress_ex`)
 //! - Frame inspection (`inspect_frame`) and O(1) `STSK` random-access range reads (`seek_read`)
 //! - FASTCOVER prefix dictionary training (`train_dict`) & link-adaptive parameter selection (`select_params`)
@@ -134,6 +134,23 @@ impl BitOrAssign for Flags {
     }
 }
 
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuildTier {
+    Core = 1,
+    Full = 2,
+}
+
+impl BuildTier {
+    pub fn from_raw(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Core),
+            2 => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Status {
@@ -156,6 +173,7 @@ pub enum Status {
     SeekOutOfRange = -13,
     FecUnrecoverable = -16,
     IoError = -17,
+    UnsupportedTransform = -18,
     Internal = -99,
 }
 
@@ -181,6 +199,7 @@ impl Status {
             -13 => Self::SeekOutOfRange,
             -16 => Self::FecUnrecoverable,
             -17 => Self::IoError,
+            -18 => Self::UnsupportedTransform,
             -99 => Self::Internal,
             _ => return None,
         })
@@ -356,11 +375,18 @@ fn path_to_cstring(p: &Path) -> Result<CString, StratosError> {
         .map_err(|_| StratosError::InvalidInput("path contains interior NUL byte".to_string()))
 }
 
-/// Returns `(major, minor)` of the loaded STRATOS C11 ABI (e.g. `(1, 2)`).
+/// Returns `(major, minor)` of the loaded STRATOS C11 ABI (e.g. `(1, 3)`).
 pub fn abi_version() -> Result<(u16, u16), StratosError> {
     let packed = unsafe { sys::stratos_abi_version() };
     check_trap("stratos_abi_version")?;
     Ok(((packed >> 16) as u16, (packed & 0xFFFF) as u16))
+}
+
+/// Returns the linked STRATOS build tier (`BuildTier::Core` or `BuildTier::Full`).
+pub fn build_tier() -> Result<BuildTier, StratosError> {
+    let raw = unsafe { sys::stratos_build_tier() };
+    check_trap("stratos_build_tier")?;
+    BuildTier::from_raw(raw).ok_or_else(|| StratosError::InvalidInput(format!("unknown build tier {raw}")))
 }
 
 /// Exact worst-case compressed buffer size for standard one-shot compression.

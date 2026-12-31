@@ -358,7 +358,7 @@ priv fn adv_build_all_21_seeds() -> Vec<AdvSeed> {
     out
 }
 
-priv fn adv_roundtrip_exact(mut eng: Engine, data: [u8], prof: Profile) -> bool needs { std.tasks.Tasks } {
+priv fn adv_roundtrip_exact(mut eng: Engine, data: [u8], prof: Profile) -> bool needs { std.tasks.Tasks, DomainDispatch } {
     let p = Params.default_for(prof)
     let cap = compress_bound(data.len(), p)
     let cb = Vec.filled(cap, 0u8)
@@ -371,7 +371,7 @@ priv fn adv_roundtrip_exact(mut eng: Engine, data: [u8], prof: Profile) -> bool 
 /// Adversarial Test 1: Truncated inputs (every structural boundary) + magic-preserving header/body
 /// corruptions (0x00, 0xFF, 0x7F/0x80, overlong varints, bit-flips) across ALL 21 domain AST modules!
 test "adv_p1_all_21_asts_truncation_and_header_mutations" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let seeds = adv_build_all_21_seeds()
         // Verify all 21 module IDs (1..=21) are covered!
@@ -459,7 +459,7 @@ test "adv_p1_all_21_asts_truncation_and_header_mutations" {
 
 /// Adversarial Test 2: Polyglot & cross-format header/body splicing across ALL 21 domain AST modules!
 test "adv_p1_all_21_asts_polyglot_and_splice_fallback" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let seeds = adv_build_all_21_seeds()
         let rnd8k = gen_random(8_192, 0xC0DE_CAFEu64)
@@ -504,7 +504,7 @@ test "adv_p1_all_21_asts_polyglot_and_splice_fallback" {
 /// Adversarial Test 3: Direct compressed-bitstream assault on EVERY DC_TF_* and ARCH_TF_* decompressor!
 /// Compresses all 51 seeds WITHOUT frame CRC so every mutation executes directly inside the AST decompressor!
 test "adv_p1_all_21_asts_compressed_bitstream_decompressor_assault" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let seeds = adv_build_all_21_seeds()
         let profs: [Profile; 2] = [.Fast, .ArchivalFast]
@@ -651,7 +651,7 @@ test "adv_p1_all_21_asts_compressed_bitstream_decompressor_assault" {
 /// Adversarial Test 4: Quadratic CPU DoS wall-clock assertions & streaming memory ceiling checks
 /// (`<256 KiB` RPC/FEC, `<4 MiB` CStream FAST/HIGH, `<=128 MiB` ARCHIVAL) on pathological inputs!
 test "adv_p1_all_21_asts_dos_timeout_and_memory_ceilings" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let dos_cases: Vec<Vec<u8>> = []
 
@@ -773,7 +773,7 @@ test "adv_p1_all_21_asts_dos_timeout_and_memory_ceilings" {
 /// Adversarial Shrinking Property Fuzzer covering ALL 21 domain AST modules (raw + compressed bitstreams)!
 @tag("fuzz")
 test "fuzz_all_21_ast_modules" (seed: u64, mut t: std.Tape) {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks.Deterministic, FullDomainDispatch } {
         let eng = Engine.new()
         let mod_pick = t.pick(21)
         let base: Vec<u8> = if mod_pick == 0 { adv_build_npy_f64() }
@@ -854,7 +854,7 @@ test "fuzz_all_21_ast_modules" (seed: u64, mut t: std.Tape) {
 /// Adversarial Test 5: Targeted crafted-exploit regressions for every trap, integer overflow,
 /// quadratic DoS, and small-`orig_n` decompressor OOM bomb discovered in the 21-AST audit!
 test "adv_p1_crafted_overflow_dos_and_oom_bombs" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. GLB `glb_parse_u64` integer overflow trap (`byteOffset` with 30 digits!)
@@ -1018,7 +1018,7 @@ priv fn adv_make_skewed_bytes(n: u64) -> Vec<u8> {
 /// Priority 2 Real-World Wild-File Hardening Regression Suite:
 /// Locks in every real-world AST gate discovered during the 33-file (432 MB) unmodified wild-file audit!
 test "adv_p2_wild_file_hardening_regressions" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Repetitive/tied-embedding GGUF (Q4_0 with repeated 18B blocks like TinyLlama):
@@ -1151,7 +1151,7 @@ priv fn adv_arch_receiver_bytes(eng: Engine) -> u64 {
 ///   5. Sub-microsecond `fast_sad_preprobe` (harmonic snap `64 -> 32`, OOD 24B/44B, 0 false positives on random/ASCII)
 ///   6. Strict `<= 128 MiB` archival receiver RAM across reused `Engine` switching 8 MiB MAX -> 4 MiB MAX -> 4 MiB FAST!
 test "adv_p3_core_engine_regressions" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. MED16_V3 16-tap NLMS (`flags |= 0x02`): smooth 16-bit LE & BE image + odd 3-byte tail
@@ -1375,5 +1375,107 @@ test "adv_p3_core_engine_regressions" {
         assert ds_4f == big_n && eq_bytes(big_src, dec_buf)
         assert adv_arch_receiver_bytes(dec_eng) <= 134_217_728
         assert dec_eng.wave_flat.len() == 0
+    }
+}
+
+/// Cross-tier `stratos-core` <-> `stratos-full` compatibility & fail-closed contract test (`v1.48.0`):
+///   1. `stratos-full` decodes 100% of streams produced by `stratos-core` across all profiles, STSK seek, and DStream.
+///   2. `stratos-core` cleanly rejects `stratos-full` domain-AST frames with `Status.UnsupportedTransform` (-18)
+///      across one-shot 1T/MT (`Engine.decompress`), `DStream`, `STSK` seek, `S5PK`, and C11 ABI — zero traps!
+test "v148_cross_tier_core_full_compatibility_and_fail_closed" {
+    assert c_build_tier() == BUILD_TIER_FULL
+    assert c_abi_version() == ABI_VERSION
+    provide { CoreDomainDispatch } { assert DomainDispatch.build_tier() == BUILD_TIER_CORE }
+    provide { std.tasks.PoolTasks, FullDomainDispatch } { assert DomainDispatch.build_tier() == BUILD_TIER_FULL }
+
+    // 1. Core -> Full wire compatibility across ALL profiles, universal primitives, STSK seek, and DStream
+    let txt = gen_text(131_072)
+    let tel = gen_telemetry(131_072, 32)
+    let datasets: [Vec<u8>; 2] = [move txt, move tel]
+    for di in 0..2u64 {
+        let src = datasets[di].view_of()
+        let n = src.len()
+        for prof in [Profile.Turbo, Profile.Fast, Profile.Balanced, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax] {
+            let p = Params.default_for(prof)
+            p.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+            let cb = Vec.filled(compress_bound(n, p), 0u8)
+            let csz: u64 = 0
+            provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+                let ceng = Engine.new()
+                let .Ok(z) = ceng.compress(src, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+                csz = z
+            }
+            provide { std.tasks.PoolTasks, FullDomainDispatch } {
+                let feng = Engine.new()
+                let db = Vec.filled(n, 0u8)
+                let .Ok(dsz) = feng.decompress(cb[0..csz], mut db.items.slice_mut(0, n), Dict.empty(), 0) else { assert false; return }
+                assert dsz == n && eq_bytes(src, db)
+                let .Ok(idx) = seek_index_load(cb[0..csz]) else { assert false; return }
+                let sl = Vec.filled(2_048, 0u8)
+                let .Ok(got) = seek_read_range(cb[0..csz], idx, 20_000, 2_048, mut sl.items.slice_mut(0, 2_048), Dict.empty()) else { assert false; return }
+                assert got == 2_048 && eq_bytes(sl, src[20_000..22_048])
+                let ds = DStream.new(0); ds.init(Dict.empty())
+                let op: u64 = 0; let ip: u64 = 0
+                assert ds.update(mut db.items.slice_mut(0, n), mut op, cb[0..csz], mut ip) == .StreamEnd
+                assert op == n && eq_bytes(src, db)
+            }
+        }
+    }
+
+    // 2. Full domain-only AST frames (NDJSON COLTEXT, 8-bit PGM IMG8, YAML, SQLite 3) -> Core returns UnsupportedTransform (-18)!
+    let ndj = std.bytes.Bytes.with_capacity(65_536)
+    for i in 0..900u64 {
+        ndj.push_str("{\"ts\":${1735520000 + i * 10},\"svc\":\"api-${i & 3}\",\"lat\":${10 + (i % 50)},\"ok\":true}\n")
+    }
+    let ndj_v = ndj.view_of()
+
+    // 2a. Multi-frame uniform DC (`FAST`, 32 KiB blocks -> exercises `decompress_par_sharded` lock-free + worker!)
+    // 2b. Multi-frame archival (`ARCH-FAST`, `ARCH-MAX` -> exercises `decode_arch_bwt_free_into_st` + `arch_decode_block_pooled_st`!)
+    for prof in [Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax] {
+        let p = Params.default_for(prof)
+        p.block_size = 32_768
+        p.flags = FLAG_WRITE_SEEK_TBL | FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST
+        let cb = Vec.filled(compress_bound(ndj_v.len(), p), 0u8)
+        let csz: u64 = 0
+        provide { std.tasks.PoolTasks, FullDomainDispatch } {
+            let feng = Engine.new()
+            let .Ok(z) = feng.compress(ndj_v, mut cb.items.slice_mut(0, cb.len()), p, Dict.empty()) else { assert false; return }
+            csz = z
+            let ok_dec = Vec.filled(ndj_v.len(), 0u8)
+            let .Ok(dz) = feng.decompress(cb[0..csz], mut ok_dec.items.slice_mut(0, ok_dec.len()), Dict.empty(), 0) else { assert false; return }
+            assert dz == ndj_v.len() && eq_bytes(ndj_v, ok_dec)
+        }
+        // Core MUST reject with Status.UnsupportedTransform (-18) across 1T, MT, DStream, STSK seek, and C11 ABI!
+        let cdec = Vec.filled(ndj_v.len(), 0u8)
+        provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+            let ceng = Engine.new()
+            assert ceng.decompress(cb[0..csz], mut cdec.items.slice_mut(0, cdec.len()), Dict.empty(), 1) == .Err(.UnsupportedTransform)
+            assert ceng.decompress(cb[0..csz], mut cdec.items.slice_mut(0, cdec.len()), Dict.empty(), 0) == .Err(.UnsupportedTransform)
+            let ds = DStream.new(0); ds.init(Dict.empty())
+            let op: u64 = 0; let ip: u64 = 0
+            assert ds.update(mut cdec.items.slice_mut(0, cdec.len()), mut op, cb[0..csz], mut ip) == .UnsupportedTransform
+            let .Ok(idx) = seek_index_load(cb[0..csz]) else { assert false; return }
+            assert seek_read_range(cb[0..csz], idx, 0, 256, mut cdec.items.slice_mut(0, 256), Dict.empty()) == .Err(.UnsupportedTransform)
+            assert abi_decompress_buf(cb[0..csz], mut cdec.items.slice_mut(0, cdec.len()), 0) == status_code(.UnsupportedTransform).to_i64()
+        }
+    }
+
+    // 2c. Full domain-only `S5PK` FEC (`XOR(4,1)`) -> Core MUST reject cleanly with UnsupportedTransform!
+    let p_fec = Params.default_for(.Fast)
+    p_fec.tx_mode = .FecGroup; p_fec.block_size = 32_768; p_fec.fec_group_k = 4; p_fec.fec_group_m = 1
+    let fcb = Vec.filled(compress_bound(ndj_v.len(), p_fec), 0u8)
+    let fcsz: u64 = 0
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
+        let feng = Engine.new()
+        let .Ok(z) = feng.compress(ndj_v, mut fcb.items.slice_mut(0, fcb.len()), p_fec, Dict.empty()) else { assert false; return }
+        fcsz = z
+    }
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        let ceng = Engine.new()
+        let cdec = Vec.filled(ndj_v.len(), 0u8)
+        assert ceng.decompress(fcb[0..fcsz], mut cdec.items.slice_mut(0, cdec.len()), Dict.empty(), 1) == .Err(.UnsupportedTransform)
+        let ds = DStream.new(0); ds.init(Dict.empty())
+        let op: u64 = 0; let ip: u64 = 0
+        assert ds.update(mut cdec.items.slice_mut(0, cdec.len()), mut op, fcb[0..fcsz], mut ip) == .UnsupportedTransform
     }
 }

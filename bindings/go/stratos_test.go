@@ -25,8 +25,12 @@ func Test01ABIVersionAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ABIVersion: %v", err)
 	}
-	if maj != 1 || min != 2 {
-		t.Fatalf("expected ABI 1.2, got %d.%d", maj, min)
+	if maj != 1 || min != 3 {
+		t.Fatalf("expected ABI 1.3, got %d.%d", maj, min)
+	}
+	tier, err := GetBuildTier()
+	if err != nil || (tier != BuildTierCore && tier != BuildTierFull) {
+		t.Fatalf("GetBuildTier: %d, %v", tier, err)
 	}
 	b1, err := CompressBound(65536, ProfileFast, TxStorage, FlagDefaultStorage)
 	if err != nil || b1 < 65536 {

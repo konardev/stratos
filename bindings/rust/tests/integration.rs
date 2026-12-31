@@ -1,7 +1,7 @@
 use stratos::{
-    abi_version, compress, compress_bound, compress_bound_ex, compress_ex, compress_file,
+    abi_version, build_tier, compress, compress_bound, compress_bound_ex, compress_ex, compress_file,
     decompress, decompress_ex, decompress_file, inspect_frame, rs_wide_encode, rs_wide_reconstruct,
-    seek_read, select_params, train_dict, CompressOptions, Flags, Format, FrameStep, LinkHint,
+    seek_read, select_params, train_dict, BuildTier, CompressOptions, Flags, Format, FrameStep, LinkHint,
     Profile, Status, StreamDecoder, StreamEncoder, TxMode,
 };
 
@@ -25,7 +25,9 @@ fn make_ndjson(rows: usize) -> Vec<u8> {
 #[test]
 fn test_01_abi_version_and_bounds() {
     let (maj, min) = abi_version().expect("abi_version");
-    assert_eq!((maj, min), (1, 2));
+    assert_eq!((maj, min), (1, 3));
+    let tier = build_tier().expect("build_tier");
+    assert!(tier == BuildTier::Core || tier == BuildTier::Full);
     let b1 = compress_bound(65_536, Profile::Fast, TxMode::Storage, Flags::DEFAULT_STORAGE).unwrap();
     let b2 = compress_bound_ex(
         65_536,

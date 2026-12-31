@@ -1,4 +1,4 @@
-/* Strict C11 end-to-end integration test for the Pure-Blood STRATOS cdylib ABI (v1.2). */
+/* Strict C11 end-to-end integration test for the Pure-Blood STRATOS cdylib ABI (v1.3). */
 #define _CRT_SECURE_NO_WARNINGS
 #include <stdint.h>
 #include <stdio.h>
@@ -29,9 +29,14 @@ static void fill_text(uint8_t *buf, size_t n) {
 }
 
 int main(void) {
-    /* 1. ABI version */
+    /* 1. ABI version & build tier (v1.3: 1=CORE, 2=FULL) */
     uint32_t ver = stratos_abi_version();
-    CHECK(ver == ((1u << 16) | 2u), "ABI version must be 1.2");
+    CHECK(ver == ((1u << 16) | 3u), "ABI version must be 1.3");
+    uint32_t tier = stratos_build_tier();
+    CHECK(tier == 1u || tier == 2u, "build tier must be CORE(1) or FULL(2)");
+#ifdef STRATOS_EXPECT_TIER
+    CHECK(tier == (uint32_t)(STRATOS_EXPECT_TIER), "build tier matches expected target");
+#endif
 
     /* 2. Compress + inspect + O(1) STSK seek + decompress */
     const size_t n = 200000;
@@ -285,6 +290,7 @@ int main(void) {
     free(cbuf);
     free(out);
     free(src);
-    printf("C11 Blood ABI v1.2 smoke test PASSED (all 20 exports + StreamStateC + File Streaming + RS(224,32) + RS(192,64) verified)!\n");
+    printf("C11 Blood ABI v1.3 smoke test PASSED (tier=%s(%u), all 21 exports + StreamStateC + File Streaming + RS(224,32) + RS(192,64) verified)!\n",
+           tier == 1u ? "CORE" : "FULL", tier);
     return 0;
 }

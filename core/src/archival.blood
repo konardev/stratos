@@ -15,7 +15,6 @@ pub const ARCH_TF_BCJ_LZP: u8 = 6
 pub const ARCH_TF_SPLIT: u8 = 7
 pub const ARCH_TF_MED16_V3: u8 = 8
 pub const ARCH_TF_FLOAT: u8 = 9
-pub const ARCH_TF_PCM: u8 = 10
 
 pub const ARCH_FAST_TILES: u64 = 32
 pub const ARCH_FAST_SREG: u64 = 16
@@ -3881,7 +3880,7 @@ priv fn med16_kt_update(cell: u16, bit: u32) -> u16 {
 
 @inline(always)
 @overflow(wrap)
-priv fn med16_rc_enc_kt(mut rc: RangeEnc, mut tab: [u16], idx: u64, bit: u32, mut dst: [u8]) {
+pub fn med16_rc_enc_kt(mut rc: RangeEnc, mut tab: [u16], idx: u64, bit: u32, mut dst: [u8]) {
     let v = tab[idx]
     rc.enc_prob((v & 4095).to_u32(), bit, mut dst)
     tab[idx] = med16_kt_update(v, bit)
@@ -3889,7 +3888,7 @@ priv fn med16_rc_enc_kt(mut rc: RangeEnc, mut tab: [u16], idx: u64, bit: u32, mu
 
 @inline(always)
 @overflow(wrap)
-priv fn med16_rc_dec_kt(mut rc: RangeDec, mut tab: [u16], idx: u64, src: [u8]) -> u32 {
+pub fn med16_rc_dec_kt(mut rc: RangeDec, mut tab: [u16], idx: u64, src: [u8]) -> u32 {
     let v = tab[idx]
     let bit = rc.dec_prob((v & 4095).to_u32(), src)
     tab[idx] = med16_kt_update(v, bit)
@@ -4903,7 +4902,7 @@ priv fn med16_v3_probe_nlms(src: [u8], rows: u64, w: u64, be: bool) -> bool {
 }
 
 @overflow(wrap)
-priv fn med16_v3_compress(
+pub fn med16_v3_compress(
     src: [u8], w: u64, be: bool, mut dst: [u8], d_at: u64, d_end: u64, parallel: bool, max_strips: u64,
 ) -> u64 needs { std.tasks.Tasks } {
     let n = src.len()
@@ -5338,7 +5337,7 @@ pub fn ArchDecWs.allocated_bytes(ws: ArchDecWs) -> u64 {
 /// Returns exact byte-refined split offset `cut` (`512 KiB <= cut <= n - 512 KiB`) or `0` if homogeneous.
 @inline(never)
 @overflow(wrap)
-priv fn detect_arch_split(src: [u8], strict_cliff: bool) -> u64 {
+pub fn detect_arch_split(src: [u8], strict_cliff: bool) -> u64 {
     let n = src.len()
     let min_side: u64 = 524_288
     if n < 1_572_864 || n > ARCH_MAX_BLK.to_u64() { return 0 }
@@ -5501,7 +5500,7 @@ priv fn detect_arch_split(src: [u8], strict_cliff: bool) -> u64 {
 pub fn arch_compress_block(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32,
-) -> u64 needs { std.tasks.Tasks } {
+) -> u64 needs { std.tasks.Tasks, DomainDispatch } {
     arch_compress_block_inner(src, mut dst, d_at, d_end, mut ws, mode, inner_par, force_stride, 2u8)
 }
 
@@ -5509,7 +5508,7 @@ pub fn arch_compress_block(
 priv fn arch_compress_block_inner(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: ArchEncWs, mode: ArchMode, inner_par: bool, force_stride: u32, split_depth: u8,
-) -> u64 needs { std.tasks.Tasks } {
+) -> u64 needs { std.tasks.Tasks, DomainDispatch } {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
     if n == 0 {
@@ -5524,302 +5523,11 @@ priv fn arch_compress_block_inner(
         return n + 1
     }
 
-    // Zero-schema IEEE-754 f32/f64 tensor (`ARCH_TF_FLOAT = 9`) & 16/24-bit PCM audio (`ARCH_TF_PCM = 10`) fast-paths!
-    // Checked BEFORE generic stride/split so floats & PCM audio aren't hijacked by 1D byte-stride or slow BWT!
+    // Domain-specific AST pre-dispatch (zero-cost no-op in `stratos-core`; 21 domain ASTs in `stratos-full`)
+    // followed by core universal primitives (`MED16_HDR`, `FLT_AST`), then domain post-dispatch.
     if force_stride == 0 {
-        let sql_h = detect_sqlite_header(src)
-        if sql_h.page_size > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let sql_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-            let ssz = sqlite_compress_par(src, sql_h, 0, mut dst, d_at + 1, max_out, sql_pf)
-            if ssz > 0 && 1 + ssz < n + 1 {
-                dst[d_at] = ARCH_TF_SQLITE
-                return 1 + ssz
-            }
-        }
-        let (_, wasm_clen) = detect_wasm_module(src)
-        if wasm_clen > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let wflags: u8 = (if mode == .Max { 1u8 } else { 0u8 }) | (if inner_par { 2u8 } else { 0u8 })
-            let wsz = wasm_compress_arch(src, mut dst, d_at + 1, max_out, wflags)
-            if wsz > 0 && 1 + wsz < n + 1 {
-                dst[d_at] = ARCH_TF_WASM
-                return 1 + wsz
-            }
-        }
-        let sp_h = detect_spatial_header(src, n)
-        let sp_h = if sp_h.rec_len > 0 { sp_h } else { detect_spatial_raw_f32(src) }
-        if sp_h.rec_len > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let sp_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-            let ssz = spatial_compress_par(src, sp_h, 0, mut dst, d_at + 1, max_out, sp_pf)
-            if ssz > 0 && 1 + ssz < n + 1 {
-                dst[d_at] = ARCH_TF_SPATIAL
-                return 1 + ssz
-            }
-        }
-        let pm = detect_proto_stream(src)
-        if pm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-            let psz = proto_compress_par(src, pm, mut dst, d_at + 1, max_out, p_pf)
-            if psz > 0 && 1 + psz < n + 1 {
-                dst[d_at] = ARCH_TF_PROTO
-                return 1 + psz
-            }
-        }
-        let mpm = detect_msgpack_cbor_stream(src)
-        if mpm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-            let msz = msgpack_compress_par(src, mpm, mut dst, d_at + 1, max_out, p_pf)
-            if msz > 0 && 1 + msz < n + 1 {
-                dst[d_at] = ARCH_TF_MSGPACK
-                return 1 + msz
-            }
-        }
-        if detect_bson_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let p_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-            let bsz = bson_compress_par(src, mut dst, d_at + 1, max_out, p_pf)
-            if bsz > 0 && 1 + bsz < n + 1 {
-                dst[d_at] = ARCH_TF_BSON
-                return 1 + bsz
-            }
-        }
-        let av_s = avro_parse_ocf_header(src)
-        if av_s.ok {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let asz = avro_compress_frame(src, av_s, true, mut dst, d_at + 1, max_out, true)
-            if asz > 0 && 1 + asz < n + 1 {
-                dst[d_at] = ARCH_TF_AVRO
-                return 1 + asz
-            }
-        }
-        let (pcm, pclt) = detect_pcap_stream(src)
-        if pcm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let psz = pcap_compress_frame(src, pcm, pclt, true, mut dst, d_at + 1, max_out, true)
-            if psz > 0 && 1 + psz < n + 1 {
-                dst[d_at] = ARCH_TF_PCAP
-                return 1 + psz
-            }
-        }
-        if detect_parquet_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let qsz = parquet_compress_frame(src, 3u8, mut dst, d_at + 1, max_out)
-            if qsz > 0 && 1 + qsz < n + 1 {
-                dst[d_at] = ARCH_TF_PARQUET
-                return 1 + qsz
-            }
-        }
-        if detect_stl_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let tsz = stl_compress_frame(src, 3u8, mut dst, d_at + 1, max_out)
-            if tsz > 0 && 1 + tsz < n + 1 {
-                dst[d_at] = ARCH_TF_STL
-                return 1 + tsz
-            }
-        }
-        if detect_vcf_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let vsz = vcf_compress_frame(src, 1u8, mut dst, d_at + 1, max_out)
-            if vsz > 0 && 1 + vsz < n + 1 {
-                dst[d_at] = ARCH_TF_VCF
-                return 1 + vsz
-            }
-        }
-        if detect_sam_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let ssz = sam_compress_frame(src, 1u8, mut dst, d_at + 1, max_out)
-            if ssz > 0 && 1 + ssz < n + 1 {
-                dst[d_at] = ARCH_TF_SAM
-                return 1 + ssz
-            }
-        }
-        if detect_geojson_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let gsz = geojson_compress_arch(src, mut dst, d_at + 1, max_out, mode == .Max)
-            if gsz > 0 && 1 + gsz < n + 1 {
-                dst[d_at] = ARCH_TF_GEOJSON
-                return 1 + gsz
-            }
-        }
-        if detect_shp_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let shz = shp_compress_frame(src, 0, mut dst, d_at + 1, max_out, true)
-            if shz > 0 && 1 + shz < n + 1 {
-                dst[d_at] = ARCH_TF_SHP
-                return 1 + shz
-            }
-        }
-        if detect_safetensors_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_m = DcEncWs.new()
-            let stz = safetensors_compress_frame(src, 0, src, mut dst, d_at + 1, max_out, false, mut dws_m)
-            if stz > 0 && 1 + stz < n + 1 {
-                dst[d_at] = ARCH_TF_SAFETENSORS
-                return 1 + stz
-            }
-        }
-        if detect_netcdf_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_m = DcEncWs.new()
-            let ncz = netcdf_compress_arch(src, 0, src, mut dst, d_at + 1, max_out, inner_par, mut dws_m)
-            if ncz > 0 && 1 + ncz < n + 1 {
-                dst[d_at] = ARCH_TF_NETCDF
-                return 1 + ncz
-            }
-        }
-        if detect_log_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_l = DcEncWs.new()
-            let lsz = log_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, mode == .Max, mut dws_l)
-            if lsz > 0 && 1 + lsz < n + 1 {
-                dst[d_at] = ARCH_TF_LOG
-                return 1 + lsz
-            }
-        }
-        if detect_svg_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_v = DcEncWs.new()
-            let vlvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let vsz = svg_compress_frame(src, mut dst, d_at + 1, max_out, vlvl, mut dws_v)
-            if vsz > 0 && 1 + vsz < n + 1 {
-                dst[d_at] = ARCH_TF_SVG
-                return 1 + vsz
-            }
-        }
-        if detect_xml_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_x = DcEncWs.new()
-            let xsz = xml_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, mode == .Max, mut dws_x)
-            if xsz > 0 && 1 + xsz < n + 1 {
-                dst[d_at] = ARCH_TF_XML
-                return 1 + xsz
-            }
-        }
-        if detect_gguf_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_g = DcEncWs.new()
-            let gsz = gguf_compress_frame(src, 0, src, mut dst, d_at + 1, max_out, false, mut dws_g)
-            if gsz > 0 && 1 + gsz < n + 1 {
-                dst[d_at] = ARCH_TF_GGUF
-                return 1 + gsz
-            }
-        }
-        if detect_sqldump_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_q = DcEncWs.new()
-            let qsz = sqldump_compress_frame(src, mut dst, d_at + 1, max_out, 1u8, mode == .Max, mut dws_q)
-            if qsz > 0 && 1 + qsz < n + 1 {
-                dst[d_at] = ARCH_TF_SQLDUMP
-                return 1 + qsz
-            }
-        }
-        if detect_dicom_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_d = DcEncWs.new()
-            let dsz = dicom_compress_frame_arch(src, 0, src, mut dst, d_at + 1, max_out, inner_par, mut dws_d)
-            if dsz > 0 && 1 + dsz < n + 1 {
-                dst[d_at] = ARCH_TF_DICOM
-                return 1 + dsz
-            }
-        }
-        let djm = detect_dexclass_stream(src, n)
-        if djm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_j = DcEncWs.new()
-            let jlvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let jsz = dexclass_compress_frame(src, djm, 0, src, mut dst, d_at + 1, max_out, jlvl, mode == .Max, mut dws_j)
-            if jsz > 0 && 1 + jsz < n + 1 {
-                dst[d_at] = ARCH_TF_DEXCLASS
-                return 1 + jsz
-            }
-        }
-        let mhm = detect_mbox_har_stream(src)
-        if mhm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_m = DcEncWs.new()
-            let mlvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let msz = mbox_compress_frame(src, mhm, mut dst, d_at + 1, max_out, mlvl, mut dws_m)
-            if msz > 0 && 1 + msz < n + 1 {
-                dst[d_at] = ARCH_TF_MBOX
-                return 1 + msz
-            }
-        }
-        let mtm = detect_metrics_stream(src)
-        if mtm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_t = DcEncWs.new()
-            let tlvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let tsz = metrics_compress_frame(src, mtm, mut dst, d_at + 1, max_out, tlvl, mut dws_t)
-            if tsz > 0 && 1 + tsz < n + 1 {
-                dst[d_at] = ARCH_TF_METRICS
-                return 1 + tsz
-            }
-        }
-        let ytm = detect_yamltoml_stream(src)
-        if ytm > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_y = DcEncWs.new()
-            let ylvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let ysz = yamltoml_compress_frame(src, ytm, mut dst, d_at + 1, max_out, ylvl, mut dws_y)
-            if ysz > 0 && 1 + ysz < n + 1 {
-                dst[d_at] = if ytm == 1u8 { ARCH_TF_YAML } else { ARCH_TF_TOML }
-                return 1 + ysz
-            }
-        }
-        if detect_hdf5_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_h = DcEncWs.new()
-            let hsz = hdf5_compress_arch(src, 0, src, mut dst, d_at + 1, max_out, inner_par, mut dws_h)
-            if hsz > 0 && 1 + hsz < n + 1 {
-                dst[d_at] = ARCH_TF_HDF5
-                return 1 + hsz
-            }
-        }
-        if detect_sst_stream(src, n) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_s = DcEncWs.new()
-            let slvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let ssz = sst_compress_frame(src, 0, src, mut dst, d_at + 1, max_out, slvl, mut dws_s)
-            if ssz > 0 && 1 + ssz < n + 1 {
-                dst[d_at] = ARCH_TF_SST
-                return 1 + ssz
-            }
-        }
-        if detect_font_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_f = DcEncWs.new()
-            let flvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let amode: u8 = if mode == .Max { 2u8 } else { 1u8 }
-            let fsz = font_compress_frame_arch(src, 0, src, mut dst, d_at + 1, max_out, flvl, amode, mut dws_f)
-            if fsz > 0 && 1 + fsz < n + 1 {
-                dst[d_at] = ARCH_TF_FONT
-                return 1 + fsz
-            }
-        }
-        if detect_glb_stream(src, n) > 0 {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_g = DcEncWs.new()
-            let glvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let gsz = glb_compress_frame(src, 0, src, mut dst, d_at + 1, max_out, glvl, mut dws_g)
-            if gsz > 0 && 1 + gsz < n + 1 {
-                dst[d_at] = ARCH_TF_GLB
-                return 1 + gsz
-            }
-        }
-        if detect_gcode_stream(src) {
-            let max_out = std.num.min(d_end, d_at + n + 1)
-            let dws_c = DcEncWs.new()
-            let clvl = if mode == .Max { LzLevel.High } else { LzLevel.Fast }
-            let csz = gcode_compress_frame(src, mut dst, d_at + 1, max_out, clvl, mut dws_c)
-            if csz > 0 && 1 + csz < n + 1 {
-                dst[d_at] = ARCH_TF_GCODE
-                return 1 + csz
-            }
-        }
+        let d_pre = DomainDispatch.compress_arch_auto_pre(src, mut dst, d_at, d_end, mode, inner_par)
+        if d_pre > 0 { return d_pre }
         let mh = detect_med16_header(src, n)
         if mh.w > 0 {
             let max_out = std.num.min(d_end, d_at + n + 1)
@@ -5838,65 +5546,8 @@ priv fn arch_compress_block_inner(
                 return 1 + fsz
             }
         }
-        let (pbps, pch, phdr) = detect_pcm_audio(src)
-        if pbps > 0 {
-            let is_img = false
-            if pbps == 2 && phdr < 12 {
-                let (mw_chk, _) = detect_med16(src, 0, true)
-                if mw_chk > 0 { is_img = true }
-            }
-            if !is_img {
-                let max_lpc: u64 = if mode == .Max { 16 } else { 12 }
-                let max_out = std.num.min(d_end, d_at + n + 1)
-                let psz = pcm_compress(src, pbps, pch, phdr, max_lpc, mut dst, d_at + 1, max_out, inner_par)
-                if psz > 0 && 1 + psz < n + 1 && (phdr >= 12 || (1 + psz) * 100 < n * 80) {
-                    dst[d_at] = ARCH_TF_PCM
-                    return 1 + psz
-                }
-            }
-        }
-        if n >= 16_384 {
-            let ctk = detect_coltext(src)
-            if ctk > 0 {
-                let max_out = std.num.min(d_end, d_at + n + 1)
-                let ct_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-                let csz = coltext_compress_par(src, ctk, mut dst, d_at + 1, max_out, ct_pf)
-                if csz > 0 && (1 + csz) * 100 < n * 85 {
-                    dst[d_at] = ARCH_TF_COLTEXT
-                    return 1 + csz
-                }
-            }
-            let dnak = detect_dna(src)
-            if dnak > 0 {
-                let max_out = std.num.min(d_end, d_at + n + 1)
-                let dna_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-                let dsz = dna_compress_par(src, dnak, mut dst, d_at + 1, max_out, dna_pf)
-                if dsz > 0 && (1 + dsz) * 100 < n * 88 {
-                    dst[d_at] = ARCH_TF_DNA
-                    return 1 + dsz
-                }
-            }
-            let ih = detect_img8_header(src)
-            let ih = if ih.w > 0 { ih } else { detect_img8_raw(src) }
-            if ih.w > 0 {
-                let max_out = std.num.min(d_end, d_at + n + 1)
-                let isz = img8_compress_arch(src, ih, 0, mut dst, d_at + 1, max_out, inner_par)
-                if isz > 0 && (1 + isz) * 100 < n * 92 {
-                    dst[d_at] = ARCH_TF_IMG8
-                    return 1 + isz
-                }
-            }
-            let sp_i = detect_spatial_raw_int(src)
-            if sp_i.rec_len > 0 {
-                let max_out = std.num.min(d_end, d_at + n + 1)
-                let sp_pf: u8 = 1u8 | (if inner_par { 2u8 } else { 0u8 })
-                let ssz = spatial_compress_par(src, sp_i, 0, mut dst, d_at + 1, max_out, sp_pf)
-                if ssz > 0 && 1 + ssz < n + 1 {
-                    dst[d_at] = ARCH_TF_SPATIAL
-                    return 1 + ssz
-                }
-            }
-        }
+        let d_post = DomainDispatch.compress_arch_auto_post(src, mut dst, d_at, d_end, mode, inner_par)
+        if d_post > 0 { return d_post }
     }
 
     if split_depth > 0 && force_stride == 0 && n >= 1_572_864 {
@@ -6298,7 +5949,7 @@ pub struct ArchParsedHdr {
 pub fn arch_decode_phase1(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ent: ArchEntWs, inner_par: bool,
-) -> Option<ArchParsedHdr> needs { std.tasks.Tasks } {
+) -> Option<ArchParsedHdr> needs { std.tasks.Tasks, DomainDispatch } {
     let dummy_pool = std.sync.Mutex.new<Vec<QlfcModel>>([])
     let res = arch_decode_phase1_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ent, dummy_pool, false, inner_par)
     let _ = dummy_pool.into_inner()
@@ -6309,7 +5960,7 @@ pub fn arch_decode_phase1(
 priv fn arch_decode_phase1_pooled(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ent: ArchEntWs, qpool: std.sync.Mutex<Vec<QlfcModel>>, use_pool: bool, inner_par: bool,
-) -> Option<ArchParsedHdr> needs { std.tasks.Tasks } {
+) -> Option<ArchParsedHdr> needs { std.tasks.Tasks, DomainDispatch } {
     if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
         return .None
     }
@@ -6344,255 +5995,8 @@ priv fn arch_decode_phase1_pooled(
         h.done = true
         return .Some(h)
     }
-    if h.tf_id == ARCH_TF_PCM {
-        if !pcm_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_COLTEXT {
-        if !coltext_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_IMG8 {
-        if !img8_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_DNA {
-        if !dna_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SPATIAL {
-        if !spatial_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SQLITE {
-        if !sqlite_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_WASM {
-        if !wasm_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_ARROW {
-        if !arrow_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_PROTO {
-        if !proto_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_MSGPACK {
-        if !msgpack_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_BSON {
-        if !bson_decompress_par(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_AVRO {
-        if !avro_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_PCAP {
-        if !pcap_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_PARQUET {
-        if !parquet_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_STL {
-        if !stl_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_VCF {
-        if !vcf_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SAM {
-        if !sam_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_GEOJSON {
-        if !geojson_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SHP {
-        if !shp_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SAFETENSORS {
-        if !safetensors_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_NETCDF {
-        if !netcdf_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_LOG {
-        if !log_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_XML {
-        if !xml_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_GGUF {
-        if !gguf_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SQLDUMP {
-        if !sqldump_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_DICOM {
-        if !dicom_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_DEXCLASS {
-        let dws_j = DcDecWs.new()
-        if !dexclass_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut dws_j) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_YAML || h.tf_id == ARCH_TF_TOML {
-        if !yamltoml_decompress_frame_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_HDF5 {
-        if !hdf5_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SST {
-        if !sst_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_FONT {
-        let dws_f = DcDecWs.new()
-        if !font_decompress_arch(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut dws_f) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_SVG {
-        if !svg_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_GLB {
-        if !glb_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_GCODE {
-        if !gcode_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_METRICS {
-        if !metrics_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
-            return .None
-        }
-        h.done = true
-        return .Some(h)
-    }
-    if h.tf_id == ARCH_TF_MBOX {
-        if !mbox_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) {
+    if is_domain_arch_tf(h.tf_id) {
+        if DomainDispatch.decompress_arch_domain(h.tf_id, src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par, inner_par) != .Ok {
             return .None
         }
         h.done = true
@@ -6883,88 +6287,100 @@ pub fn arch_decode_phase3_lzp(
     true
 }
 
-priv fn arch_decode_block_pooled(
+pub fn arch_decode_block_pooled_st(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
     qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool,
-) -> bool needs { std.tasks.Tasks } {
-    arch_decode_block_pooled_rec(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, 2u8)
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
+    arch_decode_block_pooled_rec_st(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, 2u8)
 }
 
 @overflow(wrap)
-priv fn arch_decode_block_pooled_rec(
+priv fn arch_decode_block_pooled_rec_st(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
     qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool, max_depth: u8,
-) -> bool needs { std.tasks.Tasks } {
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
     if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
-        return false
+        return .CorruptPayload
     }
     if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
-        // Strictly bound recursion depth <= 2 (max 4 leaves, zero extra workspace RAM!)
-        if max_depth == 0 || s_end - s_at < 11 { return false }
+        if max_depth == 0 || s_end - s_at < 11 { return .CorruptPayload }
         let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
         let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
         let body_len = s_end - (s_at + 9)
-        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
+        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return .CorruptPayload }
         let l_at = s_at + 9
         let r_at = l_at + csz_l
-        if !arch_decode_block_pooled_rec(src, l_at, r_at, mut dst, d_at, cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1) {
-            return false
-        }
-        return arch_decode_block_pooled_rec(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1)
+        let st_l = arch_decode_block_pooled_rec_st(src, l_at, r_at, mut dst, d_at, cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1)
+        if st_l != .Ok { return st_l }
+        return arch_decode_block_pooled_rec_st(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par, max_depth - 1)
     }
-    arch_decode_single_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
+    arch_decode_single_pooled_st(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, bpool, bsem, cap_bwt, qpool, use_qpool, inner_par)
 }
 
 @overflow(wrap)
-priv fn arch_decode_single_pooled(
+priv fn arch_decode_single_pooled_st(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ews: ArchEntWs, bpool: std.sync.Mutex<Vec<ArchBwtWs>>, bsem: std.sync.Semaphore, cap_bwt: bool,
     qpool: std.sync.Mutex<Vec<QlfcModel>>, use_qpool: bool, inner_par: bool,
-) -> bool needs { std.tasks.Tasks } {
-    let .Some(hdr) = arch_decode_phase1_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, qpool, use_qpool, inner_par) else {
-        return false
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
+    if orig_n > 0 && is_domain_arch_tf(src[s_at]) {
+        return DomainDispatch.decompress_arch_domain(src[s_at], src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par, inner_par)
     }
-    if hdr.done { return true }
+    let .Some(hdr) = arch_decode_phase1_pooled(src, s_at, s_end, mut dst, d_at, orig_n, mut ews, qpool, use_qpool, inner_par) else {
+        return .CorruptPayload
+    }
+    if hdr.done { return .Ok }
     if cap_bwt { bsem.acquire(1) }
     let bws = bpool.with(|mut p| { p.pop() catch { NotFound {} => ArchBwtWs.new() } })
     let bwt_lm = ews.bwt_l.items.slice_mut(0, hdr.bwt_n)
     let r2 = arch_decode_phase2_prehist(src, hdr, mut bwt_lm, ews.fast_thist.view_of(), mut dst, d_at, orig_n, mut bws, inner_par)
     bpool.with(|mut p| { p.push(move bws) })
     if cap_bwt { bsem.release(1) }
-    if r2 { arch_decode_phase3_lzp(hdr, mut dst, d_at, orig_n, mut ews) } else { false }
+    if r2 && arch_decode_phase3_lzp(hdr, mut dst, d_at, orig_n, mut ews) { .Ok } else { .CorruptPayload }
 }
 
 pub fn arch_decompress_block(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ws: ArchDecWs, inner_par: bool,
-) -> bool needs { std.tasks.Tasks } {
-    arch_decompress_block_rec(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, inner_par, 2u8)
+) -> bool needs { std.tasks.Tasks, DomainDispatch } {
+    arch_decompress_block_st(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, inner_par) == .Ok
+}
+
+pub fn arch_decompress_block_st(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    mut ws: ArchDecWs, inner_par: bool,
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
+    arch_decompress_block_rec_st(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, inner_par, 2u8)
 }
 
 @overflow(wrap)
-priv fn arch_decompress_block_rec(
+priv fn arch_decompress_block_rec_st(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
     mut ws: ArchDecWs, inner_par: bool, max_depth: u8,
-) -> bool needs { std.tasks.Tasks } {
+) -> Status needs { std.tasks.Tasks, DomainDispatch } {
     if s_at >= s_end || s_end > src.len() || orig_n > ARCH_MAX_BLK.to_u64() || d_at + orig_n > dst.len() {
-        return false
+        return .CorruptPayload
     }
     if orig_n > 0 && src[s_at] == ARCH_TF_SPLIT {
-        if max_depth == 0 || s_end - s_at < 11 { return false }
+        if max_depth == 0 || s_end - s_at < 11 { return .CorruptPayload }
         let cut = std.bytes.load_u32_le(src, s_at + 1).to_u64()
         let csz_l = std.bytes.load_u32_le(src, s_at + 5).to_u64()
         let body_len = s_end - (s_at + 9)
-        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return false }
+        if cut == 0 || cut >= orig_n || csz_l == 0 || csz_l >= body_len { return .CorruptPayload }
         let l_at = s_at + 9
         let r_at = l_at + csz_l
-        if !arch_decompress_block_rec(src, l_at, r_at, mut dst, d_at, cut, mut ws, inner_par, max_depth - 1) { return false }
-        return arch_decompress_block_rec(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ws, inner_par, max_depth - 1)
+        let st_l = arch_decompress_block_rec_st(src, l_at, r_at, mut dst, d_at, cut, mut ws, inner_par, max_depth - 1)
+        if st_l != .Ok { return st_l }
+        return arch_decompress_block_rec_st(src, r_at, s_end, mut dst, d_at + cut, orig_n - cut, mut ws, inner_par, max_depth - 1)
     }
-    let .Some(h) = arch_decode_phase1(src, s_at, s_end, mut dst, d_at, orig_n, mut ws.ent, inner_par) else { return false }
-    if h.done { return true }
+    if orig_n > 0 && is_domain_arch_tf(src[s_at]) {
+        return DomainDispatch.decompress_arch_domain(src[s_at], src, s_at + 1, s_end, mut dst, d_at, orig_n, inner_par, inner_par)
+    }
+    let .Some(h) = arch_decode_phase1(src, s_at, s_end, mut dst, d_at, orig_n, mut ws.ent, inner_par) else { return .CorruptPayload }
+    if h.done { return .Ok }
     let bwt_lm = ws.ent.bwt_l.items.slice_mut(0, h.bwt_n)
-    if !arch_decode_phase2_prehist(src, h, mut bwt_lm, ws.ent.fast_thist.view_of(), mut dst, d_at, orig_n, mut ws.bwt, inner_par) { return false }
-    arch_decode_phase3_lzp(h, mut dst, d_at, orig_n, mut ws.ent)
+    if !arch_decode_phase2_prehist(src, h, mut bwt_lm, ws.ent.fast_thist.view_of(), mut dst, d_at, orig_n, mut ws.bwt, inner_par) { return .CorruptPayload }
+    if arch_decode_phase3_lzp(h, mut dst, d_at, orig_n, mut ws.ent) { .Ok } else { .CorruptPayload }
 }

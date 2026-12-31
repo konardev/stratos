@@ -1,4 +1,4 @@
-//! Raw C11 ABI v1.2 FFI declarations generated to match `include/stratos_blood.h`.
+//! Raw C11 ABI v1.3 FFI declarations generated to match `include/stratos_blood.h`.
 
 use std::os::raw::c_char;
 
@@ -73,6 +73,7 @@ const _: () = assert!(std::mem::align_of::<StreamStateC>() == 8);
 
 extern "C" {
     pub fn stratos_abi_version() -> u32;
+    pub fn stratos_build_tier() -> u32;
     pub fn stratos_compress_bound(
         src_len: u64,
         profile_id: u8,

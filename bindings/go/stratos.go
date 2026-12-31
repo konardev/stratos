@@ -1,6 +1,6 @@
-// Package stratos provides zero-dependency Go bindings for STRATOS (Pure-Blood C11 ABI v1.2).
+// Package stratos provides zero-dependency Go bindings for STRATOS (Pure-Blood C11 ABI v1.3).
 //
-// Exposes all 20 zero-unsafe C11 exports from libstratos.so / libstratos.dylib / stratos.dll:
+// Exposes all 21 zero-unsafe C11 exports from libstratos.so / libstratos_core.so / libstratos.dylib / stratos.dll:
 //   - One-shot buffers (Compress, CompressEx, Decompress, DecompressEx, CompressBound, CompressBoundEx)
 //   - Frame metadata inspection (InspectFrame) and O(1) STSK random-access reads (SeekRead)
 //   - FASTCOVER prefix dictionary training (TrainDict) and link-adaptive selection (SelectParams)
@@ -78,6 +78,7 @@ typedef struct stratos_StreamStateC {
 _Static_assert(sizeof(stratos_StreamStateC) == 64, "stratos_StreamStateC size mismatch");
 
 extern uint32_t stratos_abi_version(void);
+extern uint32_t stratos_build_tier(void);
 extern uint64_t stratos_compress_bound(uint64_t src_len, uint8_t profile_id, uint8_t tx_mode_id, uint32_t flags);
 extern uint64_t stratos_compress_bound_ex(uint64_t src_len, uint8_t profile_id, uint8_t tx_mode_id, uint32_t flags, uint32_t block_size, uint8_t fec_k, uint8_t fec_m);
 extern int64_t stratos_compress_buf(const uint8_t *src_ptr, size_t src_len, uint8_t *dst_ptr, size_t dst_len, uint8_t profile_id, uint8_t tx_mode_id, uint32_t flags, uint32_t num_threads);
@@ -161,29 +162,37 @@ const (
 	FlagDefaultStorage Flags = FlagWriteSeekTbl | FlagFrameCheck32 | FlagStreamDigest
 )
 
+type BuildTier uint32
+
+const (
+	BuildTierCore BuildTier = 1
+	BuildTierFull BuildTier = 2
+)
+
 type Status int32
 
 const (
-	StatusOK                 Status = 0
-	StatusNeedMoreInput      Status = 1
-	StatusNeedMoreOutput     Status = 2
-	StatusStreamEnd          Status = 3
-	StatusInvalidArg         Status = -1
-	StatusDstTooSmall        Status = -2
-	StatusTruncated          Status = -3
-	StatusCorruptHeader      Status = -4
-	StatusUnsupportedVersion Status = -5
-	StatusCorruptPayload     Status = -6
-	StatusChecksumMismatch   Status = -7
-	StatusFrameTooLarge      Status = -8
-	StatusOutLimitExceeded   Status = -9
-	StatusMissingDict        Status = -10
-	StatusDictMismatch       Status = -11
-	StatusNoSeekTable        Status = -12
-	StatusSeekOutOfRange     Status = -13
-	StatusFECUnrecoverable   Status = -16
-	StatusIOError            Status = -17
-	StatusInternal           Status = -99
+	StatusOK                   Status = 0
+	StatusNeedMoreInput        Status = 1
+	StatusNeedMoreOutput       Status = 2
+	StatusStreamEnd            Status = 3
+	StatusInvalidArg           Status = -1
+	StatusDstTooSmall          Status = -2
+	StatusTruncated            Status = -3
+	StatusCorruptHeader        Status = -4
+	StatusUnsupportedVersion   Status = -5
+	StatusCorruptPayload       Status = -6
+	StatusChecksumMismatch     Status = -7
+	StatusFrameTooLarge        Status = -8
+	StatusOutLimitExceeded     Status = -9
+	StatusMissingDict          Status = -10
+	StatusDictMismatch         Status = -11
+	StatusNoSeekTable          Status = -12
+	StatusSeekOutOfRange       Status = -13
+	StatusFECUnrecoverable     Status = -16
+	StatusIOError              Status = -17
+	StatusUnsupportedTransform Status = -18
+	StatusInternal             Status = -99
 )
 
 // APIError is returned when a STRATOS C11 ABI function returns a negative status code.
@@ -297,13 +306,22 @@ func checkI32(rc C.int32_t, op string) error {
 	return nil
 }
 
-// ABIVersion returns (major, minor) of the loaded STRATOS C11 library (e.g. 1, 2).
+// ABIVersion returns (major, minor) of the loaded STRATOS C11 library (e.g. 1, 3).
 func ABIVersion() (uint16, uint16, error) {
 	v := uint32(C.stratos_abi_version())
 	if err := checkTrap("stratos_abi_version"); err != nil {
 		return 0, 0, err
 	}
 	return uint16(v >> 16), uint16(v & 0xFFFF), nil
+}
+
+// GetBuildTier returns BuildTierCore (1) or BuildTierFull (2) for the linked STRATOS library.
+func GetBuildTier() (BuildTier, error) {
+	t := uint32(C.stratos_build_tier())
+	if err := checkTrap("stratos_build_tier"); err != nil {
+		return 0, err
+	}
+	return BuildTier(t), nil
 }
 
 // CompressBound returns the exact worst-case compressed size for standard storage calls.

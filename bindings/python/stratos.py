@@ -1,6 +1,6 @@
-"""Zero-dependency Python 3 ctypes bindings for STRATOS (Pure-Blood C11 ABI v1.2).
+"""Zero-dependency Python 3 ctypes bindings for STRATOS (Pure-Blood C11 ABI v1.3).
 
-Exposes all 20 zero-``unsafe`` C11 exports from ``stratos.dll`` / ``libstratos.so`` /
+Exposes all 21 zero-``unsafe`` C11 exports from ``stratos.dll`` / ``stratos_core.dll`` / ``libstratos.so`` /
 ``libstratos.dylib``:
 
 - One-shot buffers (``compress``, ``decompress``, ``compress_bound``, ``inspect_frame``)
@@ -75,6 +75,11 @@ class Flag(IntFlag):
     DEFAULT_STORAGE = WRITE_SEEK_TBL | FRAME_CHECK_32 | STREAM_DIGEST
 
 
+class BuildTier(IntEnum):
+    CORE = 1
+    FULL = 2
+
+
 class Status(IntEnum):
     OK = 0
     NEED_MORE_INPUT = 1
@@ -95,6 +100,7 @@ class Status(IntEnum):
     SEEK_OUT_OF_RANGE = -13
     FEC_UNRECOVERABLE = -16
     IO_ERROR = -17
+    UNSUPPORTED_TRANSFORM = -18
     INTERNAL = -99
 
 
@@ -272,6 +278,9 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
     lib.stratos_abi_version.argtypes = []
     lib.stratos_abi_version.restype = ctypes.c_uint32
 
+    lib.stratos_build_tier.argtypes = []
+    lib.stratos_build_tier.restype = ctypes.c_uint32
+
     lib.stratos_compress_bound.argtypes = [ctypes.c_uint64, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint32]
     lib.stratos_compress_bound.restype = ctypes.c_uint64
 
@@ -428,6 +437,11 @@ class StratosLibrary:
         v = int(self._lib.stratos_abi_version())
         _check_trap(self._lib, "stratos_abi_version")
         return (v >> 16, v & 0xFFFF)
+
+    def build_tier(self) -> BuildTier:
+        t = int(self._lib.stratos_build_tier())
+        _check_trap(self._lib, "stratos_build_tier")
+        return BuildTier(t)
 
     def last_trap(self) -> Tuple[int, str]:
         if not hasattr(self._lib, "blood_last_trap_code"):
@@ -942,6 +956,10 @@ def load_library(lib_path: Optional[PathLike] = None) -> StratosLibrary:
 
 def abi_version() -> Tuple[int, int]:
     return load_library().abi_version()
+
+
+def build_tier() -> BuildTier:
+    return load_library().build_tier()
 
 
 def compress_bound(*args, **kwargs) -> int:

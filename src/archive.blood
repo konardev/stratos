@@ -575,7 +575,7 @@ pub fn stpk_probe_file(path: str) -> Option<StpkTrailer> needs { std.sys.Fs } {
 // 4. O(1) DISK-LEVEL `STSK` LOADER & MANIFEST READER (`read_exact_at` ONLY!)
 // ============================================================================
 @overflow(wrap)
-priv fn stpk_read_manifest_fd(fd: std.os.Fd, fsize: u64) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn stpk_read_manifest_fd(fd: std.os.Fd, fsize: u64) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     if fsize < STR5_HDR_BYTES + STPK_TRAILER_BYTES { return .Err(.Truncated) }
     let tr_raw = match try std.sys.Fs.read_exact_at(fd, fsize - STPK_TRAILER_BYTES, STPK_TRAILER_BYTES) {
         .Ok(v) => v
@@ -706,13 +706,13 @@ priv fn stpk_load_seek_index_fd(
 // ============================================================================
 // 5. BOUNDED-RAM 32-CORE PARALLEL WAVE PACKER (`stpk_pack`)
 // ============================================================================
-priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile, force_st: bool) -> FileHints {
+priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile, force_st: bool) -> FileHints needs { DomainDispatch } {
     let h = FileHints.none()
     if force_st || is_rpc_profile(prof) || file_size < 4_096 || first_blk.len() < 4_096 { return h }
     h = detect_file_hints(first_blk, file_size, prof, false, false)
-    h.arrow = ArrowHint.none()
-    h.proto_mode = 0u8
-    h.mp_mode = 0u8
+    if h.domain_kind == DOMAIN_KIND_ARROW || h.domain_kind == DOMAIN_KIND_PROTO || h.domain_kind == DOMAIN_KIND_MSGPACK {
+        h.domain_kind = 0u8; h.domain_sub = 0u8; h.domain_flags = 0u8; h.hdr_end = 0u32
+    }
     if h.any() { return h }
     if file_size >= 65_536 && first_blk.len() >= 65_536 {
         let plen = std.num.min(first_blk.len(), 262_144)
@@ -721,8 +721,7 @@ priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile
             let spf = detect_spatial_raw_f32(b0)
             if spf.rec_len > 0 {
                 spf.data_end = file_size
-                h.sp = spf
-                return h
+                return fh_pack_spatial(spf)
             }
             let (fb, _, _) = detect_float_tensor(b0)
             let (pb, _, _) = if fb == 0 { detect_pcm_audio(b0) } else { (0u64, 0u64, 0u64) }
@@ -730,8 +729,7 @@ priv fn stpk_probe_isolated_hints(first_blk: [u8], file_size: u64, prof: Profile
                 let spi = detect_spatial_raw_int(b0)
                 if spi.rec_len > 0 {
                     spi.data_end = file_size
-                    h.sp = spi
-                    return h
+                    return fh_pack_spatial(spi)
                 }
             }
         }
@@ -745,7 +743,7 @@ priv fn stpk_flush_pack_wave(
     prof: Profile, params: Params, dict: Dict, nt: u64, is_arch: bool,
     mut seek_entries: Vec<SeekEntry>, mut stream_hash: u64,
     enc_pool: std.sync.Mutex<Vec<Box<WorkerEnc>>>, mut wave_out: std.bytes.Bytes,
-) -> Result<(), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Result<(), Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     let cnt = pending.len()
     if cnt == 0 { return .Ok(()) }
     let force_st = (params.flags & FLAG_FORCE_STRIDE) != 0
@@ -1395,7 +1393,7 @@ priv fn stpk_plan_stl_fd(
 @overflow(wrap)
 priv fn stpk_plan_med16_fd(
     fd: std.os.Fd, file_size: u64, max_blk: u64, is_arch: bool,
-) -> (Med16Hint, Vec<u64>) needs { std.sys.Fs } {
+) -> (Med16Hint, Vec<u64>) needs { std.sys.Fs, DomainDispatch } {
     let empty_l: Vec<u64> = []
     if file_size < 4_096 || max_blk < 65_536 { return (Med16Hint.none(), empty_l) }
     let head_len = std.num.min(file_size, 65_536)
@@ -2265,7 +2263,7 @@ priv fn stpk_plan_tiff_fd(
 @overflow(wrap)
 pub fn stpk_pack(
     out_archive: str, inputs: [str], params_in: Params, dict: Dict, isolate_large: bool,
-) -> Result<StpkPackStats, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Result<StpkPackStats, Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     let (items, skipped) = match stpk_collect_inputs(inputs, isolate_large) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
@@ -2407,68 +2405,72 @@ pub fn stpk_pack(
                 let lim_blk = std.num.min(1u64 << b_log, if is_arch { ARCH_MAX_BLK.to_u64() } else { DC_MAX_BLK.to_u64() })
                 if it.ext == "arrow" || it.ext == "arrows" || it.ext == "feather" {
                     let (ah, al) = stpk_plan_arrow_fd(in_fd, it.file_size, std.num.min(lim_blk, DC_MAX_BLK.to_u64()))
-                    if ah.n_cols > 0 && al.len() > 0 { plan_h.arrow = ah; plan_lens = move al }
+                    if ah.n_cols > 0 && al.len() > 0 { plan_h = fh_pack_arrow(ah); plan_lens = move al }
                 } else if it.ext == "avro" {
                     let (ahe, ahdr, al) = stpk_plan_avro_fd(in_fd, it.file_size, lim_blk)
-                    if ahe > 0 && al.len() > 0 { plan_h.avro_hdr_end = ahe; plan_avro_hdr = move ahdr; plan_lens = move al }
+                    if ahe > 0 && al.len() > 0 { plan_h = fh_pack_avro(ahe); plan_avro_hdr = move ahdr; plan_lens = move al }
                 } else if it.ext == "pcap" || it.ext == "pcapng" || it.ext == "cap" {
                     let (pcm, pclt, pl) = stpk_plan_pcap_fd(in_fd, it.file_size, lim_blk)
-                    if pcm > 0 && pl.len() > 0 { plan_h.pcap_mode = pcm; plan_h.pcap_linktype = pclt; plan_lens = move pl }
+                    if pcm > 0 && pl.len() > 0 { plan_h = fh_pack_pcap(pcm, pclt); plan_lens = move pl }
                 } else if it.ext == "parquet" {
                     let (pqm, pql) = stpk_plan_parquet_fd(in_fd, it.file_size, lim_blk)
-                    if pqm > 0 && pql.len() > 0 { plan_h.parquet_mode = pqm; plan_lens = move pql }
+                    if pqm > 0 && pql.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_PARQUET, pqm, 0u32, 0u8); plan_lens = move pql }
                 } else if it.ext == "stl" {
                     let (stm, stl) = stpk_plan_stl_fd(in_fd, it.file_size, lim_blk)
-                    if stm > 0 && stl.len() > 0 { plan_h.stl_mode = stm; plan_lens = move stl }
+                    if stm > 0 && stl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_STL, stm, 0u32, 0u8); plan_lens = move stl }
                 } else if it.ext == "vcf" || it.ext == "sam" {
                     let (bm, bl) = stpk_plan_bio_fd(in_fd, it.file_size, lim_blk)
-                    if bm > 0 && bl.len() > 0 { plan_h.bio_mode = bm; plan_lens = move bl }
+                    if bm > 0 && bl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_BIO, bm, 0u32, 0u8); plan_lens = move bl }
                 } else if it.ext == "geojson" || it.ext == "geojsonl" || it.ext == "shp" {
                     let (gm, gl) = stpk_plan_geo_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if gm > 0 && gl.len() > 0 { plan_h.geo_mode = gm; plan_lens = move gl }
+                    if gm > 0 && gl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_GEO, gm, 0u32, 0u8); plan_lens = move gl }
                 } else if it.ext == "safetensors" || it.ext == "nc" || it.ext == "nc3" || it.ext == "cdf" {
                     let (mm, mhe, mhdr, ml) = stpk_plan_mlsci_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if mm > 0 && ml.len() > 0 { plan_h.mlsci_mode = mm; plan_h.mlsci_hdr_end = mhe; plan_avro_hdr = move mhdr; plan_lens = move ml }
+                    if mm > 0 && ml.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_MLSCI, mm, mhe, 0u8); plan_avro_hdr = move mhdr; plan_lens = move ml }
                 } else if it.ext == "log" || it.ext == "syslog" || it.ext == "xml" || it.ext == "gpx" || it.ext == "kml" || it.ext == "osm" || it.ext == "rss" {
                     let (lxm, lxl) = stpk_plan_logxml_fd(in_fd, it.file_size, lim_blk)
-                    if lxm > 0 && lxl.len() > 0 { plan_h.logxml_mode = lxm; plan_lens = move lxl }
+                    if lxm > 0 && lxl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_LOGXML, lxm, 0u32, 0u8); plan_lens = move lxl }
                 } else if it.ext == "gguf" || it.ext == "sql" {
                     let (gm, ghe, ghdr, gl) = stpk_plan_ggufsql_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if gm > 0 && gl.len() > 0 { plan_h.ggufsql_mode = gm; plan_h.gguf_hdr_end = ghe; plan_avro_hdr = move ghdr; plan_lens = move gl }
+                    if gm > 0 && gl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_GGUFSQL, gm, ghe, 0u8); plan_avro_hdr = move ghdr; plan_lens = move gl }
                 } else if it.ext == "dcm" || it.ext == "dicom" || it.ext == "dex" || it.ext == "class" || it.ext == "bin" {
                     let (dhe, djm, djhdr, djl) = stpk_plan_dicomjvm_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if (dhe > 0 || djm > 0) && djl.len() > 0 { plan_h.dicom_hdr_end = dhe; plan_h.dexcls_mode = djm; plan_avro_hdr = move djhdr; plan_lens = move djl }
+                    if dhe > 0 && djl.len() > 0 {
+                        plan_h = fh_pack_simple_var(DOMAIN_KIND_DICOM, 1u8, dhe, 0u8); plan_avro_hdr = move djhdr; plan_lens = move djl
+                    } else if djm > 0 && djl.len() > 0 {
+                        plan_h = fh_pack_simple_var(DOMAIN_KIND_DEXCLS, djm, 0u32, if djm == 1u8 { FH_FLAG_FULL_FILE_HDR } else { 0u8 }); plan_avro_hdr = move djhdr; plan_lens = move djl
+                    }
                 } else if it.ext == "yaml" || it.ext == "yml" || it.ext == "toml" || it.ext == "lock" {
                     let (ytm, ytl) = stpk_plan_yamltoml_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if ytm > 0 && ytl.len() > 0 { plan_h.yamltoml_mode = ytm; plan_lens = move ytl }
+                    if ytm > 0 && ytl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_YAMLTOML, ytm, 0u32, 0u8); plan_lens = move ytl }
                 } else if it.ext == "h5" || it.ext == "hdf5" || it.ext == "h5ad" || it.ext == "keras" || it.ext == "sst" || it.ext == "ldb" {
                     let (hsm, hshe, hshdr, hsl) = stpk_plan_hdf5sst_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if hsm > 0 && hsl.len() > 0 { plan_h.hdf5sst_mode = hsm; plan_h.hdf5_hdr_end = hshe; plan_avro_hdr = move hshdr; plan_lens = move hsl }
+                    if hsm > 0 && hsl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_HDF5SST, hsm, hshe, FH_FLAG_FULL_FILE_HDR); plan_avro_hdr = move hshdr; plan_lens = move hsl }
                 } else if it.ext == "ttf" || it.ext == "svg" {
                     let (vfm, vfhe, vfhdr, vfl) = stpk_plan_vecfont_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if vfm > 0 && vfl.len() > 0 { plan_h.vecfont_mode = vfm; plan_h.font_hdr_end = vfhe; plan_avro_hdr = move vfhdr; plan_lens = move vfl }
+                    if vfm > 0 && vfl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_VECFONT, vfm, vfhe, if vfm == 1u8 { FH_FLAG_FULL_FILE_HDR } else { 0u8 }); plan_avro_hdr = move vfhdr; plan_lens = move vfl }
                 } else if it.ext == "glb" || it.ext == "gcode" || it.ext == "gco" || it.ext == "cnc" {
                     let (ggm, gghe, gghdr, ggl) = stpk_plan_gltfgcode_fd(in_fd, it.file_size, lim_blk)
-                    if ggm > 0 && ggl.len() > 0 { plan_h.gltfgcode_mode = ggm; plan_h.glb_hdr_end = gghe; plan_avro_hdr = move gghdr; plan_lens = move ggl }
+                    if ggm > 0 && ggl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_GLTFGCODE, ggm, gghe, 0u8); plan_avro_hdr = move gghdr; plan_lens = move ggl }
                 } else if it.ext == "lp" || it.ext == "ilp" || it.ext == "influx" || it.ext == "prom" || it.ext == "metrics" || it.ext == "mbox" || it.ext == "eml" || it.ext == "har" {
                     let (thm, thl) = stpk_plan_tsdbhttp_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if thm > 0 && thl.len() > 0 { plan_h.tsdbhttp_mode = thm; plan_lens = move thl }
+                    if thm > 0 && thl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_TSDBHTTP, thm, 0u32, 0u8); plan_lens = move thl }
                 } else if it.ext == "tif" || it.ext == "tiff" {
                     let (tih, tmh, tml) = stpk_plan_tiff_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if tmh.w > 0 && tml.len() > 0 { plan_h.med16 = tmh; plan_lens = move tml }
-                    else if tih.w > 0 { plan_h.img = tih }
+                    else if tih.w > 0 { plan_h = fh_pack_img8(tih) }
                 } else if it.ext == "fits" || it.ext == "fit" || it.ext == "fts" || it.ext == "pgm" {
                     let (mh, ml) = stpk_plan_med16_fd(in_fd, it.file_size, lim_blk, is_arch)
                     if mh.w > 0 && ml.len() > 0 { plan_h.med16 = mh; plan_lens = move ml }
                 } else if it.ext == "msgpack" || it.ext == "mp" || it.ext == "cbor" {
                     let (mpm, mpl) = stpk_plan_msgpack_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if mpm > 0 && mpl.len() > 0 { plan_h.mp_mode = mpm; plan_lens = move mpl }
+                    if mpm > 0 && mpl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_MSGPACK, mpm, 0u32, 0u8); plan_lens = move mpl }
                 } else if it.ext == "bson" {
                     let (bm, bl) = stpk_plan_bson_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if bm > 0 && bl.len() > 0 { plan_h.bson_mode = bm; plan_lens = move bl }
+                    if bm > 0 && bl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_BSON, bm, 0u32, 0u8); plan_lens = move bl }
                 } else if it.ext == "pb" || it.ext == "proto" || it.ext == "protobuf" || it.ext == "binpb" {
                     let (pm, pl) = stpk_plan_proto_fd(in_fd, it.file_size, lim_blk, is_arch)
-                    if pm > 0 && pl.len() > 0 { plan_h.proto_mode = pm; plan_lens = move pl }
+                    if pm > 0 && pl.len() > 0 { plan_h = fh_pack_simple_var(DOMAIN_KIND_PROTO, pm, 0u32, 0u8); plan_lens = move pl }
                 }
             }
             if plan_lens.len() > 0 {
@@ -2676,7 +2678,7 @@ pub fn stpk_pack(
 // 6. INSTANT O(1) LISTING (`stpk_list`) & PARALLEL BOUNDED-RAM UNPACK / VERIFY
 // ============================================================================
 /// Lists all archive entries by reading ONLY the 48B trailer + compressed manifest (`O(1)` I/O!).
-pub fn stpk_list(archive_path: str) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn stpk_list(archive_path: str) -> Result<(StpkTrailer, Vec<StpkEntry>), Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     let fd = match try std.sys.Fs.open(archive_path, .Read) {
         .Ok(f) => f
         .Err(_) => return .Err(.IoError)
@@ -2690,7 +2692,7 @@ pub fn stpk_list(archive_path: str) -> Result<(StpkTrailer, Vec<StpkEntry>), Sta
 priv fn stpk_decode_frame_wave(
     fd: std.os.Fd, idx: SeekIndex, f0: u64, f1: u64, dict: Dict, nt: u64, is_arch: bool,
     dec_pool: std.sync.Mutex<Vec<Box<WorkerDec>>>,
-) -> Result<Vec<UnpackWaveOut>, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Result<Vec<UnpackWaveOut>, Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     let cnt = f1 - f0
     if cnt == 0 { return .Ok([]) }
     let base_off = idx.entries[f0].comp_offset
@@ -2811,7 +2813,7 @@ priv fn stpk_matches_filter(path: str, filter: str) -> bool {
 @overflow(wrap)
 pub fn stpk_unpack_or_verify(
     archive_path: str, out_dir: str, only_filter: str, write_out: bool, dict: Dict, num_threads: u32,
-) -> Result<StpkUnpackStats, Status> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Result<StpkUnpackStats, Status> needs { std.sys.Fs, std.tasks.Tasks, DomainDispatch } {
     let fd = match try std.sys.Fs.open(archive_path, .Read) {
         .Ok(f) => f
         .Err(_) => return .Err(.IoError)

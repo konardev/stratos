@@ -1,4 +1,4 @@
-/* STRATOS — Zero-Dependency Native Node-API v8 C11 Addon (Pure-Blood C11 ABI v1.2)
+/* STRATOS — Zero-Dependency Native Node-API v8 C11 Addon (Pure-Blood C11 ABI v1.3)
  *
  * Compiles cleanly with `clang -std=c11 -O2 -Wall -Wextra -Werror` on Linux, macOS,
  * and Windows with ZERO `node-gyp`, ZERO downloaded Node headers, and ZERO `npm` deps:
@@ -308,6 +308,13 @@ static napi_value js_abi_version(napi_env env, napi_callback_info info) {
     (void)info;
     napi_value res = NULL;
     g_napi.create_uint32(env, stratos_abi_version(), &res);
+    return res;
+}
+
+static napi_value js_build_tier(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value res = NULL;
+    g_napi.create_uint32(env, stratos_build_tier(), &res);
     return res;
 }
 
@@ -759,6 +766,7 @@ STRATOS_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value 
         return NULL;
     }
     export_fn(env, exports, "abiVersion", js_abi_version);
+    export_fn(env, exports, "buildTier", js_build_tier);
     export_fn(env, exports, "lastTrap", js_last_trap);
     export_fn(env, exports, "compressBound", js_compress_bound);
     export_fn(env, exports, "compressBoundEx", js_compress_bound_ex);

@@ -38,6 +38,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     emit_line("  stratos train-dict <out.dict> <sample1> [sample2 ...] [--max-bytes N]")
     emit_line("  stratos inspect <in>")
     emit_line("  stratos seek <in> <offset> <len> <out> [--dict <file>]")
+    emit_line("  stratos tier")
     emit_line("  stratos bench [all|quick|rpc|dc|arch|domains|media|coltext|mediabio|riscv|spatial|appfmt|alparrow|biotab|geotab|mlsci|logxml|roofline]")
 }
 
@@ -55,7 +56,7 @@ priv fn cli_feed_dstream_chunk(
     chunk: [u8], mut ds: DStream, mut out_chunk: Vec<u8>,
     out_to_stdout: bool, mut out_file_buf: std.bytes.Bytes,
     mut tot_out: u64, mut done: bool,
-) -> Status needs { std.sys.Stdio, std.tasks.Tasks } {
+) -> Status needs { std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
     let in_pos: u64 = 0
     while in_pos < chunk.len() || !done {
         let out_pos: u64 = 0
@@ -82,7 +83,7 @@ priv fn cli_feed_dstream_chunk(
 pub fn cli_stream_compress_stdio(
     in_from_stdin: bool, file_src: [u8], out_to_stdout: bool, mut out_file_buf: std.bytes.Bytes,
     params_in: Params, dict: Dict,
-) -> Result<(u64, u64), Status> needs { std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(u64, u64), Status> needs { std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
     let p = params_in
     if p.tx_mode == .RpcCompact { p.tx_mode = .Stream }
     let pledged = if in_from_stdin { std.u64.MAX } else { file_src.len() }
@@ -154,7 +155,7 @@ pub fn cli_stream_compress_stdio(
 pub fn cli_stream_decompress_stdio(
     in_from_stdin: bool, file_src: [u8], out_to_stdout: bool, mut out_file_buf: std.bytes.Bytes,
     dict: Dict,
-) -> Result<(u64, u64), Status> needs { std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(u64, u64), Status> needs { std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
     let ds = DStream.new(0)
     ds.init(dict)
     let out_chunk = Vec.filled(262_144, 0u8)
@@ -264,7 +265,7 @@ priv fn load_opt_dict(path: str) -> Dict needs { std.sys.Fs } {
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
     let args = std.os.args()
     if args.len() == 0 { print_usage(); return 0 }
     let cmd = args[0]
@@ -698,12 +699,17 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.task
         return 0
     }
 
+    if cmd == "tier" {
+        emit_line("tier=full (${BUILD_TIER_FULL}) abi=${ABI_VERSION_MAJOR}.${ABI_VERSION_MINOR}")
+        return 0
+    }
+
     print_usage()
     0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FullDomainDispatch } {
         run_cli()
     }
 }

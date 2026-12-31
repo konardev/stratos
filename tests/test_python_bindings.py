@@ -1,4 +1,4 @@
-"""End-to-end test suite for the zero-dependency Python 3 ctypes bindings (all 20 C11 ABI v1.2 exports)."""
+"""End-to-end test suite for the zero-dependency Python 3 ctypes bindings (all 21 C11 ABI v1.3 exports)."""
 
 import os
 import sys
@@ -31,8 +31,10 @@ class TestStratosPythonBindings(unittest.TestCase):
         cls.sample = _make_ndjson(200_000)
 
     def test_01_abi_version(self) -> None:
-        self.assertEqual(self.lib.abi_version(), (1, 2))
-        self.assertEqual(stratos.abi_version(), (1, 2))
+        self.assertEqual(self.lib.abi_version(), (1, 3))
+        self.assertEqual(stratos.abi_version(), (1, 3))
+        self.assertIn(self.lib.build_tier(), (stratos.BuildTier.CORE, stratos.BuildTier.FULL))
+        self.assertEqual(stratos.build_tier(), self.lib.build_tier())
 
     def test_02_compress_inspect_seek_decompress(self) -> None:
         comp = self.lib.compress(
@@ -204,6 +206,46 @@ class TestStratosPythonBindings(unittest.TestCase):
                 all_shards[idx * sl:(idx + 1) * sl] = b"\xaa" * sl
             rec = self.lib.rs_wide_reconstruct(bytes(all_shards), mask, k, m, sl)
             self.assertEqual(rec[m * sl:], data, f"RS({k},{m}) {m}-drop mismatch")
+
+    def test_09_cross_tier_core_and_full(self) -> None:
+        core_env = os.environ.get("STRATOS_CORE_LIB")
+        core_candidates = [core_env] if core_env else [
+            str(ROOT / "build" / "stratos_core.dll"),
+            str(ROOT / "build" / "libstratos_core.so"),
+            str(ROOT / "build" / "libstratos_core.dylib"),
+        ]
+        core_path = next((p for p in core_candidates if p and os.path.isfile(p)), None)
+        if core_path is None:
+            self.skipTest("stratos_core shared library not present")
+        core_lib = stratos.StratosLibrary(core_path)
+        self.assertEqual(core_lib.abi_version(), (1, 3))
+        self.assertEqual(core_lib.build_tier(), stratos.BuildTier.CORE)
+        if self.lib.build_tier() != stratos.BuildTier.FULL:
+            return
+        # 1. Core -> Full roundtrip across all profiles
+        for prof in (
+            stratos.Profile.TURBO,
+            stratos.Profile.FAST,
+            stratos.Profile.BALANCED,
+            stratos.Profile.HIGH,
+            stratos.Profile.ARCHIVAL_FAST,
+            stratos.Profile.ARCHIVAL_MAX,
+        ):
+            c_wire = core_lib.compress(self.sample[:65_536], profile=prof)
+            self.assertEqual(self.lib.decompress(c_wire), self.sample[:65_536])
+        # 2. Full domain-only NDJSON (COLTEXT_AST) -> Core MUST fail closed with UNSUPPORTED_TRANSFORM (-18)
+        ndjson = b"".join(
+            f'{{"ts":{1735520000 + i * 10},"svc":"api","lat":{10 + (i % 50)},"ok":true}}\n'.encode()
+            for i in range(600)
+        )
+        for prof in (stratos.Profile.FAST, stratos.Profile.ARCHIVAL_FAST):
+            full_wire = self.lib.compress(ndjson, profile=prof)
+            self.assertEqual(self.lib.decompress(full_wire), ndjson)
+            with self.assertRaises(stratos.StratosError) as ctx:
+                core_lib.decompress(full_wire)
+            self.assertEqual(ctx.exception.status, stratos.Status.UNSUPPORTED_TRANSFORM)
+            self.assertEqual(ctx.exception.code, -18)
+            self.assertEqual(core_lib.last_trap()[0], 0)
 
 
 if __name__ == "__main__":

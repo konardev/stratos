@@ -1,0 +1,581 @@
+/// Compile-time domain dispatch boundary (`DomainDispatch` shareable service),
+/// lean `CoreDomainDispatch` stub layer, 21 Core C11 ABI v1.3 `@export` entrypoints,
+/// and the lean `stratos-core` CLI (`stratos.core_main`).
+///
+/// Cross-tier contract:
+///   - `stratos-full` decodes 100% of streams produced by `stratos-core` (identical wire format).
+///   - If `stratos-core` encounters a frame encoded with a `stratos-full` domain-only transform ID
+///     (`is_domain_dc_tf` / `is_domain_arch_tf`), it returns `Status.UnsupportedTransform` (-18) —
+///     never traps, panics, or silently misdecodes.
+namespace stratos
+
+/// Flag bits in `FileHints.domain_flags`:
+///   - `FH_FLAG_FULL_FILE_HDR`: domain codec needs a full-file slice from file start (`src[off - ro_i..n]`).
+///   - `FH_FLAG_VAR_FRAMES`: domain codec uses variable frame planning (`plan_domain_frames`) when `block_size == 0`.
+///   - `FH_FLAG_VAR_REQUIRED`: domain codec requires variable frame planning even when `block_size != 0` (Arrow).
+pub const FH_FLAG_FULL_FILE_HDR: u8 = 1u8
+pub const FH_FLAG_VAR_FRAMES: u8 = 2u8
+pub const FH_FLAG_VAR_REQUIRED: u8 = 4u8
+
+/// Compact 80-byte `Copy` file-level modality hint shared across `Engine`, `CStream`, and `STPK`.
+/// Core universal primitives (`flt`, `med16`, `stride`) live in explicit typed fields; optional
+/// `stratos-full` domain AST hints pack cleanly into the opaque `domain_*` / `hdr_end` / `d0` / `d1` / `d_bytes` slots.
+@derive(Copy)
+pub struct FileHints {
+    pub flt: FltHint
+    pub med16: Med16Hint
+    pub stride: u8
+    pub domain_kind: u8
+    pub domain_sub: u8
+    pub domain_flags: u8
+    pub hdr_end: u32
+    pub d0: u64
+    pub d1: u64
+    pub d_bytes: [u8; 32]
+}
+
+pub fn FileHints.none() -> FileHints {
+    FileHints {
+        flt: FltHint.none(),
+        med16: Med16Hint.none(),
+        stride: 0u8,
+        domain_kind: 0u8,
+        domain_sub: 0u8,
+        domain_flags: 0u8,
+        hdr_end: 0u32,
+        d0: 0u64,
+        d1: 0u64,
+        d_bytes: [0u8; 32],
+    }
+}
+
+@inline(always)
+pub fn FileHints.any(h: FileHints) -> bool {
+    h.flt.elem_bytes > 0 || h.med16.w > 0 || h.stride > 0 || h.domain_kind > 0
+}
+
+/// Compile-time zero-state dispatch service separating `stratos-core` from `stratos-full`.
+/// `stratos-core` provides `CoreDomainDispatch`; `stratos-full` provides `FullDomainDispatch`.
+pub shareable service DomainDispatch {
+    fn build_tier() -> u32
+    fn detect_domain_hints(src: [u8], total_size: u64, prof: Profile, has_dict: bool) -> FileHints
+    fn preprobe_raw_f32(b0: [u8], total_size: u64, fast_s: u32) -> FileHints
+    fn preprobe_pcm_or_raw_int(b0: [u8], total_size: u64, no_pcm_incomp: bool) -> (bool, FileHints)
+    fn plan_domain_frames(src: [u8], hints: FileHints, span_max_blk: u64, is_arch: bool) -> (Vec<u64>, Vec<u64>)
+    fn tar_plan_frames(
+        src: [u8], span_max_blk: u64, std_blk: u64, prof: Profile, force_st: bool, has_dict: bool,
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<FileHints>)
+    fn tar_parse_hdr(h512: [u8]) -> (bool, u64, u8)
+    fn tar_is_zero_blk(h512: [u8]) -> bool
+    fn is_wasm_single(src: [u8]) -> bool
+    fn compress_hint_arch(
+        src: [u8], hints: FileHints, blk_off: u64, file_hdr: [u8],
+        mut dst: [u8], d_at: u64, d_end: u64, prof: Profile, inner_par: bool, mut w: WorkerEnc,
+    ) -> (u64, u8)
+    fn compress_hint_dc(
+        src: [u8], hints: FileHints, blk_off: u64, file_hdr: [u8],
+        mut dst: [u8], d_at: u64, d_end: u64, prof: Profile, mut dws: DcEncWs,
+    ) -> (u64, u8)
+    fn compress_turbo_domain(src: [u8], mut dst: [u8], d_at: u64, d_end: u64) -> u64
+    fn compress_wasm_dc_par(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lvl: LzLevel) -> u64
+    fn compress_dc_dict_coltext(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, lim: u64) -> u64
+    fn compress_dc_auto_pre(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, lvl: LzLevel) -> u64
+    fn compress_dc_auto_post(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, lvl: LzLevel) -> u64
+    fn compress_arch_auto_pre(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mode: ArchMode, inner_par: bool) -> u64
+    fn compress_arch_auto_post(src: [u8], mut dst: [u8], d_at: u64, d_end: u64, mode: ArchMode, inner_par: bool) -> u64
+    fn decompress_dc_domain(
+        tf: u8, src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+        mut ws: DcDecWs, inner_par: bool,
+    ) -> Status
+    /// Lock-free DC domain decode fast path: returns `1` (ok), `0` (needs ws / not handled),
+    /// `-1` (corrupt payload), or `-2` (unsupported transform in `stratos-core`).
+    fn decompress_dc_domain_lockfree(
+        tf: u8, src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+    ) -> i32
+    fn decompress_arch_domain(
+        tf: u8, src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64,
+        inner_p: bool, col_p: bool,
+    ) -> Status
+    fn is_arch_bwt_free_domain(tf: u8, ctf: u8) -> bool
+    fn pipe_snap_record_cut(bv: [u8], hints: FileHints, blk_off: u64, file_hdr: [u8], avro_sync: [u8; 16]) -> u64
+    fn pipe_init_domain_hdr(
+        bv: [u8], tot_sz: u64, mut hints: FileHints, mut hdr_buf: Vec<u8>, mut avro_sync: [u8; 16],
+    )
+    fn stream_enc_detect_img8(chunk: [u8]) -> (u32, u8, u32, u32)
+    fn stream_enc_pack_img8(w: u32, ch: u8, row_bytes: u32, hdr_len: u32) -> FileHints
+    fn detect_med16_domain(src: [u8], eff_tot: u64) -> Med16Hint
+}
+
+/// Fail-closed `stratos-core` dispatch layer: zero domain AST modules, zero `.tar` splitter, zero `STPK`.
+pub layer CoreDomainDispatch : DomainDispatch {
+    fn build_tier() -> u32 { BUILD_TIER_CORE }
+    fn detect_domain_hints(_src: [u8], _total_size: u64, _prof: Profile, _has_dict: bool) -> FileHints {
+        FileHints.none()
+    }
+    fn preprobe_raw_f32(_b0: [u8], _total_size: u64, _fast_s: u32) -> FileHints { FileHints.none() }
+    fn preprobe_pcm_or_raw_int(_b0: [u8], _total_size: u64, _no_pcm_incomp: bool) -> (bool, FileHints) {
+        (false, FileHints.none())
+    }
+    fn plan_domain_frames(_src: [u8], _hints: FileHints, _span_max_blk: u64, _is_arch: bool) -> (Vec<u64>, Vec<u64>) {
+        (Vec.new<u64>(), Vec.new<u64>())
+    }
+    fn tar_plan_frames(
+        _src: [u8], _span_max_blk: u64, _std_blk: u64, _prof: Profile, _force_st: bool, _has_dict: bool,
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<FileHints>) {
+        (Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>(), Vec.new<FileHints>())
+    }
+    fn tar_parse_hdr(_h512: [u8]) -> (bool, u64, u8) { (false, 0, 0) }
+    fn tar_is_zero_blk(_h512: [u8]) -> bool { false }
+    fn is_wasm_single(_src: [u8]) -> bool { false }
+    fn compress_hint_arch(
+        _src: [u8], _hints: FileHints, _blk_off: u64, _file_hdr: [u8],
+        mut _dst: [u8], _d_at: u64, _d_end: u64, _prof: Profile, _inner_par: bool, mut _w: WorkerEnc,
+    ) -> (u64, u8) { (0, 0) }
+    fn compress_hint_dc(
+        _src: [u8], _hints: FileHints, _blk_off: u64, _file_hdr: [u8],
+        mut _dst: [u8], _d_at: u64, _d_end: u64, _prof: Profile, mut _dws: DcEncWs,
+    ) -> (u64, u8) { (0, 0) }
+    fn compress_turbo_domain(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64) -> u64 { 0 }
+    fn compress_wasm_dc_par(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, _lvl: LzLevel) -> u64 { 0 }
+    fn compress_dc_dict_coltext(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, _lim: u64) -> u64 { 0 }
+    fn compress_dc_auto_pre(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, mut _ws: DcEncWs, _lvl: LzLevel) -> u64 { 0 }
+    fn compress_dc_auto_post(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, mut _ws: DcEncWs, _lvl: LzLevel) -> u64 { 0 }
+    fn compress_arch_auto_pre(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, _mode: ArchMode, _inner_par: bool) -> u64 { 0 }
+    fn compress_arch_auto_post(_src: [u8], mut _dst: [u8], _d_at: u64, _d_end: u64, _mode: ArchMode, _inner_par: bool) -> u64 { 0 }
+    fn decompress_dc_domain(
+        tf: u8, _src: [u8], _s_at: u64, _s_end: u64, mut _dst: [u8], _d_at: u64, _orig_n: u64,
+        mut _ws: DcDecWs, _inner_par: bool,
+    ) -> Status {
+        if is_domain_dc_tf(tf) { Status.UnsupportedTransform } else { Status.CorruptPayload }
+    }
+    fn decompress_dc_domain_lockfree(
+        tf: u8, _src: [u8], _s_at: u64, _s_end: u64, mut _dst: [u8], _d_at: u64, _orig_n: u64,
+    ) -> i32 {
+        if is_domain_dc_tf(tf) { -2 } else { 0 }
+    }
+    fn decompress_arch_domain(
+        tf: u8, _src: [u8], _s_at: u64, _s_end: u64, mut _dst: [u8], _d_at: u64, _orig_n: u64,
+        _inner_p: bool, _col_p: bool,
+    ) -> Status {
+        if is_domain_arch_tf(tf) { Status.UnsupportedTransform } else { Status.CorruptPayload }
+    }
+    fn is_arch_bwt_free_domain(_tf: u8, _ctf: u8) -> bool { false }
+    fn pipe_snap_record_cut(_bv: [u8], _hints: FileHints, _blk_off: u64, _file_hdr: [u8], _avro_sync: [u8; 16]) -> u64 { 0 }
+    fn pipe_init_domain_hdr(
+        _bv: [u8], _tot_sz: u64, mut _hints: FileHints, mut _hdr_buf: Vec<u8>, mut _avro_sync: [u8; 16],
+    ) {}
+    fn stream_enc_detect_img8(_chunk: [u8]) -> (u32, u8, u32, u32) { (0, 0, 0, 0) }
+    fn stream_enc_pack_img8(_w: u32, _ch: u8, _row_bytes: u32, _hdr_len: u32) -> FileHints { FileHints.none() }
+    fn detect_med16_domain(_src: [u8], _eff_tot: u64) -> Med16Hint { Med16Hint.none() }
+}
+
+// ============================================================================
+// CORE C11 ABI v1.3 `@export` ENTRYPOINTS (`libstratos_core` — 21 Zero-Unsafe Exports!)
+// ============================================================================
+@export("stratos_abi_version")
+pub fn core_c_abi_version() -> u32 { ABI_VERSION }
+
+@export("stratos_build_tier")
+pub fn core_c_build_tier() -> u32 { BUILD_TIER_CORE }
+
+@export("stratos_compress_bound")
+pub fn core_c_compress_bound(src_len: u64, profile_id: u8, tx_mode_id: u8, flags: u32) -> u64 {
+    abi_compress_bound(src_len, profile_id, tx_mode_id, flags)
+}
+
+@export("stratos_compress_buf")
+pub fn core_c_compress_buf(
+    src: [u8], mut dst: [u8], profile_id: u8, tx_mode_id: u8, flags: u32, num_threads: u32,
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_compress_buf(src, mut dst, profile_id, tx_mode_id, flags, num_threads)
+    }
+}
+
+@export("stratos_decompress_buf")
+pub fn core_c_decompress_buf(src: [u8], mut dst: [u8], num_threads: u32) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_decompress_buf(src, mut dst, num_threads)
+    }
+}
+
+@export("stratos_compress_bound_ex")
+pub fn core_c_compress_bound_ex(
+    src_len: u64, profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8,
+) -> u64 {
+    abi_compress_bound_ex(src_len, profile_id, tx_mode_id, flags, block_size, fec_k, fec_m)
+}
+
+@export("stratos_compress_ex")
+pub fn core_c_compress_ex(
+    src: [u8], mut dst: [u8], dict_bytes: [u8],
+    profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8, num_threads: u32,
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_compress_ex(src, mut dst, dict_bytes, profile_id, tx_mode_id, flags, block_size, fec_k, fec_m, num_threads)
+    }
+}
+
+@export("stratos_decompress_ex")
+pub fn core_c_decompress_ex(
+    src: [u8], mut dst: [u8], dict_bytes: [u8], num_threads: u32,
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_decompress_ex(src, mut dst, dict_bytes, num_threads)
+    }
+}
+
+@export("stratos_inspect_frame")
+pub fn core_c_inspect_frame(src: [u8], mut out_info: FrameInfoC) -> i32 {
+    abi_inspect_frame(src, mut out_info)
+}
+
+@export("stratos_seek_read_buf")
+pub fn core_c_seek_read_buf(
+    archive: [u8], offset: u64, mut dst: [u8], dict_bytes: [u8],
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_seek_read_buf(archive, offset, mut dst, dict_bytes)
+    }
+}
+
+@export("stratos_dict_train")
+pub fn core_c_dict_train(
+    samples_concat: [u8], sample_lens: [u64], max_dict_bytes: u64, mut dst_dict: [u8],
+) -> i64 {
+    abi_dict_train(samples_concat, sample_lens, max_dict_bytes, mut dst_dict)
+}
+
+@export("stratos_select_params")
+pub fn core_c_select_params(
+    hint: LinkHintC, sample: [u8], mut out_params: SelectedParamsC,
+) -> i32 {
+    abi_select_params(hint, sample, mut out_params)
+}
+
+@export("stratos_rs_wide_encode")
+pub fn core_c_rs_wide_encode(
+    data_shards: [u8], mut parity_shards: [u8], k: u32, m: u32, shard_len: u64, num_threads: u32,
+) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        abi_rs_wide_encode(data_shards, mut parity_shards, k, m, shard_len, num_threads)
+    }
+}
+
+@export("stratos_rs_wide_reconstruct")
+pub fn core_c_rs_wide_reconstruct(
+    mut all_shards: [u8], present_mask: [u8], k: u32, m: u32, shard_len: u64, num_threads: u32,
+) -> i32 {
+    provide { std.tasks.PoolTasks } {
+        abi_rs_wide_reconstruct(mut all_shards, present_mask, k, m, shard_len, num_threads)
+    }
+}
+
+@export("stratos_stream_enc_init")
+pub fn core_c_stream_enc_init(
+    mut st: StreamStateC, mut dst_hdr: [u8], dict_bytes: [u8],
+    profile_id: u8, flags: u32, block_size: u32, pledged_size: u64,
+) -> i64 {
+    abi_stream_enc_init(mut st, mut dst_hdr, dict_bytes, profile_id, flags, block_size, pledged_size)
+}
+
+@export("stratos_stream_enc_block")
+pub fn core_c_stream_enc_block(
+    mut st: StreamStateC, src: [u8], mut dst: [u8], dict_bytes: [u8], num_threads: u32,
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_stream_enc_block(mut st, src, mut dst, dict_bytes, num_threads)
+    }
+}
+
+@export("stratos_stream_enc_finish")
+pub fn core_c_stream_enc_finish(mut st: StreamStateC, mut dst_tail: [u8]) -> i64 {
+    abi_stream_enc_finish(mut st, mut dst_tail)
+}
+
+@export("stratos_stream_dec_init")
+pub fn core_c_stream_dec_init(mut st: StreamStateC, hdr32: [u8], dict_bytes: [u8]) -> i32 {
+    abi_stream_dec_init(mut st, hdr32, dict_bytes)
+}
+
+@export("stratos_stream_dec_frame")
+pub fn core_c_stream_dec_frame(
+    mut st: StreamStateC, src: [u8], mut dst: [u8], dict_bytes: [u8],
+    mut consumed_out: u64, num_threads: u32,
+) -> i64 {
+    provide { std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_stream_dec_frame(mut st, src, mut dst, dict_bytes, mut consumed_out, num_threads)
+    }
+}
+
+@export("stratos_compress_file")
+pub fn core_c_compress_file(
+    in_path: std.ffi.CStr, out_path: std.ffi.CStr, dict_bytes: [u8],
+    profile_id: u8, tx_mode_id: u8, flags: u32, block_size: u32, fec_k: u8, fec_m: u8,
+    mut out_peak_mem: u64,
+) -> i64 {
+    provide { std.sys.Host, std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_compress_file(in_path, out_path, dict_bytes, profile_id, tx_mode_id, flags, block_size, fec_k, fec_m, mut out_peak_mem)
+    }
+}
+
+@export("stratos_decompress_file")
+pub fn core_c_decompress_file(
+    in_path: std.ffi.CStr, out_path: std.ffi.CStr, dict_bytes: [u8],
+    mut out_peak_mem: u64,
+) -> i64 {
+    provide { std.sys.Host, std.tasks.PoolTasks, CoreDomainDispatch } {
+        abi_decompress_file(in_path, out_path, dict_bytes, mut out_peak_mem)
+    }
+}
+
+// ============================================================================
+// LEAN `stratos-core` CLI (`stratos.core_main` — Compress / Decompress / Verify / Seek / Inspect / Bench-Core)
+// ============================================================================
+priv fn core_emit(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn core_parse_profile(s: str) -> Option<Profile> {
+    if s == "auto" { .Some(.Auto) }
+    else if s == "rpc" { .Some(.Rpc) }
+    else if s == "rpc-ratio" { .Some(.RpcRatio) }
+    else if s == "turbo" { .Some(.Turbo) }
+    else if s == "fast" { .Some(.Fast) }
+    else if s == "balanced" { .Some(.Balanced) }
+    else if s == "high" { .Some(.High) }
+    else if s == "structured" { .Some(.Structured) }
+    else if s == "arch-fast" || s == "archival-fast" { .Some(.ArchivalFast) }
+    else if s == "arch-max" || s == "archival-max" { .Some(.ArchivalMax) }
+    else { .None }
+}
+
+priv fn core_parse_tx(s: str) -> Option<TxMode> {
+    if s == "storage" { .Some(.Storage) }
+    else if s == "stream" { .Some(.Stream) }
+    else if s == "rpc" { .Some(.RpcCompact) }
+    else if s == "packet" { .Some(.PacketResync) }
+    else if s == "fec" { .Some(.FecGroup) }
+    else { .None }
+}
+
+priv fn core_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn core_fmt2(v: i64) -> str {
+    let f = v.abs() % 100
+    if f < 10 { "0$f" } else { "$f" }
+}
+
+priv fn core_bench_one(name: str, data: [u8], prof: Profile, label: str) needs { std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
+    let n = data.len()
+    let p = Params.default_for(prof)
+    let bnd = compress_bound(n, p)
+    let comp = Vec.filled(bnd, 0u8)
+    let dec = Vec.filled(n, 0u8)
+    let eng = Engine.new()
+    // 1 warmup iteration (matches stratos bench Med-5 methodology)
+    let wcm = comp.items.slice_mut(0, bnd)
+    match eng.compress(data, mut wcm, p, Dict.empty()) {
+        .Ok(wsz) => {
+            let wdm = dec.items.slice_mut(0, n)
+            let _ = eng.decompress(comp[0..wsz], mut wdm, Dict.empty(), 0)
+        }
+        .Err(st) => { core_emit("ERR warmup $name $label: $st"); return }
+    }
+    let c_ns = [0u64; 5]
+    let d_ns = [0u64; 5]
+    let csz: u64 = 0
+    for it in 0..5u64 {
+        let t0 = std.perf.now_ns()
+        let cm = comp.items.slice_mut(0, bnd)
+        let r = eng.compress(data, mut cm, p, Dict.empty())
+        let t1 = std.perf.now_ns()
+        match r {
+            .Ok(sz) => { csz = sz; c_ns[it] = t1 - t0 }
+            .Err(st) => { core_emit("ERR compress $name $label: $st"); return }
+        }
+        let t2 = std.perf.now_ns()
+        let dm = dec.items.slice_mut(0, n)
+        let rd = eng.decompress(comp[0..csz], mut dm, Dict.empty(), 0)
+        let t3 = std.perf.now_ns()
+        match rd {
+            .Ok(dsz) => {
+                if dsz != n || !core_bytes_eq(data, dec) {
+                    core_emit("MISMATCH $name $label")
+                    return
+                }
+                d_ns[it] = t3 - t2
+            }
+            .Err(st) => { core_emit("ERR decompress $name $label: $st"); return }
+        }
+    }
+    // Simple insertion sort of 5 timings for Med-5
+    for i in 1..5u64 {
+        let kc = c_ns[i]; let j = i
+        while j > 0 && c_ns[j - 1] > kc { c_ns[j] = c_ns[j - 1]; j -= 1 }
+        c_ns[j] = kc
+        let kd = d_ns[i]; let k = i
+        while k > 0 && d_ns[k - 1] > kd { d_ns[k] = d_ns[k - 1]; k -= 1 }
+        d_ns[k] = kd
+    }
+    let cm_x10 = (n * 10_000) / std.num.max(1, c_ns[2])
+    let dm_x10 = (n * 10_000) / std.num.max(1, d_ns[2])
+    let red_x100 = ((n.to_i64() - csz.to_i64()) * 10_000) / std.num.max(1, n).to_i64()
+    core_emit("CORE $label | $name | Red=${red_x100 / 100}.${core_fmt2(red_x100)} | C=${cm_x10 / 10}.${cm_x10 % 10} MB/s | D=${dm_x10 / 10}.${dm_x10 % 10} MB/s | EXACT=YES")
+}
+
+pub fn run_core_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DomainDispatch } {
+    let args = std.os.args()
+        if args.len() == 0 {
+            core_emit("STRATOS-CORE v1.48.0 (Pure-Blood Lean Core Engine, Tier=CORE, 0 unsafe)")
+            core_emit("Usage: stratos-core <compress|decompress|verify|inspect|seek|tier|bench-core> ...")
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "tier" {
+            core_emit("tier=core (${BUILD_TIER_CORE}) abi=${ABI_VERSION_MAJOR}.${ABI_VERSION_MINOR}")
+            return 0
+        }
+        if cmd == "bench-core" {
+            if (try std.sys.Fs.read("corpora/silesia.bin")) is .Ok(sil) {
+                core_bench_one("silesia.bin", sil, .Turbo, "TURBO")
+                core_bench_one("silesia.bin", sil, .Fast, "FAST")
+                core_bench_one("silesia.bin", sil, .Balanced, "BALANCED")
+                core_bench_one("silesia.bin", sil, .High, "HIGH")
+                core_bench_one("silesia.bin", sil, .ArchivalFast, "ARCH-FAST")
+                core_bench_one("silesia.bin", sil, .ArchivalMax, "ARCH-MAX")
+            }
+            let tel_res = try std.sys.Fs.read("corpora/realworld/binary_telemetry.bin")
+            let tel_opt: Option<Vec<u8>> = if tel_res is .Ok(v) { .Some(move v) } else {
+                match try std.sys.Fs.read("corpora/binary_telemetry.bin") { .Ok(v2) => .Some(move v2), .Err(_) => .None }
+            }
+            if tel_opt is .Some(tel) {
+                core_bench_one("binary_telemetry.bin", tel, .Turbo, "TURBO")
+                core_bench_one("binary_telemetry.bin", tel, .Fast, "FAST")
+            }
+            // Wide RS(240, 16) 15 MiB benchmark
+            let k: u64 = 240; let m: u64 = 16; let sl: u64 = 65_536
+            let dsh = Vec.filled(k * sl, 0u8)
+            let dshm = dsh.items.slice_mut(0, k * sl)
+            for i in 0..(k * sl) { dshm[i] = ((i * 131 + 17) & 255).to_u8() }
+            let psh = Vec.filled(m * sl, 0u8)
+            let all = Vec.filled((k + m) * sl, 0u8)
+            let mask = Vec.filled(k + m, 1u8)
+            let mm = mask.items.slice_mut(0, k + m)
+            for e in 0..m { mm[m + e * 7] = 0u8 }
+            let enc_ns = [0u64; 5]; let rec_ns = [0u64; 5]
+            for it in 0..5u64 {
+                let t0 = std.perf.now_ns()
+                let pm = psh.items.slice_mut(0, m * sl)
+                let st1 = rs_wide_encode(dsh, mut pm, k, m, sl, 0)
+                let t1 = std.perf.now_ns()
+                if st1 != .Ok { core_emit("RS encode failed"); return 1 }
+                enc_ns[it] = t1 - t0
+                let am = all.items.slice_mut(0, (k + m) * sl)
+                copy_bytes(mut am, 0, psh, 0, m * sl)
+                copy_bytes(mut am, m * sl, dsh, 0, k * sl)
+                for e in 0..m { fill_bytes(mut am, (m + e * 7) * sl, sl, 0u8) }
+                let t2 = std.perf.now_ns()
+                let st2 = rs_wide_reconstruct(mut am, mask, k, m, sl, 0)
+                let t3 = std.perf.now_ns()
+                if st2 != .Ok || !core_bytes_eq(all[m * sl..(k + m) * sl], dsh) {
+                    core_emit("RS reconstruct failed"); return 1
+                }
+                rec_ns[it] = t3 - t2
+            }
+            for i in 1..5u64 {
+                let ke = enc_ns[i]; let j = i
+                while j > 0 && enc_ns[j - 1] > ke { enc_ns[j] = enc_ns[j - 1]; j -= 1 }
+                enc_ns[j] = ke
+                let kr = rec_ns[i]; let l = i
+                while l > 0 && rec_ns[l - 1] > kr { rec_ns[l] = rec_ns[l - 1]; l -= 1 }
+                rec_ns[l] = kr
+            }
+            let tot = k * sl
+            let e_gb100 = (tot * 100) / std.num.max(1, enc_ns[2])
+            let r_gb100 = (tot * 100) / std.num.max(1, rec_ns[2])
+            core_emit("CORE RS(240,16) 15MiB | Enc=${e_gb100 / 100}.${core_fmt2(e_gb100.to_i64())} GB/s | 16-Drop=${r_gb100 / 100}.${core_fmt2(r_gb100.to_i64())} GB/s | EXACT=YES")
+            return 0
+        }
+        if cmd == "compress" && args.len() >= 3 {
+            let prof = Profile.Fast
+            let tx = TxMode.Storage
+            let blk: u32 = 0
+            let seek = false
+            let i: u64 = 3
+            while i < args.len() {
+                let a = args[i]
+                if a == "--profile" && i + 1 < args.len() {
+                    if core_parse_profile(args[i + 1]) is .Some(pv) { prof = pv }
+                    i += 2
+                } else if a == "--tx" && i + 1 < args.len() {
+                    if core_parse_tx(args[i + 1]) is .Some(tv) { tx = tv }
+                    i += 2
+                } else if a == "--block-size" && i + 1 < args.len() {
+                    let v_opt: Option<u64> = try std.num.parse_u64(args[i + 1])
+                    if v_opt is .Some(v) { blk = v.to_u32() }
+                    i += 2
+                } else if a == "--seek" {
+                    seek = true; i += 1
+                } else { i += 1 }
+            }
+            let p = Params.default_for(prof)
+            p.tx_mode = tx
+            p.block_size = blk
+            if seek { p.flags |= FLAG_WRITE_SEEK_TBL }
+            match stream_compress_file(args[1], args[2], p, Dict.empty()) {
+                .Ok((tin, tout, _)) => { core_emit("OK compressed $tin -> $tout bytes (tier=core)"); return 0 }
+                .Err(st) => { core_emit("ERROR: $st"); return 1 }
+            }
+        }
+        if (cmd == "decompress" && args.len() >= 3) || (cmd == "verify" && args.len() >= 2) {
+            let write_out = cmd == "decompress"
+            let out_p = if write_out { args[2] } else { "" }
+            match stream_decompress_or_verify_file(args[1], out_p, write_out, Dict.empty()) {
+                .Ok((tin, tout, _)) => { core_emit("OK $cmd $tin -> $tout bytes (tier=core)"); return 0 }
+                .Err(st) => { core_emit("ERROR: $st"); return 1 }
+            }
+        }
+        if cmd == "inspect" && args.len() >= 2 {
+            let .Ok(data) = try std.sys.Fs.read(args[1]) else { core_emit("ERROR: read failed"); return 1 }
+            match inspect_frame(data) {
+                .Ok(info) => {
+                    core_emit("format=${info.format} profile=${info.profile} block=${info.block_size} content=${info.content_size}")
+                    return 0
+                }
+                .Err(st) => { core_emit("ERROR: $st"); return 1 }
+            }
+        }
+        if cmd == "seek" && args.len() >= 5 {
+            let .Ok(arch) = try std.sys.Fs.read(args[1]) else { core_emit("ERROR: read failed"); return 1 }
+            let off_opt: Option<u64> = try std.num.parse_u64(args[2])
+            let .Some(off) = off_opt else { core_emit("ERROR: bad offset"); return 1 }
+            let len_opt: Option<u64> = try std.num.parse_u64(args[3])
+            let .Some(len) = len_opt else { core_emit("ERROR: bad len"); return 1 }
+            let idx = match seek_index_load(arch) {
+                .Ok(ix) => ix
+                .Err(st) => { core_emit("ERROR: $st"); return 1 }
+            }
+            let out = Vec.filled(len, 0u8)
+            let om = out.items.slice_mut(0, len)
+            match seek_read_range(arch, idx, off, len, mut om, Dict.empty()) {
+                .Ok(got) => {
+                    let .Ok(_) = try std.sys.Fs.write(args[4], out.slice(0, got)) else { core_emit("ERROR: write failed"); return 1 }
+                    core_emit("OK seek read $got bytes")
+                    return 0
+                }
+                .Err(st) => { core_emit("ERROR: $st"); return 1 }
+            }
+        }
+        core_emit("Unknown or incomplete command: $cmd")
+        1
+}

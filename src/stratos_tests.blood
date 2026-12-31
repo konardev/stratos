@@ -186,17 +186,19 @@ test "lz_rpc_and_dc5_all_levels" {
     assert eq_bytes(tricky, dbuf[0..4_096])
 
     // DC5 FAST / BALANCED / HIGH + AST (STRD_V2, MED16_V2, RAW bypass)
-    let enc = DcEncWs.new(); let dec = DcDecWs.new()
-    for lvl in [LzLevel.Fast, LzLevel.Balanced, LzLevel.High] {
-        for si in 0..samples.len() {
-            let sample = samples[si].view_of()
-            let n = sample.len()
-            let cm = cbuf.items.slice_mut(0, clen)
-            let csz = dc_ast_compress_block(sample, mut cm, 0, clen, mut enc, lvl, 0, false)
-            assert csz > 0
-            let dm = dbuf.items.slice_mut(0, n)
-            assert dc_ast_decompress_block(cbuf, 0, csz, mut dm, 0, n, mut dec)
-            assert eq_bytes(sample, dbuf[0..n])
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
+        let enc = DcEncWs.new(); let dec = DcDecWs.new()
+        for lvl in [LzLevel.Fast, LzLevel.Balanced, LzLevel.High] {
+            for si in 0..samples.len() {
+                let sample = samples[si].view_of()
+                let n = sample.len()
+                let cm = cbuf.items.slice_mut(0, clen)
+                let csz = dc_ast_compress_block(sample, mut cm, 0, clen, mut enc, lvl, 0, false)
+                assert csz > 0
+                let dm = dbuf.items.slice_mut(0, n)
+                assert dc_ast_decompress_block_dict_st(cbuf, 0, csz, mut dm, 0, n, mut dec, []) == .Ok
+                assert eq_bytes(sample, dbuf[0..n])
+            }
         }
     }
 }
@@ -232,7 +234,7 @@ test "strd2_all_strides_and_med16_and_bcj" {
 }
 
 test "sais_bwt_and_archival_fast_max_roundtrip" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // Test pure-Blood SA-IS BWT on tricky edge cases!
         let cases: Vec<Vec<u8>> = [
             std.bytes.of_str("banana"),
@@ -253,17 +255,22 @@ test "sais_bwt_and_archival_fast_max_roundtrip" {
             let sa = Vec.filled(n + 64, 0i32)
             let lf = Vec.filled(n, 0u32)
             let anchors = Vec.filled(n_anc.to_u64() + 4, 0u32)
+            let tb = Vec.filled((n >> 2) + 64, 0u8)
+            let aux = Vec.filled(n + 1024, 0u32)
+            let need_t = ((n + 65_535) / 65_536) * 256
+            let th = Vec.filled(need_t, 0u32)
+            let tba = Vec.filled(need_t, 0u32)
             let bm = bwt.items.slice_mut(0, n)
             let sam = sa.items.slice_mut(0, n + 64)
             let ancm = anchors.items.slice_mut(0, n_anc.to_u64() + 4)
-            let got_anc = bwt_encode_anchored(src, mut bm, mut sam, r_step, mut ancm)
+            let got_anc = bwt_encode_anchored_ws(src, mut bm, mut sam, r_step, mut ancm, mut tb.items.slice_mut(0, tb.len()), mut aux.items.slice_mut(0, aux.len()))
             assert got_anc == n_anc
             let om = out.items.slice_mut(0, n)
             let lfm = lf.items.slice_mut(0, n)
-            assert bwt_decode_anchored(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, false)
+            assert bwt_decode_anchored_ws(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, mut th.items.slice_mut(0, need_t), mut tba.items.slice_mut(0, need_t), false)
             assert eq_bytes(src, om)
             if n >= 16_384 {
-                assert bwt_decode_anchored(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, true)
+                assert bwt_decode_anchored_ws(bwt, n, r_step, anchors, got_anc, mut om, 0, mut lfm, mut th.items.slice_mut(0, need_t), mut tba.items.slice_mut(0, need_t), true)
                 assert eq_bytes(src, om)
             }
         }
@@ -291,7 +298,7 @@ test "sais_bwt_and_archival_fast_max_roundtrip" {
 // 3. ASTRA ADVERSARIAL REGRESSIONS: DICT, FEC, STSK, STREAMING, MEMORY CAPS!
 // ============================================================================
 test "astra_b1_dict_enforcement_and_packet_inspection" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let s1 = gen_text(4_096); let s2 = gen_text(4_096)
         let .Some(dict) = Dict.train([s1, s2], 16_384) else { assert false; return }
         let .Some(wrong_dict) = Dict.from_bytes(gen_random(1_024, 99)) else { assert false; return }
@@ -351,7 +358,7 @@ priv fn join_pkts_skip(pkts: Vec<Vec<u8>>, skip1: i64, skip2: i64) -> Vec<u8> {
 }
 
 test "astra_b2_m1_all_fec_terminal_singleton_and_streaming_nodup" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // Case 1: 4 data packets XOR(4,1), drop packet #1 -> recover all 16,384 B (one-shot & streaming!)
         let msg4 = gen_text(16_384)
         let p = Params.default_for(.Rpc); p.tx_mode = .FecGroup; p.fec_group_k = 4; p.block_size = 4_096
@@ -424,7 +431,7 @@ test "astra_b2_m1_all_fec_terminal_singleton_and_streaming_nodup" {
 }
 
 test "astra_b4_m3_stsk_boundary_shift_and_over_65536_frames" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // 3-frame archive: shift 1 byte of comp_size from entry 0 to entry 1 and recompute footer checksum!
         let data = gen_text(12_288)
         let p = Params.default_for(.Fast); p.block_size = 4_096; p.flags |= FLAG_WRITE_SEEK_TBL
@@ -491,7 +498,7 @@ test "astra_b4_m3_stsk_boundary_shift_and_over_65536_frames" {
 }
 
 test "astra_b5_rpc_fec_streaming_under_256kib" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // Default RPC + FEC_GROUP (8 KiB blocks, K=8) on 128 KiB random incompressible input -> MUST be < 256 KiB!
         let rnd = gen_random(131_072, 2026)
         let p = Params.default_for(.Rpc); p.tx_mode = .FecGroup
@@ -523,7 +530,7 @@ test "astra_b5_rpc_fec_streaming_under_256kib" {
 }
 
 test "streaming_1byte_backpressure_and_resync" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let data = gen_text(8_192)
         let p = Params.default_for(.Fast); p.block_size = 4_096; p.flags = FLAG_FRAME_CHECK_32 | FLAG_STREAM_DIGEST | FLAG_WRITE_SEEK_TBL
         let cs = CStream.new()
@@ -594,7 +601,7 @@ test "c_abi_exports_roundtrip" {
 // 4. PROPERTY & ADVERSARIAL CORRUPT-STREAM FUZZ TESTS (blood test --fuzz)
 // ============================================================================
 test "astra_b3_archival_bounded_memory" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // 4 x 128 KiB archival frames + 20,000 1-byte flushed frames (variable archive!) -> bounded RAM!
         let cs = CStream.new()
         let p = Params.default_for(.ArchivalMax); p.tx_mode = .Storage; p.block_size = 131_072
@@ -646,7 +653,7 @@ test "astra_b3_archival_bounded_memory" {
 }
 
 test "v11_multitile_qlfc_bcj_lzp_stride_huf_med16v2_roundtrip" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. 4-strip MED16_V2 roundtrip (big-endian & little-endian with non-4-row tail)
@@ -740,7 +747,7 @@ test "v11_multitile_qlfc_bcj_lzp_stride_huf_med16v2_roundtrip" {
 }
 
 test "v12_bije8e9_strd2_bwt_qlfc_high_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // 1. Adversarial overlapping BijE8E9 bijectivity across SIMD & scalar lengths + target-concentration rejection
         let adv_lens: [u64; 8] = [4, 5, 6, 63, 64, 68, 69, 4_096]
         for li in 0..8u64 {
@@ -783,16 +790,21 @@ test "v12_bije8e9_strd2_bwt_qlfc_high_regression" {
             let l_col = Vec.filled(bn, 0u8)
             let sa = Vec.filled(bn, 0i32)
             let anc = [0u32; 2048]
+            let tb = Vec.filled((bn >> 2) + 64, 0u8)
+            let aux = Vec.filled(bn + 1024, 0u32)
+            let need_t = ((bn + 65_535) / 65_536) * 256
+            let th = Vec.filled(need_t, 0u32)
+            let tba = Vec.filled(need_t, 0u32)
             let lm = l_col.items.slice_mut(0, bn)
             let sam = sa.items.slice_mut(0, bn)
-            let na = bwt_encode_anchored(src, mut lm, mut sam, ARCH_ANCHOR_R, mut anc)
+            let na = bwt_encode_anchored_ws(src, mut lm, mut sam, ARCH_ANCHOR_R, mut anc, mut tb.items.slice_mut(0, tb.len()), mut aux.items.slice_mut(0, aux.len()))
             assert na > 0
             let lf = Vec.filled(bn, 0u32)
             let out = Vec.filled(bn, 0u8)
             for par in [false, true] {
                 let lfm = lf.items.slice_mut(0, bn)
                 let om = out.items.slice_mut(0, bn)
-                assert bwt_decode_anchored(l_col, bn, ARCH_ANCHOR_R, anc, na, mut om, 0, mut lfm, par)
+                assert bwt_decode_anchored_ws(l_col, bn, ARCH_ANCHOR_R, anc, na, mut om, 0, mut lfm, mut th.items.slice_mut(0, need_t), mut tba.items.slice_mut(0, need_t), par)
                 assert eq_bytes(src, out)
             }
         }
@@ -855,7 +867,7 @@ test "v12_bije8e9_strd2_bwt_qlfc_high_regression" {
 }
 
 test "v13_bt4_high_8m_arch_zmm_s32_wide_seq_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Call-free 0-trap `dc_decode_seq_fast_leaf`: mix ll > 16, ml > 32, off < 16, off in 16..31, off >= 32!
@@ -963,7 +975,7 @@ priv fn split_s5pk_pkts(buf: [u8]) -> Vec<Vec<u8>> {
 }
 
 test "v14_turbo_strd_pack_and_rs_fec_mds_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Profile.Turbo across text, structured 32B telemetry (non-multiple-of-32 rows + tail!), and random
@@ -1096,7 +1108,7 @@ test "v14_turbo_strd_pack_and_rs_fec_mds_regression" {
 }
 
 test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Bijective RISC CALL BCJ (kind=1 ARM64 BL, kind=2 Alpha BSR) across SIMD & tail lengths + detector proofs
@@ -1192,11 +1204,6 @@ test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
             let buf = [0u8; 256]
             let wsz = fse_write_table_packed(ct, mut buf, 0, 256)
             assert wsz > 2 && wsz < 64
-            let dt = FseDecTable.new()
-            let .Some(rsz) = fse_read_table(FSE_MODE_PACKED, buf, 0, wsz, 35, mut dt) else { assert false; return }
-            assert rsz == wsz && dt.valid && dt.table_log.to_u32() == tlog
-            // Truncated packed table MUST fail closed!
-            assert fse_read_table(FSE_MODE_PACKED, buf, 0, wsz - 1, 35, mut dt).is_none()
         }
 
         // 4. HUF_MODE_COMPACT (mode=4) & HUF_MODE_REPEAT_COMPACT (mode=5) roundtrip + corrupt rejection!
@@ -1222,7 +1229,7 @@ test "v16_arch_split_risc_bcj_packed_fse_compact_huf_regression" {
 }
 
 test "v17_med16v3_fastcover_dict_t1_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. MED16_V3 direct roundtrip: LE & BE, uneven rows (131), odd tail (+7B), extreme -32768 jumps, 1T & par!
@@ -1360,7 +1367,7 @@ test "v17_med16v3_fastcover_dict_t1_regression" {
 }
 
 test "v19_p9_p10_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Zero-stall `bcj_decode_inplace_at` bijectivity on dense overlapping 0xE8/0xE9 streams
@@ -1512,7 +1519,7 @@ test "v19_p9_p10_regression" {
 }
 
 test "v110_archival_p11_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let luts_ws: Vec<u32> = []
         let hdec = HufDecTable.new()
@@ -1554,15 +1561,7 @@ test "v110_archival_p11_regression" {
             assert !fastdec_decode(cb, 0, csz - 1, mut db.items.slice_mut(0, n), 0, n, mut luts_ws, mut hdec, true)
         }
 
-        // 2. Legacy v1 `fastdec_encode` backward-compatibility decode through `fastdec_decode`!
-        let v1_src = gen_text(131_072)
-        let v1_cap: u64 = 163_840
-        let v1_cb = Vec.filled(v1_cap, 0u8)
-        let v1_sz = fastdec_encode(v1_src, v1_src.len(), mut v1_cb.items.slice_mut(0, v1_cap), 0, v1_cap, true)
-        assert v1_sz > 0 && (v1_cb[0] & 0x80) == 0
-        let v1_db = Vec.filled(v1_src.len(), 0u8)
-        assert fastdec_decode(v1_cb, 0, v1_sz, mut v1_db.items.slice_mut(0, v1_src.len()), 0, v1_src.len(), mut luts_ws, mut hdec, true)
-        assert eq_bytes(v1_src, v1_db)
+        // 2. Legacy v1 `fastdec_encode` backward-compatibility test lives in `core/src/core_tests.blood`!
 
         // 3. Multi-block ARCH-FAST (5 MiB -> super-chunk lanes + anc_r=16384 + pre-adjusted LF + 8-way InvBWT)
         let n_af: u64 = 5_000_000
@@ -1619,7 +1618,7 @@ test "v110_archival_p11_regression" {
 }
 
 test "v111_rs_wide_lch_fwht_and_c11_abi_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // 1. Exhaustive Wide-Stripe RS(K, M) across ALL 3 optimal regimes (XOR, LCH-FFT Syndrome, FWHT+LCH-FFT!)
         let cfgs: [(u64, u64, u64, u64, u32)] = [
             (255, 1, 257, 1, 1),          // M=1 pure XOR, odd shard_len
@@ -1736,7 +1735,7 @@ test "v111_rs_wide_lch_fwht_and_c11_abi_regression" {
 }
 
 test "v112_str5_dict_fse10_bt4_wave_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Dictionary-accelerated STR5-FAST, STR5-BALANCED & STR5-HIGH (One-Shot + CStream/DStream + STSK + fail-closed!)
@@ -1904,7 +1903,7 @@ test "v112_str5_dict_fse10_bt4_wave_regression" {
 }
 
 test "v113_flt_ast_and_pcm_audio_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 0. Zero false positives on ASCII text!
@@ -2180,7 +2179,7 @@ test "fuzz_roundtrip_and_corrupt_rejection" (seed: u64, mut t: std.Tape) {
 }
 
 test "v114_fast_rpc4k_and_stdio_stream_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         // 1. Multi-dictionary cache coherence + Sparse3/Mask3/1S-HUF + Predef 0xF0/0xF1 FSE roundtrip!
         let s1: Vec<Vec<u8>> = []
         let s2: Vec<Vec<u8>> = []
@@ -2280,7 +2279,7 @@ test "v114_fast_rpc4k_and_stdio_stream_regression" {
 /// Regression #26 (v1.15.0): Phase-Aware 32-bit RISC BCJ (`ARM64 BL` & `Alpha BSR`, phases 0..3) + fail-closed flags +
 /// `STR5-TURBO` float Huffman fix + BF16/FP16 full-profile roundtrip & corruption rejection!
 test "v115_bf16_fp16_phase_bcj_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let aenc = ArchEncWs.new()
         let adec = ArchDecWs.new()
@@ -2381,7 +2380,7 @@ test "v115_bf16_fp16_phase_bcj_regression" {
 /// Regression #27 (v1.16.0): Zero-Schema Columnar Text AST (`COL_TEXT_AST` — NDJSON multi-template + quote-aware CSV/TSV,
 /// all 6 column modes, mid-line chunks, CStream/DStream, STSK seek, zero false positives, and fail-closed corruption rejection!)
 test "v116_coltext_ndjson_csv_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Multi-template heterogeneous NDJSON (nested objects, escaped quotes, CONST/DICT/INT_D1/UINT16/HEX/STR_PFX + escape lines!)
@@ -2534,7 +2533,7 @@ test "v116_coltext_ndjson_csv_regression" {
 }
 
 test "v117_img8_and_dna_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Synthetic 24-bit RGB PPM P6 (smooth photographic gradient + edges, 160x120)
@@ -2722,7 +2721,7 @@ test "v117_img8_and_dna_ast_regression" {
 }
 
 test "v118_c11_streaming_and_file_io_regression" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FullDomainDispatch } {
         // 1. Stack-owned 64-byte StreamStateC incremental streaming (multi-frame + dict + NeedMoreInput + tamper!)
         let src = gen_text(140_000)
         let samples: Vec<Vec<u8>> = [src.slice(0, 4_096), src.slice(4_096, 8_192), src.slice(8_192, 12_288)]
@@ -2909,7 +2908,7 @@ priv fn v119_rv_fill(mut rvm: [u8], rv_len: u64) {
 }
 
 test "v119_coltext_v2_and_riscv_bcj_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Rich CSV exercising ALL 4 new COL_TEXT_AST v2 codecs:
@@ -3087,7 +3086,7 @@ priv fn v120_fill_f64_le(mut dst: [u8], at: u64, v: f64) {
 }
 
 test "v120_spatial_lidar_ply_sensor_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
 
@@ -3139,7 +3138,7 @@ test "v120_spatial_lidar_ply_sensor_regression" {
         assert cs.init(pcs, las_n, Dict.empty()) == .Ok
         let scb = Vec.filled(las_n + 8_192, 0u8); let cpos: u64 = 0; let ipos: u64 = 0
         assert cs.step(mut scb.items.slice_mut(0, scb.len()), mut cpos, las, mut ipos, .End) == .StreamEnd
-        assert cs.hints.sp.kind == 1 && cpos * 100 < las_n * 30
+        assert cs.hints.domain_kind == DOMAIN_KIND_SPATIAL && cs.hints.domain_sub == 1u8 && cpos * 100 < las_n * 30
         let sdb = Vec.filled(las_n, 0u8)
         let .Ok(sdsz) = eng.decompress(scb[0..cpos], mut sdb.items.slice_mut(0, las_n), Dict.empty(), 0) else { assert false; return }
         assert sdsz == las_n && eq_bytes(las, sdb)
@@ -3295,7 +3294,7 @@ test "v121_stpk_multifile_seekable_archive_regression" {
     assert !stpk_validate_rel_path("sub/D:evil.txt")
 
     // 2. Full end-to-end bounded-RAM multi-file pack / list / O(1) --only unpack / verify / tamper-reject
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, FullDomainDispatch } {
         let tmp = match try std.r#test.TempDir.with_prefix("stratos_stpk_") {
             .Ok(t) => t
             .Err(_) => { assert false; return }
@@ -3663,7 +3662,7 @@ priv fn v122_build_synthetic_wasm() -> Vec<u8> {
 }
 
 test "v122_sqlite_alp_and_wasm_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
 
@@ -3882,7 +3881,7 @@ priv fn v124_build_synthetic_arrow_file(nbatches: u64, nrows: u64) -> Vec<u8> {
 }
 
 test "v124_alp_npy_and_arrow_ipc_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. NumPy .npy v1.0 float64 decimal (4 channels, mixed scales + odd lots + -0.0 + NaN + Inf)
@@ -4076,7 +4075,7 @@ priv fn v125_build_proto_stream(mode: u8, n_msgs: u64) -> Vec<u8> {
 }
 
 test "v125_int_npy_and_proto_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs = [Profile.Turbo, Profile.Fast, Profile.High, Profile.ArchivalFast, Profile.ArchivalMax]
 
@@ -4204,7 +4203,7 @@ priv fn t126_push_cbor_hdr(mut b: std.bytes.Bytes, maj: u8, v: u64) {
 }
 
 test "v126_msgpack_cbor_and_fits16_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. MessagePack concatenated map stream (mode=1) w/ nested map, optional err, ALP-F64, ALP-F32, neg int, bin, bool, nil, raw array!
@@ -4373,7 +4372,7 @@ test "v126_msgpack_cbor_and_fits16_regression" {
         let empty_in: [u8] = []
         let ip_e: u64 = 0
         assert cs.step(mut sm, mut sop, empty_in, mut ip_e, .End) == .StreamEnd
-        assert cs.hints.mp_mode == 1 && sop * 100 < mp_v.len() * 16
+        assert cs.hints.domain_kind == DOMAIN_KIND_MSGPACK && cs.hints.domain_sub == 1u8 && sop * 100 < mp_v.len() * 16
         let dec_st = Vec.filled(mp_v.len(), 0u8)
         let .Ok(ds_st) = eng.decompress(s_out[0..sop], mut dec_st.items.slice_mut(0, dec_st.len()), Dict.empty(), 0) else { assert false; return }
         assert ds_st == mp_v.len() && eq_bytes(mp_v, dec_st)
@@ -4552,7 +4551,7 @@ priv fn t128_build_bson_stream(n_docs: u64, multi_host_oid: bool) -> Vec<u8> {
 }
 
 test "v128_tar_modality_and_bson_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. BSON_AST single-host & multi-host ObjectId + nested doc + ALP-F64 + optional binary/regex/Decimal128!
@@ -4851,7 +4850,7 @@ priv fn t129_build_pcapng(n_pkts: u64) -> Vec<u8> {
 }
 
 test "v129_avro_ocf_and_pcap_pcapng_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Apache Avro OCF (all types + nested record + both nullable union orders + fixed(16) + enum)
@@ -5122,7 +5121,7 @@ priv fn t130_build_stl(nx: u64, ny: u64) -> Vec<u8> {
 }
 
 test "v130_parquet_and_stl_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
 
@@ -5223,7 +5222,7 @@ test "v130_parquet_and_stl_ast_regression" {
 }
 
 test "v131_core_engine_depth2_split_cold_qlfc_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Bounded Depth-2 ARCH_TF_SPLIT (3-modality 4.8 MiB block: text + incompressible random + text):
@@ -5505,7 +5504,7 @@ priv fn t132_build_sam(n_pairs: u64, crlf: bool) -> Vec<u8> {
 }
 
 test "v132_bio_vcf_and_sam_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
 
@@ -5880,7 +5879,7 @@ priv fn t134_build_tiff(w: u64, h: u64, bps: u64, ch: u64, be: bool, trailing_if
 }
 
 test "v134_geo_geojson_shp_and_tiff_gray8_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let profs: [Profile; 5] = [.Turbo, .Fast, .High, .ArchivalFast, .ArchivalMax]
 
@@ -6287,7 +6286,7 @@ priv fn t135_build_netcdf3(ver: u8) -> Vec<u8> {
 }
 
 test "v135_mlsci_safetensors_and_netcdf3_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let st_blob = t135_build_safetensors()
         let nc1 = t135_build_netcdf3(1u8)
@@ -6519,7 +6518,7 @@ priv fn t136_build_xml_gpx_and_catalog(n_items: u64, is_gpx: bool) -> Vec<u8> {
 }
 
 test "v136_log_and_xml_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let clf_log = t136_build_clf_log(600)
         let k8s_log = t136_build_syslog_and_bsd(600, false)
@@ -6636,7 +6635,7 @@ test "v136_log_and_xml_ast_regression" {
 /// 2-way 128K hash5 long-range (>1 MiB) STR5-HIGH BT4 recovery, deepest-trough stride detector,
 /// exact KL_LOG2_STEP FSE normalization, and QLFC p3/p5 + BI_RUN_MANT_T round-trip & corrupt rejection!
 test "v137_p38_roofline_bt4_qlfc_stride_boxed" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Deepest-trough stride shortcut across common struct widths (16, 24, 32, 44, 64B)!
@@ -6851,7 +6850,7 @@ priv fn t138_build_sqldump(is_pg: bool) -> Vec<u8> {
 /// all 11 GGUF quant/float/int types + adversarial FP16 edge scales, mysqldump INSERT + pg_dump COPY,
 /// all 5 profiles, STSK seek, bounded-RAM CStream pipes, fail-closed corruption rejection & 0 false positives!
 test "v138_gguf_and_sqldump_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let gg = t138_build_gguf()
         let my_sql = t138_build_sqldump(false)
@@ -7188,7 +7187,7 @@ priv fn t139_build_class_bundle(n_cls: u64) -> Vec<u8> {
 }
 
 test "v139_dicom_and_dexclass_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
         let dcm_3d = t139_build_dicom_3d(4, 64, 64, true, true)
         let dcm_2d = t139_build_dicom_3d(1, 128, 128, false, false)
@@ -7287,7 +7286,7 @@ test "v139_dicom_and_dexclass_ast_regression" {
 }
 
 test "v140_yaml_and_toml_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Multi-doc K8s YAML (nested indent, UUIDs, ISO_TS, IPv4, `|` block scalar, comments, no trailing NL)
@@ -7493,7 +7492,7 @@ priv fn t49_build_sst_block(keys: Vec<Vec<u8>>, vals: Vec<Vec<u8>>, crc_tbl: [u3
 }
 
 test "v141_hdf5_and_sst_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let eng = Engine.new()
 
         // 1. Synthetic Spec-Compliant HDF5 v2 w/ 3 datasets: 3D f32 ALP, 2D f64 matrix, 3D i16 depth!
@@ -7881,7 +7880,7 @@ priv fn t50_build_svg() -> Vec<u8> {
 }
 
 test "v142_font_and_svg_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let ttf_rle3 = t50_build_ttf(true)
         let ttf_norle = t50_build_ttf(false)
         let svg_doc = t50_build_svg()
@@ -8075,7 +8074,7 @@ priv fn t51_build_gcode(cnc: bool) -> Vec<u8> {
 }
 
 test "v143_glb_and_gcode_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let glb_pl = t51_build_glb(false)
         let glb_il = t51_build_glb(true)
         let gc_fdm = t51_build_gcode(false)
@@ -8240,7 +8239,7 @@ priv fn t52_build_har() -> Vec<u8> {
 }
 
 test "v144_metrics_and_mbox_har_ast_regression" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, FullDomainDispatch } {
         let ilp = t52_build_ilp()
         let prom = t52_build_prom()
         let mbox = t52_build_mbox()

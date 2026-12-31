@@ -1,6 +1,6 @@
-// STRATOS — Zero-Dependency Header-Only C++20 RAII Wrapper (Pure-Blood C11 ABI v1.2)
+// STRATOS — Zero-Dependency Header-Only C++20 RAII Wrapper (Pure-Blood C11 ABI v1.3)
 //
-// Exposes all 20 zero-`unsafe` C11 exports from `stratos.dll` / `libstratos.so` / `libstratos.dylib`:
+// Exposes all 21 zero-`unsafe` C11 exports from `stratos.dll` / `stratos_core.dll` / `libstratos.so` / `libstratos.dylib`:
 //   - One-shot buffer APIs (`compress`, `compress_into`, `decompress`, `decompress_into`, `compress_bound`)
 //   - Frame inspection (`inspect_frame`) and O(1) `STSK` random-access range reads (`seek_read`, `seek_read_into`)
 //   - FASTCOVER prefix dictionary training (`train_dict`) and link-adaptive selection (`select_params`)
@@ -46,7 +46,12 @@ inline constexpr std::size_t STR5_TAIL_BYTES = 24;
 inline constexpr std::size_t STR5_MAX_BLK = 8'388'608;
 inline constexpr std::size_t S5RP_MAX_LEN = 262'144;
 inline constexpr std::uint64_t UNKNOWN_CONTENT_SIZE = (std::numeric_limits<std::uint64_t>::max)();
-inline constexpr std::uint32_t EXPECTED_ABI_VERSION = 0x00010002u;
+inline constexpr std::uint32_t EXPECTED_ABI_VERSION = 0x00010003u;
+
+enum class BuildTier : std::uint32_t {
+    Core = 1u,
+    Full = 2u,
+};
 
 enum class Profile : std::uint8_t {
     Auto = 0,
@@ -119,6 +124,7 @@ enum class Status : std::int32_t {
     SeekOutOfRange = -13,
     FecUnrecoverable = -16,
     IoError = -17,
+    UnsupportedTransform = -18,
     Internal = -99,
 };
 
@@ -143,6 +149,7 @@ enum class Status : std::int32_t {
         case Status::SeekOutOfRange: return "SEEK_OUT_OF_RANGE";
         case Status::FecUnrecoverable: return "FEC_UNRECOVERABLE";
         case Status::IoError: return "IO_ERROR";
+        case Status::UnsupportedTransform: return "UNSUPPORTED_TRANSFORM";
         case Status::Internal: return "INTERNAL";
     }
     return "UNKNOWN";
@@ -307,6 +314,12 @@ struct StreamFrameResult {
 
 [[nodiscard]] inline std::uint16_t abi_version_minor() {
     return static_cast<std::uint16_t>(abi_version() & 0xFFFFu);
+}
+
+[[nodiscard]] inline BuildTier build_tier() {
+    const std::uint32_t t = ::stratos_build_tier();
+    detail::check_trap_if_zero(t == 0, "stratos_build_tier");
+    return static_cast<BuildTier>(t);
 }
 
 [[nodiscard]] inline std::uint64_t compress_bound(

@@ -1,4 +1,4 @@
-// TypeScript declarations for STRATOS Node.js bindings (Pure-Blood C11 ABI v1.2).
+// TypeScript declarations for STRATOS Node.js bindings (Pure-Blood C11 ABI v1.3).
 import type { Transform } from "node:stream";
 
 export type BytesLike = Buffer | Uint8Array | string;
@@ -8,7 +8,13 @@ export declare const STR5_TAIL_BYTES: 24;
 export declare const STR5_MAX_BLK: 8388608;
 export declare const S5RP_MAX_LEN: 262144;
 export declare const UNKNOWN_CONTENT_SIZE: bigint;
-export declare const EXPECTED_ABI_VERSION: 0x00010002;
+export declare const EXPECTED_ABI_VERSION: 0x00010003;
+
+export declare const BuildTier: Readonly<{
+  CORE: 1;
+  FULL: 2;
+}>;
+export type BuildTierValue = (typeof BuildTier)[keyof typeof BuildTier];
 
 export declare const Profile: Readonly<{
   AUTO: 0;
@@ -70,6 +76,7 @@ export declare const Status: Readonly<{
   SEEK_OUT_OF_RANGE: -13;
   FEC_UNRECOVERABLE: -16;
   IO_ERROR: -17;
+  UNSUPPORTED_TRANSFORM: -18;
   INTERNAL: -99;
 }>;
 
@@ -163,6 +170,7 @@ export interface StreamDecoderOptions {
 }
 
 export declare function abiVersion(): number;
+export declare function buildTier(): BuildTierValue;
 export declare function compressBound(srcLen: number | bigint, opts?: CompressOptions): number;
 export declare function compressInto(src: BytesLike, dst: Uint8Array, opts?: CompressOptions): number;
 export declare function compress(src: BytesLike, opts?: CompressOptions): Buffer;

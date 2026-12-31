@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import test from "node:test";
 
 import {
+  BuildTier,
   EXPECTED_ABI_VERSION,
   Flag,
   Format,
@@ -19,6 +20,7 @@ import {
   StreamEncoder,
   TxMode,
   abiVersion,
+  buildTier,
   compress,
   compressBound,
   compressFile,
@@ -46,6 +48,8 @@ function makeJsonPayload(rows) {
 
 test("01_abi_version_and_bounds", () => {
   assert.equal(abiVersion(), EXPECTED_ABI_VERSION);
+  const tier = buildTier();
+  assert.ok(tier === BuildTier.CORE || tier === BuildTier.FULL);
   const b1 = compressBound(65_536);
   assert.ok(b1 > 65_536);
   const b2 = compressBound(65_536, {

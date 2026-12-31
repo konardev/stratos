@@ -3551,9 +3551,9 @@ priv fn pgm16_read_tok(src: [u8], mut pos: u64, lim: u64) -> Option<u64> {
     .Some(v)
 }
 
-/// Instant (~20 ns) zero-schema header detector for NASA FITS 4.0 16-bit rasters & PGM P5 16-bit images.
+/// Instant (~20 ns) zero-schema core header detector for NASA FITS 4.0 16-bit rasters & PGM P5 16-bit images.
 @overflow(wrap)
-pub fn detect_med16_header(src: [u8], total_size: u64) -> Med16Hint {
+pub fn detect_med16_header_core(src: [u8], total_size: u64) -> Med16Hint {
     let n = src.len()
     if n < 256 { return Med16Hint.none() }
     let b0 = src[0]
@@ -3646,19 +3646,18 @@ pub fn detect_med16_header(src: [u8], total_size: u64) -> Med16Hint {
         return Med16Hint.none()
     }
 
-    // 3. Uncompressed 16-bit Grayscale TIFF / GeoTIFF ("II*\0" LE or "MM\0*" BE, single-IFD)
-    if (b0 == 73u8 && src[1] == 73u8 && src[2] == 42u8 && src[3] == 0u8)
-        || (b0 == 77u8 && src[1] == 77u8 && src[2] == 0u8 && src[3] == 42u8)
-    {
-        let tg = parse_uncomp_tiff(src, eff_tot)
-        if tg.ok && tg.bps == 16u8 && tg.ch == 1u8 && tg.w <= 4_096u32 {
-            return Med16Hint {
-                w: tg.w, hdr_len: tg.pix_start.to_u32(),
-                data_end: tg.pix_end, be: tg.be, xor80: false,
-            }
-        }
-    }
     Med16Hint.none()
+}
+
+/// Full zero-schema 16-bit raster header detector (core FITS/PGM16 + domain 16-bit TIFF/GeoTIFF via `DomainDispatch`).
+@overflow(wrap)
+pub fn detect_med16_header(src: [u8], total_size: u64) -> Med16Hint needs { DomainDispatch } {
+    let h = detect_med16_header_core(src, total_size)
+    if h.w > 0 { return h }
+    let n = src.len()
+    if n < 256 { return Med16Hint.none() }
+    let eff_tot = if total_size >= n { total_size } else { n }
+    DomainDispatch.detect_med16_domain(src, eff_tot)
 }
 
 /// Plans exact row-aligned `STR5` frames for a header-bearing 16-bit raster (FITS / PGM16).
@@ -3983,7 +3982,7 @@ pub fn med16_v2_compress(
 }
 
 @overflow(wrap)
-priv fn med16_v2_compress_ext(
+pub fn med16_v2_compress_ext(
     src: [u8], w: u64, be: bool, mut dst: [u8], d_at: u64, d_end: u64, mut ws: DcEncWs, fast_mode: bool,
 ) -> u64 {
     let n = src.len()
@@ -5549,7 +5548,7 @@ pub fn rpc_decompress_auto(
 pub fn dc_ast_compress_block(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: DcEncWs, lvl: LzLevel, force_stride: u32, structured_bias: bool,
-) -> u64 {
+) -> u64 needs { DomainDispatch } {
     let empty_d: [u8] = []
     dc_ast_compress_block_dict(src, mut dst, d_at, d_end, mut ws, lvl, force_stride, structured_bias, false, empty_d)
 }
@@ -5558,7 +5557,7 @@ pub fn dc_ast_compress_block(
 pub fn dc_ast_compress_block_dict(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: DcEncWs, lvl: LzLevel, force_stride: u32, structured_bias: bool, skip_incomp: bool, dict: [u8],
-) -> u64 {
+) -> u64 needs { DomainDispatch } {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
     if n == 0 {
@@ -5571,18 +5570,9 @@ pub fn dc_ast_compress_block_dict(
         dst[d_at] = 1
         let s = dc_compress_dict(src, mut dst, d_at + 1, d_end, mut ws, lvl, dict)
         if n >= 16_384 {
-            let ctk = detect_coltext(src)
-            if ctk > 0 {
-                let lim = if s > 0 && 1 + s < n + 1 { s } else { n }
-                let tmp = Vec.filled(lim + 16, 0u8)
-                let tm = tmp.items.slice_mut(0, lim + 16)
-                let cs = coltext_compress_seq(src, ctk, mut tm, 0, lim, true)
-                if cs > 0 && cs < lim && d_at + 1 + cs <= d_end {
-                    dst[d_at] = DC_TF_COLTEXT
-                    copy_bytes(mut dst, d_at + 1, tmp, 0, cs)
-                    return 1 + cs
-                }
-            }
+            let lim = if s > 0 && 1 + s < n + 1 { s } else { n }
+            let cs = DomainDispatch.compress_dc_dict_coltext(src, mut dst, d_at, d_end, lim)
+            if cs > 0 { return cs }
         }
         if s > 0 && 1 + s < n + 1 { return 1 + s }
         dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
@@ -5594,7 +5584,7 @@ pub fn dc_ast_compress_block_dict(
 priv fn dc_ast_compress_block_ext(
     src: [u8], mut dst: [u8], d_at: u64, d_end: u64,
     mut ws: DcEncWs, lvl: LzLevel, force_stride: u32, structured_bias: bool, skip_incomp: bool,
-) -> u64 {
+) -> u64 needs { DomainDispatch } {
     let n = src.len()
     let cap = if d_end > d_at { d_end - d_at } else { 0 }
     if n == 0 {
@@ -5626,187 +5616,11 @@ priv fn dc_ast_compress_block_ext(
         dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); return n + 1
     }
 
-    // Zero-schema SQLite 3 (`tf = 18`), WebAssembly (`tf = 19`), 3D Point-Cloud / LiDAR (`tf = 17`),
-    // IEEE-754 float tensor (`tf = 11`), 16/24-bit PCM audio (`tf = 12`), columnar NDJSON/CSV (`tf = 13`),
-    // genomic DNA (`tf = 15`), & 8-bit image (`tf = 14`).
+    // Domain-specific AST pre-dispatch (zero-cost no-op in `stratos-core`; 21 domain ASTs in `stratos-full`)
+    // followed by core universal primitives (`MED16_HDR`, `FLT_AST`), then domain post-dispatch.
     if !structured_bias && ws.hint_stride == 0 {
-        let sql_h = detect_sqlite_header(src)
-        if sql_h.page_size > 0 {
-            dst[d_at] = DC_TF_SQLITE
-            let s = sqlite_compress_seq(src, sql_h, 0, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if lvl != .Turbo {
-            let (_, wasm_clen) = detect_wasm_module(src)
-            if wasm_clen > 0 {
-                dst[d_at] = DC_TF_WASM
-                let s = wasm_compress_dc(src, mut dst, d_at + 1, d_end, lvl, mut ws)
-                if s > 0 && 1 + s < n + 1 { return 1 + s }
-            }
-        }
-        let sp_h = detect_spatial_header(src, n)
-        let sp_h = if sp_h.rec_len > 0 { sp_h } else { detect_spatial_raw_f32(src) }
-        if sp_h.rec_len > 0 {
-            dst[d_at] = DC_TF_SPATIAL
-            let s = spatial_compress_seq(src, sp_h, 0, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let pm = detect_proto_stream(src)
-        if pm > 0 {
-            dst[d_at] = DC_TF_PROTO
-            let s = proto_compress_seq(src, pm, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let mpm = detect_msgpack_cbor_stream(src)
-        if mpm > 0 {
-            dst[d_at] = DC_TF_MSGPACK
-            let s = msgpack_compress_seq(src, mpm, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_bson_stream(src) {
-            dst[d_at] = DC_TF_BSON
-            let s = bson_compress_seq(src, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let av_s = avro_parse_ocf_header(src)
-        if av_s.ok {
-            dst[d_at] = DC_TF_AVRO
-            let s = avro_compress_frame(src, av_s, true, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let (pcm, pclt) = detect_pcap_stream(src)
-        if pcm > 0 {
-            dst[d_at] = DC_TF_PCAP
-            let s = pcap_compress_frame(src, pcm, pclt, true, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_parquet_stream(src, n) {
-            dst[d_at] = DC_TF_PARQUET
-            let qmf: u8 = 2u8 | (if lvl != .Turbo { 1u8 } else { 0u8 })
-            let s = parquet_compress_frame_ws(src, qmf, mut dst, d_at + 1, d_end, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_stl_stream(src, n) {
-            dst[d_at] = DC_TF_STL
-            let smf: u8 = 2u8 | (if lvl != .Turbo { 1u8 } else { 0u8 })
-            let s = stl_compress_frame_ws(src, smf, mut dst, d_at + 1, d_end, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_vcf_stream(src, n) {
-            dst[d_at] = DC_TF_VCF
-            let bmf: u8 = if lvl != .Turbo { 1u8 } else { 0u8 }
-            let s = vcf_compress_frame_ws(src, bmf, mut dst, d_at + 1, d_end, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_sam_stream(src, n) {
-            dst[d_at] = DC_TF_SAM
-            let bmf: u8 = if lvl != .Turbo { 1u8 } else { 0u8 }
-            let s = sam_compress_frame_ws(src, bmf, mut dst, d_at + 1, d_end, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_geojson_stream(src, n) {
-            dst[d_at] = DC_TF_GEOJSON
-            let gfl: u8 = (if lvl != .Turbo { 1u8 } else { 0u8 }) | (if lvl == .High { 2u8 } else { 0u8 })
-            let s = geojson_compress_dc(src, mut dst, d_at + 1, d_end, gfl)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_shp_stream(src, n) {
-            dst[d_at] = DC_TF_SHP
-            let s = shp_compress_frame(src, 0, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_safetensors_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_SAFETENSORS
-            let s = safetensors_compress_frame(src, 0, src, mut dst, d_at + 1, d_end, lvl == .Turbo, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_netcdf_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_NETCDF
-            let s = netcdf_compress_dc(src, 0, src, mut dst, d_at + 1, d_end, lvl == .Turbo, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_log_stream(src) {
-            dst[d_at] = DC_TF_LOG
-            let lfl: u8 = if lvl != .Turbo { 1u8 } else { 0u8 }
-            let s = log_compress_frame(src, mut dst, d_at + 1, d_end, lfl, lvl == .High, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_svg_stream(src) {
-            dst[d_at] = DC_TF_SVG
-            let s = svg_compress_frame(src, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_xml_stream(src) {
-            dst[d_at] = DC_TF_XML
-            let xfl: u8 = if lvl != .Turbo { 1u8 } else { 0u8 }
-            let s = xml_compress_frame(src, mut dst, d_at + 1, d_end, xfl, lvl == .High, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_gguf_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_GGUF
-            let s = gguf_compress_frame(src, 0, src, mut dst, d_at + 1, d_end, lvl == .Turbo, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_sqldump_stream(src) {
-            dst[d_at] = DC_TF_SQLDUMP
-            let qfl: u8 = if lvl != .Turbo { 1u8 } else { 0u8 }
-            let s = sqldump_compress_frame(src, mut dst, d_at + 1, d_end, qfl, lvl == .High, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_dicom_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_DICOM
-            let s = dicom_compress_frame_dc(src, 0, src, mut dst, d_at + 1, d_end, lvl == .Turbo || lvl == .Fast, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let djm = detect_dexclass_stream(src, n)
-        if djm > 0 {
-            dst[d_at] = DC_TF_DEXCLASS
-            let s = dexclass_compress_frame(src, djm, 0, src, mut dst, d_at + 1, d_end, lvl, false, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let mhm = detect_mbox_har_stream(src)
-        if mhm > 0 {
-            dst[d_at] = DC_TF_MBOX
-            let s = mbox_compress_frame(src, mhm, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let mtm = detect_metrics_stream(src)
-        if mtm > 0 {
-            dst[d_at] = DC_TF_METRICS
-            let s = metrics_compress_frame(src, mtm, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        let ytm = detect_yamltoml_stream(src)
-        if ytm > 0 {
-            dst[d_at] = if ytm == 1u8 { DC_TF_YAML } else { DC_TF_TOML }
-            let s = yamltoml_compress_frame(src, ytm, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_hdf5_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_HDF5
-            let s = hdf5_compress_dc(src, 0, src, mut dst, d_at + 1, d_end, lvl == .Turbo || lvl == .Fast, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_sst_stream(src, n) {
-            dst[d_at] = DC_TF_SST
-            let s = sst_compress_frame(src, 0, src, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_font_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_FONT
-            let s = font_compress_frame(src, 0, src, mut dst, d_at + 1, d_end, lvl, false, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_glb_stream(src, n) > 0 {
-            dst[d_at] = DC_TF_GLB
-            let s = glb_compress_frame(src, 0, src, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
-        if detect_gcode_stream(src) {
-            dst[d_at] = DC_TF_GCODE
-            let s = gcode_compress_frame(src, mut dst, d_at + 1, d_end, lvl, mut ws)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
+        let d_pre = DomainDispatch.compress_dc_auto_pre(src, mut dst, d_at, d_end, mut ws, lvl)
+        if d_pre > 0 { return d_pre }
         let mh = detect_med16_header(src, n)
         if mh.w > 0 {
             dst[d_at] = 7
@@ -5819,49 +5633,8 @@ priv fn dc_ast_compress_block_ext(
             let s = flt_compress(src, fb, fch, fpm, mut dst, d_at + 1, d_end, lvl != .Turbo)
             if s > 0 && 1 + s < n + 1 { return 1 + s }
         }
-        let (pbps, pch, phdr) = detect_pcm_audio(src)
-        if pbps > 0 {
-            // If headerless 16-bit PCM, make sure it isn't a 2D 16-bit medical image (MED16_V2 wins on 2D images!)
-            let is_img = false
-            if pbps == 2 && phdr < 12 {
-                let (mw_chk, _) = detect_med16(src, ws.hint_med_w, ws.hint_med_be)
-                if mw_chk > 0 { is_img = true }
-            }
-            if !is_img {
-                let max_lpc: u64 = if lvl == .Turbo { 0 } else if lvl == .Fast { 8 } else if lvl == .Balanced { 12 } else { 16 }
-                dst[d_at] = 12
-                let s = pcm_compress_seq(src, pbps, pch, phdr, max_lpc, mut dst, d_at + 1, d_end)
-                if s > 0 && 1 + s < n + 1 && (phdr >= 12 || (1 + s) * 100 < n * 80) { return 1 + s }
-            }
-        }
-        if lvl != .Turbo && n >= 16_384 {
-            let ctk = detect_coltext(src)
-            if ctk > 0 {
-                dst[d_at] = DC_TF_COLTEXT
-                let s = coltext_compress_seq(src, ctk, mut dst, d_at + 1, d_end, true)
-                if s > 0 && (1 + s) * 100 < n * 85 { return 1 + s }
-            }
-            let dnak = detect_dna(src)
-            if dnak > 0 {
-                dst[d_at] = DC_TF_DNA
-                let s = dna_compress_seq(src, dnak, mut dst, d_at + 1, d_end, true)
-                if s > 0 && (1 + s) * 100 < n * 88 { return 1 + s }
-            }
-            let ih = detect_img8_header(src)
-            let ih = if ih.w > 0 { ih } else { detect_img8_raw(src) }
-            if ih.w > 0 {
-                dst[d_at] = DC_TF_IMG8
-                let s = img8_compress_dc(src, ih, 0, mut dst, d_at + 1, d_end, true)
-                if s > 0 && (1 + s) * 100 < n * 92 { return 1 + s }
-            }
-        }
-        // Multi-channel signed i16/i32 time-series (ECG, IMU, broadband seismic) — runs before byte-wise STRD_V2!
-        let sp_i = detect_spatial_raw_int(src)
-        if sp_i.rec_len > 0 {
-            dst[d_at] = DC_TF_SPATIAL
-            let s = spatial_compress_seq(src, sp_i, 0, mut dst, d_at + 1, d_end, lvl != .Turbo)
-            if s > 0 && 1 + s < n + 1 { return 1 + s }
-        }
+        let d_post = DomainDispatch.compress_dc_auto_post(src, mut dst, d_at, d_end, mut ws, lvl)
+        if d_post > 0 { return d_post }
     }
 
     let (bs, sg_q8) = detect_best_stride(src, ws.hint_stride)
@@ -5986,75 +5759,51 @@ priv fn dc_ast_compress_block_ext(
     dst[d_at] = 0; copy_bytes(mut dst, d_at + 1, src, 0, n); n + 1
 }
 
-pub fn dc_ast_decompress_block(
-    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs,
-) -> bool {
-    let empty_d: [u8] = []
-    dc_ast_decompress_block_dict(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, empty_d)
+pub fn dc_ast_decompress_block_dict(
+    src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs, dict: [u8],
+) -> bool needs { DomainDispatch } {
+    dc_ast_decompress_block_dict_st(src, s_at, s_end, mut dst, d_at, orig_n, mut ws, dict) == .Ok
 }
 
 @overflow(wrap)
-pub fn dc_ast_decompress_block_dict(
+pub fn dc_ast_decompress_block_dict_st(
     src: [u8], s_at: u64, s_end: u64, mut dst: [u8], d_at: u64, orig_n: u64, mut ws: DcDecWs, dict: [u8],
-) -> bool {
-    if s_at >= s_end || s_end > src.len() || orig_n > DC_MAX_BLK.to_u64() { return false }
+) -> Status needs { DomainDispatch } {
+    if s_at >= s_end || s_end > src.len() || orig_n > DC_MAX_BLK.to_u64() { return .CorruptPayload }
     let tf = src[s_at]
     if tf == 0 {
-        if s_end - s_at != 1 + orig_n { return false }
+        if s_end - s_at != 1 + orig_n { return .CorruptPayload }
         copy_bytes(mut dst, d_at, src, s_at + 1, orig_n)
-        return true
+        return .Ok
     }
-    if tf == 1 { return dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) }
+    if tf == 1 {
+        return if dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) { .Ok } else { .CorruptPayload }
+    }
     if tf == 2 {
-        if !dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) { return false }
+        if !dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) { return .CorruptPayload }
         bcj_decode_inplace(mut dst, d_at, orig_n)
-        return true
+        return .Ok
     }
-    if tf == 6 { return strd2_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == 7 { return med16_v2_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == 8 { return turbo_lz_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
+    if tf == 6 {
+        return if strd2_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) { .Ok } else { .CorruptPayload }
+    }
+    if tf == 7 {
+        return if med16_v2_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) { .Ok } else { .CorruptPayload }
+    }
+    if tf == 8 {
+        return if turbo_lz_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n) { .Ok } else { .CorruptPayload }
+    }
     if tf == 9 || tf == 10 || tf == 16 {
-        if !dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) { return false }
+        if !dc_decompress_dict(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, dict) { return .CorruptPayload }
         let rk: u8 = if tf == 9 { 1 } else if tf == 10 { 2 } else { 3 }
         risc_bcj_decode_inplace_at(mut dst, d_at, orig_n, 0, rk)
-        return true
+        return .Ok
     }
-    if tf == 11 { return flt_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == 12 { return pcm_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_COLTEXT { return coltext_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_IMG8 { return img8_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_DNA { return dna_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_SPATIAL { return spatial_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_SQLITE { return sqlite_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_WASM { return wasm_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_ARROW { return arrow_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_PROTO { return proto_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_MSGPACK { return msgpack_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_BSON { return bson_decompress_seq(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_AVRO { return avro_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_PCAP { return pcap_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_PARQUET { return parquet_decompress_frame_ws(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_STL { return stl_decompress_frame_ws(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_VCF { return vcf_decompress_frame_ws(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_SAM { return sam_decompress_frame_ws(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_GEOJSON { return geojson_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_SHP { return shp_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_SAFETENSORS { return safetensors_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_NETCDF { return netcdf_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_LOG { return log_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_XML { return xml_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_GGUF { return gguf_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_SQLDUMP { return sqldump_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_DICOM { return dicom_decompress_frame_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_DEXCLASS { return dexclass_decompress_frame_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_YAML || tf == DC_TF_TOML { return yamltoml_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_HDF5 { return hdf5_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_SST { return sst_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_FONT { return font_decompress_dc(src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws) }
-    if tf == DC_TF_SVG { return svg_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_GLB { return glb_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_GCODE { return gcode_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_METRICS { return metrics_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    if tf == DC_TF_MBOX { return mbox_decompress_frame(src, s_at + 1, s_end, mut dst, d_at, orig_n) }
-    false
+    if tf == 11 {
+        return if flt_decompress(src, s_at + 1, s_end, mut dst, d_at, orig_n) { .Ok } else { .CorruptPayload }
+    }
+    if is_domain_dc_tf(tf) {
+        return DomainDispatch.decompress_dc_domain(tf, src, s_at + 1, s_end, mut dst, d_at, orig_n, mut ws, false)
+    }
+    .CorruptPayload
 }

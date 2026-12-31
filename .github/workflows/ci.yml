@@ -25,14 +25,20 @@ jobs:
             os: ubuntu-latest
             bin: stratos
             lib: libstratos.so
+            core_bin: stratos-core
+            core_lib: libstratos_core.so
           - name: macOS (arm64)
             os: macos-15
             bin: stratos
             lib: libstratos.dylib
+            core_bin: stratos-core
+            core_lib: libstratos_core.dylib
           - name: Windows (x86_64)
             os: windows-latest
             bin: stratos.exe
             lib: stratos.dll
+            core_bin: stratos-core.exe
+            core_lib: stratos_core.dll
 
     steps:
       - name: Checkout
@@ -74,13 +80,19 @@ jobs:
           clang --version
           node --version
 
-      - name: Check & Lint
+      - name: Check & Lint (workspace + hermetic standalone stratos-core)
         shell: bash
         run: |
           blood check
           blood lint
+          rm -rf _iso_core _iso_core_db
+          mkdir -p _iso_core/src
+          cp core/package.blood _iso_core/package.blood
+          cp core/src/*.blood _iso_core/src/
+          (cd _iso_core && blood --db ../_iso_core_db check && blood --db ../_iso_core_db lint && blood --db ../_iso_core_db test --release)
+          rm -rf _iso_core _iso_core_db
 
-      - name: Run release test suite
+      - name: Run release test suite (core + full + cross-tier)
         shell: bash
         run: blood test --release --skip-tag fuzz
 
@@ -88,19 +100,26 @@ jobs:
         shell: bash
         run: blood test stratos.fuzz_roundtrip_and_corrupt_rejection stratos.fuzz_all_21_ast_modules --fuzz 5s --engine vm
 
-      - name: Build CLI & C11 shared library + run C11, C++20, Python, Rust, Go & Node.js binding tests
+      - name: Build Full & Core CLIs + C11 shared libraries and run all 6 language binding tests
         shell: bash
         run: |
           blood build stratos.main --release --opt 3 --lto thin -o "${{ matrix.bin }}"
           blood build stratos --release --opt 3 --lto thin --emit cdylib --emit-header stratos_blood.h -o "${{ matrix.lib }}"
+          blood build stratos_core.main --release --opt 3 --lto thin -o "${{ matrix.core_bin }}"
+          blood build stratos_core --release --opt 3 --lto thin --emit cdylib --emit-header stratos_core.h -o "${{ matrix.core_lib }}"
           clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only stratos_blood.h
+          clang -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only stratos_core.h
           if [ "${{ runner.os }}" = "Linux" ]; then
             LIB_DIR="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos.so -Wl,-rpath,'$ORIGIN' -o c11_smoke
-            ./c11_smoke
+            STRATOS_EXPECT_TIER=2 ./c11_smoke
+            clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos_core.so -Wl,-rpath,'$ORIGIN' -o c11_core_smoke
+            STRATOS_EXPECT_TIER=1 ./c11_core_smoke
             clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos.so -Wl,-rpath,'$ORIGIN' -o cpp20_smoke
-            ./cpp20_smoke
-            STRATOS_LIB="${LIB_DIR}/libstratos.so" python3 tests/test_python_bindings.py
+            STRATOS_EXPECT_TIER=2 ./cpp20_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos_core.so -Wl,-rpath,'$ORIGIN' -o cpp20_core_smoke
+            STRATOS_EXPECT_TIER=1 ./cpp20_core_smoke
+            STRATOS_LIB="${LIB_DIR}/libstratos.so" STRATOS_CORE_LIB="${LIB_DIR}/libstratos_core.so" python3 tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_DIR}" CARGO_TARGET_DIR="${LIB_DIR}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && CGO_LDFLAGS="-L${LIB_DIR} -Wl,-rpath,${LIB_DIR}" go test -v ./...)
             STRATOS_LIB_DIR="${LIB_DIR}" STRATOS_INCLUDE_DIR="${LIB_DIR}" node bindings/node/build.mjs
@@ -108,10 +127,14 @@ jobs:
           elif [ "${{ runner.os }}" = "macOS" ]; then
             LIB_DIR="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos.dylib -Wl,-rpath,@loader_path -o c11_smoke
-            ./c11_smoke
+            STRATOS_EXPECT_TIER=2 ./c11_smoke
+            clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c ./libstratos_core.dylib -Wl,-rpath,@loader_path -o c11_core_smoke
+            STRATOS_EXPECT_TIER=1 ./c11_core_smoke
             clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos.dylib -Wl,-rpath,@loader_path -o cpp20_smoke
-            ./cpp20_smoke
-            STRATOS_LIB="${LIB_DIR}/libstratos.dylib" python3 tests/test_python_bindings.py
+            STRATOS_EXPECT_TIER=2 ./cpp20_smoke
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp ./libstratos_core.dylib -Wl,-rpath,@loader_path -o cpp20_core_smoke
+            STRATOS_EXPECT_TIER=1 ./cpp20_core_smoke
+            STRATOS_LIB="${LIB_DIR}/libstratos.dylib" STRATOS_CORE_LIB="${LIB_DIR}/libstratos_core.dylib" python3 tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_DIR}" DYLD_LIBRARY_PATH="${LIB_DIR}" CARGO_TARGET_DIR="${LIB_DIR}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && CGO_LDFLAGS="-L${LIB_DIR} -Wl,-rpath,${LIB_DIR}" DYLD_LIBRARY_PATH="${LIB_DIR}" go test -v ./...)
             STRATOS_LIB_DIR="${LIB_DIR}" STRATOS_INCLUDE_DIR="${LIB_DIR}" node bindings/node/build.mjs
@@ -120,20 +143,34 @@ jobs:
             LIB_WIN="$(pwd -W)"
             LIB_POSIX="$PWD"
             clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c stratos.lib -o c11_smoke.exe
-            ./c11_smoke.exe
+            STRATOS_EXPECT_TIER=2 ./c11_smoke.exe
+            clang -std=c11 -Wall -Wextra -Werror -I. tests/c11_blood_abi_smoke.c stratos_core.lib -o c11_core_smoke.exe
+            STRATOS_EXPECT_TIER=1 ./c11_core_smoke.exe
             clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp stratos.lib -o cpp20_smoke.exe
-            ./cpp20_smoke.exe
-            STRATOS_LIB="${LIB_WIN}/stratos.dll" python tests/test_python_bindings.py
+            STRATOS_EXPECT_TIER=2 ./cpp20_smoke.exe
+            clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -I. -Ibindings/cpp bindings/cpp/tests/test_cpp20.cpp stratos_core.lib -o cpp20_core_smoke.exe
+            STRATOS_EXPECT_TIER=1 ./cpp20_core_smoke.exe
+            STRATOS_LIB="${LIB_WIN}/stratos.dll" STRATOS_CORE_LIB="${LIB_WIN}/stratos_core.dll" python tests/test_python_bindings.py
             STRATOS_LIB_DIR="${LIB_WIN}" PATH="${LIB_POSIX}:$PATH" CARGO_TARGET_DIR="${LIB_WIN}/_cargo_target" cargo test --manifest-path bindings/rust/Cargo.toml
             (cd bindings/go && PATH="${LIB_POSIX}:$PATH" CGO_LDFLAGS="-L${LIB_WIN}" go test -v ./...)
             STRATOS_LIB_DIR="${LIB_WIN}" STRATOS_INCLUDE_DIR="${LIB_WIN}" node bindings/node/build.mjs
             PATH="${LIB_POSIX}:$PATH" node --test bindings/node/test/stratos.test.mjs
           fi
-          rm -rf c11_smoke c11_smoke.exe cpp20_smoke cpp20_smoke.exe stratos_blood.h _cargo_target bindings/node/stratos_napi.node
+          rm -rf c11_smoke c11_smoke.exe c11_core_smoke c11_core_smoke.exe cpp20_smoke cpp20_smoke.exe cpp20_core_smoke cpp20_core_smoke.exe stratos_blood.h stratos_core.h _cargo_target bindings/node/stratos_napi.node
 
-      - name: End-to-end CLI smoke test (compress, train-dict, verify, inspect, seek, decompress)
+      - name: End-to-end CLI smoke test (stratos-full + stratos-core + cross-tier)
         shell: bash
         run: |
+          ./${{ matrix.bin }} tier
+          ./${{ matrix.core_bin }} tier
+          ./${{ matrix.core_bin }} compress README.md ci_core.s5 --profile fast --seek
+          ./${{ matrix.core_bin }} verify ci_core.s5
+          ./${{ matrix.core_bin }} inspect ci_core.s5
+          ./${{ matrix.core_bin }} seek ci_core.s5 0 256 ci_core_slice.bin
+          ./${{ matrix.core_bin }} decompress ci_core.s5 ci_core_out.md
+          cmp -s README.md ci_core_out.md
+          ./${{ matrix.bin }} decompress ci_core.s5 ci_core_to_full.md
+          cmp -s README.md ci_core_to_full.md
           ./${{ matrix.bin }} compress README.md ci_fast.s5 --profile fast --seek
           ./${{ matrix.bin }} verify ci_fast.s5
           ./${{ matrix.bin }} inspect ci_fast.s5
@@ -157,13 +194,13 @@ jobs:
           cmp -s README.md ci_arch_out.md
           ./${{ matrix.bin }} compress - - --profile fast < README.md | ./${{ matrix.bin }} decompress - - > ci_pipe_out.md
           cmp -s README.md ci_pipe_out.md
-          ./${{ matrix.bin }} pack ci_dir.stpk src README.md --profile fast
+          ./${{ matrix.bin }} pack ci_dir.stpk core/src src README.md --profile fast
           ./${{ matrix.bin }} inspect ci_dir.stpk
           ./${{ matrix.bin }} list ci_dir.stpk
           ./${{ matrix.bin }} verify ci_dir.stpk
           ./${{ matrix.bin }} unpack ci_dir.stpk ci_only_out --only README.md
           cmp -s README.md ci_only_out/README.md
           ./${{ matrix.bin }} unpack ci_dir.stpk ci_full_out
-          cmp -s src/core.blood ci_full_out/src/core.blood
+          cmp -s core/src/core.blood ci_full_out/core/src/core.blood
           rm -rf ci_dir.stpk ci_only_out ci_full_out
-          rm -f ci_fast.s5 ci_slice.bin ci_out.md ci.dict ci_dict.s5 ci_dict_out.md ci_turbo.s5 ci_turbo_out.md ci_fec.s5 ci_fec_out.md ci_arch.s5 ci_arch_out.md ci_pipe_out.md
+          rm -f ci_core.s5 ci_core_slice.bin ci_core_out.md ci_core_to_full.md ci_fast.s5 ci_slice.bin ci_out.md ci.dict ci_dict.s5 ci_dict_out.md ci_turbo.s5 ci_turbo_out.md ci_fec.s5 ci_fec_out.md ci_arch.s5 ci_arch_out.md ci_pipe_out.md
