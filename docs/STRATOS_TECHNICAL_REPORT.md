@@ -49,8 +49,9 @@ STRATOS is structured as a native Blood `v0.0.25` [`workspace.blood`](../workspa
 | **Production Modules / LOC** | **`11` modules / `33,275` LOC** (`12` / `33,651` w/ tests) | **`35` modules / `91,317` LOC** (`39` / `103,075` total) | **`−24` modules / `−63.6%` prod LOC** |
 | **Cold Full-LTO CLI Compile (fresh `--db`)** | **`10.24 s`** (standalone) | **`34.26 s`** (workspace) | **`3.35×` faster (`−70.1%`)** |
 | **Cold Full-LTO `cdylib` Compile (fresh `--db`)** | **`10.12 s`** (standalone) | **`27.46 s`** (workspace) | **`2.71×` faster (`−63.1%`)** |
-| **Windows `x86_64` Full-LTO CLI Binary** | **`1,727,488 B` (`1.65 MiB`)** | **`5,255,680 B` (`5.01 MiB`)** | **`−67.1%` (`−3.36 MiB`)** |
-| **Windows `x86_64` Full-LTO `cdylib` DLL** | **`1,726,464 B` (`1.65 MiB`)** | **`4,653,568 B` (`4.44 MiB`)** | **`−62.9%` (`−2.79 MiB`)** |
+| **Linux `x86_64` Stripped CLI / `cdylib`** | **`1.57 MiB` (`1,649,672 B`) / `1.63 MiB` (`1,710,632 B`)** | **`4.75 MiB` (`4,985,064 B`) / `4.29 MiB` (`4,502,632 B`)** | **`−66.9%` CLI / `−62.0%` `.so`** |
+| **macOS `arm64` Stripped CLI / `cdylib`** | **`1.33 MiB` (`1,395,120 B`) / `1.35 MiB` (`1,412,528 B`)** | **`3.98 MiB` (`4,170,848 B`) / `3.60 MiB` (`3,774,960 B`)** | **`−66.6%` CLI / `−62.6%` `.dylib`** |
+| **Windows `x86_64` Full-LTO CLI / `cdylib`** | **`1.65 MiB` (`1,734,144 B`) / `1.66 MiB` (`1,744,384 B`)** | **`5.04 MiB` (`5,285,376 B`) / `4.46 MiB` (`4,676,608 B`)** | **`−67.2%` CLI / `−62.7%` `.dll`** |
 | **C11 ABI v1.3 `stratos_build_tier()`** | **`1` (`STRATOS_BUILD_TIER_CORE`)** · 21 exports | **`2` (`STRATOS_BUILD_TIER_FULL`)** · 21 exports | Identical ABI & wire format |
 | **Cross-Tier Wire Contract** | Decodes all core streams; returns **`Status.UnsupportedTransform` (`-18`)** on domain-only frames (zero traps) | Decodes **100%** of `stratos-core` & `stratos-full` streams bit-exactly | Fail-closed, zero silent misdecode |
 | **Silesia `FAST` / `ARCH-MAX` (Med-5)** | `68.52% @ 7.62 / 28.50 GB/s` · `78.03% @ 267 / 509 M` | `68.52% @ 6.86 / 27.17 GB/s` · `78.03% @ 256 / 536 M` | **Zero regression** |

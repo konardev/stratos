@@ -531,10 +531,10 @@ stratos bench roofline
 
 STRATOS ships two **100% wire-compatible, zero-`unsafe`, zero-C-dependency** build tiers in every release archive — separated by Blood's native `Workspace` + `DomainDispatch` service boundary:
 
-| Tier | Package / Artifacts | Prod Modules / LOC | Cold Full-LTO Compile | Windows x86_64 Size | What's Included |
-|---|---|---:|---:|---:|---|
-| **`stratos-core`** (Tier 1) | `core/package.blood`<br>`stratos-core`, `libstratos_core` (`Stratos::core`) | **11 modules**<br>**33,275 LOC** (`−63.6%`) | **10.1–10.2 s**<br>(`2.7–3.35×` faster) | **1.65 MiB** CLI & DLL<br>(`−63%` to `−67%`) | General-purpose engine (`TURBO`..`ARCH-MAX`, `QLFC-v10`, `FASTDEC_V2`, `MED16_V3`), framing (`STR5`/`S5RP`/`S5PK`/`STSK`, `CStream`/`DStream`, `Dict.train`, `XOR`/`RS(K,M)` LCH-FFT+FWHT), & universal primitives (bypass, `STRD_V2`, `MED16_V2`/FITS/PGM16, `FLT_AST`+`ALP`, x86/ARM64/Alpha/RISC-V BCJ) |
-| **`stratos-full`** (Tier 2) | root `package.blood`<br>`stratos`, `libstratos` (`Stratos::stratos`) | **35 modules**<br>**91,317 LOC** | 27.5–34.3 s | 4.44 MiB DLL / 5.01 MiB CLI | Everything in `stratos-core` **PLUS** all **21 hardened zero-schema domain AST modules**, `STPK` multi-file directory archives (`pack`/`list`/`unpack`), and the zero-schema POSIX `.tar` modality splitter |
+| Tier | Package / Artifacts | Prod Modules / LOC | Cold Full-LTO Compile | Stripped CLI / `cdylib` Size (`Linux` / `macOS` / `Win`) | What's Included |
+|---|---|---:|---:|---|---|
+| **`stratos-core`** (Tier 1) | `core/package.blood`<br>`stratos-core`, `libstratos_core` (`Stratos::core`) | **11 modules**<br>**33,275 LOC** (`−63.6%`) | **10.1–10.2 s**<br>(`2.7–3.35×` faster) | **`1.57 / 1.33 / 1.65 MiB`** CLI<br>**`1.63 / 1.35 / 1.66 MiB`** lib (`−62%` to `−67%`) | General-purpose engine (`TURBO`..`ARCH-MAX`, `QLFC-v10`, `FASTDEC_V2`, `MED16_V3`), framing (`STR5`/`S5RP`/`S5PK`/`STSK`, `CStream`/`DStream`, `Dict.train`, `XOR`/`RS(K,M)` LCH-FFT+FWHT), & universal primitives (bypass, `STRD_V2`, `MED16_V2`/FITS/PGM16, `FLT_AST`+`ALP`, x86/ARM64/Alpha/RISC-V BCJ) |
+| **`stratos-full`** (Tier 2) | root `package.blood`<br>`stratos`, `libstratos` (`Stratos::stratos`) | **35 modules**<br>**91,317 LOC** | 27.5–34.3 s | `4.75 / 3.98 / 5.04 MiB` CLI<br>`4.29 / 3.60 / 4.46 MiB` lib | Everything in `stratos-core` **PLUS** all **21 hardened zero-schema domain AST modules**, `STPK` multi-file directory archives (`pack`/`list`/`unpack`), and the zero-schema POSIX `.tar` modality splitter |
 
 - **Fail-Closed Cross-Tier Contract:** `stratos-full` decodes 100% of `stratos-core` streams byte-for-byte identically. If `stratos-core` receives a domain-only transform frame from `stratos-full`, it cleanly returns `Status.UnsupportedTransform` (`-18`) — never trapping or misdecoding. Inspect the linked tier at runtime with `stratos_build_tier()` (`1` = Core, `2` = Full) or `stratos tier` / `stratos-core tier`.
 
